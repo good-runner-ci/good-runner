@@ -4,6 +4,7 @@ module sandbox/firecracker
 
 import std/socket::{IyiSocket, SocketError}
 import std/dir::{Dir}
+import std/file::{File, FileIO}
 import std/process::{Process, ProcessResult, ChildProcess, Redirect}
 import std/random::{Random}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
@@ -103,7 +104,7 @@ end
 pub class FirecrackerSandbox
   @destroyed : Bool
 
-  def initialize(@driver : FirecrackerDriver, @id : String, @child : ChildProcess, @socket : String)
+  def initialize(@driver : FirecrackerDriver, @id : String, @child : ChildProcess, @socket : String, @console_output : Bool)
     @destroyed = false
   end
 end
@@ -116,7 +117,19 @@ impl Sandbox for FirecrackerSandbox
 
   def running? : Bool
     return false if @destroyed
-    @driver.process_running?(@id)
+    running = @driver.process_running?(@id)
+    if !running && @console_output
+      cmdline = File.read?("/proc/#{@child.pid}/cmdline")
+      identity = cmdline.is_a?(String) && has_instance_id(cmdline, @id)
+      root = Process.run("readlink", ["/proc/#{@child.pid}/root"])
+      root_text = root.is_a?(ProcessResult) && root.success? ? root.stdout.strip : "unavailable"
+      out = File.open?("/dev/stderr", "w")
+      if out.is_a?(FileIO)
+        _ = out.write?("Firecracker liveness: pid=#{@child.pid} id_match=#{identity} root=#{root_text} expected=#{@driver.jail_dir(@id)}/root\n")
+        _ = out.close?
+      end
+    end
+    running
   end
 
   def destroy : Nil | SandboxError
@@ -138,6 +151,7 @@ pub struct FirecrackerDriver
     @uid : Int32,
     @gid : Int32,
     @kvm_path : String = "/dev/kvm",
+    @console_output : Bool = false,
   )
   end
 
@@ -336,7 +350,8 @@ impl Driver for FirecrackerDriver
         return cleanup_after_failure(id, failed)
       end
       args = ["--id", id, "--exec-file", @firecracker_path, "--uid", @uid.to_s, "--gid", @gid.to_s, "--chroot-base-dir", @jail_base, "--netns", "/run/netns/#{id}", "--", "--no-api", "--config-file", "/config.json"]
-      child = Process.spawn(@jailer_path, args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Inherit)
+      output = @console_output ? Redirect::Inherit : Redirect::Null
+      child = Process.spawn(@jailer_path, args, input: Redirect::Null, output: output, error: Redirect::Inherit)
       if !child.is_a?(ChildProcess)
         return cleanup_after_failure(id, SandboxError.new("cannot start jailer: #{child.message}"))
       end
@@ -350,7 +365,7 @@ impl Driver for FirecrackerDriver
         _ = child.wait unless process_running?(id)
         return failure
       end
-      FirecrackerSandbox.new(self, id, child, socket)
+      FirecrackerSandbox.new(self, id, child, socket, @console_output)
     {% else %}
       SandboxError.new("Firecracker requires Linux x64")
     {% end %}
