@@ -1,10 +1,12 @@
 # Signed sync loop, lease lifecycle management, and startup crash recovery/reaping.
 module agent/loop
 
-import std/http::{HTTP, HTTPError, Response}
+import std/dns::{DnsError, ResolvConf}
+import std/http::{HTTPClient, HTTPError, Response}
 import std/json::{JSON}
-import std/socket::{SocketError}
+import std/socket::{IPv4Address, IPAddress, Resolver, SocketError}
 import std/time::{Time}
+import std/uri::{URI}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import wire/guest::{GuestEvent, GuestEventKind}
 import wire/lease::{EndReason, Lease, LeaseState}
@@ -67,6 +69,16 @@ pub struct SyncStepResult
   end
 end
 
+pub def ipv4_hosts(host : String, addresses : Array(IPAddress)) : String
+  hosts = String::Builder.new
+  addresses.each do |address|
+    if address.is_a?(IPv4Address)
+      hosts << address.to_s << " " << host << "\n"
+    end
+  end
+  hosts.to_s
+end
+
 pub class CoordinatorClient
   pub def self.sync(store : StateStore, req : SyncRequest, timeout_ms : Int32 = 35000) : SyncResponse | AgentError
     unless store.enrolled?
@@ -98,7 +110,28 @@ pub class CoordinatorClient
       "User-Agent"    => "good-runner/#{AGENT_VERSION}",
     }
 
-    resp = HTTP.request("POST", url, headers: headers, body: body, timeout_ms: timeout_ms)
+    uri = URI.parse?(url)
+    host = uri ? uri.hostname : nil
+    if host.nil? || host.empty?
+      return AgentError.new(AgentErrorKind::HttpFailure, "invalid coordinator hostname")
+    end
+    addresses = Resolver.system.resolve(host)
+    case addresses
+    in Cancelled
+      return AgentError.new(AgentErrorKind::Cancelled, "coordinator IPv4 lookup cancelled")
+    in DnsError
+      return AgentError.new(AgentErrorKind::HttpFailure, "coordinator IPv4 lookup failed: #{addresses.message}")
+    in Array(IPAddress)
+      nil
+    end
+    hosts = ipv4_hosts(host, addresses)
+    if hosts.empty?
+      return AgentError.new(AgentErrorKind::HttpFailure, "coordinator has no IPv4 address")
+    end
+    resolver = Resolver.from_config(ResolvConf.new, hosts)
+    client = HTTPClient.new(timeout_ms: timeout_ms, resolver: resolver)
+    defer client.close
+    resp = client.request("POST", url, headers: headers, body: body, redirects: 0)
     case resp
     in Cancelled
       return AgentError.new(AgentErrorKind::Cancelled, "sync request cancelled")
@@ -131,6 +164,7 @@ pub class ActiveLease
   property state : LeaseState
   property detail : String?
   getter stop_ch : Channel(Bool)
+  property cleanup_reason : EndReason?
 
   def initialize(
     @lease : Lease,
@@ -140,6 +174,7 @@ pub class ActiveLease
     @detail : String?,
     @stop_ch : Channel(Bool),
   )
+    @cleanup_reason = nil
   end
 end
 
@@ -202,6 +237,9 @@ pub class RunnerAgent
   def startup_recover : StartupRecovery | AgentError
     live = active_lease_ids
     reaped = @drivers.reap_all(live)
+    if reaped.is_a?(SandboxError)
+      return AgentError.new(AgentErrorKind::StateFailure, "sandbox recovery failed: #{reaped.message}")
+    end
     recovered = @store.recover_crashed_leases
     if recovered.is_a?(StateError)
       return AgentError.new(AgentErrorKind::StateFailure, recovered.message)
@@ -210,6 +248,13 @@ pub class RunnerAgent
   end
 
   def sync_once(g : IyiGroup) : SyncStepResult | AgentError
+    @active.keys.each do |id|
+      if al = @active[id]?
+        if reason = al.cleanup_reason
+          _ = stop_lease(id, reason)
+        end
+      end
+    end
     leases_payload = [] of LeaseReport
     seen = {} of String => Bool
 
@@ -333,13 +378,19 @@ pub class RunnerAgent
     al = @active[lease_id]?
     return false if al.nil?
 
-    @active.delete(lease_id)
+    final_reason = al.cleanup_reason || reason
+    al.cleanup_reason = final_reason
     if !al.stop_ch.closed? && al.stop_ch.send_ready?
       _ = al.stop_ch.send(true)
     end
-    _ = al.sandbox.destroy
+    deleted = al.sandbox.destroy
+    if deleted.is_a?(SandboxError)
+      al.detail = "sandbox cleanup failed: #{deleted.message}"
+      return false
+    end
+    @active.delete(lease_id)
     _ = @store.remove_active_lease(lease_id)
-    _ = @store.enqueue_report(LeaseReport.new(lease_id, LeaseState::Ended, end_reason_wire(reason)))
+    _ = @store.enqueue_report(LeaseReport.new(lease_id, LeaseState::Ended, end_reason_wire(final_reason)))
     signal_wake
     true
   end
@@ -422,10 +473,7 @@ pub class RunnerAgent
         end
       end
 
-      _ = sb.destroy
       if @active.has_key?(lease.id)
-        @active.delete(lease.id)
-        _ = @store.remove_active_lease(lease.id)
         reason = case outcome.kind
                  in GuestSessionOutcomeKind::Completed      then EndReason::Completed
                  in GuestSessionOutcomeKind::NoJob          then EndReason::NoJob
@@ -434,8 +482,7 @@ pub class RunnerAgent
                  in GuestSessionOutcomeKind::RefusedVersion then EndReason::RefusedVersion
                  in GuestSessionOutcomeKind::DriverError    then EndReason::DriverError
                  end
-        _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(reason)))
-        signal_wake
+        _ = stop_lease(lease.id, reason)
       end
       0
     end

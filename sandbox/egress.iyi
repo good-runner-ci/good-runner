@@ -3,13 +3,13 @@
 module sandbox/egress
 
 import std/dns::{DnsError, DnsMessage, DnsName, DnsRecord, ResolvConf}
-import std/file::{File}
 import std/json::{JSON}
 import std/mutex::{Mutex}
 import std/netip::{IP, NetipError, Prefix, PrefixSet}
 import std/process::{Process, ProcessResult}
 import std/slice::{Bytes}
 import std/socket::{IPv4Address, IPAddress, IyiSocket, Resolver, SocketError}
+import std/time::{Time}
 import std/udp::{UdpSocket}
 import sandbox/driver::{Sandbox, SandboxError}
 import agent/guest::{GuestEgress, run_guest_session}
@@ -74,6 +74,9 @@ pub struct EgressPolicy
     unless observed_ip.empty?
       parsed = IP.parse_v4(observed_ip)
       return SandboxError.new("invalid observed host IP") if parsed.is_a?(NetipError)
+      unless parsed.global? && !parsed.private? && !parsed.loopback? && !parsed.link_local? && !parsed.multicast? && !parsed.reserved? && !parsed.unspecified?
+        return SandboxError.new("observed host IP is not global IPv4")
+      end
       obs = parsed
     end
     EgressPolicy.new(set, obs, max_connections)
@@ -100,6 +103,42 @@ pub struct EgressPolicy
       end
     end
     nil
+  end
+
+  pub def self.uses_default_route?(ip : String) : Bool
+    {% if flag?(:darwin) %}
+      target = Process.run("route", ["-n", "get", "-inet", ip])
+      default = Process.run("route", ["-n", "get", "-inet", "default"])
+      return false unless target.is_a?(ProcessResult) && target.success?
+      return false unless default.is_a?(ProcessResult) && default.success?
+      route_matches_default?(target.stdout, default.stdout)
+    {% elsif flag?(:linux) %}
+      route = Process.run("ip", ["-4", "route", "get", "fibmatch", ip])
+      return false unless route.is_a?(ProcessResult) && route.success?
+      route.stdout.strip.starts_with?("default ") && route.stdout.includes?(" dev ")
+    {% else %}
+      false
+    {% end %}
+  end
+
+  pub def self.route_matches_default?(target : String, default : String) : Bool
+    destination = route_field(target, "destination")
+    flags = route_field(target, "flags")
+    return false unless destination == "default" || flags.includes?("WASCLONED")
+    gateway = route_field(target, "gateway")
+    interface = route_field(target, "interface")
+    return false if gateway.empty? || interface.empty?
+    gateway == route_field(default, "gateway") &&
+      interface == route_field(default, "interface")
+  end
+
+  private def self.route_field(output : String, field : String) : String
+    output.split('\n').each do |line|
+      row = line.strip
+      prefix = "#{field}:"
+      return row[prefix.bytesize, row.bytesize - prefix.bytesize].strip if row.starts_with?(prefix)
+    end
+    ""
   end
 
   # Discovers all IPv4 subnets attached to local host interfaces.
@@ -269,7 +308,11 @@ pub struct DnsResponder
     end
 
     msg = parsed
-    if msg.question_name.empty? || msg.question_type <= 0
+    if msg.question_name.empty? || msg.question_type <= 0 ||
+       !DnsName.valid?(msg.question_name) || msg.question_class != DnsRecord::IN ||
+       (msg.flags & 0xFEFF) != 0 || query_bytes[4] != 0_u8 || query_bytes[5] != 1_u8 ||
+       query_bytes[6] != 0_u8 || query_bytes[7] != 0_u8 ||
+       query_bytes[8] != 0_u8 || query_bytes[9] != 0_u8
       return build_response(msg.id, msg.flags, "", 0, 0, DnsMessage::RCODE_FORMERR, [] of IPv4Address)
     end
 
@@ -288,7 +331,12 @@ pub struct DnsResponder
       in Array(IPAddress)
         v4s = [] of IPv4Address
         res.each do |addr|
-          v4s << addr if addr.is_a?(IPv4Address)
+          if addr.is_a?(IPv4Address)
+            ip = IP.parse_v4(addr.to_s)
+            if ip.is_a?(IP) && ip.global? && !ip.multicast? && !ip.loopback? && !ip.link_local? && !ip.unspecified? && !ip.reserved? && !ip.private?
+              v4s << addr
+            end
+          end
         end
         return build_response(msg.id, msg.flags, qname, qtype, qclass, DnsMessage::RCODE_NOERROR, v4s)
       in DnsError
@@ -307,17 +355,35 @@ pub struct DnsResponder
       end
     end
 
-    # Other record types (TXT, SRV, CNAME, PTR, MX): forward raw datagram to upstream nameservers.
+    # Rebuild the question instead of forwarding guest-controlled wire bytes.
+    safe_query = DnsMessage.query(msg.id, qname, qtype)
     upstream_servers.each do |ns|
       host, port = split_server(ns)
       next if host.empty?
       sock = UdpSocket.client
       defer sock.close
-      sock.send_to(query_bytes, host, port)
-      ready = sock.poll_read(DNS_TIMEOUT_MS)
-      if ready
+      sock.send_to(safe_query, host, port)
+      deadline = Time.monotonic_nanoseconds.to_i64 + DNS_TIMEOUT_MS.to_i64 * 1_000_000_i64
+      while !sock.poll_read(0) && Time.monotonic_nanoseconds.to_i64 < deadline
+        slept = sleep(10)
+        break if slept.is_a?(Cancelled)
+      end
+      if sock.poll_read(0)
         if got = sock.receive_from?(MAX_DNS_PACKET)
-          return got[0]
+          if got[1] == host && got[2] == port
+            answer = DnsMessage.parse(got[0])
+            if answer.is_a?(DnsMessage) && answer.id == msg.id &&
+               (answer.flags & 0xF800) == 0x8000 &&
+               answer.question_name == qname && answer.question_type == qtype &&
+               answer.question_class == qclass
+              if (answer.flags & 0x0200) != 0
+                tcp_answer = query_tcp(host, port, safe_query, msg.id, qname, qtype, qclass)
+                return tcp_answer unless tcp_answer.nil?
+              else
+                return got[0] if safe_dns_response?(got[0])
+              end
+            end
+          end
         end
       end
     end
@@ -325,11 +391,88 @@ pub struct DnsResponder
     build_response(msg.id, msg.flags, qname, qtype, qclass, DnsMessage::RCODE_NOTIMP, [] of IPv4Address)
   end
 
-  # Builds a clean system Resolver without donor /etc/hosts or LAN search domains.
+  private def self.query_tcp(host : String, port : Int32, query : Bytes, id : UInt16, name : String, qtype : Int32, qclass : Int32) : Bytes?
+    connected = IyiSocket.connect(host, port, timeout_ms: DNS_TIMEOUT_MS)
+    return nil unless connected.is_a?(IyiSocket)
+    sock = connected
+    defer sock.close
+    sock.read_timeout_ms = DNS_TIMEOUT_MS
+    frame = Bytes.new(query.size + 2)
+    frame[0] = ((query.size >> 8) & 255).to_u8
+    frame[1] = (query.size & 255).to_u8
+    (frame.to_unsafe + 2).copy_from(query.to_unsafe, query.size)
+    wrote = sock.write(frame)
+    return nil unless wrote.is_a?(Int32) && wrote == frame.size
+    length = read_tcp_bytes(sock, 2)
+    return nil if length.nil?
+    size = (length[0].to_i32 << 8) | length[1].to_i32
+    return nil if size < 12 || size > MAX_DNS_PACKET
+    packet = read_tcp_bytes(sock, size)
+    return nil if packet.nil?
+    answer = DnsMessage.parse(packet)
+    return nil unless answer.is_a?(DnsMessage) && answer.id == id &&
+                      (answer.flags & 0xFA00) == 0x8000 &&
+                      answer.question_name == name && answer.question_type == qtype &&
+                      answer.question_class == qclass && safe_dns_response?(packet)
+    packet
+  end
+
+  private def self.safe_dns_response?(packet : Bytes) : Bool
+    return false if packet.size < 12
+    question = DnsMessage.read_name(packet, 12)
+    return false if question.nil?
+    at = question[1] + 4
+    return false if at > packet.size
+    count = (packet[6].to_i32 << 8) | packet[7].to_i32
+    count = count + ((packet[8].to_i32 << 8) | packet[9].to_i32)
+    count = count + ((packet[10].to_i32 << 8) | packet[11].to_i32)
+    count.times do
+      name = DnsMessage.read_name(packet, at)
+      return false if name.nil?
+      at = name[1]
+      return false if at + 10 > packet.size
+      type = (packet[at].to_i32 << 8) | packet[at + 1].to_i32
+      length = (packet[at + 8].to_i32 << 8) | packet[at + 9].to_i32
+      at = at + 10
+      return false if at + length > packet.size
+      if type == DnsRecord::A
+        return false unless length == 4
+        ip = IP.v4(packet[at], packet[at + 1], packet[at + 2], packet[at + 3])
+        return false unless ip.global? && !ip.private? && !ip.loopback? && !ip.link_local? && !ip.multicast? && !ip.reserved? && !ip.unspecified?
+      elsif type == DnsRecord::AAAA
+        return false unless length == 16
+        value = 0_u128
+        i = 0
+        while i < 16
+          value = (value << 8) | packet[at + i].to_u128
+          i = i + 1
+        end
+        ip = IP.v6(value)
+        return false unless ip.global? && !ip.private? && !ip.loopback? && !ip.link_local? && !ip.multicast? && !ip.reserved? && !ip.unspecified? && !ip.site_local?
+      end
+      at = at + length
+    end
+    at == packet.size
+  end
+
+  private def self.read_tcp_bytes(sock : IyiSocket, size : Int32) : Bytes?
+    result = Bytes.new(size)
+    have = 0
+    deadline = Time.monotonic_nanoseconds.to_i64 + DNS_TIMEOUT_MS.to_i64 * 1_000_000_i64
+    while have < size
+      remaining = deadline - Time.monotonic_nanoseconds.to_i64
+      return nil if remaining <= 0_i64
+      sock.read_timeout_ms = ((remaining + 999_999_i64) / 1_000_000_i64).to_i32
+      got = sock.read(result.to_unsafe + have, size - have)
+      return nil unless got.is_a?(Int32) && got > 0
+      have = have + got
+    end
+    result
+  end
+
+  # Never use the donor's DNS settings or hosts file for guest queries.
   pub def self.clean_system_resolver : Tuple(Resolver, Array(String))
-    conf_text = File.read?(Resolver::RESOLV_CONF)
-    conf = conf_text.is_a?(String) ? ResolvConf.parse(conf_text) : ResolvConf.new
-    servers = conf.nameservers
+    servers = ["1.1.1.1", "8.8.8.8"]
     clean_conf = ResolvConf.new(
       nameservers: servers,
       search: [] of String,
@@ -399,6 +542,7 @@ class RelayState
   getter runner_version : String
   getter resolver : Resolver
   getter upstream_servers : Array(String)
+  getter enforce_routes : Bool
   @mu : Mutex(RelayCounters)
 
   def initialize(
@@ -408,6 +552,7 @@ class RelayState
     @runner_version : String,
     @resolver : Resolver,
     @upstream_servers : Array(String),
+    @enforce_routes : Bool = false,
   )
     @mu = Mutex.new { RelayCounters.new }
   end
@@ -438,6 +583,25 @@ class RelayState
       elsif ev.ev == GuestEventKind::Refused
         c.refused = true
       end
+      nil
+    end
+  end
+
+  def try_claim_stream : Bool
+    res = @mu.get do |c|
+      if c.claimed_streams >= MAX_CONNECTIONS
+        false
+      else
+        c.claimed_streams = c.claimed_streams + 1
+        true
+      end
+    end
+    res.is_a?(Bool) ? res : false
+  end
+
+  def release_stream : Nil
+    _ = @mu.lock do |c|
+      c.claimed_streams = c.claimed_streams - 1 if c.claimed_streams > 0
       nil
     end
   end
@@ -506,6 +670,7 @@ class RelayCounters
   property finished : Bool
   property refused : Bool
   property active_tcp : Int32
+  property claimed_streams : Int32
   property tcp_allowed : Int32
   property tcp_denied : Int32
   getter event_lines : Array(String)
@@ -516,6 +681,7 @@ class RelayCounters
     @finished = false
     @refused = false
     @active_tcp = 0
+    @claimed_streams = 0
     @tcp_allowed = 0
     @tcp_denied = 0
     @event_lines = [] of String
@@ -531,12 +697,20 @@ pub class HostEgress
 
   def initialize(@on_denial : Proc(String, Int32, String, Nil)? = nil)
     resolver, servers = DnsResponder.clean_system_resolver
-    @state = RelayState.new(EgressPolicy.new(PrefixSet.new), "", "", "", resolver, servers)
+    @state = RelayState.new(EgressPolicy.new(PrefixSet.new), "", "", "", resolver, servers, true)
     @ready = false
   end
 end
 
 impl GuestEgress for HostEgress
+  def try_claim_stream : Bool
+    @state.try_claim_stream
+  end
+
+  def release_stream : Nil
+    @state.release_stream
+  end
+
   def update_observed_ip(ip : String) : Bool
     @ready = false
     policy = EgressPolicy.from_host(ip)
@@ -555,6 +729,14 @@ impl GuestEgress for HostEgress
       if callback = @on_denial
         callback.call(ip, port, reason)
       end
+    elsif !EgressPolicy.uses_default_route?(ip)
+      reason = "destination is not on the default route"
+      if callback = @on_denial
+        callback.call(ip, port, reason)
+      end
+      @state.record_tcp_denied
+      _ = sock.write("#{TcpReply.new(false, reason).to_json}\n")
+      return
     end
     HostRelay.handle_tcp(sock, ip, port, Bytes.new(0), @state)
   end
@@ -571,6 +753,14 @@ class RelayEgress
 end
 
 impl GuestEgress for RelayEgress
+  def try_claim_stream : Bool
+    @state.try_claim_stream
+  end
+
+  def release_stream : Nil
+    @state.release_stream
+  end
+
   def update_observed_ip(ip : String) : Bool
     !ip.empty?
   end
@@ -612,6 +802,12 @@ pub struct HostRelay
     state.snapshot
   end
 
+  pub def self.reply_if_open(sock : IyiSocket, reply : TcpReply) : Bool
+    return false if sock.closed?
+    result = sock.write("#{reply.to_json}\n")
+    result.is_a?(Int32)
+  end
+
   pub def self.handle_tcp(
     guest_sock : IyiSocket,
     ip : String,
@@ -632,20 +828,23 @@ pub struct HostRelay
     defer state.release_tcp
 
     upstream = IyiSocket.connect(ip, port, timeout_ms: CONNECT_TIMEOUT)
+    if guest_sock.closed?
+      upstream.close if upstream.is_a?(IyiSocket)
+      return
+    end
     case upstream
     in Cancelled
-      _ = guest_sock.write("#{TcpReply.new(false, "cancelled").to_json}\n")
+      _ = reply_if_open(guest_sock, TcpReply.new(false, "cancelled"))
       return
     in SocketError
-      _ = guest_sock.write("#{TcpReply.new(false, upstream.reason).to_json}\n")
+      _ = reply_if_open(guest_sock, TcpReply.new(false, upstream.reason))
       return
     in IyiSocket
       nil
     end
     defer upstream.close
 
-    w = guest_sock.write("#{TcpReply.new(true).to_json}\n")
-    return unless w.is_a?(Int32)
+    return unless reply_if_open(guest_sock, TcpReply.new(true))
 
     if leftover.size > 0
       lw = upstream.write(leftover)
@@ -672,9 +871,18 @@ pub struct HostRelay
       break if qlen <= 0 || qlen > MAX_DNS_PACKET
 
       q_res = read_exact(guest_sock, pending, qlen)
+      guest_sock.read_timeout_ms = nil
       break if q_res.nil?
       q_bytes, pending = q_res
 
+      if state.enforce_routes
+        routes_ok = true
+        state.upstream_servers.each do |server|
+          routes_ok = false unless state.policy.check_tcp(server, 443).nil?
+          routes_ok = false unless EgressPolicy.uses_default_route?(server)
+        end
+        break unless routes_ok
+      end
       reply = DnsResponder.resolve_wire(q_bytes, state.resolver, state.upstream_servers)
       frame = Bytes.new(2 + reply.size)
       frame[0] = ((reply.size >> 8) & 0xFF).to_u8
@@ -691,6 +899,7 @@ pub struct HostRelay
     needed : Int32,
     state : RelayState,
   ) : Tuple(Bytes, Bytes)?
+    deadline = Time.monotonic_nanoseconds.to_i64 + DNS_TIMEOUT_MS.to_i64 * 1_000_000_i64
     buf = Bytes.new(needed)
     have = 0
     if pending.size > 0
@@ -703,7 +912,7 @@ pub struct HostRelay
       pending = rem
     end
     while have < needed
-      return nil if state.stopping?
+      return nil if state.stopping? || Time.monotonic_nanoseconds.to_i64 >= deadline
       got = sock.read(buf.to_unsafe + have, needed - have)
       case got
       in Int32
@@ -724,6 +933,7 @@ pub struct HostRelay
     pending : Bytes,
     needed : Int32,
   ) : Tuple(Bytes, Bytes)?
+    deadline = Time.monotonic_nanoseconds.to_i64 + DNS_TIMEOUT_MS.to_i64 * 1_000_000_i64
     buf = Bytes.new(needed)
     have = 0
     if pending.size > 0
@@ -736,6 +946,9 @@ pub struct HostRelay
       pending = rem
     end
     while have < needed
+      remaining = deadline - Time.monotonic_nanoseconds.to_i64
+      return nil if remaining <= 0_i64
+      sock.read_timeout_ms = ((remaining + 999_999_i64) / 1_000_000_i64).to_i32
       got = sock.read(buf.to_unsafe + have, needed - have)
       case got
       in Int32
@@ -750,13 +963,23 @@ pub struct HostRelay
     {buf, pending}
   end
 
-  private def self.pipe_bidirectional(a : IyiSocket, b : IyiSocket) : Nil
+  pub def self.pipe_bidirectional(a : IyiSocket, b : IyiSocket) : Nil
+    done = false
     group do |g|
+      g.spawn(unit: :same) do
+        while !done && !a.closed?
+          slept = sleep(100)
+          break if slept.is_a?(Cancelled)
+        end
+        b.close if a.closed? && !b.closed?
+        0
+      end
       g.spawn(unit: :same) do
         copy_one_way(a, b)
         0
       end
       copy_one_way(b, a)
+      done = true
     end
   end
 

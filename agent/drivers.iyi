@@ -88,13 +88,12 @@ pub class DriverRegistry
     DriverPolicyError.new("no enabled driver matches #{target} with isolation #{lease.isolation}")
   end
 
-  def reap_all(live_ids : Array(String)) : Int32
+  def reap_all(live_ids : Array(String)) : Int32 | SandboxError
     total = 0
     @entries.each do |entry|
       res = entry.driver.reap(live_ids)
-      if res.is_a?(Int32)
-        total = total + res
-      end
+      return res if res.is_a?(SandboxError)
+      total = total + res
     end
     total
   end

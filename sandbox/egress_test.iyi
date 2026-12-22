@@ -1,3 +1,4 @@
+@[Unsafe("builds a framed DNS test response and reads socket bytes")]
 module sandbox/egress_test
 
 import std/dns::{DnsMessage, DnsRecord, ResolvConf}
@@ -5,17 +6,22 @@ import std/json::{JSON}
 import std/netip::{IP}
 import std/slice::{Bytes}
 import std/socket::{IPv4Address, IyiSocket, Resolver, SocketError}
+import std/time::{Time}
 import std/udp::{UdpSocket}
 import sandbox/driver::{Sandbox, SandboxError}
 import sandbox/egress::{DnsResponder, EgressPolicy, HostEgress, HostRelay, HostRelayResult, MAX_CONNECTIONS}
+import agent/guest::{GuestEgress, run_guest_session}
 import wire/guest::{GuestEvent, GuestEventKind, GuestRequest, HelloReply, POOL_SIZE, TcpReply}
+import wire/lease::{Lease, Limits}
 
 class LoopbackSandbox
   getter port : Int32
   property is_running : Bool
+  getter liveness_checks : Int32
 
   def initialize(@port : Int32)
     @is_running = true
+    @liveness_checks = 0
   end
 end
 
@@ -25,12 +31,140 @@ impl Sandbox for LoopbackSandbox
   end
 
   def running? : Bool
+    @liveness_checks = @liveness_checks + 1
     @is_running
   end
 
   def destroy : Nil | SandboxError
     @is_running = false
     nil
+  end
+end
+
+class BlockingEgress
+  property active : Int32
+
+  def initialize
+    @active = 0
+  end
+end
+
+impl GuestEgress for BlockingEgress
+  def update_observed_ip(ip : String) : Bool
+    true
+  end
+
+  def try_claim_stream : Bool
+    true
+  end
+
+  def release_stream : Nil
+  end
+
+  def handle_tcp(sock : IyiSocket, ip : String, port : Int32) : Nil
+    _ = sock.read(1)
+  end
+
+  def handle_dns(sock : IyiSocket) : Nil
+    @active = @active + 1
+    _ = sock.read(1)
+    @active = @active - 1
+  end
+end
+
+test "a completed TCP dial cannot reply to a closed lease socket" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  defer listener.close
+  guest = IyiSocket.connect("127.0.0.1", listener.local_port).or_panic
+  relay = listener.accept.or_panic
+  guest.close
+  relay.close
+  assert !HostRelay.reply_if_open(relay, TcpReply.new(false, "cancelled"))
+end
+
+test "closing a lease socket closes a silent upstream connection" do
+  first = IyiSocket.listen("127.0.0.1", 0)
+  second = IyiSocket.listen("127.0.0.1", 0)
+  defer first.close
+  defer second.close
+  guest = IyiSocket.connect("127.0.0.1", first.local_port).or_panic
+  guest_relay = first.accept.or_panic
+  upstream_relay = IyiSocket.connect("127.0.0.1", second.local_port).or_panic
+  upstream = second.accept.or_panic
+  group do |g|
+    g.spawn(unit: :same) do
+      HostRelay.pipe_bidirectional(guest_relay, upstream_relay)
+      0
+    end
+    _ = sleep(20)
+    guest_relay.close
+    upstream.read_timeout_ms = 2000
+    result = upstream.read(1)
+    assert result.is_a?(String) && result.empty?
+  end
+  guest.close unless guest.closed?
+  upstream.close unless upstream.closed?
+end
+
+test "invalid guest requests cannot force a liveness probe per connection" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  defer listener.close
+  sandbox = LoopbackSandbox.new(listener.local_port)
+  lease = Lease.new("churn", "", "linux", "arm64", "vm", "", "", "", 0_i64, Limits.new(0, 0, 0, 0))
+  stop = Channel(Bool).new(1)
+  group do |g|
+    g.spawn(unit: :same) do
+      _ = run_guest_session(lease, sandbox, stop, BlockingEgress.new, dial_retry_ms: 1) { |_event| nil }
+      0
+    end
+    started = Time.monotonic_nanoseconds.to_i64
+    20.times do
+      sock = listener.accept.or_panic
+      _ = sock.write("invalid\n").or_panic
+      sock.read_timeout_ms = 2000
+      result = sock.read(1)
+      assert result.is_a?(String) && result.empty?
+      sock.close
+    end
+    elapsed = Time.monotonic_nanoseconds.to_i64 - started
+    max_checks = ((elapsed + 999_999_999_i64) / 1_000_000_000_i64).to_i32 + 1
+    assert sandbox.liveness_checks <= max_checks
+    _ = stop.send(true)
+  end
+end
+
+test "one lease cannot hold more than 128 claimed DNS streams" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  defer listener.close
+  sandbox = LoopbackSandbox.new(listener.local_port)
+  lease = Lease.new("claim-limit", "", "linux", "arm64", "vm", "", "", "", 0_i64, Limits.new(0, 0, 0, 0))
+  stop = Channel(Bool).new(1)
+  egress = BlockingEgress.new
+  group do |g|
+    g.spawn(unit: :same) do
+      _ = run_guest_session(lease, sandbox, stop, egress) { |_event| nil }
+      0
+    end
+    held = [] of IyiSocket
+    128.times do
+      sock = listener.accept.or_panic
+      _ = sock.write("#{GuestRequest.dns.to_json}\n").or_panic
+      held << sock
+    end
+    waited = 0
+    while egress.active < 128 && waited < 2000
+      _ = sleep(10)
+      waited = waited + 10
+    end
+    assert egress.active == 128
+    refused = listener.accept.or_panic
+    _ = refused.write("#{GuestRequest.dns.to_json}\n").or_panic
+    refused.read_timeout_ms = 2000
+    result = refused.read(1)
+    assert result.is_a?(String) && result.empty?
+    refused.close
+    _ = stop.send(true)
+    held.each { |sock| sock.close unless sock.closed? }
   end
 end
 
@@ -98,12 +232,138 @@ test "discover_host_subnets detects host loopback subnet" do
   assert !policy.check_tcp("93.184.216.34", 443).nil?
 end
 
+test "host stream permits bound total concurrent claims and can be reused" do
+  egress = HostEgress.new
+  MAX_CONNECTIONS.times do
+    assert egress.try_claim_stream
+  end
+  assert !egress.try_claim_stream
+  egress.release_stream
+  assert egress.try_claim_stream
+  assert !egress.try_claim_stream
+end
+
 test "egress refuses missing or invalid observed host address" do
   egress = HostEgress.new
   assert !egress.update_observed_ip("")
   assert !egress.update_observed_ip("invalid")
+  assert !egress.update_observed_ip("10.2.3.4")
+  assert !egress.update_observed_ip("0.0.0.0")
   assert egress.update_observed_ip("8.8.4.4")
   assert !egress.update_observed_ip("")
+end
+
+test "locally routed addresses do not use the default internet route" do
+  assert !EgressPolicy.uses_default_route?("127.0.0.1")
+  default = "destination: default\ngateway: 10.0.0.1\ninterface: en0\nflags: <UP,GATEWAY>"
+  cloned = "destination: 1.1.1.1\ngateway: 10.0.0.1\ninterface: en0\nflags: <UP,GATEWAY,HOST,WASCLONED>"
+  local = "destination: 1.1.1.1\ngateway: 10.0.0.2\ninterface: en0\nflags: <UP,GATEWAY,HOST,WASCLONED>"
+  assert EgressPolicy.route_matches_default?(default, default)
+  assert EgressPolicy.route_matches_default?(cloned, default)
+  assert !EgressPolicy.route_matches_default?(local, default)
+end
+
+test "DNS rejects non-query messages and uses fixed public resolvers" do
+  resolver, servers = DnsResponder.clean_system_resolver
+  assert servers == ["1.1.1.1", "8.8.8.8"]
+  query = DnsMessage.query(0x1234_u16, "example.com", DnsRecord::AAAA)
+  query[2] = 0x81_u8
+  response = DnsResponder.resolve_wire(query, resolver)
+  parsed = DnsMessage.parse(response).or_panic
+  assert parsed.rcode == DnsMessage::RCODE_FORMERR
+end
+
+test "DNS excludes private IPv4 answers" do
+  dns = UdpSocket.bind("127.0.0.1", 0)
+  defer dns.close
+  port = dns.local_port
+  group do |g|
+    g.spawn(unit: :same) do
+      received = dns.receive_from(4096).or_panic
+      question = DnsMessage.parse(received[0]).or_panic
+      answer = DnsResponder.build_response(question.id, question.flags, question.question_name, question.question_type, question.question_class, DnsMessage::RCODE_NOERROR, [IPv4Address.new(10_u8, 2_u8, 3_u8, 4_u8)])
+      _ = dns.send_to(answer, received[1], received[2])
+      0
+    end
+    conf = ResolvConf.new(nameservers: ["127.0.0.1:#{port}"], search: [] of String, ndots: 1, timeout_ms: 2000, attempts: 1)
+    resolver = Resolver.from_config(conf, "")
+    query = DnsMessage.query(0x5678_u16, "example.com", DnsRecord::A)
+    response = DnsResponder.resolve_wire(query, resolver)
+    parsed = DnsMessage.parse(response).or_panic
+    assert parsed.answers.empty?
+  end
+end
+
+test "DNS refuses private addresses in additional records" do
+  dns = UdpSocket.bind("127.0.0.1", 0)
+  defer dns.close
+  port = dns.local_port
+  conf = ResolvConf.new(nameservers: ["127.0.0.1:#{port}"], search: [] of String, ndots: 1, timeout_ms: 2000, attempts: 1)
+  resolver = Resolver.from_config(conf, "")
+  group do |g|
+    g.spawn(unit: :same) do
+      received = dns.receive_from(4096).or_panic
+      question = DnsMessage.parse(received[0]).or_panic
+      answer = DnsResponder.build_response(question.id, question.flags, question.question_name, question.question_type, question.question_class, DnsMessage::RCODE_NOERROR, [IPv4Address.new(10_u8, 1_u8, 2_u8, 3_u8)])
+      answer[7] = 0_u8
+      answer[11] = 1_u8
+      _ = dns.send_to(answer, received[1], received[2])
+      0
+    end
+    query = DnsMessage.query(0x2345_u16, "example.com", DnsRecord::TXT)
+    response = DnsResponder.resolve_wire(query, resolver, ["127.0.0.1:#{port}"])
+    parsed = DnsMessage.parse(response).or_panic
+    assert parsed.rcode != DnsMessage::RCODE_NOERROR
+  end
+end
+
+test "truncated DNS UDP replies are retried over TCP" do
+  tcp = IyiSocket.listen("127.0.0.1", 0)
+  defer tcp.close
+  port = tcp.local_port
+  udp = UdpSocket.bind("127.0.0.1", port)
+  defer udp.close
+  conf = ResolvConf.new(nameservers: ["127.0.0.1:#{port}"], search: [] of String, ndots: 1, timeout_ms: 2000, attempts: 1)
+  resolver = Resolver.from_config(conf, "")
+  group do |g|
+    g.spawn(unit: :same) do
+      received = udp.receive_from(4096).or_panic
+      question = DnsMessage.parse(received[0]).or_panic
+      answer = DnsResponder.build_response(question.id, question.flags, question.question_name, question.question_type, question.question_class, DnsMessage::RCODE_NOERROR, [] of IPv4Address)
+      answer[2] = answer[2] | 0x02_u8
+      _ = udp.send_to(answer, received[1], received[2])
+      0
+    end
+    g.spawn(unit: :same) do
+      sock = tcp.accept.or_panic
+      defer sock.close
+      sock.read_timeout_ms = 2000
+      prefix = Bytes.new(2)
+      assert sock.read(prefix).or_panic == 2
+      size = (prefix[0].to_i32 << 8) | prefix[1].to_i32
+      packet = Bytes.new(size)
+      have = 0
+      while have < size
+        count = sock.read(packet.to_unsafe + have, size - have).or_panic
+        assert count > 0
+        have = have + count
+      end
+      question = DnsMessage.parse(packet).or_panic
+      answer = DnsResponder.build_response(question.id, question.flags, question.question_name, question.question_type, question.question_class, DnsMessage::RCODE_NOERROR, [] of IPv4Address)
+      frame = Bytes.new(answer.size + 2)
+      frame[0] = ((answer.size >> 8) & 255).to_u8
+      frame[1] = (answer.size & 255).to_u8
+      (frame.to_unsafe + 2).copy_from(answer.to_unsafe, answer.size)
+      _ = sock.write(frame)
+      0
+    end
+    query = DnsMessage.query(0x3456_u16, "example.com", DnsRecord::TXT)
+    response = DnsResponder.resolve_wire(query, resolver, ["127.0.0.1:#{port}"])
+    parsed = DnsMessage.parse(response).or_panic
+    assert parsed.id == 0x3456_u16
+    assert parsed.rcode == DnsMessage::RCODE_NOERROR
+    assert (parsed.flags & 0x0200) == 0
+  end
 end
 
 test "dns responder returns empty NOERROR for AAAA and resolves A against local DNS" do
@@ -256,6 +516,19 @@ test "host relay maintains 8-connection pool, serves hello, refuses disallowed t
     assert rm.rcode == DnsMessage::RCODE_NOERROR
     assert rm.answers.empty?
     dns_c.close
+
+    # A guest cannot hold a claimed stream indefinitely with a partial DNS frame.
+    stalled = replenished
+    _ = stalled.write("#{GuestRequest.dns.to_json}\n").or_panic
+    partial = Bytes.new(3)
+    partial[0] = 0_u8
+    partial[1] = 20_u8
+    partial[2] = 1_u8
+    _ = stalled.write(partial).or_panic
+    stalled.read_timeout_ms = 6000
+    closed = stalled.read(1)
+    assert closed.is_a?(String) && closed.empty?
+    stalled.close
 
     # Close control with job_finished
     _ = ctrl.write("#{GuestEvent.new(GuestEventKind::JobFinished, "0").to_json}\n").or_panic

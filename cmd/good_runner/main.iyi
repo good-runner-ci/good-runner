@@ -9,6 +9,7 @@ import std/tls::{TlsConfig, TlsVersion}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, enrol}
 import agent/loop::{AgentConfig, AgentError, RunnerAgent, StartupRecovery}
+import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
 import agent/state::{StateError, StateStore}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import sandbox/applecontainer::{AppleContainerDriver}
@@ -160,6 +161,13 @@ private def cmd_run(args : Array(String)) : Int32
     end
   end
 
+  lock = acquire_agent_lock(host_lock_path)
+  if lock.is_a?(AgentLockError)
+    print_err(lock.message)
+    return 1
+  end
+  defer lock.close
+
   store = StateStore.load(state_path)
   if store.is_a?(StateError)
     print_err("state error: #{store.message}")
@@ -217,6 +225,13 @@ private def cmd_reap(args : Array(String)) : Int32
       return 2
     end
   end
+
+  lock = acquire_agent_lock(host_lock_path)
+  if lock.is_a?(AgentLockError)
+    print_err(lock.message)
+    return 1
+  end
+  defer lock.close
 
   store = StateStore.load(state_path)
   if store.is_a?(StateError)

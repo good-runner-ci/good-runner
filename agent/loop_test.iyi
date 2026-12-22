@@ -3,13 +3,14 @@ module agent/loop_test
 import std/dir::{Dir}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
-import std/socket::{IyiSocket}
+import std/socket::{IPv4Address, IPv6Address, IPAddress, IyiSocket}
 import agent/guest::{GuestEgress}
 import std/time::{Time}
 import wire/lease::{ISOLATION_VM, Lease, LeaseState, Limits}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolResult, enrol}
-import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent}
+import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, ipv4_hosts}
+import agent/lock::{AgentLockError, acquire_agent_lock}
 import agent/state::{StateStore}
 import agent/stub::{CoordinatorStub, FakeDriver, FakeGuestBehavior, make_temp_dir}
 
@@ -22,6 +23,13 @@ class RecordingEgress
 end
 
 impl GuestEgress for RecordingEgress
+  def try_claim_stream : Bool
+    true
+  end
+
+  def release_stream : Nil
+  end
+
   def update_observed_ip(ip : String) : Bool
     @observed = ip
     !ip.empty?
@@ -40,6 +48,24 @@ private def send_stop(stop_ch : Channel(Bool)) : Nil
   if !stop_ch.closed? && stop_ch.send_ready?
     _ = stop_ch.send(true)
   end
+end
+
+test "coordinator connections select IPv4 even when IPv6 resolves first" do
+  addresses = [IPv6Address.new(0_u64, 1_u64), IPv4Address.new(192_u8, 0_u8, 2_u8, 5_u8)] of IPAddress
+  assert ipv4_hosts("coordinator.example", addresses) == "192.0.2.5 coordinator.example\n"
+  assert ipv4_hosts("coordinator.example", [IPv6Address.new(0_u64, 1_u64)] of IPAddress).empty?
+end
+
+test "agent and reaper cannot hold the host lock together" do
+  tmp = make_temp_dir("agent_lock")
+  path = Path[tmp, "host.lock"].to_s
+  first = acquire_agent_lock(path).or_panic
+  second = acquire_agent_lock(path)
+  assert second.is_a?(AgentLockError)
+  first.close
+  third = acquire_agent_lock(path).or_panic
+  third.close
+  FileUtils.rm_rf(tmp)
 end
 
 test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinator command" do
@@ -134,7 +160,19 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
         assert stub.has_report?("lease_stop_2", LeaseState::Running)
         assert drv.marker_exists?("lease_stop_2")
 
+        drv.sandboxes[1].destroy_failures = 1000
         stub.queue_stop("lease_stop_2")
+        waited = 0
+        while drv.sandboxes[1].destroy_count == 0 && waited < 5000
+          _ = sleep(20)
+          waited = waited + 20
+        end
+        assert drv.sandboxes[1].destroy_count > 0
+        assert agent.active_lease_ids.includes?("lease_stop_2")
+        assert agent.slots_free == 0
+        assert !stub.has_report?("lease_stop_2", LeaseState::Ended, "stopped")
+        assert drv.marker_exists?("lease_stop_2")
+        drv.sandboxes[1].destroy_failures = 0
 
         waited = 0
         while !stub.has_report?("lease_stop_2", LeaseState::Ended, "stopped") && waited < 5000
@@ -144,6 +182,7 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
         assert stub.has_report?("lease_stop_2", LeaseState::Ended, "stopped")
         assert !drv.marker_exists?("lease_stop_2")
         assert drv.sandboxes[1].destroyed
+        assert drv.sandboxes[1].destroy_count >= 2
 
         _ = stop_ch.send(true)
         0

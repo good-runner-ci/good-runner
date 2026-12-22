@@ -46,6 +46,7 @@ pub class FakeSandbox
   property tcp_probe_rejected : Bool
   property destroyed : Bool
   property destroy_count : Int32
+  property destroy_failures : Int32
 
   @listener : IyiSocket?
   @accepted : Array(IyiSocket)
@@ -64,6 +65,7 @@ pub class FakeSandbox
     @tcp_probe_rejected = false
     @destroyed = false
     @destroy_count = 0
+    @destroy_failures = 0
     @accepted = [] of IyiSocket
     @running = true
 
@@ -178,9 +180,13 @@ impl Sandbox for FakeSandbox
   end
 
   def destroy : Nil | SandboxError
+    @destroy_count = @destroy_count + 1
+    if @destroy_failures > 0
+      @destroy_failures = @destroy_failures - 1
+      return SandboxError.new("simulated deletion failure")
+    end
     @running = false
     @destroyed = true
-    @destroy_count = @destroy_count + 1
     if l = @listener
       l.close unless l.closed?
     end
