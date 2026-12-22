@@ -1,0 +1,299 @@
+# Apple container sandbox driver for macOS Apple Silicon (no network card, no host mounts).
+module sandbox/applecontainer
+
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/json::{Any, JSON}
+import std/path::{Path}
+import std/process::{Process, ProcessResult}
+import std/random::{Random}
+import std/socket::{IyiSocket, SocketError}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+
+pub LEASE_LABEL       = "good-runner.lease"
+pub GUEST_SOCKET_PATH = "/run/gr-guest.sock"
+pub GUEST_ENTRYPOINT  = "/usr/local/bin/gr-engine"
+
+pub struct ReapTarget
+  getter container_id : String
+  getter lease_id : String
+  getter host_sock_dir : String?
+
+  def initialize(@container_id : String, @lease_id : String, @host_sock_dir : String?)
+  end
+end
+
+pub class AppleContainerSandbox
+  getter container_id : String
+  getter lease_id : String
+  getter host_sock_dir : String
+  getter host_sock_path : String
+  @destroyed : Bool
+
+  def initialize(
+    @container_id : String,
+    @lease_id : String,
+    @host_sock_dir : String,
+    @host_sock_path : String,
+  )
+    @destroyed = false
+  end
+end
+
+impl Sandbox for AppleContainerSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    if @destroyed
+      return SocketError.new("dial sandbox", 2)
+    end
+    IyiSocket.connect_unix(@host_sock_path)
+  end
+
+  def running? : Bool
+    return false if @destroyed
+    res = Process.run("container", ["ls", "--all", "--format", "json"])
+    return false unless res.is_a?(ProcessResult) && res.success?
+    AppleContainerDriver.container_running?(res.stdout, @container_id)
+  end
+
+  def destroy : Nil | SandboxError
+    return nil if @destroyed
+    @destroyed = true
+    res = Process.run("container", ["delete", "--force", @container_id])
+    FileUtils.rm_rf(@host_sock_dir)
+    case res
+    in ProcessResult
+      return nil if res.success?
+      msg = res.stderr.strip.empty? ? res.stdout.strip : res.stderr.strip
+      low = msg.downcase
+      return nil if low.includes?("not found") || low.includes?("does not exist") || low.includes?("no such")
+      SandboxError.new("container delete failed: #{msg}")
+    in Cancelled
+      SandboxError.new("container delete cancelled")
+    in Error
+      SandboxError.new("container delete failed: #{res.message}")
+    end
+  end
+end
+
+pub struct AppleContainerDriver
+  def initialize
+  end
+
+  pub def self.container_name(lease_id : String) : String
+    b = String::Builder.new
+    b << "gr-"
+    i = 0
+    while i < lease_id.bytesize && i < 48
+      ch = lease_id.byte_at(i)
+      is_alnum = (ch >= 97_u8 && ch <= 122_u8) || (ch >= 48_u8 && ch <= 57_u8)
+      is_upper = ch >= 65_u8 && ch <= 90_u8
+      if is_alnum || ch == 45_u8 || ch == 95_u8
+        b.write_byte(ch)
+      elsif is_upper
+        b.write_byte(ch + 32_u8)
+      else
+        b << '-'
+      end
+      i = i + 1
+    end
+    b << "0" if b.bytesize == 3
+    b.to_s
+  end
+
+  pub def self.build_run_args(
+    spec : Spec,
+    container_id : String,
+    host_sock_path : String,
+    with_docker_caps : Bool = true,
+  ) : Array(String)
+    cpus = spec.limits.cpus > 0 ? spec.limits.cpus : 2
+    mem_mb = spec.limits.memory_mb > 0 ? spec.limits.memory_mb : 2048
+
+    args = [
+      "run", "-d", "--rm",
+      "--name", container_id,
+      "--label", "#{LEASE_LABEL}=#{spec.lease_id}",
+      "--os", "linux",
+      "--arch", "arm64",
+      "--cpus", cpus.to_s,
+      "--memory", "#{mem_mb}M",
+      "--network", "none",
+      "--no-dns",
+      "--cap-add", "CAP_NET_ADMIN",
+    ]
+    if with_docker_caps
+      args << "--cap-add"
+      args << "CAP_SYS_ADMIN"
+      args << "--read-only-path"
+      args << "NONE"
+    end
+    args << "--publish-socket"
+    args << "#{host_sock_path}:#{GUEST_SOCKET_PATH}"
+    args << "--entrypoint"
+    args << GUEST_ENTRYPOINT
+    args << spec.image
+    args << "guest"
+    args << "--listen"
+    args << "unix:#{GUEST_SOCKET_PATH}"
+    args << "--work"
+    args << "/tmp/work"
+    args << "--tools"
+    args << "/tmp/tools"
+    args
+  end
+
+  pub def self.container_running?(ls_json : String, container_id : String) : Bool
+    parsed = JSON.parse?(ls_json)
+    return false if parsed.nil?
+    arr = parsed.as_a?
+    return false if arr.nil?
+    arr.each do |item|
+      obj = item.as_h?
+      next if obj.nil?
+      id_val = obj["id"]?
+      id = id_val ? id_val.as_s? : nil
+      next unless id == container_id
+      status_val = obj["status"]?
+      status_obj = status_val ? status_val.as_h? : nil
+      next if status_obj.nil?
+      state_val = status_obj["state"]?
+      state = state_val ? state_val.as_s? : nil
+      return state == "running"
+    end
+    false
+  end
+
+  pub def self.parse_reap_targets(ls_json : String, live : Array(String)) : Array(ReapTarget) | SandboxError
+    parsed = JSON.parse?(ls_json)
+    if parsed.nil?
+      return SandboxError.new("invalid container ls JSON")
+    end
+    arr = parsed.as_a?
+    if arr.nil?
+      return SandboxError.new("container ls JSON must be an array")
+    end
+    targets = [] of ReapTarget
+    arr.each do |item|
+      obj = item.as_h?
+      next if obj.nil?
+      id_val = obj["id"]?
+      cid = id_val ? id_val.as_s? : nil
+      next if cid.nil? || cid.empty?
+
+      cfg_val = obj["configuration"]?
+      cfg = cfg_val ? cfg_val.as_h? : nil
+      next if cfg.nil?
+
+      labels_val = cfg["labels"]?
+      labels = labels_val ? labels_val.as_h? : nil
+      next if labels.nil?
+
+      lease_val = labels[LEASE_LABEL]?
+      lease_id = lease_val ? lease_val.as_s? : nil
+      next if lease_id.nil? || lease_id.empty?
+      next if live.includes?(lease_id)
+
+      sock_dir = nil.as(String?)
+      ps_val = cfg["publishedSockets"]?
+      ps_arr = ps_val ? ps_val.as_a? : nil
+      if ps_arr && !ps_arr.empty?
+        first = ps_arr[0].as_h?
+        if first
+          hp_val = first["hostPath"]?
+          hp = hp_val ? hp_val.as_s? : nil
+          if hp && hp.starts_with?("/tmp/gr-sb-")
+            sock_dir = Path.new(hp).dirname
+          end
+        end
+      end
+
+      targets << ReapTarget.new(cid, lease_id, sock_dir)
+    end
+    targets
+  end
+end
+
+impl Driver for AppleContainerDriver
+  def name : String
+    "applecontainer"
+  end
+
+  def probe : Array(String) | SandboxError
+    {% unless flag?(:darwin) && flag?(:aarch64) %}
+      return [] of String
+    {% else %}
+      res = Process.run("container", ["system", "status"])
+      case res
+      in ProcessResult
+        if res.success? && res.stdout.includes?("running")
+          return ["linux-arm64"]
+        end
+        msg = res.stderr.strip.empty? ? res.stdout.strip : res.stderr.strip
+        SandboxError.new("apple container not running: #{msg}")
+      in Cancelled
+        SandboxError.new("apple container probe cancelled")
+      in Error
+        SandboxError.new("apple container unavailable: #{res.message}")
+      end
+    {% end %}
+  end
+
+  def start(spec : Spec) : Sandbox | SandboxError
+    unless spec.os == "linux" && spec.arch == "arm64" && spec.isolation == "vm"
+      return SandboxError.new("applecontainer supports only linux-arm64 vm (got #{spec.os}-#{spec.arch} #{spec.isolation})")
+    end
+    if spec.lease_id.empty? || spec.image.empty?
+      return SandboxError.new("spec requires non-empty lease_id and image")
+    end
+
+    cid = "#{AppleContainerDriver.container_name(spec.lease_id)}-#{Random::Secure.hex(3)}"
+    sock_dir = "/tmp/gr-sb-#{cid}"
+    Dir.mkdir_p(sock_dir)
+    sock_path = "#{sock_dir}/guest.sock"
+
+    args = AppleContainerDriver.build_run_args(spec, cid, sock_path)
+    res = Process.run("container", args)
+    case res
+    in ProcessResult
+      unless res.success?
+        FileUtils.rm_rf(sock_dir)
+        msg = res.stderr.strip.empty? ? res.stdout.strip : res.stderr.strip
+        return SandboxError.new("container run failed: #{msg}")
+      end
+      AppleContainerSandbox.new(cid, spec.lease_id, sock_dir, sock_path)
+    in Cancelled
+      FileUtils.rm_rf(sock_dir)
+      SandboxError.new("container run cancelled")
+    in Error
+      FileUtils.rm_rf(sock_dir)
+      SandboxError.new("container run failed: #{res.message}")
+    end
+  end
+
+  def reap(live : Array(String)) : Int32 | SandboxError
+    res = Process.run("container", ["ls", "--all", "--format", "json"])
+    case res
+    in ProcessResult
+      unless res.success?
+        msg = res.stderr.strip.empty? ? res.stdout.strip : res.stderr.strip
+        return SandboxError.new("container ls failed: #{msg}")
+      end
+      targets = AppleContainerDriver.parse_reap_targets(res.stdout, live)!
+      reaped = 0
+      targets.each do |t|
+        del = Process.run("container", ["delete", "--force", t.container_id])
+        if dir = t.host_sock_dir
+          FileUtils.rm_rf(dir)
+        end
+        if del.is_a?(ProcessResult) && del.success?
+          reaped = reaped + 1
+        end
+      end
+      reaped
+    in Cancelled
+      SandboxError.new("container ls cancelled")
+    in Error
+      SandboxError.new("container ls failed: #{res.message}")
+    end
+  end
+end

@@ -1,0 +1,263 @@
+module sandbox/egress_test
+
+import std/dns::{DnsMessage, DnsRecord, ResolvConf}
+import std/json::{JSON}
+import std/netip::{IP}
+import std/slice::{Bytes}
+import std/socket::{IPv4Address, IyiSocket, Resolver, SocketError}
+import std/udp::{UdpSocket}
+import sandbox/driver::{Sandbox, SandboxError}
+import sandbox/egress::{DnsResponder, EgressPolicy, HostRelay, HostRelayResult, MAX_CONNECTIONS}
+import wire/guest::{GuestEvent, GuestEventKind, GuestRequest, HelloReply, POOL_SIZE, TcpReply}
+
+class LoopbackSandbox
+  getter port : Int32
+  property is_running : Bool
+
+  def initialize(@port : Int32)
+    @is_running = true
+  end
+end
+
+impl Sandbox for LoopbackSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    IyiSocket.connect("127.0.0.1", @port, timeout_ms: 2000)
+  end
+
+  def running? : Bool
+    @is_running
+  end
+
+  def destroy : Nil | SandboxError
+    @is_running = false
+    nil
+  end
+end
+
+private def read_line(sock : IyiSocket) : String
+  b = String::Builder.new
+  one = Bytes.new(1)
+  while true
+    n = sock.read(one).or_panic
+    break if n == 0
+    break if one[0] == 10_u8
+    b.write_byte(one[0])
+  end
+  b.to_s
+end
+
+test "egress policy allows global IPv4 on 80 and 443 and refuses everything else" do
+  policy = EgressPolicy.from_subnets(["192.168.1.0/24", "140.82.112.0/24"], observed_ip: "8.8.4.4").or_panic
+  assert policy.max_connections == MAX_CONNECTIONS
+
+  # Allowed
+  assert policy.check_tcp("1.1.1.1", 443).nil?
+  assert policy.check_tcp("151.101.1.69", 80).nil?
+  assert policy.check_tcp("8.8.8.8", 443).nil?
+
+  # Refused ports
+  assert !policy.check_tcp("1.1.1.1", 25).nil?
+  assert !policy.check_tcp("1.1.1.1", 22).nil?
+  assert !policy.check_tcp("1.1.1.1", 53).nil?
+  assert !policy.check_tcp("1.1.1.1", 8080).nil?
+  assert !policy.check_tcp("1.1.1.1", 0).nil?
+
+  # Refused non-global ranges
+  assert !policy.check_tcp("10.0.0.1", 443).nil?
+  assert !policy.check_tcp("172.16.0.1", 443).nil?
+  assert !policy.check_tcp("192.168.50.10", 80).nil?
+  assert !policy.check_tcp("127.0.0.1", 443).nil?
+  assert !policy.check_tcp("169.254.169.254", 80).nil?
+  assert !policy.check_tcp("100.64.0.1", 443).nil?
+  assert !policy.check_tcp("0.0.0.0", 443).nil?
+  assert !policy.check_tcp("224.0.0.1", 443).nil?
+  assert !policy.check_tcp("192.0.2.1", 443).nil?
+
+  # Refused host subnets (even globally routable subnets attached to host NIC)
+  assert !policy.check_tcp("192.168.1.50", 443).nil?
+  assert !policy.check_tcp("140.82.112.4", 443).nil?
+
+  # Refused observed_ip (router hairpin)
+  assert !policy.check_tcp("8.8.4.4", 443).nil?
+  assert policy.check_tcp("8.8.4.5", 443).nil?
+
+  # Refused IPv6 and malformed/octal
+  assert !policy.check_tcp("::1", 443).nil?
+  assert !policy.check_tcp("2001:4860:4860::8888", 443).nil?
+  assert !policy.check_tcp("::ffff:1.1.1.1", 443).nil?
+  assert !policy.check_tcp("010.0.0.1", 443).nil?
+  assert !policy.check_tcp("github.com", 443).nil?
+  assert !policy.check_tcp("", 443).nil?
+end
+
+test "discover_host_subnets detects host loopback subnet" do
+  subnets = EgressPolicy.discover_host_subnets
+  assert !subnets.empty?
+  policy = EgressPolicy.from_host(observed_ip: "93.184.216.34")
+  assert !policy.check_tcp("127.0.0.1", 443).nil?
+  assert !policy.check_tcp("93.184.216.34", 443).nil?
+end
+
+test "dns responder returns empty NOERROR for AAAA and resolves A against local DNS" do
+  # Start a tiny local UDP DNS responder on loopback
+  dns_srv = UdpSocket.bind("127.0.0.1", 0)
+  defer dns_srv.close
+  dns_port = dns_srv.local_port
+
+  group do |g|
+    g.spawn(unit: :same) do
+      got = dns_srv.receive_from(4096)
+      if got.is_a?(Tuple(Bytes, String, Int32))
+        qmsg = DnsMessage.parse(got[0]).or_panic
+        resp = DnsResponder.build_response(
+          qmsg.id,
+          qmsg.flags,
+          qmsg.question_name,
+          qmsg.question_type,
+          qmsg.question_class,
+          DnsMessage::RCODE_NOERROR,
+          [IPv4Address.new(93_u8, 184_u8, 216_u8, 34_u8)]
+        )
+        _ = dns_srv.send_to(resp, got[1], got[2])
+      end
+      0
+    end
+
+    conf = ResolvConf.new(nameservers: ["127.0.0.1:#{dns_port}"], search: [] of String, ndots: 1, timeout_ms: 2000, attempts: 1)
+    resolver = Resolver.from_config(conf, "")
+
+    # AAAA must return NOERROR with 0 answers without touching upstream
+    q_aaaa = DnsMessage.query(0x1234_u16, "example.com", DnsRecord::AAAA)
+    r_aaaa = DnsResponder.resolve_wire(q_aaaa, resolver, [] of String)
+    m_aaaa = DnsMessage.parse(r_aaaa).or_panic
+    assert m_aaaa.id == 0x1234_u16
+    assert m_aaaa.response?
+    assert m_aaaa.rcode == DnsMessage::RCODE_NOERROR
+    assert m_aaaa.answers.empty?
+
+    # A resolves via local DNS server
+    q_a = DnsMessage.query(0x5678_u16, "example.com", DnsRecord::A)
+    r_a = DnsResponder.resolve_wire(q_a, resolver, ["127.0.0.1:#{dns_port}"])
+    m_a = DnsMessage.parse(r_a).or_panic
+    assert m_a.id == 0x5678_u16
+    assert m_a.rcode == DnsMessage::RCODE_NOERROR
+    assert m_a.answers.size == 1
+    assert m_a.answers[0].type == DnsRecord::A
+    assert m_a.answers[0].data.size == 4
+    assert m_a.answers[0].data[0] == 93_u8
+    assert m_a.answers[0].data[3] == 34_u8
+  end
+end
+
+test "host relay maintains 8-connection pool, serves hello, refuses disallowed tcp, and serves dns" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  defer listener.close
+  sb = LoopbackSandbox.new(listener.local_port)
+  policy = EgressPolicy.from_subnets(["192.168.1.0/24"], observed_ip: "1.2.3.4").or_panic
+  conf = ResolvConf.new(nameservers: ["127.0.0.1:1"], search: [] of String, ndots: 1, timeout_ms: 200, attempts: 1)
+  resolver = Resolver.from_config(conf, "")
+
+  relay_res_ch = Channel(Int32).new(1)
+  group do |g|
+    g.spawn(unit: :same) do
+      res = HostRelay.serve(sb, "lease_42", "{\"jit\":1}", "2.339.0", policy, resolver: resolver, upstream_servers: [] of String)
+      assert res.is_a?(HostRelayResult)
+      if res.is_a?(HostRelayResult)
+        assert res.finished
+        assert res.tcp_denied == 4
+        assert res.events.size == 3
+        assert res.events[0].ev == GuestEventKind::Listening
+        assert res.events[1].ev == GuestEventKind::JobStarted
+        assert res.events[2].ev == GuestEventKind::JobFinished
+      end
+      _ = relay_res_ch.send(1)
+      0
+    end
+
+    # Accept the 8 idle connections the host keeps open
+    pool = [] of IyiSocket
+    i = 0
+    while i < POOL_SIZE
+      c = listener.accept.or_panic
+      pool << c
+      i = i + 1
+    end
+
+    # Claim connection 0 for hello
+    ctrl = pool[0]
+    _ = ctrl.write("#{GuestRequest.hello.to_json}\n").or_panic
+    hreply = HelloReply.from_json(read_line(ctrl))
+    assert hreply.lease_id == "lease_42"
+    assert hreply.jit_config == "{\"jit\":1}"
+    assert hreply.runner_version == "2.339.0"
+
+    # Host should replenish the 8th idle slot after hello claimed one
+    replenished = listener.accept.or_panic
+    pool << replenished
+
+    # Duplicate hello on another slot must be rejected (socket closed without reply)
+    dup = pool[1]
+    _ = dup.write("#{GuestRequest.hello.to_json}\n").or_panic
+    dup_line = read_line(dup)
+    assert dup_line.empty?
+    dup.close
+
+    # Send listening + job_started events
+    _ = ctrl.write("#{GuestEvent.new(GuestEventKind::Listening, "lease_42").to_json}\n").or_panic
+    _ = ctrl.write("#{GuestEvent.new(GuestEventKind::JobStarted, "job_1").to_json}\n").or_panic
+
+    # Test 4 disallowed TCP requests: LAN, metadata, port 25, observed_ip
+    bad_targets = [
+      {"192.168.1.1", 80},
+      {"169.254.169.254", 80},
+      {"1.1.1.1", 25},
+      {"1.2.3.4", 443},
+    ]
+    bad_idx = 0
+    while bad_idx < bad_targets.size
+      c = pool[2 + bad_idx]
+      tgt = bad_targets[bad_idx]
+      _ = c.write("#{GuestRequest.tcp(tgt[0], tgt[1]).to_json}\n").or_panic
+      tr = TcpReply.from_json(read_line(c))
+      assert !tr.ok
+      assert !(tr.reason || "").empty?
+      c.close
+      bad_idx = bad_idx + 1
+    end
+
+    # Test DNS AAAA query on a claimed dns connection
+    dns_c = pool[6]
+    _ = dns_c.write("#{GuestRequest.dns.to_json}\n").or_panic
+    q = DnsMessage.query(0x4242_u16, "github.com", DnsRecord::AAAA)
+    frame = Bytes.new(2 + q.size)
+    frame[0] = ((q.size >> 8) & 0xFF).to_u8
+    frame[1] = (q.size & 0xFF).to_u8
+    i2 = 0
+    while i2 < q.size
+      frame[2 + i2] = q[i2]
+      i2 = i2 + 1
+    end
+    _ = dns_c.write(frame).or_panic
+    len_b = Bytes.new(2)
+    _ = dns_c.read(len_b).or_panic
+    rlen = (len_b[0].to_i32 << 8) | len_b[1].to_i32
+    rbuf = Bytes.new(rlen)
+    _ = dns_c.read(rbuf).or_panic
+    rm = DnsMessage.parse(rbuf).or_panic
+    assert rm.id == 0x4242_u16
+    assert rm.rcode == DnsMessage::RCODE_NOERROR
+    assert rm.answers.empty?
+    dns_c.close
+
+    # Close control with job_finished
+    _ = ctrl.write("#{GuestEvent.new(GuestEventKind::JobFinished, "0").to_json}\n").or_panic
+    ctrl.close
+
+    pool[7].close
+    replenished.close
+
+    # Drain any replacement connections the host dialed before stopping
+    _ = relay_res_ch.receive
+    sb.destroy
+  end
+end

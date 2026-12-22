@@ -1,0 +1,954 @@
+# Host-side egress policy and gr-guest/1 relay (TCP 80/443 global IPv4, DNS, 8-conn pool, 256-conn cap).
+@[Unsafe("reads host interface subnets via getifaddrs on Darwin and proxies raw byte slices over sockets")]
+module sandbox/egress
+
+import std/dns::{DnsError, DnsMessage, DnsName, DnsRecord, ResolvConf}
+import std/file::{File}
+import std/json::{JSON}
+import std/mutex::{Mutex}
+import std/netip::{IP, NetipError, Prefix, PrefixSet}
+import std/process::{Process, ProcessResult}
+import std/slice::{Bytes}
+import std/socket::{IPv4Address, IPAddress, IyiSocket, Resolver, SocketError}
+import std/udp::{UdpSocket}
+import sandbox/driver::{Sandbox, SandboxError}
+import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestOp, GuestRequest, HelloReply, MAX_LINE_BYTES, POOL_SIZE, PROTO_VERSION, TcpReply}
+
+pub MAX_CONNECTIONS  = 256
+pub CONNECT_TIMEOUT  = 15000
+pub DNS_TIMEOUT_MS   = 3000
+pub MAX_DNS_PACKET   = 4096
+pub MAX_DNS_A_RECORD = 16
+
+{% if flag?(:darwin) %}
+  lib LibC
+    fun getifaddrs(ifap : Pointer(Pointer(UInt8))) : Int32
+    fun freeifaddrs(ifa : Pointer(UInt8)) : Void
+  end
+{% end %}
+
+pub struct EgressPolicy
+  getter host_subnets : PrefixSet
+  getter observed_ip : IP?
+  getter max_connections : Int32
+
+  def initialize(
+    @host_subnets : PrefixSet,
+    @observed_ip : IP? = nil,
+    @max_connections : Int32 = MAX_CONNECTIONS,
+  )
+  end
+
+  pub def self.from_subnets(
+    subnets : Array(String),
+    observed_ip : String = "",
+    max_connections : Int32 = MAX_CONNECTIONS,
+  ) : EgressPolicy | NetipError
+    set = PrefixSet.new
+    subnets.each do |raw|
+      pref = Prefix.parse(raw, mask: true)!
+      set.add(pref)
+    end
+    obs = nil.as(IP?)
+    unless observed_ip.empty?
+      parsed = IP.parse_v4(observed_ip)!
+      obs = parsed
+    end
+    EgressPolicy.new(set, obs, max_connections)
+  end
+
+  pub def self.from_host(
+    observed_ip : String = "",
+    max_connections : Int32 = MAX_CONNECTIONS,
+  ) : EgressPolicy
+    set = PrefixSet.new
+    discover_host_subnets.each do |pref|
+      set.add(pref)
+    end
+    obs = nil.as(IP?)
+    unless observed_ip.empty?
+      parsed = IP.parse_v4(observed_ip)
+      obs = parsed if parsed.is_a?(IP)
+    end
+    EgressPolicy.new(set, obs, max_connections)
+  end
+
+  # Returns nil when allowed, or a concise denial reason when refused.
+  pub def check_tcp(ip_str : String, port : Int32) : String?
+    unless port == 80 || port == 443
+      return "port #{port} denied: only TCP 80 and 443 are allowed"
+    end
+    ip = IP.parse_v4(ip_str)
+    if ip.is_a?(NetipError)
+      return "invalid IPv4 destination: #{ip.message}"
+    end
+    unless ip.global? && !ip.multicast? && !ip.loopback? && !ip.link_local? && !ip.unspecified? && !ip.reserved? && !ip.private?
+      return "destination #{ip_str} denied: non-global IPv4 address"
+    end
+    if @host_subnets.contains?(ip)
+      return "destination #{ip_str} denied: inside host interface subnet"
+    end
+    if obs = @observed_ip
+      if ip == obs
+        return "destination #{ip_str} denied: matches observed host IP"
+      end
+    end
+    nil
+  end
+
+  # Discovers all IPv4 subnets attached to local host interfaces.
+  pub def self.discover_host_subnets : Array(Prefix)
+    found = [] of Prefix
+    {% if flag?(:darwin) %}
+      head = Pointer(UInt8).new(0_u64)
+      if LibC.getifaddrs(pointerof(head)) == 0 && head.address != 0_u64
+        cur = head
+        while cur.address != 0_u64
+          # struct ifaddrs on 64-bit Darwin:
+          # 0: ifa_next (8), 8: ifa_name (8), 16: ifa_flags (4 + 4 pad),
+          # 24: ifa_addr (8), 32: ifa_netmask (8)
+          next_ptr = cur.as(Pointer(Pointer(UInt8))).value
+          addr_ptr = (cur + 24_i64).as(Pointer(Pointer(UInt8))).value
+          mask_ptr = (cur + 32_i64).as(Pointer(Pointer(UInt8))).value
+          if addr_ptr.address != 0_u64 && addr_ptr[1] == 2_u8
+            ip = IP.v4(addr_ptr[4], addr_ptr[5], addr_ptr[6], addr_ptr[7])
+            plen = 32
+            if mask_ptr.address != 0_u64 && (mask_ptr[1] == 2_u8 || mask_ptr[1] == 0_u8)
+              plen = netmask_prefix_len(mask_ptr[4], mask_ptr[5], mask_ptr[6], mask_ptr[7])
+            end
+            found << ip.prefix(plen)
+          end
+          cur = next_ptr
+        end
+        LibC.freeifaddrs(head.as(Pointer(UInt8)))
+      end
+    {% elsif flag?(:linux) %}
+      res = Process.run("ip", ["-4", "-o", "addr", "show"])
+      if res.is_a?(ProcessResult) && res.success?
+        res.stdout.split('\n').each do |line|
+          tokens = line.strip.split(' ')
+          idx = 0
+          while idx + 1 < tokens.size
+            if tokens[idx] == "inet"
+              cand = tokens[idx + 1]
+              slash_or = Prefix.parse(cand, mask: true)
+              if slash_or.is_a?(Prefix)
+                found << slash_or
+              end
+              break
+            end
+            idx = idx + 1
+          end
+        end
+      end
+    {% end %}
+    found
+  end
+
+  private def self.netmask_prefix_len(b0 : UInt8, b1 : UInt8, b2 : UInt8, b3 : UInt8) : Int32
+    val = (b0.to_u32 << 24) | (b1.to_u32 << 16) | (b2.to_u32 << 8) | b3.to_u32
+    return 32 if val == 0_u32
+    len = 0
+    bit = 31
+    while bit >= 0
+      if ((val >> bit) & 1_u32) == 1_u32
+        len = len + 1
+        bit = bit - 1
+      else
+        break
+      end
+    end
+    len
+  end
+end
+
+pub struct DnsResponder
+  # Builds a DNS wire response echoing the query's ID, opcode, RD, and single question.
+  pub def self.build_response(
+    id : UInt16,
+    req_flags : Int32,
+    qname : String,
+    qtype : Int32,
+    qclass : Int32,
+    rcode : Int32,
+    answers : Array(IPv4Address),
+  ) : Bytes
+    encoded_qname = encode_name(qname)
+    has_q = !qname.empty? && qtype > 0
+    q_len = has_q ? encoded_qname.size + 4 : 0
+    ans_count = answers.size > MAX_DNS_A_RECORD ? MAX_DNS_A_RECORD : answers.size
+    # Each A answer using 2-byte pointer 0xC00C: 2 + 2 + 2 + 4 + 2 + 4 = 16 bytes.
+    total = 12 + q_len + ans_count * 16
+    pkt = Bytes.new(total)
+    raw = pkt.to_unsafe
+    i = 0
+    while i < total
+      raw[i] = 0_u8
+      i = i + 1
+    end
+
+    raw[0] = (id >> 8).to_u8
+    raw[1] = (id & 0xFF_u16).to_u8
+    rd = (req_flags & 0x0100) != 0 ? 0x0100 : 0
+    opcode = req_flags & 0x7800
+    resp_flags = 0x8000 | opcode | rd | 0x0080 | (rcode & 0x0F)
+    raw[2] = (resp_flags >> 8).to_u8
+    raw[3] = (resp_flags & 0xFF).to_u8
+    raw[4] = 0_u8
+    raw[5] = has_q ? 1_u8 : 0_u8
+    raw[6] = (ans_count >> 8).to_u8
+    raw[7] = (ans_count & 0xFF).to_u8
+
+    at = 12
+    if has_q
+      raw_name = encoded_qname.to_unsafe
+      (raw + at).copy_from(raw_name, encoded_qname.size)
+      at = at + encoded_qname.size
+      raw[at] = (qtype >> 8).to_u8
+      raw[at + 1] = (qtype & 0xFF).to_u8
+      raw[at + 2] = (qclass >> 8).to_u8
+      raw[at + 3] = (qclass & 0xFF).to_u8
+      at = at + 4
+    end
+
+    idx = 0
+    while idx < ans_count
+      ip = answers[idx]
+      raw[at] = 0xC0_u8
+      raw[at + 1] = 0x0C_u8
+      raw[at + 2] = 0_u8
+      raw[at + 3] = DnsRecord::A.to_u8
+      raw[at + 4] = 0_u8
+      raw[at + 5] = DnsRecord::IN.to_u8
+      raw[at + 6] = 0_u8
+      raw[at + 7] = 0_u8
+      raw[at + 8] = 0_u8
+      raw[at + 9] = 60_u8
+      raw[at + 10] = 0_u8
+      raw[at + 11] = 4_u8
+      raw[at + 12] = ip.b0
+      raw[at + 13] = ip.b1
+      raw[at + 14] = ip.b2
+      raw[at + 15] = ip.b3
+      at = at + 16
+      idx = idx + 1
+    end
+
+    pkt
+  end
+
+  # Resolves a raw DNS wire query. AAAA returns NOERROR with no answers per gr-guest/1.
+  pub def self.resolve_wire(
+    query_bytes : Bytes,
+    resolver : Resolver,
+    upstream_servers : Array(String) = [] of String,
+  ) : Bytes
+    parsed = DnsMessage.parse(query_bytes)
+    if parsed.is_a?(DnsError)
+      raw_id = query_bytes.size >= 2 ? ((query_bytes[0].to_u16 << 8) | query_bytes[1].to_u16) : 0_u16
+      raw_flags = query_bytes.size >= 4 ? ((query_bytes[2].to_i32 << 8) | query_bytes[3].to_i32) : 0
+      return build_response(raw_id, raw_flags, "", 0, 0, DnsMessage::RCODE_FORMERR, [] of IPv4Address)
+    end
+
+    msg = parsed
+    if msg.question_name.empty? || msg.question_type <= 0
+      return build_response(msg.id, msg.flags, "", 0, 0, DnsMessage::RCODE_FORMERR, [] of IPv4Address)
+    end
+
+    qtype = msg.question_type
+    qname = msg.question_name
+    qclass = msg.question_class
+
+    # AAAA returns no data; HTTPS/SVCB also return empty so clients stick to IPv4 A records.
+    if qtype == DnsRecord::AAAA || qtype == DnsRecord::HTTPS || qtype == DnsRecord::SVCB
+      return build_response(msg.id, msg.flags, qname, qtype, qclass, DnsMessage::RCODE_NOERROR, [] of IPv4Address)
+    end
+
+    if qtype == DnsRecord::A
+      res = resolver.resolve(qname)
+      case res
+      in Array(IPAddress)
+        v4s = [] of IPv4Address
+        res.each do |addr|
+          v4s << addr if addr.is_a?(IPv4Address)
+        end
+        return build_response(msg.id, msg.flags, qname, qtype, qclass, DnsMessage::RCODE_NOERROR, v4s)
+      in DnsError
+        rcode = if res.not_found?
+                  DnsMessage::RCODE_NXDOMAIN
+                elsif res.no_address?
+                  DnsMessage::RCODE_NOERROR
+                elsif res.refused?
+                  DnsMessage::RCODE_REFUSED
+                else
+                  DnsMessage::RCODE_SERVFAIL
+                end
+        return build_response(msg.id, msg.flags, qname, qtype, qclass, rcode, [] of IPv4Address)
+      in Cancelled
+        return build_response(msg.id, msg.flags, qname, qtype, qclass, DnsMessage::RCODE_SERVFAIL, [] of IPv4Address)
+      end
+    end
+
+    # Other record types (TXT, SRV, CNAME, PTR, MX): forward raw datagram to upstream nameservers.
+    upstream_servers.each do |ns|
+      host, port = split_server(ns)
+      next if host.empty?
+      sock = UdpSocket.client
+      defer sock.close
+      sock.send_to(query_bytes, host, port)
+      ready = sock.poll_read(DNS_TIMEOUT_MS)
+      if ready
+        if got = sock.receive_from?(MAX_DNS_PACKET)
+          return got[0]
+        end
+      end
+    end
+
+    build_response(msg.id, msg.flags, qname, qtype, qclass, DnsMessage::RCODE_NOTIMP, [] of IPv4Address)
+  end
+
+  # Builds a clean system Resolver without donor /etc/hosts or LAN search domains.
+  pub def self.clean_system_resolver : Tuple(Resolver, Array(String))
+    conf_text = File.read?(Resolver::RESOLV_CONF)
+    conf = conf_text.is_a?(String) ? ResolvConf.parse(conf_text) : ResolvConf.new
+    servers = conf.nameservers.empty? ? ["1.1.1.1", "8.8.8.8"] : conf.nameservers
+    clean_conf = ResolvConf.new(
+      nameservers: servers,
+      search: [] of String,
+      ndots: 1,
+      timeout_ms: DNS_TIMEOUT_MS,
+      attempts: 2
+    )
+    {Resolver.from_config(clean_conf, ""), servers}
+  end
+
+  private def self.split_server(text : String) : Tuple(String, Int32)
+    return {"", 53} if text.includes?("[")
+    if idx = text.index(':')
+      rest = text[idx + 1, text.bytesize - idx - 1]
+      return {"", 53} if rest.includes?(":")
+      host = text[0, idx]
+      port = rest.to_i? || 53
+      return {host, port}
+    end
+    {text, 53}
+  end
+
+  private def self.encode_name(name : String) : Bytes
+    rel = DnsName.relative(name)
+    if rel.empty? || rel == "."
+      b = Bytes.new(1)
+      b[0] = 0_u8
+      return b
+    end
+    parts = rel.split('.')
+    total = 1
+    parts.each { |p| total = total + 1 + p.bytesize }
+    encoded = Bytes.new(total)
+    raw = encoded.to_unsafe
+    at = 0
+    parts.each do |p|
+      raw[at] = p.bytesize.to_u8
+      (raw + at + 1).copy_from(p.to_unsafe, p.bytesize)
+      at = at + 1 + p.bytesize
+    end
+    raw[at] = 0_u8
+    encoded
+  end
+end
+
+pub struct HostRelayResult
+  getter events : Array(GuestEvent)
+  getter finished : Bool
+  getter refused : Bool
+  getter tcp_allowed : Int32
+  getter tcp_denied : Int32
+
+  def initialize(
+    @events : Array(GuestEvent),
+    @finished : Bool,
+    @refused : Bool,
+    @tcp_allowed : Int32,
+    @tcp_denied : Int32,
+  )
+  end
+end
+
+class RelayState
+  getter policy : EgressPolicy
+  getter lease_id : String
+  getter jit_config : String
+  getter runner_version : String
+  getter resolver : Resolver
+  getter upstream_servers : Array(String)
+  @mu : Mutex(RelayCounters)
+
+  def initialize(
+    @policy : EgressPolicy,
+    @lease_id : String,
+    @jit_config : String,
+    @runner_version : String,
+    @resolver : Resolver,
+    @upstream_servers : Array(String),
+  )
+    @mu = Mutex.new { RelayCounters.new }
+  end
+
+  def claim_hello : Bool
+    res = @mu.get do |c|
+      if c.hello_seen
+        false
+      else
+        c.hello_seen = true
+        true
+      end
+    end
+    res.is_a?(Bool) ? res : false
+  end
+
+  def hello_seen? : Bool
+    res = @mu.get { |c| c.hello_seen }
+    res.is_a?(Bool) ? res : false
+  end
+
+  def record_event(ev : GuestEvent) : Nil
+    line = ev.to_json
+    _ = @mu.lock do |c|
+      c.event_lines << line
+      if ev.ev == GuestEventKind::JobFinished
+        c.finished = true
+      elsif ev.ev == GuestEventKind::Refused
+        c.refused = true
+      end
+      nil
+    end
+  end
+
+  def try_acquire_tcp : Bool
+    max = @policy.max_connections
+    res = @mu.get do |c|
+      if c.active_tcp >= max
+        c.tcp_denied = c.tcp_denied + 1
+        false
+      else
+        c.active_tcp = c.active_tcp + 1
+        c.tcp_allowed = c.tcp_allowed + 1
+        true
+      end
+    end
+    res.is_a?(Bool) ? res : false
+  end
+
+  def record_tcp_denied : Nil
+    _ = @mu.lock do |c|
+      c.tcp_denied = c.tcp_denied + 1
+      nil
+    end
+  end
+
+  def release_tcp : Nil
+    _ = @mu.lock do |c|
+      c.active_tcp = c.active_tcp - 1 if c.active_tcp > 0
+      nil
+    end
+  end
+
+  def stopping? : Bool
+    res = @mu.get { |c| c.stopping }
+    res.is_a?(Bool) ? res : true
+  end
+
+  def mark_stopping : Nil
+    _ = @mu.lock do |c|
+      c.stopping = true
+      nil
+    end
+  end
+
+  def snapshot : HostRelayResult
+    res = @mu.get do |c|
+      {c.event_lines.join("\n"), c.finished, c.refused, c.tcp_allowed, c.tcp_denied}
+    end
+    unless res.is_a?(Tuple(String, Bool, Bool, Int32, Int32))
+      return HostRelayResult.new([] of GuestEvent, false, false, 0, 0)
+    end
+    events = [] of GuestEvent
+    unless res[0].empty?
+      res[0].split('\n').each do |line|
+        events << GuestEvent.from_json(line) unless line.empty?
+      end
+    end
+    HostRelayResult.new(events, res[1], res[2], res[3], res[4])
+  end
+end
+
+class RelayCounters
+  property hello_seen : Bool
+  property stopping : Bool
+  property finished : Bool
+  property refused : Bool
+  property active_tcp : Int32
+  property tcp_allowed : Int32
+  property tcp_denied : Int32
+  getter event_lines : Array(String)
+
+  def initialize
+    @hello_seen = false
+    @stopping = false
+    @finished = false
+    @refused = false
+    @active_tcp = 0
+    @tcp_allowed = 0
+    @tcp_denied = 0
+    @event_lines = [] of String
+  end
+end
+
+pub struct HostRelay
+  # Serves gr-guest/1 over the host-dialed 8-connection pool until the control channel closes.
+  pub def self.serve(
+    sandbox : Sandbox,
+    lease_id : String,
+    jit_config : String,
+    runner_version : String,
+    policy : EgressPolicy,
+    resolver : Resolver? = nil,
+    upstream_servers : Array(String)? = nil,
+    on_event : Proc(GuestEvent, Nil)? = nil,
+    pool_size : Int32 = POOL_SIZE,
+  ) : HostRelayResult | SandboxError
+    res_pair = DnsResponder.clean_system_resolver
+    eff_resolver = resolver || res_pair[0]
+    eff_servers = upstream_servers || res_pair[1]
+    state = RelayState.new(policy, lease_id, jit_config, runner_version, eff_resolver, eff_servers)
+
+    slots_ch = Channel(Bool).new(pool_size)
+    done_ch = Channel(Bool).new(1)
+
+    i = 0
+    while i < pool_size
+      _ = slots_ch.send(true)
+      i = i + 1
+    end
+
+    group do |g|
+      # Pool maintainer fiber: keeps up to pool_size idle dialed connections open.
+      while !state.stopping?
+        got_slot = false
+        select
+        when s = slots_ch.receive
+          got_slot = s
+        when _ = done_ch.receive
+          break
+        end
+        break unless got_slot
+        break if state.stopping?
+
+        # Dial guest with brief retry while guest boots.
+        dialed = nil.as(IyiSocket?)
+        while !state.stopping?
+          unless sandbox.running?
+            state.mark_stopping
+            break
+          end
+          attempt = sandbox.dial
+          case attempt
+          in IyiSocket
+            dialed = attempt
+            break
+          in Cancelled
+            state.mark_stopping
+            break
+          in SocketError
+            select
+            when _ = done_ch.receive
+              state.mark_stopping
+              break
+            when timeout(50)
+              nil
+            end
+          end
+        end
+
+        if dialed_sock = dialed
+          if state.stopping?
+            dialed_sock.close
+            break
+          end
+          accept_dialed(g, dialed_sock, sandbox, state, slots_ch, done_ch, on_event)
+        else
+          _ = slots_ch.send(true) if !state.stopping?
+          break
+        end
+      end
+    end
+
+    state.snapshot
+  end
+
+  private def self.accept_dialed(
+    g,
+    sock : IyiSocket,
+    sandbox : Sandbox,
+    state : RelayState,
+    slots_ch : Channel(Bool),
+    done_ch : Channel(Bool),
+    on_event : Proc(GuestEvent, Nil)?,
+  ) : Nil
+    g.spawn(unit: :same) do
+      handle_connection(sock, sandbox, state, slots_ch, done_ch, on_event)
+      0
+    end
+  end
+
+  private class SlotGuard
+    property returned : Bool
+
+    def initialize
+      @returned = false
+    end
+
+    def finish(sock : IyiSocket, state : RelayState, slots_ch : Channel(Bool)) : Nil
+      unless @returned || state.stopping?
+        select
+        when slots_ch.send(true)
+          nil
+        when timeout(1)
+          nil
+        end
+      end
+      sock.close unless sock.closed?
+    end
+  end
+
+  private def self.handle_connection(
+    sock : IyiSocket,
+    sandbox : Sandbox,
+    state : RelayState,
+    slots_ch : Channel(Bool),
+    done_ch : Channel(Bool),
+    on_event : Proc(GuestEvent, Nil)?,
+  ) : Nil
+    guard = SlotGuard.new
+    defer guard.finish(sock, state, slots_ch)
+
+    head_res = read_request_line(sock, sandbox, state)
+
+    if head_res.nil?
+      # Early EOF before guest sent anything (e.g. guest still booting): back off briefly.
+      unless state.stopping?
+        select
+        when _ = done_ch.receive
+          nil
+        when timeout(50)
+          nil
+        end
+        _ = slots_ch.send(true) unless state.stopping?
+      end
+      guard.returned = true
+      return
+    end
+
+    line, leftover = head_res
+    unless state.stopping?
+      _ = slots_ch.send(true)
+    end
+    guard.returned = true
+
+    req = GuestRequest.parse_line(line)
+    if req.is_a?(GuestError)
+      return
+    end
+
+    case req.op
+    when GuestOp::Hello
+      if req.proto != PROTO_VERSION || !state.claim_hello
+        return
+      end
+      reply = HelloReply.new(state.lease_id, state.jit_config, state.runner_version)
+      _ = sock.write("#{reply.to_json}\n")
+      read_event_stream(sock, state, on_event)
+      state.mark_stopping
+      select
+      when done_ch.send(true)
+        nil
+      when timeout(1)
+        nil
+      end
+    when GuestOp::Tcp
+      handle_tcp(sock, req.ip || "", req.port || 0, leftover, state)
+    when GuestOp::Dns
+      handle_dns(sock, leftover, state)
+    end
+  end
+
+
+  private def self.read_request_line(sock : IyiSocket, sandbox : Sandbox, state : RelayState) : Tuple(String, Bytes)?
+    sock.read_timeout_ms = 250
+    defer sock.read_timeout_ms = nil
+    buf = Bytes.new(MAX_LINE_BYTES + 1)
+    used = 0
+    while used < MAX_LINE_BYTES + 1
+      if state.stopping? || !sandbox.running?
+        return nil
+      end
+      got = sock.read(buf.to_unsafe + used, buf.size - used)
+      case got
+      in Int32
+        return nil if got == 0
+        prev = used
+        used = used + got
+        # Scan newly read bytes for '\n'
+        idx = prev
+        while idx < used
+          if buf[idx] == 10_u8
+            line_len = idx
+            if line_len > MAX_LINE_BYTES
+              return nil
+            end
+            line = String.new(line_len) { |dst| dst.copy_from(buf.to_unsafe, line_len) }
+            rem_len = used - (idx + 1)
+            rem = Bytes.new(rem_len)
+            rem.to_unsafe.copy_from(buf.to_unsafe + idx + 1, rem_len) if rem_len > 0
+            return {line, rem}
+          end
+          idx = idx + 1
+        end
+      in Cancelled
+        return nil
+      in SocketError
+        next if got.timed_out?
+        return nil
+      end
+    end
+    nil
+  end
+
+  private def self.read_event_stream(
+    sock : IyiSocket,
+    state : RelayState,
+    on_event : Proc(GuestEvent, Nil)?,
+  ) : Nil
+    buf = String::Builder.new
+    tmp = Bytes.new(4096)
+    while !state.stopping?
+      got = sock.read(tmp)
+      case got
+      in Int32
+        break if got == 0
+        i = 0
+        while i < got
+          b = tmp[i]
+          if b == 10_u8
+            line = buf.to_s.strip
+            buf = String::Builder.new
+            unless line.empty?
+              if ev = parse_guest_event(line)
+                state.record_event(ev)
+                if cb = on_event
+                  cb.call(ev)
+                end
+                if ev.ev == GuestEventKind::JobFinished || ev.ev == GuestEventKind::Refused
+                  return
+                end
+              end
+            end
+          else
+            buf.write_byte(b) if buf.bytesize < MAX_LINE_BYTES
+          end
+          i = i + 1
+        end
+      in Cancelled
+        break
+      in SocketError
+        break
+      end
+    end
+  end
+
+  private def self.parse_guest_event(line : String) : GuestEvent?
+    parsed = JSON.parse?(line)
+    return nil if parsed.nil?
+    obj = parsed.as_h?
+    return nil if obj.nil?
+    ev_val = obj["ev"]?
+    ev_str = ev_val ? ev_val.as_s? : nil
+    kind = case ev_str
+           when "listening"    then GuestEventKind::Listening
+           when "job_started"  then GuestEventKind::JobStarted
+           when "job_finished" then GuestEventKind::JobFinished
+           when "refused"      then GuestEventKind::Refused
+           else                     nil
+           end
+    return nil if kind.nil?
+    detail_val = obj["detail"]?
+    detail = detail_val ? detail_val.as_s? : nil
+    GuestEvent.new(kind, detail)
+  end
+
+  private def self.handle_tcp(
+    guest_sock : IyiSocket,
+    ip : String,
+    port : Int32,
+    leftover : Bytes,
+    state : RelayState,
+  ) : Nil
+    if reason = state.policy.check_tcp(ip, port)
+      state.record_tcp_denied
+      _ = guest_sock.write("#{TcpReply.new(false, reason).to_json}\n")
+      return
+    end
+
+    unless state.try_acquire_tcp
+      _ = guest_sock.write("#{TcpReply.new(false, "connection limit (#{state.policy.max_connections}) reached").to_json}\n")
+      return
+    end
+    defer state.release_tcp
+
+    upstream = IyiSocket.connect(ip, port, timeout_ms: CONNECT_TIMEOUT)
+    case upstream
+    in Cancelled
+      _ = guest_sock.write("#{TcpReply.new(false, "cancelled").to_json}\n")
+      return
+    in SocketError
+      _ = guest_sock.write("#{TcpReply.new(false, upstream.reason).to_json}\n")
+      return
+    in IyiSocket
+      nil
+    end
+    defer upstream.close
+
+    w = guest_sock.write("#{TcpReply.new(true).to_json}\n")
+    return unless w.is_a?(Int32)
+
+    if leftover.size > 0
+      lw = upstream.write(leftover)
+      return unless lw.is_a?(Int32)
+    end
+
+    pipe_bidirectional(guest_sock, upstream)
+  end
+
+  private def self.handle_dns(
+    guest_sock : IyiSocket,
+    leftover : Bytes,
+    state : RelayState,
+  ) : Nil
+    pending = leftover
+    while !state.stopping?
+      # Read 2-byte big-endian length prefix with periodic stop check when idle
+      guest_sock.read_timeout_ms = 250
+      len_bytes_res = read_exact_stoppable(guest_sock, pending, 2, state)
+      guest_sock.read_timeout_ms = nil
+      break if len_bytes_res.nil?
+      len_bytes, pending = len_bytes_res
+      qlen = (len_bytes[0].to_i32 << 8) | len_bytes[1].to_i32
+      break if qlen <= 0 || qlen > MAX_DNS_PACKET
+
+      q_res = read_exact(guest_sock, pending, qlen)
+      break if q_res.nil?
+      q_bytes, pending = q_res
+
+      reply = DnsResponder.resolve_wire(q_bytes, state.resolver, state.upstream_servers)
+      frame = Bytes.new(2 + reply.size)
+      frame[0] = ((reply.size >> 8) & 0xFF).to_u8
+      frame[1] = (reply.size & 0xFF).to_u8
+      (frame.to_unsafe + 2).copy_from(reply.to_unsafe, reply.size)
+      wrote = guest_sock.write(frame)
+      break unless wrote.is_a?(Int32)
+    end
+  end
+
+  private def self.read_exact_stoppable(
+    sock : IyiSocket,
+    pending : Bytes,
+    needed : Int32,
+    state : RelayState,
+  ) : Tuple(Bytes, Bytes)?
+    buf = Bytes.new(needed)
+    have = 0
+    if pending.size > 0
+      take = pending.size < needed ? pending.size : needed
+      buf.to_unsafe.copy_from(pending.to_unsafe, take)
+      have = take
+      rem_len = pending.size - take
+      rem = Bytes.new(rem_len)
+      rem.to_unsafe.copy_from(pending.to_unsafe + take, rem_len) if rem_len > 0
+      pending = rem
+    end
+    while have < needed
+      return nil if state.stopping?
+      got = sock.read(buf.to_unsafe + have, needed - have)
+      case got
+      in Int32
+        return nil if got == 0
+        have = have + got
+      in Cancelled
+        return nil
+      in SocketError
+        next if got.timed_out?
+        return nil
+      end
+    end
+    {buf, pending}
+  end
+
+  private def self.read_exact(
+    sock : IyiSocket,
+    pending : Bytes,
+    needed : Int32,
+  ) : Tuple(Bytes, Bytes)?
+    buf = Bytes.new(needed)
+    have = 0
+    if pending.size > 0
+      take = pending.size < needed ? pending.size : needed
+      buf.to_unsafe.copy_from(pending.to_unsafe, take)
+      have = take
+      rem_len = pending.size - take
+      rem = Bytes.new(rem_len)
+      rem.to_unsafe.copy_from(pending.to_unsafe + take, rem_len) if rem_len > 0
+      pending = rem
+    end
+    while have < needed
+      got = sock.read(buf.to_unsafe + have, needed - have)
+      case got
+      in Int32
+        return nil if got == 0
+        have = have + got
+      in Cancelled
+        return nil
+      in SocketError
+        return nil
+      end
+    end
+    {buf, pending}
+  end
+
+  private def self.pipe_bidirectional(a : IyiSocket, b : IyiSocket) : Nil
+    group do |g|
+      g.spawn(unit: :same) do
+        copy_one_way(a, b)
+        0
+      end
+      copy_one_way(b, a)
+    end
+  end
+
+  private def self.copy_one_way(src : IyiSocket, dst : IyiSocket) : Nil
+    buf = Bytes.new(32768)
+    while true
+      n = src.read(buf)
+      case n
+      in Int32
+        break if n == 0
+        w = dst.write(buf[0, n])
+        break unless w.is_a?(Int32)
+      in Cancelled
+        break
+      in SocketError
+        break
+      end
+    end
+    _ = dst.close_write unless dst.closed?
+  end
+end
