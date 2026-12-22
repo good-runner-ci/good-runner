@@ -20,8 +20,10 @@ elif [ "${1:-}" = "--expressions" ]; then
   mode="expressions"
 elif [ "${1:-}" = "--composite" ]; then
   mode="composite"
+elif [ "${1:-}" = "--hashfiles" ]; then
+  mode="hashfiles"
 elif [ "$#" -gt 0 ]; then
-  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action|--live-console|--timeout|--annotations|--expressions|--composite]" >&2
+  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action|--live-console|--timeout|--annotations|--expressions|--composite|--hashfiles]" >&2
   exit 2
 fi
 
@@ -154,7 +156,7 @@ if [ "$mode" = "engine" ] && [ "$path_miss" != "1" ]; then
     exit 1
   fi
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f sandbox_checks=true -f "test_host=${host_ip}" -f "test_lan=${lan_ip}"
-elif [ "$mode" = "local-action" ] || [ "$mode" = "live-console" ] || [ "$mode" = "timeout" ] || [ "$mode" = "annotations" ] || [ "$mode" = "expressions" ] || [ "$mode" = "composite" ]; then
+elif [ "$mode" = "local-action" ] || [ "$mode" = "live-console" ] || [ "$mode" = "timeout" ] || [ "$mode" = "annotations" ] || [ "$mode" = "expressions" ] || [ "$mode" = "composite" ] || [ "$mode" = "hashfiles" ]; then
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f "feature=${mode}"
 elif [ "$mode" != "hosted" ]; then
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}"
@@ -252,7 +254,7 @@ if [ "$mode" = "secret" ]; then
     echo "masked secret (secret_check=***) missing from GitHub log" >&2
     exit 1
   fi
-elif [ "$mode" = "expressions" ] || [ "$mode" = "composite" ]; then
+elif [ "$mode" = "expressions" ] || [ "$mode" = "composite" ] || [ "$mode" = "hashfiles" ]; then
   if ! printf '%s' "$log_text" | grep -Fq "${mode}-canary nonce=${nonce}"; then
     echo "${mode} canary nonce missing from GitHub log" >&2
     exit 1

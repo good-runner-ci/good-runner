@@ -9,7 +9,7 @@ on:
         required: false
         type: choice
         default: path
-        options: [path, local-action, live-console, timeout, annotations, expressions, composite]
+        options: [path, local-action, live-console, timeout, annotations, expressions, composite, hashfiles]
       label:
         description: JIT runner label (defaults to good-runner/linux-arm64/<run_id>)
         required: false
@@ -91,6 +91,13 @@ jobs:
   composite-canary:
     if: ${{ inputs.feature == 'composite' }}
     uses: ./.github/workflows/path-composite.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  hashfiles-canary:
+    if: ${{ inputs.feature == 'hashfiles' }}
+    uses: ./.github/workflows/path-hashfiles.yml
     with:
       label: ${{ inputs.label }}
       nonce: ${{ inputs.nonce }}

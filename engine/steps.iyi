@@ -151,6 +151,7 @@ pub def run_job(
     gh_ctx = ExprValue.object(false)
     eval_ctx.set_context("github", gh_ctx)
   end
+  gh_ctx.set("workspace", ExprValue.string(ws.repo_work))
   secrets_ctx = eval_ctx.get_context("secrets")
   unless secrets_ctx.kind.object?
     secrets_ctx = ExprValue.object(false)
