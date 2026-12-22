@@ -386,36 +386,42 @@ pub def run_job(
           step_type_str = "repository"
           action_name_str = st.reference.name
           action_ref_str = st.reference.ref
-          if st.reference.repository_type.downcase == "self"
-            step_lines << "unsupported local repository action '#{st.reference.path}' in step #{dname} (E2)"
-            step_failed = true
-          elsif !resolve_err_msg.empty?
+          local_action = st.reference.repository_type.downcase == "self"
+          key = local_action ? st.reference.path : action_key(st.reference)
+          if !local_action && !resolve_err_msg.empty?
             step_lines << resolve_err_msg
             step_failed = true
           else
-            key = action_key(st.reference)
-            prep = prepared_actions[key]?
+            prep = local_action ? nil : prepared_actions[key]?
             if prep.nil?
-              dl_info = download_map[key]?
-              if dl_info.nil?
-                step_lines << "action #{key} missing from LaunchService resolution response"
-                step_failed = true
+              action_dir = ""
+              if local_action
+                action_dir = resolve_workdir(ws.repo_work, st.reference.path)
               else
-                dest = Path[ws.actions_dir, sanitize_path(st.reference.name), sanitize_path(st.reference.ref)].to_s
-                gh_tok = extract_github_str(msg, "token")
-                extracted = LaunchClient.download_and_extract(dl_info, gh_tok, dest, st.reference.path)
-                if extracted.is_a?(Error)
-                  step_lines << "failed to download action #{key}: #{extracted.message}"
+                dl_info = download_map[key]?
+                if dl_info.nil?
+                  step_lines << "action #{key} missing from LaunchService resolution response"
                   step_failed = true
                 else
-                  manifest = ActionManifest.load_from_dir(extracted)
-                  if manifest.is_a?(Error)
-                    step_lines << "unsupported or invalid action #{key}: #{manifest.message}"
+                  dest = Path[ws.actions_dir, sanitize_path(st.reference.name), sanitize_path(st.reference.ref)].to_s
+                  gh_tok = extract_github_str(msg, "token")
+                  extracted = LaunchClient.download_and_extract(dl_info, gh_tok, dest, st.reference.path)
+                  if extracted.is_a?(Error)
+                    step_lines << "failed to download action #{key}: #{extracted.message}"
                     step_failed = true
                   else
-                    prep = PreparedAction.new(extracted, manifest)
-                    prepared_actions[key] = prep
+                    action_dir = extracted
                   end
+                end
+              end
+              unless step_failed
+                manifest = ActionManifest.load_from_dir(action_dir)
+                if manifest.is_a?(Error)
+                  step_lines << "unsupported or invalid action #{key}: #{manifest.message}"
+                  step_failed = true
+                else
+                  prep = PreparedAction.new(action_dir, manifest)
+                  prepared_actions[key] = prep unless local_action
                 end
               end
             end

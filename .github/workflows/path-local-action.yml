@@ -1,0 +1,35 @@
+name: Canary Local Action
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: JIT runner label
+        required: true
+        type: string
+      nonce:
+        description: Fresh nonce echoed to the job log
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ${{ inputs.label }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/local-canary
+        id: local
+        with:
+          value: local-action-ok
+      - name: Check local action output
+        env:
+          RESULT: ${{ steps.local.outputs.result }}
+          NONCE: ${{ inputs.nonce }}
+        run: |
+          test "$RESULT" = local-action-ok
+          echo "local-action-canary nonce=$NONCE"
+          echo "local-action-output=$RESULT"
+          echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"

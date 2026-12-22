@@ -8,8 +8,11 @@ if [ "${1:-}" = "--hosted" ]; then
 elif [ "${1:-}" = "--secret" ]; then
   mode="secret"
   workflow_file="path-secret.yml"
+elif [ "${1:-}" = "--local-action" ]; then
+  mode="local-action"
+  workflow_file="path-local-action.yml"
 elif [ "$#" -gt 0 ]; then
-  echo "usage: bash scripts/path.sh [--hosted|--secret]" >&2
+  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action]" >&2
   exit 2
 fi
 
@@ -236,6 +239,15 @@ if [ "$mode" = "secret" ]; then
   fi
   if ! printf '%s' "$log_text" | grep -Fq "secret_check=***"; then
     echo "masked secret (secret_check=***) missing from GitHub log" >&2
+    exit 1
+  fi
+elif [ "$mode" = "local-action" ]; then
+  if ! printf '%s' "$log_text" | grep -Fq "local-action-canary nonce=${nonce}"; then
+    echo "local action canary nonce missing from GitHub log" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$log_text" | grep -Fq "local-action-output=local-action-ok"; then
+    echo "local action output missing from GitHub log" >&2
     exit 1
   fi
 else
