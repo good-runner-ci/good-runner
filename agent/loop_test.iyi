@@ -1,0 +1,214 @@
+module agent/loop_test
+
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/time::{Time}
+import wire/lease::{ISOLATION_VM, Lease, LeaseState, Limits}
+import agent/drivers::{DriverRegistry}
+import agent/enrol::{EnrolConfig, EnrolResult, enrol}
+import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent}
+import agent/state::{StateStore}
+import agent/stub::{CoordinatorStub, FakeDriver, FakeGuestBehavior, make_temp_dir}
+
+private def send_stop(stop_ch : Channel(Bool)) : Nil
+  if !stop_ch.closed? && stop_ch.send_ready?
+    _ = stop_ch.send(true)
+  end
+end
+
+test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinator command" do
+  tmp = make_temp_dir("loop_e2e")
+  state_path = Path[tmp, "state.json"].to_s
+  sandbox_dir = Path[tmp, "sandboxes"].to_s
+
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 20)
+
+  group do |g|
+    stub.serve_in(g)
+
+    store = StateStore.load_or_init(state_path, stub.base_url, "e2e-runner")
+    assert store.is_a?(StateStore)
+    if store.is_a?(StateStore)
+      enrol_res = enrol(store, EnrolConfig.new(stub.base_url, "e2e-runner", poll_interval_ms: 10))
+      assert enrol_res.is_a?(EnrolResult)
+
+      drv = FakeDriver.new(
+        sandbox_dir,
+        "fake",
+        ["linux-arm64"],
+        behavior: FakeGuestBehavior::TcpProbeThenComplete,
+        job_delay_ms: 120,
+        group: g
+      )
+      reg = DriverRegistry.new
+      reg.register(drv)
+
+      agent = RunnerAgent.new(
+        store,
+        reg,
+        AgentConfig.new(max_slots: 1, default_retry_ms: 15, dial_retry_ms: 5)
+      )
+      stop_ch = Channel(Bool).new(1)
+
+      limits = Limits.new(2, 2048, 8192, 60)
+      now = Time.utc.to_unix
+      lease1 = Lease.new(
+        "lease_complete_1",
+        "jwaldrip/good-runner",
+        "linux",
+        "arm64",
+        ISOLATION_VM,
+        "ghcr.io/jwaldrip/good-runner-linux@sha256:abc123",
+        "secret_jit_blob_1",
+        "2.339.0",
+        now + 60_i64,
+        limits
+      )
+      stub.queue_start(lease1)
+
+      g.spawn(unit: :same) do
+        defer send_stop(stop_ch)
+
+        # Wait for lease1 completion (takes ~120ms, so Running is also synced).
+        waited = 0
+        while !stub.has_report?("lease_complete_1", LeaseState::Ended, "completed") && waited < 5000
+          _ = sleep(20)
+          waited = waited + 20
+        end
+        assert stub.has_report?("lease_complete_1", LeaseState::Running)
+        assert stub.has_report?("lease_complete_1", LeaseState::Ended, "completed")
+        assert !drv.marker_exists?("lease_complete_1")
+        assert drv.sandboxes.size == 1
+        assert drv.sandboxes[0].observed_hello_jit == "secret_jit_blob_1"
+        assert drv.sandboxes[0].observed_hello_version == "2.339.0"
+        assert drv.sandboxes[0].tcp_probe_rejected
+        assert drv.sandboxes[0].destroyed
+
+        # Now run a long job and stop it via SyncResponse.stop.
+        drv.behavior = FakeGuestBehavior::StayRunningUntilStopped
+        lease2 = Lease.new(
+          "lease_stop_2",
+          "jwaldrip/good-runner",
+          "linux",
+          "arm64",
+          ISOLATION_VM,
+          "ghcr.io/jwaldrip/good-runner-linux@sha256:abc123",
+          "secret_jit_blob_2",
+          "2.339.0",
+          Time.utc.to_unix + 60_i64,
+          limits
+        )
+        stub.queue_start(lease2)
+
+        waited = 0
+        while (!stub.has_report?("lease_stop_2", LeaseState::Running) || !drv.marker_exists?("lease_stop_2")) && waited < 5000
+          _ = sleep(20)
+          waited = waited + 20
+        end
+        assert stub.has_report?("lease_stop_2", LeaseState::Running)
+        assert drv.marker_exists?("lease_stop_2")
+
+        stub.queue_stop("lease_stop_2")
+
+        waited = 0
+        while !stub.has_report?("lease_stop_2", LeaseState::Ended, "stopped") && waited < 5000
+          _ = sleep(20)
+          waited = waited + 20
+        end
+        assert stub.has_report?("lease_stop_2", LeaseState::Ended, "stopped")
+        assert !drv.marker_exists?("lease_stop_2")
+        assert drv.sandboxes[1].destroyed
+
+        _ = stop_ch.send(true)
+        0
+      end
+
+      res = agent.run(stop_ch)
+      assert res.nil?
+      assert !stub.replay_detected
+      assert stub.seqs_seen.size >= 3
+
+      # Verify seq strictly increased across all syncs and was persisted on disk.
+      prev = 0_i64
+      stub.seqs_seen.each do |s|
+        assert s > prev
+        prev = s
+      end
+      assert store.seq == prev
+    end
+
+    stub.close
+    g.cancel_children
+  end
+
+  FileUtils.rm_rf(tmp)
+end
+
+test "handles refused version, no_job, and rejects seq replay with Frozen" do
+  tmp = make_temp_dir("loop_edge")
+  state_path = Path[tmp, "state.json"].to_s
+  sandbox_dir = Path[tmp, "sandboxes"].to_s
+
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 20)
+
+  group do |g|
+    stub.serve_in(g)
+
+    store = StateStore.load_or_init(state_path, stub.base_url, "edge-runner")
+    assert store.is_a?(StateStore)
+    if store.is_a?(StateStore)
+      _ = enrol(store, EnrolConfig.new(stub.base_url, "edge-runner", poll_interval_ms: 10))
+      drv = FakeDriver.new(sandbox_dir, "fake", ["linux-arm64"], behavior: FakeGuestBehavior::RefuseVersion, group: g)
+      reg = DriverRegistry.new
+      reg.register(drv)
+
+      agent = RunnerAgent.new(store, reg, AgentConfig.new(max_slots: 1, default_retry_ms: 20, dial_retry_ms: 10))
+      stop_ch = Channel(Bool).new(1)
+      limits = Limits.new(2, 2048, 8192, 60)
+
+      stub.queue_start(Lease.new("l_refused", "o/r", "linux", "arm64", ISOLATION_VM, "img@sha256:x", "jit", "1.0.0", Time.utc.to_unix + 60_i64, limits))
+
+      g.spawn(unit: :same) do
+        defer send_stop(stop_ch)
+
+        waited = 0
+        while !stub.has_report?("l_refused", LeaseState::Ended, "refused_version") && waited < 5000
+          _ = sleep(20)
+          waited = waited + 20
+        end
+        assert stub.has_report?("l_refused", LeaseState::Ended, "refused_version")
+
+        drv.behavior = FakeGuestBehavior::NoJob
+        stub.queue_start(Lease.new("l_nojob", "o/r", "linux", "arm64", ISOLATION_VM, "img@sha256:x", "jit", "2.339.0", Time.utc.to_unix + 60_i64, limits))
+        waited = 0
+        while !stub.has_report?("l_nojob", LeaseState::Ended, "no_job") && waited < 5000
+          _ = sleep(20)
+          waited = waited + 20
+        end
+        assert stub.has_report?("l_nojob", LeaseState::Ended, "no_job")
+
+        _ = stop_ch.send(true)
+        0
+      end
+
+      assert agent.run(stop_ch).nil?
+
+      # Simulate a copied key replaying an older seq -> coordinator freezes machine.
+      store.state.seq = 0_i64
+      _ = store.save
+      stop_ch2 = Channel(Bool).new(1)
+      res2 = agent.run(stop_ch2)
+      assert res2.is_a?(AgentError)
+      if res2.is_a?(AgentError)
+        assert res2.kind == AgentErrorKind::Frozen
+      end
+      assert stub.replay_detected
+    end
+
+    stub.close
+    g.cancel_children
+  end
+
+  FileUtils.rm_rf(tmp)
+end

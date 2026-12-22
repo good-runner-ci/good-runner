@@ -1,0 +1,24 @@
+module cmd/good_runner/main_test
+
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import agent/state::{StateStore}
+import agent/stub::{make_temp_dir}
+
+test "StateStore default_path and CLI wiring smoke check" do
+  def_path = StateStore.default_path
+  assert !def_path.empty?
+  assert def_path.ends_with?("state.json")
+
+  tmp = make_temp_dir("cmd_smoke")
+  state_path = Path[tmp, "state.json"].to_s
+  store = StateStore.load_or_init(state_path, "http://127.0.0.1:8080", "cli-box")
+  assert store.is_a?(StateStore)
+  if store.is_a?(StateStore)
+    _ = store.set_enrolled("mach_cli", "http://127.0.0.1:8080", "cli-box")
+    reloaded = StateStore.load(state_path)
+    assert reloaded.is_a?(StateStore)
+  end
+  FileUtils.rm_rf(tmp)
+end

@@ -46,7 +46,7 @@ jobs:
         with:
           scope: fmt
       - name: Check formatting
-        run: iyi fmt --check wire sandbox engine cmd
+        run: iyi fmt --check wire sandbox engine agent cmd
 
   check:
     name: Check
@@ -76,7 +76,7 @@ jobs:
           scope: check
       - name: Type-check modules
         run: |
-          for f in wire/*.iyi sandbox/driver.iyi engine/*.iyi cmd/gr_engine/main.iyi; do
+          for f in wire/*.iyi sandbox/driver.iyi engine/*.iyi agent/*.iyi cmd/gr_engine/main.iyi cmd/good_runner/main.iyi; do
             case "$f" in *_test.iyi) continue ;; esac
             iyi check "$f" --no-color
           done
@@ -110,8 +110,129 @@ jobs:
       - name: Build gr-engine binary
         run: iyi build cmd/gr_engine/main.iyi -o "$RUNNER_TEMP/gr-engine" --no-color
 
+  build-good-runner-linux-x64:
+    name: Build good-runner (linux-x64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before build (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: build-good-runner-linux-x64
+      - name: Build good-runner linux-x64
+        run: iyi build cmd/good_runner/main.iyi -o "$RUNNER_TEMP/good-runner-linux-x64" --no-color
+
+  build-good-runner-linux-arm64:
+    name: Build good-runner (linux-arm64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before build (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: build-good-runner-linux-arm64
+      - name: Cross-compile good-runner linux-arm64
+        run: iyi build --cross-compile --target aarch64-linux-gnu cmd/good_runner/main.iyi -o "$RUNNER_TEMP/good-runner-linux-arm64" --no-color
+
+  build-good-runner-macos-arm64:
+    name: Build good-runner (macos-arm64)
+    runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before build (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: build-good-runner-macos-arm64
+      - name: Build good-runner macos-arm64
+        run: iyi build cmd/good_runner/main.iyi -o "$RUNNER_TEMP/good-runner-macos-arm64" --no-color
+
+  build-good-runner-windows-x64:
+    name: Build good-runner (windows-x64)
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $prefix = Join-Path $env:RUNNER_TEMP 'iyi'
+          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iyilang/iyi/v$($env:IYI_VERSION)/install.ps1" -OutFile $script
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before build (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: build-good-runner-windows-x64
+      - name: Build good-runner windows-x64
+        run: iyi build cmd/good_runner/main.iyi -o "$(cygpath -m "$RUNNER_TEMP")/good-runner-windows-x64.exe" --no-color
+
   test:
-    name: Test
+    name: Test (linux)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -138,3 +259,66 @@ jobs:
           scope: test
       - name: Run tests
         run: iyi test -v
+
+  test-agent-macos:
+    name: Test agent (macos)
+    runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before iyi test (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: test-agent-macos
+      - name: Run agent tests
+        run: iyi test -v agent cmd/good_runner
+
+  test-agent-windows:
+    name: Test agent (windows)
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $prefix = Join-Path $env:RUNNER_TEMP 'iyi'
+          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iyilang/iyi/v$($env:IYI_VERSION)/install.ps1" -OutFile $script
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before iyi test (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: test-agent-windows
+      - name: Run agent tests
+        run: iyi test -v agent cmd/good_runner

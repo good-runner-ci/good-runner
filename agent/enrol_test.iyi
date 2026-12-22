@@ -1,0 +1,83 @@
+module agent/enrol_test
+
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, enrol}
+import agent/state::{StateStore}
+import agent/stub::{CoordinatorStub, make_temp_dir}
+
+test "enrols machine against coordinator stub through pending -> approved and persists identity" do
+  tmp = make_temp_dir("enrol_ok")
+  state_path = Path[tmp, "state.json"].to_s
+  stub = CoordinatorStub.new(auto_approve: false)
+
+  group do |g|
+    stub.serve_in(g)
+
+    store = StateStore.load_or_init(state_path, stub.base_url, "donor-laptop")
+    assert store.is_a?(StateStore)
+    if store.is_a?(StateStore)
+      saw_prompt = false
+      cfg = EnrolConfig.new(stub.base_url, "donor-laptop", poll_interval_ms: 15, timeout_seconds: 10_i64)
+
+      res = enrol(store, cfg) do |prompt|
+        saw_prompt = true
+        assert !prompt.user_code.empty?
+        assert prompt.verify_url.starts_with?(stub.base_url)
+        # Approve after first poll tick inside a concurrent task.
+        code = prompt.user_code
+        g.spawn(unit: :same) do
+          _ = sleep(35)
+          _ = stub.approve_enrolment(code, "mach_enrolled_1")
+          0
+        end
+      end
+
+      assert saw_prompt
+      assert res.is_a?(EnrolResult)
+      if res.is_a?(EnrolResult)
+        assert res.machine_id == "mach_enrolled_1"
+        assert store.enrolled?
+        assert store.machine_id == "mach_enrolled_1"
+      end
+
+      reloaded = StateStore.load(state_path)
+      assert reloaded.is_a?(StateStore)
+      if reloaded.is_a?(StateStore)
+        assert reloaded.machine_id == "mach_enrolled_1"
+        assert reloaded.machine_name == "donor-laptop"
+      end
+    end
+
+    stub.close
+    g.cancel_children
+  end
+
+  FileUtils.rm_rf(tmp)
+end
+
+test "enrol returns EnrolError when coordinator denies request" do
+  tmp = make_temp_dir("enrol_deny")
+  state_path = Path[tmp, "state.json"].to_s
+  stub = CoordinatorStub.new(auto_approve: false)
+  stub.deny_next_enrol = true
+
+  group do |g|
+    stub.serve_in(g)
+
+    store = StateStore.load_or_init(state_path, stub.base_url, "denied-box")
+    assert store.is_a?(StateStore)
+    if store.is_a?(StateStore)
+      cfg = EnrolConfig.new(stub.base_url, "denied-box", poll_interval_ms: 10, timeout_seconds: 5_i64)
+      res = enrol(store, cfg)
+      assert res.is_a?(EnrolError)
+      assert !store.enrolled?
+    end
+
+    stub.close
+    g.cancel_children
+  end
+
+  FileUtils.rm_rf(tmp)
+end

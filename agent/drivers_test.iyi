@@ -1,0 +1,97 @@
+module agent/drivers_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import sandbox/driver::{Driver}
+import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease, Limits}
+import agent/drivers::{DriverPolicyError, DriverRegistry}
+import agent/image::{ImageError, validate_lease_image}
+import agent/stub::{FakeDriver, make_temp_dir}
+
+test "probes offers, enforces bare-metal opt-in, and selects drivers by priority and isolation" do
+  tmp = make_temp_dir("drv_select")
+  vm_primary = FakeDriver.new(Path[tmp, "vm1"].to_s, "applecontainer", ["linux-arm64", "bad-cap"])
+  vm_fallback = FakeDriver.new(Path[tmp, "vm2"].to_s, "firecracker", ["linux-x64", "linux-arm64"])
+  vm_broken = FakeDriver.new(Path[tmp, "vm_bad"].to_s, "broken", ["linux-arm64"], fail_probe: true)
+  host_drv = FakeDriver.new(Path[tmp, "host"].to_s, "host", ["macos-arm64"])
+
+  reg = DriverRegistry.new
+  reg.register_with_policy(vm_broken, allow_bare_metal: false)
+  reg.register_with_policy(vm_primary, allow_bare_metal: false)
+  reg.register_with_policy(vm_fallback, allow_bare_metal: false)
+  reg.register_with_policy(host_drv, allow_bare_metal: false)
+
+  offers = reg.probe_offers
+  assert offers.size == 3
+  assert offers[0].driver == "applecontainer"
+  assert offers[0].os == "linux"
+  assert offers[0].arch == "arm64"
+  assert offers[0].isolation == ISOLATION_VM
+
+  # Host offer must be absent when allow_bare_metal is false.
+  offers.each do |o|
+    assert o.isolation != ISOLATION_HOST
+  end
+
+  limits = Limits.new(2, 2048, 10240, 300)
+  arm_lease = Lease.new("l1", "o/r", "linux", "arm64", ISOLATION_VM, "img@sha256:abc", "jit", "2.339.0", 9999_i64, limits)
+  picked = reg.select_driver(arm_lease)
+  assert picked.is_a?(Driver)
+  if picked.is_a?(Driver)
+    assert picked.name == "applecontainer"
+  end
+
+  x64_lease = Lease.new("l2", "o/r", "linux", "x64", ISOLATION_VM, "img@sha256:abc", "jit", "2.339.0", 9999_i64, limits)
+  picked_x64 = reg.select_driver(x64_lease)
+  assert picked_x64.is_a?(Driver)
+  if picked_x64.is_a?(Driver)
+    assert picked_x64.name == "firecracker"
+  end
+
+  host_lease = Lease.new("l3", "o/r", "macos", "arm64", ISOLATION_HOST, "", "jit", "2.339.0", 9999_i64, limits)
+  assert reg.select_driver(host_lease).is_a?(DriverPolicyError)
+
+  # When bare-metal is opted in, host driver is offered and selected.
+  reg_bm = DriverRegistry.new
+  reg_bm.register_with_policy(host_drv, allow_bare_metal: true)
+  bm_offers = reg_bm.probe_offers
+  assert bm_offers.size == 1
+  assert bm_offers[0].isolation == ISOLATION_HOST
+  assert bm_offers[0].driver == "host"
+  picked_host = reg_bm.select_driver(host_lease)
+  assert picked_host.is_a?(Driver)
+
+  FileUtils.rm_rf(tmp)
+end
+
+test "reap_all removes non-live sandbox markers across drivers and validates image digest" do
+  tmp = make_temp_dir("drv_reap")
+  d1_dir = Path[tmp, "d1"].to_s
+  d2_dir = Path[tmp, "d2"].to_s
+  Dir.mkdir_p(d1_dir)
+  Dir.mkdir_p(d2_dir)
+  _ = File.write?(Path[d1_dir, "orphan_1.sandbox"].to_s, "1")
+  _ = File.write?(Path[d1_dir, "live_1.sandbox"].to_s, "1")
+  _ = File.write?(Path[d2_dir, "orphan_2.sandbox"].to_s, "1")
+
+  d1 = FakeDriver.new(d1_dir, "d1", ["linux-arm64"])
+  d2 = FakeDriver.new(d2_dir, "d2", ["linux-x64"])
+  reg = DriverRegistry.new
+  reg.register(d1)
+  reg.register(d2)
+
+  reaped = reg.reap_all(["live_1"])
+  assert reaped == 2
+  assert !d1.marker_exists?("orphan_1")
+  assert d1.marker_exists?("live_1")
+  assert !d2.marker_exists?("orphan_2")
+
+  assert validate_lease_image(ISOLATION_VM, "ghcr.io/jwaldrip/good-runner@sha256:deadbeef").nil?
+  assert validate_lease_image(ISOLATION_VM, "ubuntu:24.04").is_a?(ImageError)
+  assert validate_lease_image(ISOLATION_VM, "").is_a?(ImageError)
+  assert validate_lease_image(ISOLATION_HOST, "").nil?
+
+  FileUtils.rm_rf(tmp)
+end

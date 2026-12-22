@@ -1,0 +1,118 @@
+# Cross-platform host facts reported during machine enrolment.
+@[Unsafe("reads physical memory size via OS sysctl on macOS or GlobalMemoryStatusEx on Windows")]
+module agent/sysinfo
+
+import std/env::{ENV}
+import std/file::{File}
+import std/system::{System}
+import std/text
+
+pub AGENT_VERSION = "0.1.0"
+
+{% if flag?(:darwin) %}
+  lib LibSysMem
+    fun sysctlbyname(name : UInt8*, old : Void*, old_size : UInt64*, new : Void*, new_size : UInt64) : Int32
+  end
+{% elsif flag?(:win32) %}
+  lib LibWinMem
+    fun GlobalMemoryStatusEx(lpBuffer : Void*) : Int32
+  end
+{% end %}
+
+pub def host_os : String
+  {% if flag?(:linux) %}
+    "linux"
+  {% elsif flag?(:darwin) %}
+    "macos"
+  {% elsif flag?(:win32) %}
+    "windows"
+  {% else %}
+    "unknown"
+  {% end %}
+end
+
+pub def host_arch : String
+  {% if flag?(:x86_64) %}
+    "x64"
+  {% elsif flag?(:aarch64) %}
+    "arm64"
+  {% else %}
+    "unknown"
+  {% end %}
+end
+
+pub def host_name : String
+  name = System.hostname
+  name.empty? ? "good-runner-host" : name
+end
+
+pub def host_cpus : Int32
+  cpus = System.cpu_count
+  cpus > 0 ? cpus : 1
+end
+
+pub def host_memory_mb : Int32
+  {% if flag?(:linux) %}
+    if raw = File.read?("/proc/meminfo")
+      if raw.is_a?(String)
+        kb = parse_memtotal_kb(raw)
+        if kb > 0_i64
+          mb = kb // 1024_i64
+          return mb > 0_i64 ? mb.to_i32 : 1
+        end
+      end
+    end
+    1024
+  {% elsif flag?(:darwin) %}
+    val = 0_u64
+    sz = 8_u64
+    if LibSysMem.sysctlbyname("hw.memsize".to_unsafe, pointerof(val).as(Void*), pointerof(sz), Pointer(Void).new(0_u64), 0_u64) == 0 && val > 0_u64
+      mb = (val // 1048576_u64).to_i64
+      return mb > 0_i64 ? mb.to_i32 : 1
+    end
+    1024
+  {% elsif flag?(:win32) %}
+    # MEMORYSTATUSEX is 64 bytes; dwLength (UInt32 at offset 0) = 64, ullTotalPhys (UInt64) at offset 8 (index 1).
+    buf = Pointer(UInt64).malloc(8_u64)
+    i = 0
+    while i < 8
+      buf[i] = 0_u64
+      i = i + 1
+    end
+    buf.as(UInt32*)[0] = 64_u32
+    if LibWinMem.GlobalMemoryStatusEx(buf.as(Void*)) != 0
+      total_bytes = buf[1]
+      if total_bytes > 0_u64
+        mb = (total_bytes // 1048576_u64).to_i64
+        return mb > 0_i64 ? mb.to_i32 : 1
+      end
+    end
+    1024
+  {% else %}
+    1024
+  {% end %}
+end
+
+private def parse_memtotal_kb(meminfo : String) : Int64
+  meminfo.each_line do |line|
+    trimmed = line.strip
+    if trimmed.starts_with?("MemTotal:")
+      rest = trimmed[9, trimmed.bytesize - 9].strip
+      acc = 0_i64
+      saw_digit = false
+      i = 0
+      while i < rest.bytesize
+        b = rest.byte_at(i)
+        if b >= 48_u8 && b <= 57_u8
+          saw_digit = true
+          acc = acc * 10_i64 + (b - 48_u8).to_i64
+          i = i + 1
+        else
+          break
+        end
+      end
+      return acc if saw_digit
+    end
+  end
+  0_i64
+end
