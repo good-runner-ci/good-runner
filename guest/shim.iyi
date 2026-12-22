@@ -10,9 +10,10 @@ import std/socket::{IyiSocket, SocketError}
 import std/udp::{UdpSocket}
 import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
 
-pub DEFAULT_PROXY_PORT =    0
-pub DEFAULT_DNS_PORT   =   53
-pub MAX_DNS_PACKET     = 4096
+pub DEFAULT_PROXY_PORT    =     0
+pub DEFAULT_DNS_PORT      =    53
+pub MAX_DNS_PACKET        =  4096
+pub MAX_HELLO_REPLY_BYTES = 65536
 
 pub enum ListenKind
   Unix
@@ -303,7 +304,7 @@ pub class GuestShim
       sock.close
       return GuestError.new("failed to send gr-guest/1 hello")
     end
-    line = GuestShim.read_line_limited(sock)
+    line = GuestShim.read_line_limited(sock, MAX_HELLO_REPLY_BYTES)
     if line.nil? || line.empty?
       sock.close
       return GuestError.new("host closed connection before hello reply")
@@ -563,11 +564,11 @@ pub class GuestShim
     frame
   end
 
-  pub def self.read_line_limited(sock : IyiSocket) : String?
-    buf = Bytes.new(MAX_LINE_BYTES + 1)
+  pub def self.read_line_limited(sock : IyiSocket, max_bytes : Int32 = MAX_LINE_BYTES) : String?
+    buf = Bytes.new(max_bytes + 1)
     used = 0
     one = Bytes.new(1)
-    while used < MAX_LINE_BYTES + 1
+    while used < max_bytes + 1
       n = sock.read(one)
       case n
       in Int32

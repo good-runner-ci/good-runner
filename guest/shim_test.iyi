@@ -87,6 +87,9 @@ test "guest shim serves hello, UDP and TCP DNS stub, and TCP redirect denials ov
   ]
   dst_idx = [0]
 
+  jit_builder = String::Builder.new
+  5000.times { jit_builder << "x" }
+  jit_blob = jit_builder.to_s
   relay_done = Channel(Int32).new(1)
   group do |g|
     g.spawn(unit: :same) do
@@ -110,7 +113,7 @@ test "guest shim serves hello, UDP and TCP DNS stub, and TCP redirect denials ov
     end
 
     g.spawn(unit: :same) do
-      res = HostRelay.serve(sb, "lease_99", "jit_blob", "2.339.0", policy, resolver: resolver, upstream_servers: ["127.0.0.1:#{upstream_port}"])
+      res = HostRelay.serve(sb, "lease_99", jit_blob, "2.339.0", policy, resolver: resolver, upstream_servers: ["127.0.0.1:#{upstream_port}"])
       assert res.is_a?(HostRelayResult)
       if res.is_a?(HostRelayResult)
         assert res.finished
@@ -133,7 +136,7 @@ test "guest shim serves hello, UDP and TCP DNS stub, and TCP redirect denials ov
 
     code = shim.serve_with_hello(dst_resolver: dst_fn) do |reply, ctrl|
       assert reply.lease_id == "lease_99"
-      assert reply.jit_config == "jit_blob"
+      assert reply.jit_config == jit_blob
       assert reply.runner_version == "2.339.0"
 
       ctrl.send_event(GuestEventKind::Listening, reply.lease_id)

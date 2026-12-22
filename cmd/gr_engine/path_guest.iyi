@@ -3,8 +3,9 @@ module cmd/gr_engine/path_guest
 
 import std/env::{ENV}
 import std/file::{File}
+import std/process::{ChildProcess, Process, Redirect}
 import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
-import sandbox/applecontainer::{AppleContainerDriver}
+import sandbox/applecontainer::{AppleContainerDriver, AppleContainerSandbox}
 import sandbox/driver::{Driver, SandboxError, Spec}
 import sandbox/egress::{HostEgress}
 import wire/lease::{Lease, Limits}
@@ -14,6 +15,25 @@ def progress(message : String) : Nil
   if out.is_a?(Std::File::FileIO)
     _ = out.write?("#{message}\n")
     _ = out.close?
+  end
+end
+
+def watch_logs(g : IyiGroup, logs : ChildProcess) : Nil
+  g.spawn(unit: :same) do
+    while true
+      line = logs.stdout.read_line
+      break unless line.is_a?(String)
+      if line.includes?("OAuth initialization failed")
+        progress("guest log: oauth initialization failed")
+      elsif line.includes?("broker create_session failed")
+        progress("guest log: broker session failed")
+      elsif line.includes?("failed to configure guest network")
+        progress("guest log: network setup failed")
+      elsif line.includes?("panic:")
+        progress("guest log: runtime panic")
+      end
+    end
+    0
   end
 end
 
@@ -50,13 +70,29 @@ if sandbox.is_a?(SandboxError)
 end
 progress("starting guest session")
 stop_ch = Channel(Bool).new(1)
-result = run_guest_session(lease, sandbox, stop_ch, egress) do |event|
-  detail = event.detail || ""
-  if detail == "oauth_init_failed" || detail == "broker_session_failed" || detail == "broker_poll_failed"
-    progress("guest diagnostic: #{detail}")
-  else
-    progress("guest event: #{event.ev}")
+result = group do |g|
+  log_process = nil.as(ChildProcess?)
+  if sandbox.is_a?(AppleContainerSandbox)
+    logs = Process.spawn("container", args: ["logs", "--follow", sandbox.container_id], input: Redirect::Null, output: Redirect::Pipe, error: Redirect::Null)
+    if logs.is_a?(ChildProcess)
+      log_process = logs
+      watch_logs(g, logs)
+    end
   end
+  outcome = run_guest_session(lease, sandbox, stop_ch, egress) do |event|
+    detail = event.detail || ""
+    if detail == "oauth_init_failed" || detail == "broker_session_failed" || detail == "broker_poll_failed"
+      progress("guest diagnostic: #{detail}")
+    else
+      progress("guest event: #{event.ev}")
+    end
+  end
+  if logs = log_process
+    _ = logs.terminate
+    _ = logs.wait
+  end
+  g.cancel_children
+  outcome
 end
 progress("guest session ended: #{result.kind}, #{result.detail || ""}")
 progress("destroying guest sandbox")
