@@ -71,19 +71,19 @@ resource "google_cloud_run_v2_service" "coordinator" {
 
       env {
         name  = "GITHUB_APP_KMS_KEY"
-        value = google_kms_crypto_key.github_app_rsa.id
+        value = data.google_kms_crypto_key.github_app_rsa.id
       }
 
       env {
         name  = "RELEASE_KMS_KEY"
-        value = google_kms_crypto_key.release_ed25519.id
+        value = data.google_kms_crypto_key.release_ed25519.id
       }
 
       env {
         name = "GITHUB_APP_CLIENT_SECRET"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.secrets["github-app-client-secret"].secret_id
+            secret  = data.google_secret_manager_secret.secrets["github-app-client-secret"].secret_id
             version = "latest"
           }
         }
@@ -93,7 +93,7 @@ resource "google_cloud_run_v2_service" "coordinator" {
         name = "GITHUB_APP_WEBHOOK_SECRET"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.secrets["github-app-webhook-secret"].secret_id
+            secret  = data.google_secret_manager_secret.secrets["github-app-webhook-secret"].secret_id
             version = "latest"
           }
         }
@@ -103,7 +103,7 @@ resource "google_cloud_run_v2_service" "coordinator" {
         name = "SESSION_SECRET"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.secrets["session-secret"].secret_id
+            secret  = data.google_secret_manager_secret.secrets["session-secret"].secret_id
             version = "latest"
           }
         }
@@ -113,7 +113,7 @@ resource "google_cloud_run_v2_service" "coordinator" {
         name = "DB_PASSWORD"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.secrets["db-password"].secret_id
+            secret  = data.google_secret_manager_secret.secrets["db-password"].secret_id
             version = "latest"
           }
         }

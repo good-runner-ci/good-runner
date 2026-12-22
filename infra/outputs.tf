@@ -20,17 +20,17 @@ output "coordinator_url" {
 
 output "kms_key_ring" {
   description = "KMS key ring resource ID."
-  value       = google_kms_key_ring.good_runner.id
+  value       = data.google_kms_key_ring.good_runner.id
 }
 
 output "github_app_kms_key" {
   description = "KMS crypto key resource ID for the imported GitHub App RSA key."
-  value       = google_kms_crypto_key.github_app_rsa.id
+  value       = data.google_kms_crypto_key.github_app_rsa.id
 }
 
 output "release_kms_key" {
   description = "KMS crypto key resource ID for the Ed25519 release signing key."
-  value       = google_kms_crypto_key.release_ed25519.id
+  value       = data.google_kms_crypto_key.release_ed25519.id
 }
 
 output "wif_provider" {

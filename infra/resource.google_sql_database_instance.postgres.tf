@@ -6,6 +6,7 @@ resource "google_sql_database_instance" "postgres" {
   deletion_protection = var.db_deletion_protection
 
   settings {
+    edition           = "ENTERPRISE"
     tier              = "db-f1-micro"
     availability_type = "ZONAL"
     disk_type         = "PD_SSD"
