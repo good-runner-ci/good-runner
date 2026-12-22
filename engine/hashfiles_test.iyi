@@ -36,3 +36,12 @@ test "hashFiles hashes file contents and excludes ordered patterns" do
   assert hash_files(root, ["--follow-symbolic-links", "a*/beta.txt"]) == "05e3bc756e005c1bc5e4daf8a3da95d435af52476b0a0e6d52e719a2b1e3434a"
   FileUtils.rm_rf(root)
 end
+
+test "hashFiles treats metacharacters in the workspace as literal" do
+  root = "/private/tmp/gr_hashfiles_[workspace]"
+  FileUtils.rm_rf(root)
+  Dir.mkdir_p(root)
+  File.write?(Path[root, "alpha.txt"].to_s, "alpha").or_panic
+  assert hash_files(root, ["*.txt"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+  FileUtils.rm_rf(root)
+end

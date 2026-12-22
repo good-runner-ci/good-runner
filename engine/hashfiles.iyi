@@ -142,7 +142,16 @@ private def parse_patterns(workspace : String, inputs : Array(String)) : Array(H
       end
       directory_only = text.ends_with?("/")
       escaped_workspace = workspace.gsub("[", "[[]").gsub("*", "[*]").gsub("?", "[?]")
-      path = text.starts_with?("/") ? text : Path[escaped_workspace, text].to_s
+      path = if text == "~" || text.starts_with?("~/")
+        home = ENV["HOME"]?
+        return HashFilesError.new("cannot determine HOME for glob pattern #{text}") unless home && home.starts_with?("/")
+        escaped_home = home.gsub("[", "[[]").gsub("*", "[*]").gsub("?", "[?]")
+        escaped_home + text[1, text.bytesize - 1]
+      elsif text.starts_with?("/")
+        text
+      else
+        Path[escaped_workspace, text].to_s
+      end
       path = Path[path].normalize.to_s
       segments = path.split('/').reject { |s| s.empty? }
       root_parts = [] of String
