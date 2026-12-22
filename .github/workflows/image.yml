@@ -28,8 +28,51 @@ permissions:
   id-token: write
 
 jobs:
+  engine:
+    name: Build guest engine (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi and cross compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+          if [ '${{ matrix.arch }}' = arm64 ]; then sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu; fi
+      - name: Fetch iyi dependencies
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: guest-engine-${{ matrix.arch }}
+      - name: Build engine
+        run: |
+          mkdir -p .build
+          if [ '${{ matrix.arch }}' = arm64 ]; then
+            iyi build --cross-compile --target aarch64-linux-gnu -o .build/gr-engine cmd/gr_engine/main.iyi
+            aarch64-linux-gnu-gcc -static .build/gr-engine.o -o .build/gr-engine -lm -lpthread -ldl
+          else
+            iyi build cmd/gr_engine/main.iyi -o .build/gr-engine --no-color
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest-engine-${{ matrix.arch }}
+          path: .build/gr-engine
+          include-hidden-files: true
+          if-no-files-found: error
+
   image:
     name: Build Linux guest image (${{ matrix.arch }})
+    needs: engine
     strategy:
       fail-fast: false
       matrix:
@@ -44,8 +87,12 @@ jobs:
         shell: stoop sh {0}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-engine-${{ matrix.arch }}
+          path: .build
       - uses: jwaldrip/stoop@v0
         with:
           scope: image-${{ matrix.arch }}
       - name: Build guest image
-        run: docker build --build-arg TARGETARCH=${{ matrix.arch }} -f images/linux/Dockerfile -t good-runner-guest:${{ matrix.arch }} .
+        run: chmod +x .build/gr-engine && docker build --build-arg TARGETARCH=${{ matrix.arch }} -f images/linux/Dockerfile -t good-runner-guest:${{ matrix.arch }} .

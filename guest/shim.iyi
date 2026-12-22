@@ -10,8 +10,8 @@ import std/socket::{IyiSocket, SocketError}
 import std/udp::{UdpSocket}
 import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
 
-pub DEFAULT_PROXY_PORT = 0
-pub DEFAULT_DNS_PORT   = 53
+pub DEFAULT_PROXY_PORT =    0
+pub DEFAULT_DNS_PORT   =   53
 pub MAX_DNS_PACKET     = 4096
 
 pub enum ListenKind

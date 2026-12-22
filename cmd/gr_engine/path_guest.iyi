@@ -1,0 +1,50 @@
+# Runs a JIT canary through the same guest session and egress policy as the agent.
+module cmd/gr_engine/path_guest
+
+import std/env::{ENV}
+import std/file::{File}
+import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
+import sandbox/applecontainer::{AppleContainerDriver}
+import sandbox/driver::{Driver, SandboxError, Spec}
+import sandbox/egress::{HostEgress}
+import wire/lease::{Lease, Limits}
+
+image = ENV["GOOD_RUNNER_GUEST_IMAGE"]? || ""
+observed = ENV["GOOD_RUNNER_OBSERVED_IP"]? || ""
+if image.empty? || observed.empty?
+  puts "guest image and observed IP are required"
+  exit 1
+end
+jit = STDIN.read_all.strip
+if jit.empty?
+  puts "missing JIT configuration"
+  exit 1
+end
+egress = HostEgress.new
+unless egress.update_observed_ip(observed)
+  puts "unable to establish a safe egress policy"
+  exit 1
+end
+limits = Limits.new(2, 4096, 20480, 600)
+lease_id = ENV["GOOD_RUNNER_PATH_LEASE"]? || ""
+if lease_id.empty?
+  puts "canary lease ID is required"
+  exit 1
+end
+lease = Lease.new(lease_id, "jwaldrip/good-runner", "linux", "arm64", "vm", image, jit, "2.339.0", 0_i64, limits)
+driver = AppleContainerDriver.new
+sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))
+if sandbox.is_a?(SandboxError)
+  puts "sandbox start failed: #{sandbox.message}"
+  exit 1
+end
+stop_ch = Channel(Bool).new(1)
+result = run_guest_session(lease, sandbox, stop_ch, egress) do |event|
+  puts "guest event: #{event.ev}"
+end
+destroyed = sandbox.destroy
+if destroyed.is_a?(SandboxError)
+  puts "sandbox cleanup failed: #{destroyed.message}"
+  exit 1
+end
+exit(result.kind == GuestSessionOutcomeKind::Completed ? 0 : 1)

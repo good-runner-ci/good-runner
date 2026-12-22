@@ -12,14 +12,15 @@ import std/slice::{Bytes}
 import std/socket::{IPv4Address, IPAddress, IyiSocket, Resolver, SocketError}
 import std/udp::{UdpSocket}
 import sandbox/driver::{Sandbox, SandboxError}
-import agent/guest::{GuestEgress}
+import agent/guest::{GuestEgress, run_guest_session}
+import wire/lease::{Lease, Limits}
 import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestOp, GuestRequest, HelloReply, MAX_LINE_BYTES, POOL_SIZE, PROTO_VERSION, TcpReply}
 
-pub MAX_CONNECTIONS  = 256
+pub MAX_CONNECTIONS  =   256
 pub CONNECT_TIMEOUT  = 15000
-pub DNS_TIMEOUT_MS   = 3000
-pub MAX_DNS_PACKET   = 4096
-pub MAX_DNS_A_RECORD = 16
+pub DNS_TIMEOUT_MS   =  3000
+pub MAX_DNS_PACKET   =  4096
+pub MAX_DNS_A_RECORD =    16
 
 {% if flag?(:darwin) %}
   lib LibC
@@ -558,8 +559,28 @@ impl GuestEgress for HostEgress
   end
 end
 
+class RelayEgress
+  def initialize(@state : RelayState)
+  end
+end
+
+impl GuestEgress for RelayEgress
+  def update_observed_ip(ip : String) : Bool
+    !ip.empty?
+  end
+
+  def handle_tcp(sock : IyiSocket, ip : String, port : Int32) : Nil
+    HostRelay.handle_tcp(sock, ip, port, Bytes.new(0), @state)
+  end
+
+  def handle_dns(sock : IyiSocket) : Nil
+    HostRelay.handle_dns(sock, Bytes.new(0), @state)
+  end
+end
+
+# This adapter exists for callers exercising the guest protocol directly. The
+# agent's run_guest_session owns the only connection pool.
 pub struct HostRelay
-  # Serves gr-guest/1 over the host-dialed 8-connection pool until the control channel closes.
   pub def self.serve(
     sandbox : Sandbox,
     lease_id : String,
@@ -569,275 +590,20 @@ pub struct HostRelay
     resolver : Resolver? = nil,
     upstream_servers : Array(String)? = nil,
     on_event : Proc(GuestEvent, Nil)? = nil,
-    pool_size : Int32 = POOL_SIZE,
   ) : HostRelayResult | SandboxError
-    res_pair = DnsResponder.clean_system_resolver
-    eff_resolver = resolver || res_pair[0]
-    eff_servers = upstream_servers || res_pair[1]
-    state = RelayState.new(policy, lease_id, jit_config, runner_version, eff_resolver, eff_servers)
-
-    slots_ch = Channel(Bool).new(pool_size)
-    done_ch = Channel(Bool).new(1)
-
-    i = 0
-    while i < pool_size
-      _ = slots_ch.send(true)
-      i = i + 1
-    end
-
-    group do |g|
-      # Pool maintainer fiber: keeps up to pool_size idle dialed connections open.
-      while !state.stopping?
-        got_slot = false
-        select
-        when s = slots_ch.receive
-          got_slot = s
-        when _ = done_ch.receive
-          break
-        end
-        break unless got_slot
-        break if state.stopping?
-
-        # Dial guest with brief retry while guest boots.
-        dialed = nil.as(IyiSocket?)
-        while !state.stopping?
-          unless sandbox.running?
-            state.mark_stopping
-            break
-          end
-          attempt = sandbox.dial
-          case attempt
-          in IyiSocket
-            dialed = attempt
-            break
-          in Cancelled
-            state.mark_stopping
-            break
-          in SocketError
-            select
-            when _ = done_ch.receive
-              state.mark_stopping
-              break
-            when timeout(50)
-              nil
-            end
-          end
-        end
-
-        if dialed_sock = dialed
-          if state.stopping?
-            dialed_sock.close
-            break
-          end
-          accept_dialed(g, dialed_sock, sandbox, state, slots_ch, done_ch, on_event)
-        else
-          _ = slots_ch.send(true) if !state.stopping?
-          break
-        end
+    system_resolver, system_servers = DnsResponder.clean_system_resolver
+    state = RelayState.new(policy, lease_id, jit_config, runner_version, resolver || system_resolver, upstream_servers || system_servers)
+    lease = Lease.new(lease_id, "", "linux", "arm64", "vm", "", jit_config, runner_version, 0_i64, Limits.new(0, 0, 0, 0))
+    stop_ch = Channel(Bool).new(1)
+    egress = RelayEgress.new(state)
+    _ = run_guest_session(lease, sandbox, stop_ch, egress) do |event|
+      state.record_event(event)
+      if cb = on_event
+        cb.call(event)
       end
     end
-
+    state.mark_stopping
     state.snapshot
-  end
-
-  private def self.accept_dialed(
-    g,
-    sock : IyiSocket,
-    sandbox : Sandbox,
-    state : RelayState,
-    slots_ch : Channel(Bool),
-    done_ch : Channel(Bool),
-    on_event : Proc(GuestEvent, Nil)?,
-  ) : Nil
-    g.spawn(unit: :same) do
-      handle_connection(sock, sandbox, state, slots_ch, done_ch, on_event)
-      0
-    end
-  end
-
-  private class SlotGuard
-    property returned : Bool
-
-    def initialize
-      @returned = false
-    end
-
-    def finish(sock : IyiSocket, state : RelayState, slots_ch : Channel(Bool)) : Nil
-      unless @returned || state.stopping?
-        select
-        when slots_ch.send(true)
-          nil
-        when timeout(1)
-          nil
-        end
-      end
-      sock.close unless sock.closed?
-    end
-  end
-
-  private def self.handle_connection(
-    sock : IyiSocket,
-    sandbox : Sandbox,
-    state : RelayState,
-    slots_ch : Channel(Bool),
-    done_ch : Channel(Bool),
-    on_event : Proc(GuestEvent, Nil)?,
-  ) : Nil
-    guard = SlotGuard.new
-    defer guard.finish(sock, state, slots_ch)
-
-    head_res = read_request_line(sock, sandbox, state)
-
-    if head_res.nil?
-      # Early EOF before guest sent anything (e.g. guest still booting): back off briefly.
-      unless state.stopping?
-        select
-        when _ = done_ch.receive
-          nil
-        when timeout(50)
-          nil
-        end
-        _ = slots_ch.send(true) unless state.stopping?
-      end
-      guard.returned = true
-      return
-    end
-
-    line, leftover = head_res
-    unless state.stopping?
-      _ = slots_ch.send(true)
-    end
-    guard.returned = true
-
-    req = GuestRequest.parse_line(line)
-    if req.is_a?(GuestError)
-      return
-    end
-
-    case req.op
-    when GuestOp::Hello
-      if req.proto != PROTO_VERSION || !state.claim_hello
-        return
-      end
-      reply = HelloReply.new(state.lease_id, state.jit_config, state.runner_version)
-      _ = sock.write("#{reply.to_json}\n")
-      read_event_stream(sock, state, on_event)
-      state.mark_stopping
-      select
-      when done_ch.send(true)
-        nil
-      when timeout(1)
-        nil
-      end
-    when GuestOp::Tcp
-      handle_tcp(sock, req.ip || "", req.port || 0, leftover, state)
-    when GuestOp::Dns
-      handle_dns(sock, leftover, state)
-    end
-  end
-
-
-  private def self.read_request_line(sock : IyiSocket, sandbox : Sandbox, state : RelayState) : Tuple(String, Bytes)?
-    sock.read_timeout_ms = 250
-    defer sock.read_timeout_ms = nil
-    buf = Bytes.new(MAX_LINE_BYTES + 1)
-    used = 0
-    while used < MAX_LINE_BYTES + 1
-      if state.stopping? || !sandbox.running?
-        return nil
-      end
-      got = sock.read(buf.to_unsafe + used, buf.size - used)
-      case got
-      in Int32
-        return nil if got == 0
-        prev = used
-        used = used + got
-        # Scan newly read bytes for '\n'
-        idx = prev
-        while idx < used
-          if buf[idx] == 10_u8
-            line_len = idx
-            if line_len > MAX_LINE_BYTES
-              return nil
-            end
-            line = String.new(line_len) { |dst| dst.copy_from(buf.to_unsafe, line_len) }
-            rem_len = used - (idx + 1)
-            rem = Bytes.new(rem_len)
-            rem.to_unsafe.copy_from(buf.to_unsafe + idx + 1, rem_len) if rem_len > 0
-            return {line, rem}
-          end
-          idx = idx + 1
-        end
-      in Cancelled
-        return nil
-      in SocketError
-        next if got.timed_out?
-        return nil
-      end
-    end
-    nil
-  end
-
-  private def self.read_event_stream(
-    sock : IyiSocket,
-    state : RelayState,
-    on_event : Proc(GuestEvent, Nil)?,
-  ) : Nil
-    buf = String::Builder.new
-    tmp = Bytes.new(4096)
-    while !state.stopping?
-      got = sock.read(tmp)
-      case got
-      in Int32
-        break if got == 0
-        i = 0
-        while i < got
-          b = tmp[i]
-          if b == 10_u8
-            line = buf.to_s.strip
-            buf = String::Builder.new
-            unless line.empty?
-              if ev = parse_guest_event(line)
-                state.record_event(ev)
-                if cb = on_event
-                  cb.call(ev)
-                end
-                if ev.ev == GuestEventKind::JobFinished || ev.ev == GuestEventKind::Refused
-                  return
-                end
-              end
-            end
-          else
-            buf.write_byte(b) if buf.bytesize < MAX_LINE_BYTES
-          end
-          i = i + 1
-        end
-      in Cancelled
-        break
-      in SocketError
-        break
-      end
-    end
-  end
-
-  private def self.parse_guest_event(line : String) : GuestEvent?
-    parsed = JSON.parse?(line)
-    return nil if parsed.nil?
-    obj = parsed.as_h?
-    return nil if obj.nil?
-    ev_val = obj["ev"]?
-    ev_str = ev_val ? ev_val.as_s? : nil
-    kind = case ev_str
-           when "listening"    then GuestEventKind::Listening
-           when "job_started"  then GuestEventKind::JobStarted
-           when "job_finished" then GuestEventKind::JobFinished
-           when "refused"      then GuestEventKind::Refused
-           else                     nil
-           end
-    return nil if kind.nil?
-    detail_val = obj["detail"]?
-    detail = detail_val ? detail_val.as_s? : nil
-    GuestEvent.new(kind, detail)
   end
 
   pub def self.handle_tcp(

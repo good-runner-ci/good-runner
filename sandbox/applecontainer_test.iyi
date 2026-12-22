@@ -31,6 +31,7 @@ test "build_run_args enforces no network card, no dns, no host mounts, and publi
   assert !args.includes?("-v")
   assert !args.includes?("--volume")
   assert !args.includes?("--mount")
+  assert !args.includes?("--read-only-path")
 end
 
 test "parse_reap_targets only reaps dead good-runner leases and ignores unrelated containers" do

@@ -57,15 +57,16 @@ impl Sandbox for AppleContainerSandbox
 
   def destroy : Nil | SandboxError
     return nil if @destroyed
-    @destroyed = true
     res = Process.run("container", ["delete", "--force", @container_id])
-    FileUtils.rm_rf(@host_sock_dir)
     case res
     in ProcessResult
-      return nil if res.success?
       msg = res.stderr.strip.empty? ? res.stdout.strip : res.stderr.strip
       low = msg.downcase
-      return nil if low.includes?("not found") || low.includes?("does not exist") || low.includes?("no such")
+      if res.success? || low.includes?("not found") || low.includes?("does not exist") || low.includes?("no such")
+        @destroyed = true
+        FileUtils.rm_rf(@host_sock_dir)
+        return nil
+      end
       SandboxError.new("container delete failed: #{msg}")
     in Cancelled
       SandboxError.new("container delete cancelled")
@@ -124,8 +125,6 @@ pub struct AppleContainerDriver
     if with_docker_caps
       args << "--cap-add"
       args << "CAP_SYS_ADMIN"
-      args << "--read-only-path"
-      args << "NONE"
     end
     args << "--publish-socket"
     args << "#{host_sock_path}:#{GUEST_SOCKET_PATH}"

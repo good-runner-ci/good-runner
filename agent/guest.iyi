@@ -169,75 +169,16 @@ pub def run_guest_session(
                 next
               end
               hello_claimed = true
-              reply = HelloReply.new(lease.id, lease.jit_config, lease.runner_version).to_json + "\n"
-              wrote = sock.write(reply)
-              if wrote.is_a?(Cancelled) || wrote.is_a?(SocketError)
-                open_sockets.delete(sid)
-                sock.close unless sock.closed?
-                if outcome.nil?
-                  outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "hello reply failed")
+              spawn_hello(g, sock, sid, open_sockets, lease, on_event, ->(result : GuestSessionOutcome) do
+                if outcome.nil? && !shutdown
+                  outcome = result
                   finish_session.call
                 end
-                break
-              end
-
-              # Stream guest events until job_finished, refused, or EOF.
-              while !shutdown
-                ev_line = read_line_exact(sock, MAX_LINE_BYTES)
-                break if ev_line.nil?
-                trimmed_ev = ev_line.strip
-                next if trimmed_ev.empty?
-                parsed_ev = JSON.parse?(trimmed_ev)
-                next if parsed_ev.nil? || parsed_ev.as_h?.nil?
-                ev = GuestEvent.from_json(trimmed_ev)
-                on_event.call(ev)
-                case ev.ev
-                when GuestEventKind::JobFinished
-                  if ev.detail == "no_job"
-                    outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::NoJob, ev.detail)
-                  else
-                    outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::Completed, ev.detail)
-                  end
-                  finish_session.call
-                  break
-                when GuestEventKind::Refused
-                  outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::RefusedVersion, ev.detail)
-                  finish_session.call
-                  break
-                else
-                  nil
-                end
-              end
-
-              open_sockets.delete(sid)
-              sock.close unless sock.closed?
-              if outcome.nil? && !shutdown
-                outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "guest closed hello stream")
-                finish_session.call
-              end
-              break
+              end)
             in GuestOp::Tcp
-              ip = req.ip || ""
-              port = req.port || 0
-              g.spawn(unit: :same) do
-                if eg = egress
-                  eg.handle_tcp(sock, ip, port)
-                else
-                  _ = sock.write(TcpReply.new(false, "egress policy disabled").to_json + "\n")
-                end
-                open_sockets.delete(sid)
-                sock.close unless sock.closed?
-                0
-              end
+              spawn_tcp(g, egress, sock, req.ip || "", req.port || 0, sid, open_sockets)
             in GuestOp::Dns
-              g.spawn(unit: :same) do
-                if eg = egress
-                  eg.handle_dns(sock)
-                end
-                open_sockets.delete(sid)
-                sock.close unless sock.closed?
-                0
-              end
+              spawn_dns(g, egress, sock, sid, open_sockets)
             end
           end
         end
@@ -253,6 +194,68 @@ pub def run_guest_session(
     final
   else
     GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "session ended without outcome")
+  end
+end
+
+private def spawn_hello(g : IyiGroup, sock : IyiSocket, sid : Int32, open_sockets : Hash(Int32, IyiSocket), lease : Lease, on_event : Proc(GuestEvent, Nil), finish : Proc(GuestSessionOutcome, Nil)) : Nil
+  g.spawn(unit: :same) do
+    result = read_hello_session(sock, lease, on_event)
+    open_sockets.delete(sid)
+    sock.close unless sock.closed?
+    finish.call(result)
+    0
+  end
+end
+
+private def read_hello_session(sock : IyiSocket, lease : Lease, on_event : Proc(GuestEvent, Nil)) : GuestSessionOutcome
+  reply = HelloReply.new(lease.id, lease.jit_config, lease.runner_version).to_json + "\n"
+  wrote = sock.write(reply)
+  if wrote.is_a?(Cancelled) || wrote.is_a?(SocketError)
+    return GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "hello reply failed")
+  end
+  while true
+    ev_line = read_line_exact(sock, MAX_LINE_BYTES)
+    break if ev_line.nil?
+    trimmed_ev = ev_line.strip
+    next if trimmed_ev.empty?
+    parsed_ev = JSON.parse?(trimmed_ev)
+    next if parsed_ev.nil? || parsed_ev.as_h?.nil?
+    ev = GuestEvent.from_json(trimmed_ev)
+    on_event.call(ev)
+    case ev.ev
+    when GuestEventKind::JobFinished
+      kind = ev.detail == "no_job" ? GuestSessionOutcomeKind::NoJob : GuestSessionOutcomeKind::Completed
+      return GuestSessionOutcome.new(kind, ev.detail)
+    when GuestEventKind::Refused
+      return GuestSessionOutcome.new(GuestSessionOutcomeKind::RefusedVersion, ev.detail)
+    else
+      nil
+    end
+  end
+  GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "guest closed hello stream")
+end
+
+private def spawn_tcp(g : IyiGroup, egress : GuestEgress?, sock : IyiSocket, ip : String, port : Int32, sid : Int32, open_sockets : Hash(Int32, IyiSocket)) : Nil
+  g.spawn(unit: :same) do
+    if eg = egress
+      eg.handle_tcp(sock, ip, port)
+    else
+      _ = sock.write(TcpReply.new(false, "egress policy disabled").to_json + "\n")
+    end
+    open_sockets.delete(sid)
+    sock.close unless sock.closed?
+    0
+  end
+end
+
+private def spawn_dns(g : IyiGroup, egress : GuestEgress?, sock : IyiSocket, sid : Int32, open_sockets : Hash(Int32, IyiSocket)) : Nil
+  g.spawn(unit: :same) do
+    if eg = egress
+      eg.handle_dns(sock)
+    end
+    open_sockets.delete(sid)
+    sock.close unless sock.closed?
+    0
   end
 end
 
