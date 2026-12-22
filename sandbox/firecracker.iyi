@@ -149,12 +149,35 @@ pub struct FirecrackerDriver
     "#{@jail_base}/#{name}/#{id}"
   end
 
+  def owned_process?(entry : String, id : String) : Bool | SandboxError
+    cmdline = File.read?("/proc/#{entry}/cmdline")
+    return false unless cmdline.is_a?(String) && has_instance_id(cmdline, id)
+    args = cmdline.split('\0')
+    if args.size > 0 && args[0] == @jailer_path
+      has_exec = false
+      has_base = false
+      i = 0
+      while i + 1 < args.size
+        has_exec = true if args[i] == "--exec-file" && args[i + 1] == @firecracker_path
+        has_base = true if args[i] == "--chroot-base-dir" && args[i + 1] == @jail_base
+        i = i + 1
+      end
+      return true if has_exec && has_base
+    end
+    result = Process.run("readlink", ["/proc/#{entry}/root"])
+    if result.is_a?(ProcessResult) && result.success?
+      return result.stdout.strip == "#{jail_dir(id)}/root"
+    end
+    return false unless File.exists?("/proc/#{entry}")
+    SandboxError.new("cannot inspect process #{entry} for Firecracker #{id}")
+  end
+
   def process_running?(id : String) : Bool
     {% if flag?(:linux) %}
       Dir.children("/proc").each do |entry|
         next if entry.to_i?.nil?
-        cmdline = File.read?("/proc/#{entry}/cmdline")
-        return true if cmdline.is_a?(String) && has_instance_id(cmdline, id)
+        owned = owned_process?(entry, id)
+        return true if owned == true || owned.is_a?(SandboxError)
       end
     {% end %}
     false
@@ -165,8 +188,9 @@ pub struct FirecrackerDriver
     {% if flag?(:linux) %}
       Dir.children("/proc").each do |entry|
         next if entry.to_i?.nil?
-        cmdline = File.read?("/proc/#{entry}/cmdline")
-        next unless cmdline.is_a?(String) && has_instance_id(cmdline, id)
+        owned = owned_process?(entry, id)
+        return owned if owned.is_a?(SandboxError)
+        next unless owned
         pid = entry.to_i?
         next if pid.nil?
         fd = LibFirecrackerPid.pidfd_open(pid, 0_u32)
@@ -174,8 +198,12 @@ pub struct FirecrackerDriver
           next unless File.exists?("/proc/#{entry}")
           return SandboxError.new("cannot open pidfd for #{entry}")
         end
-        checked = File.read?("/proc/#{entry}/cmdline")
-        if checked.is_a?(String) && has_instance_id(checked, id)
+        checked = owned_process?(entry, id)
+        if checked.is_a?(SandboxError)
+          _ = LibFirecrackerPid.close(fd)
+          return checked
+        end
+        if checked
           sent = LibFirecrackerPid.pidfd_send_signal(fd, 9, Pointer(Void).new(0_u64), 0_u32)
           _ = LibFirecrackerPid.close(fd)
           return SandboxError.new("cannot stop Firecracker #{id}") if sent < 0 && File.exists?("/proc/#{entry}")
@@ -278,7 +306,7 @@ impl Driver for FirecrackerDriver
         return failed
       end
       args = ["--id", id, "--exec-file", @firecracker_path, "--uid", @uid.to_s, "--gid", @gid.to_s, "--chroot-base-dir", @jail_base, "--netns", "/run/netns/#{id}", "--", "--no-api", "--config-file", "/config.json"]
-      child = Process.spawn(@jailer_path, args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+      child = Process.spawn(@jailer_path, args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Inherit)
       if !child.is_a?(ChildProcess)
         _ = cleanup(id)
         return SandboxError.new("cannot start jailer: #{child.message}")
