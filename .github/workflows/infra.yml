@@ -86,6 +86,10 @@ jobs:
       TF_VAR_github_app_id: ${{ vars.GITHUB_APP_ID || '' }}
       TF_VAR_github_app_client_id: ${{ vars.GITHUB_APP_CLIENT_ID || '' }}
       TF_VAR_custom_domain_enabled: ${{ vars.CUSTOM_DOMAIN_ENABLED || 'false' }}
+      TF_VAR_enable_coordinator: ${{ vars.ENABLE_COORDINATOR || 'false' }}
+      TF_VAR_linux_arm64_image: ${{ vars.LINUX_ARM64_IMAGE || '' }}
+      TF_VAR_linux_x64_image: ${{ vars.LINUX_X64_IMAGE || '' }}
+      TF_VAR_pilot_logins: ${{ vars.PILOT_LOGINS || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -125,6 +129,10 @@ jobs:
       TF_VAR_github_app_id: ${{ vars.GITHUB_APP_ID || '' }}
       TF_VAR_github_app_client_id: ${{ vars.GITHUB_APP_CLIENT_ID || '' }}
       TF_VAR_custom_domain_enabled: ${{ vars.CUSTOM_DOMAIN_ENABLED || 'false' }}
+      TF_VAR_enable_coordinator: ${{ vars.ENABLE_COORDINATOR || 'false' }}
+      TF_VAR_linux_arm64_image: ${{ vars.LINUX_ARM64_IMAGE || '' }}
+      TF_VAR_linux_x64_image: ${{ vars.LINUX_X64_IMAGE || '' }}
+      TF_VAR_pilot_logins: ${{ vars.PILOT_LOGINS || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -139,6 +147,10 @@ jobs:
         with:
           terraform_version: '1.15.8'
           terraform_wrapper: false
+      - name: Provision image repository
+        run: |
+          terraform -chdir=infra init -input=false -no-color -backend-config="bucket=${{ vars.GCP_TFSTATE_BUCKET || 'good-runner-tfstate' }}"
+          terraform -chdir=infra apply -auto-approve -input=false -no-color -target=google_artifact_registry_repository.good_runner
       - name: Build and push coordinator image if Dockerfile exists
         id: image
         run: |
@@ -156,10 +168,9 @@ jobs:
         env:
           TF_VAR_coordinator_image: ${{ steps.image.outputs.coordinator_image }}
         run: |
-          terraform -chdir=infra init -input=false -no-color -backend-config="bucket=${{ vars.GCP_TFSTATE_BUCKET || 'good-runner-tfstate' }}"
           terraform -chdir=infra apply -auto-approve -input=false -no-color
       - name: Verify live coordinator revision
-        if: ${{ steps.image.outputs.coordinator_image != '' }}
+        if: ${{ steps.image.outputs.coordinator_image != '' && vars.ENABLE_COORDINATOR == 'true' }}
         run: |
           url=$(terraform -chdir=infra output -raw coordinator_url)
           curl -fsSL "${url}/healthz" || curl -fsSL "$url" >/dev/null

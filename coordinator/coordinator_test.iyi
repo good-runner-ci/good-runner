@@ -1,0 +1,1032 @@
+module coordinator/coordinator_test
+
+import std/base64::{Base64}
+import std/crypto::{HMAC}
+import std/curve25519::{Ed25519}
+import std/digest::{SHA256}
+import std/env::{ENV}
+import std/http::{Request, Response, Server}
+import std/json::{JSON}
+import std/mutex::{Mutex}
+import std/socket::{IyiSocket}
+import std/time::{Span, Time}
+import db/db/errors::{DBError}
+import web/iyi_web/context::{Context}
+import web/iyi_web/harness::{dispatch, http_request}
+import web/iyi_web/router::{RouteHandler}
+import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
+import wire/lease::{Lease, LeaseState}
+import wire/sign::{encode_public_key, parse_header, sign_header}
+import wire/sync::{LeaseReport, Offer, SyncRequest, SyncResponse}
+import coordinator/api::{Clock, CoordinatorConfig, TickAuthenticator, api_routes}
+import coordinator/github::{GitHubApiClient, RemoteWorkflowJob}
+import coordinator/schedule::{Scheduler, SchedulerConfig}
+import coordinator/store::{PilotAllowlist, Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
+import coordinator/test_kms::{LocalRsaSigner}
+
+class ClockBox
+  property current : Time
+
+  def initialize(@current : Time)
+  end
+end
+
+class MutableClock
+  @box : Mutex(ClockBox)
+
+  def initialize(initial : Time = Time.utc(2026, 12, 21, 12, 0, 0))
+    @box = Mutex.new { ClockBox.new(initial) }
+  end
+
+  def utc_now : Time
+    got = @box.get { |b| b.current }
+    got.is_a?(Time) ? got : Time.utc
+  end
+
+  def set(t : Time) : Nil
+    _ = @box.lock { |b| b.current = t }
+    nil
+  end
+
+  def advance(seconds : Int64) : Time
+    res = @box.get do |b|
+      b.current = b.current + Span.seconds(seconds)
+      b.current
+    end
+    res.is_a?(Time) ? res : Time.utc
+  end
+end
+
+impl Clock for MutableClock
+end
+
+class PollGateState
+  property armed : Bool = false
+  property calls : Int32 = 0
+  property waiting : Bool = false
+  property released : Bool = false
+end
+
+class PollGateClock
+  @base : MutableClock
+  @gate : Mutex(PollGateState)
+
+  def initialize
+    @base = MutableClock.new
+    @gate = Mutex.new { PollGateState.new }
+  end
+
+  def arm : Nil
+    _ = @gate.lock do |s|
+      s.armed = true
+      s.calls = 0
+      s.waiting = false
+      s.released = false
+    end
+    nil
+  end
+
+  def wait_for_poll : Nil
+    while @gate.get { |s| s.waiting } != true
+      sleep(1)
+    end
+  end
+
+  def release : Nil
+    _ = @gate.lock { |s| s.released = true }
+    nil
+  end
+
+  def utc_now : Time
+    wait_here = @gate.get do |s|
+      if s.armed
+        s.calls = s.calls + 1
+        if s.calls == 2
+          s.armed = false
+          s.waiting = true
+          true
+        else
+          false
+        end
+      else
+        false
+      end
+    end
+    if wait_here == true
+      while @gate.get { |s| s.released } != true
+        sleep(1)
+      end
+    end
+    @base.utc_now
+  end
+end
+
+impl Clock for PollGateClock
+end
+
+class TestTickAuth
+  @expected_token : String
+
+  def initialize(@expected_token : String = "test-tick-secret")
+  end
+
+  def verify(env : Context) : Bool
+    auth = env.request.headers["Authorization"]? || ""
+    auth == "Bearer " + @expected_token
+  end
+end
+
+impl TickAuthenticator for TestTickAuth
+end
+
+class StubGitHubState
+  property next_runner_id : Int64 = 5500_i64
+  property fail_jit : Bool = false
+  property repo_private : Bool = false
+  property deleted_runners : Array(Int64) = [] of Int64
+  property runners : Array(Tuple(Int64, String)) = [] of Tuple(Int64, String)
+  property jit_requests : Array(String) = [] of String
+  property queued_jobs_json : String = %({"workflow_runs":[]})
+  property run_jobs_json : String = %({"jobs":[]})
+end
+
+def json_request(method : String, path : String, body : String, extra_headers : Hash(String, String) = {} of String => String)
+  req = http_request(method, path, "", body, "application/json")
+  extra_headers.each do |k, v|
+    req.headers[k] = v
+  end
+  req
+end
+
+def sign_webhook(secret : String, body : String) : String
+  "sha256=" + HMAC.hexdigest(SHA256, secret, body)
+end
+
+def reset_db(store : Store) : Nil
+  store.db.exec(
+    "TRUNCATE notifications, audit, webhook_deliveries, leases, jobs, approvals, commitments, enrolments, machines, repos, installations, web_sessions, accounts RESTART IDENTITY CASCADE"
+  ).or_panic
+  nil
+end
+
+def setup_pg_store : Store?
+  db_url = ENV["DATABASE_URL"]? || ""
+  require_pg = ENV["GOOD_RUNNER_REQUIRE_PG"]? || ""
+  if db_url.empty?
+    if require_pg == "1"
+      assert false, "DATABASE_URL is required when GOOD_RUNNER_REQUIRE_PG=1"
+    end
+    puts "SKIP coordinator_test: DATABASE_URL is not set"
+    return nil
+  end
+  store = Store.open_and_migrate(db_url).or_panic
+  reset_db(store)
+  store
+end
+
+def start_stub_github(state : Mutex(StubGitHubState)) : Tuple(IyiSocket, String)
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  port = listener.local_port
+  base = "http://127.0.0.1:#{port}"
+  {listener, base}
+end
+
+def serve_stub_github(listener : IyiSocket, state : Mutex(StubGitHubState)) : Nil
+  Server.serve(listener, workers: 1) do |req|
+    if req.method == "POST" && req.path.ends_with?("/access_tokens")
+      Response.new(201, %({"token":"stub_inst_tok"}), {"Content-Type" => "application/json"})
+    elsif req.method == "POST" && req.path.ends_with?("/actions/runners/generate-jitconfig")
+      fail_now = state.get { |s| s.fail_jit }
+      if fail_now == true
+        next Response.new(500, %({"message":"github boom"}), {"Content-Type" => "application/json"})
+      end
+      req_body = req.body
+      rid = state.get do |s|
+        s.next_runner_id = s.next_runner_id + 1_i64
+        s.jit_requests << req_body
+        s.next_runner_id
+      end
+      rid_num = rid.is_a?(Int64) ? rid : 5501_i64
+      body_obj = JSON.parse(req.body).as_h
+      rname = body_obj["name"].as_s
+      lbl = body_obj["labels"].as_a[0].as_s
+      _ = state.lock { |s| s.runners << {rid_num, rname} }
+      jit_blob = Base64.encode(%({"runner":"#{rname}","label":"#{lbl}"}))
+      Response.new(201, %({"runner":{"id":#{rid_num},"name":"#{rname}"},"encoded_jit_config":"#{jit_blob}"}), {"Content-Type" => "application/json"})
+    elsif req.method == "DELETE" && req.path.includes?("/actions/runners/")
+      parts = req.path.split('/')
+      if rid = parts[parts.size - 1].to_i64?
+        _ = state.lock do |s|
+          s.deleted_runners << rid
+          s.runners = s.runners.reject { |runner| runner[0] == rid }
+        end
+      end
+      Response.new(204, "")
+    elsif req.method == "GET" && req.path.ends_with?("/actions/runners")
+      body = state.get do |s|
+        JSON.build do |b|
+          b.object do
+            b.field("runners") do
+              b.array do
+                s.runners.each do |runner|
+                  b.object do
+                    b.field("id", runner[0])
+                    b.field("name", runner[1])
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      Response.new(200, body.is_a?(String) ? body : %({"runners":[]}), {"Content-Type" => "application/json"})
+    elsif req.method == "GET" && req.path.starts_with?("/repos/") && req.path.split('/').size == 4
+      private_repo = state.get { |s| s.repo_private }
+      Response.new(200, private_repo == true ? %({"private":true}) : %({"private":false}), {"Content-Type" => "application/json"})
+    elsif req.method == "GET" && req.path.ends_with?("/actions/runs")
+      payload = state.get { |s| s.queued_jobs_json }
+      Response.new(200, payload.is_a?(String) ? payload : %({"workflow_runs":[]}), {"Content-Type" => "application/json"})
+    elsif req.method == "GET" && req.path.ends_with?("/jobs")
+      payload = state.get { |s| s.run_jobs_json }
+      Response.new(200, payload.is_a?(String) ? payload : %({"jobs":[]}), {"Content-Type" => "application/json"})
+    else
+      Response.new(404, "not found")
+    end
+  end
+end
+
+def workflow_job_webhook(
+  repo_id : Int64,
+  repo_name : String,
+  is_private : Bool,
+  inst_id : Int64,
+  job_id : Int64,
+  run_id : Int64,
+  action : String,
+  labels : Array(String),
+  runner_name : String? = nil,
+  conclusion : String? = nil,
+) : String
+  JSON.build do |b|
+    b.object do
+      b.field("action", action)
+      b.field("installation") do
+        b.object { b.field("id", inst_id) }
+      end
+      b.field("repository") do
+        b.object do
+          b.field("id", repo_id)
+          b.field("full_name", repo_name)
+          b.field("private", is_private)
+          b.field("description", "test repo")
+          b.field("owner") do
+            b.object do
+              b.field("login", "jwaldrip")
+              b.field("type", "User")
+            end
+          end
+        end
+      end
+      b.field("workflow_job") do
+        b.object do
+          b.field("id", job_id)
+          b.field("run_id", run_id)
+          b.field("name", "test-job")
+          b.field("status", action)
+          b.field("conclusion", conclusion)
+          b.field("runner_name", runner_name)
+          b.field("labels") do
+            b.array do
+              labels.each { |l| b.string(l) }
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+def post_signed_webhook(handler : RouteHandler, secret : String, delivery_id : String, event : String, body : String)
+  hdrs = {
+    "X-Hub-Signature-256" => sign_webhook(secret, body),
+    "X-GitHub-Delivery"   => delivery_id,
+    "X-GitHub-Event"      => event,
+  }
+  dispatch(handler, json_request("POST", "/webhooks/github", body, hdrs)).response
+end
+
+def signed_sync_request(machine_id : String, seed : String, ts : Int64, seq : Int64, sync_req : SyncRequest)
+  body = sync_req.to_json
+  auth = sign_header(machine_id, seed, "POST", "/v1/machine/sync", ts, seq, body).or_panic
+  json_request("POST", "/v1/machine/sync", body, {"Authorization" => auth, "X-Forwarded-For" => "198.51.100.42"})
+end
+
+def must_machine(store : Store, id : String)
+  m = store.get_machine(id).or_panic
+  if m.nil?
+    raise "expected machine #{id}"
+  end
+  m
+end
+
+def run_test_webhook_to_lease(store : Store) : Nil
+  reset_db(store)
+
+  signer = LocalRsaSigner.generate.or_panic
+  gh_state = Mutex.new { StubGitHubState.new }
+  gh_listener, gh_base = start_stub_github(gh_state)
+  clock = MutableClock.new
+  pilot = PilotAllowlist.from_csv("jwaldrip")
+  webhook_secret = "whsec_test_123"
+
+  group do |g|
+    g.spawn(unit: :same) do
+      serve_stub_github(gh_listener, gh_state)
+      0
+    end
+
+    github = GitHubApiClient.new("1001", signer, gh_base)
+    sched_cfg = SchedulerConfig.new("2.339.0", "ghcr.io/jwaldrip/good-runner-linux-arm64@sha256:arm", "ghcr.io/jwaldrip/good-runner-linux-x64@sha256:x64")
+    scheduler = Scheduler.new(store, github, sched_cfg)
+    coord_cfg = CoordinatorConfig.new("https://goodrunner.dev", webhook_secret, pilot, long_poll_ms: 0)
+    handler = RouteHandler.new(api_routes(store, scheduler, coord_cfg, TestTickAuth.new, clock))
+
+    # Health checks
+    health = dispatch(handler, "GET", "/health").response
+    assert health.status_code == 200
+    assert health.body == "ok"
+    healthz = dispatch(handler, "GET", "/healthz").response
+    assert healthz.status_code == 200
+    assert healthz.body == "ok"
+
+    # Enrol machine
+    seed = "0123456789abcdef0123456789abcdef"
+    pub_b64 = encode_public_key(Ed25519.public_key(seed)).or_panic
+    enrol_req = EnrolRequest.new(pub_b64, "mac-mini", "macos", "arm64", 8, 16384, "0.1.0")
+    enrol_resp_raw = dispatch(handler, json_request("POST", "/v1/enrolments", enrol_req.to_json)).response
+    assert enrol_resp_raw.status_code == 201
+    enrol_resp = EnrolResponse.from_json(enrol_resp_raw.body)
+    assert enrol_resp.verify_url == "https://goodrunner.dev/enrol?code=#{enrol_resp.user_code}"
+
+    # Poll pending
+    poll1 = dispatch(handler, json_request("POST", "/v1/enrolments/poll", EnrolPollRequest.new(enrol_resp.poll_secret).to_json)).response
+    assert poll1.status_code == 200
+    assert EnrolPollResponse.from_json(poll1.body).state == EnrolState::Pending
+
+    # Approve enrolment for pilot account
+    acc = store.upsert_account(101_i64, "jwaldrip", clock.utc_now).or_panic
+    offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
+    mach = store.approve_enrolment(enrol_resp.user_code, acc.id, pilot, offers, clock.utc_now).or_panic
+
+    poll2 = dispatch(handler, json_request("POST", "/v1/enrolments/poll", EnrolPollRequest.new(enrol_resp.poll_secret).to_json)).response
+    poll2_parsed = EnrolPollResponse.from_json(poll2.body)
+    assert poll2_parsed.state == EnrolState::Approved
+    assert poll2_parsed.machine_id == mach.id
+
+    # Ingest queued webhook + test dedup
+    wh_body = workflow_job_webhook(2001_i64, "jwaldrip/good-runner", false, 3001_i64, 8001_i64, 9001_i64, "queued", ["good-runner/linux-arm64/9001/canary"])
+    wh1 = post_signed_webhook(handler, webhook_secret, "deliv-1", "workflow_job", wh_body)
+    assert wh1.status_code == 202
+    assert wh1.body.includes?("processed")
+
+    wh_dup = post_signed_webhook(handler, webhook_secret, "deliv-1", "workflow_job", wh_body)
+    assert wh_dup.status_code == 202
+    assert wh_dup.body.includes?("duplicate")
+
+    # Commit + accept public help
+    store.accept_public_help(2001_i64, "jwaldrip", 1, clock.utc_now).or_panic
+    store.set_commitment(acc.id, 2001_i64, 1).or_panic
+
+    # Signed sync obtains lease with JIT config
+    sync1 = SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport)
+    sync1_resp_raw = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 1_i64, sync1)).response
+    assert sync1_resp_raw.status_code == 200
+    sync1_resp = SyncResponse.from_json(sync1_resp_raw.body)
+    assert sync1_resp.observed_ip == "198.51.100.42"
+    assert sync1_resp.start.size == 1
+
+    lease = sync1_resp.start[0]
+    assert lease.repo == "jwaldrip/good-runner"
+    assert lease.os == "linux"
+    assert lease.arch == "arm64"
+    assert lease.isolation == "vm"
+    assert lease.image == "ghcr.io/jwaldrip/good-runner-linux-arm64@sha256:arm"
+    assert lease.runner_version == "2.339.0"
+    assert lease.limits.wall_seconds == 3600
+    assert !lease.jit_config.empty?
+
+    # Verify JIT config is never stored in DB (leases table has no jit_config column, and detail/audit don't carry it)
+    db_row = store.db.query_one("SELECT state, github_runner_id, hinted_job_id, actual_job_id FROM leases WHERE id = $1", lease.id, as: Tuple(String, Int64, Int64, Int64?)).or_panic
+    assert db_row[0] == "offered"
+    assert db_row[1] == 5501_i64
+    assert db_row[2] == 8001_i64
+    assert db_row[3].nil?
+
+    # Agent reports started
+    clock.advance(5_i64)
+    sync2 = SyncRequest.new("0.1.0", offers, 0, false, [LeaseReport.new(lease.id, LeaseState::Started)])
+    assert dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 2_i64, sync2)).response.status_code == 200
+
+    # GitHub gives runner a different job (8002) from the same run (9001)
+    wh_rebind = workflow_job_webhook(2001_i64, "jwaldrip/good-runner", false, 3001_i64, 8002_i64, 9001_i64, "in_progress", ["good-runner/linux-arm64/9001/canary"], "gr-#{lease.id}")
+    assert post_signed_webhook(handler, webhook_secret, "deliv-2", "workflow_job", wh_rebind).status_code == 202
+
+    rebound = store.db.query_one("SELECT state, actual_job_id FROM leases WHERE id = $1", lease.id, as: Tuple(String, Int64?)).or_panic
+    assert rebound[0] == "running"
+    assert rebound[1] == 8002_i64
+
+    # Agent reports ended(completed)
+    clock.advance(30_i64)
+    sync3 = SyncRequest.new("0.1.0", offers, 1, false, [LeaseReport.new(lease.id, LeaseState::Ended, "completed")])
+    assert dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 3_i64, sync3)).response.status_code == 200
+
+    ended = store.db.query_one("SELECT state, end_reason FROM leases WHERE id = $1", lease.id, as: Tuple(String, String?)).or_panic
+    assert ended[0] == "ended"
+    assert ended[1] == "completed"
+
+    gh_listener.close
+  end
+  puts "  ok - webhook becomes a lease via signed sync, rebinds on different run job, and never stores JIT config"
+end
+
+def run_test_private_repo_and_gates(store : Store) : Nil
+  reset_db(store)
+
+  signer = LocalRsaSigner.generate.or_panic
+  gh_state = Mutex.new { StubGitHubState.new }
+  gh_listener, gh_base = start_stub_github(gh_state)
+  clock = MutableClock.new
+  pilot = PilotAllowlist.from_csv("jwaldrip,trusted-donor")
+  webhook_secret = "whsec_priv"
+
+  group do |g|
+    g.spawn(unit: :same) do
+      serve_stub_github(gh_listener, gh_state)
+      0
+    end
+
+    github = GitHubApiClient.new("1001", signer, gh_base)
+    sched_cfg = SchedulerConfig.new("2.339.0", "img-arm64@sha256:1", "img-x64@sha256:2")
+    scheduler = Scheduler.new(store, github, sched_cfg)
+    coord_cfg = CoordinatorConfig.new("https://goodrunner.dev", webhook_secret, pilot, long_poll_ms: 0)
+    handler = RouteHandler.new(api_routes(store, scheduler, coord_cfg, TestTickAuth.new, clock))
+
+    # Non-allowlisted pilot user is refused enrolment approval
+    outsider = store.upsert_account(999_i64, "outsider", clock.utc_now).or_panic
+    out_seed = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    out_pub = encode_public_key(Ed25519.public_key(out_seed)).or_panic
+    out_enr = store.create_enrolment(EnrolRequest.new(out_pub, "rogue", "linux", "arm64", 4, 4096, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
+    refused_enr = store.approve_enrolment(out_enr.user_code, outsider.id, pilot, [Offer.new("linux", "arm64", "vm", "firecracker")], clock.utc_now)
+    assert refused_enr.is_a?(StoreError)
+    if refused_enr.is_a?(StoreError)
+      assert refused_enr.kind == StoreErrorKind::Forbidden
+    end
+
+    # Enrol allowlisted machine
+    donor = store.upsert_account(101_i64, "jwaldrip", clock.utc_now).or_panic
+    seed = "11111111111111111111111111111111"
+    pub_key = encode_public_key(Ed25519.public_key(seed)).or_panic
+    offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
+    enr = store.create_enrolment(EnrolRequest.new(pub_key, "donor-box", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
+    mach = store.approve_enrolment(enr.user_code, donor.id, pilot, offers, clock.utc_now).or_panic
+
+    # Queue job on a PRIVATE repo
+    priv_wh = workflow_job_webhook(3001_i64, "org/secret-repo", true, 4001_i64, 7001_i64, 9101_i64, "queued", ["good-runner/linux-arm64/9101"])
+    assert post_signed_webhook(handler, webhook_secret, "d-priv-1", "workflow_job", priv_wh).status_code == 202
+    store.set_commitment(donor.id, 3001_i64, 1).or_panic
+
+    # Cannot enable public help on a private repo
+    bad_help = store.accept_public_help(3001_i64, "jwaldrip", 1, clock.utc_now)
+    assert bad_help.is_a?(StoreError)
+
+    # Unapproved machine gets NOTHING from private repo
+    s1 = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 1_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response
+    assert s1.status_code == 200
+    assert SyncResponse.from_json(s1.body).start.empty?
+
+    # Approve this machine -> now it gets the private repo job with 360m (21600s) wall limit
+    store.set_approval(3001_i64, mach.id, "approved", "maint-1", clock.utc_now).or_panic
+    clock.advance(2_i64)
+    s2 = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 2_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response
+    r2 = SyncResponse.from_json(s2.body)
+    assert r2.start.size == 1
+    assert r2.start[0].repo == "org/secret-repo"
+    assert r2.start[0].limits.wall_seconds == 21600
+
+    # End lease and revoke approval -> next private job is refused again
+    clock.advance(2_i64)
+    _ = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 3_i64, SyncRequest.new("0.1.0", offers, 1, false, [LeaseReport.new(r2.start[0].id, LeaseState::Ended, "completed")]))).response
+    store.set_approval(3001_i64, mach.id, "revoked", "maint-1", clock.utc_now).or_panic
+    priv_wh2 = workflow_job_webhook(3001_i64, "org/secret-repo", true, 4001_i64, 7002_i64, 9102_i64, "queued", ["good-runner/linux-arm64/9102"])
+    assert post_signed_webhook(handler, webhook_secret, "d-priv-2", "workflow_job", priv_wh2).status_code == 202
+    clock.advance(2_i64)
+    s3 = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 4_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response
+    assert SyncResponse.from_json(s3.body).start.empty?
+
+    # Public repo without public_help_accepted_at also refuses unapproved machine;
+    # after public_help_accepted_at, host-only offer requires bare_metal_accepted_at.
+    pub_wh = workflow_job_webhook(3002_i64, "org/public-repo", false, 4001_i64, 7003_i64, 9103_i64, "queued", ["good-runner/linux-x64/9103"])
+    assert post_signed_webhook(handler, webhook_secret, "d-pub-1", "workflow_job", pub_wh).status_code == 202
+    store.set_commitment(donor.id, 3002_i64, 2).or_panic
+
+    host_offers = [Offer.new("linux", "x64", "host", "host")]
+    clock.advance(2_i64)
+    s4 = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 5_i64, SyncRequest.new("0.1.0", host_offers, 1, false, [] of LeaseReport))).response
+    assert SyncResponse.from_json(s4.body).start.empty?
+
+    store.accept_public_help(3002_i64, "jwaldrip", 1, clock.utc_now).or_panic
+    clock.advance(2_i64)
+    # Still refused because bare_metal_accepted_at is nil
+    s5 = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 6_i64, SyncRequest.new("0.1.0", host_offers, 1, false, [] of LeaseReport))).response
+    assert SyncResponse.from_json(s5.body).start.empty?
+
+    store.set_machine_bare_metal(mach.id, clock.utc_now, clock.utc_now).or_panic
+    clock.advance(2_i64)
+    s6 = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 7_i64, SyncRequest.new("0.1.0", host_offers, 1, false, [] of LeaseReport))).response
+    r6 = SyncResponse.from_json(s6.body)
+    assert r6.start.size == 1
+    assert r6.start[0].isolation == "host"
+    assert r6.start[0].limits.wall_seconds == 3600
+
+    # Test max_public_jobs cap (cap = 1 while lease r6 is live)
+    donor2 = store.upsert_account(102_i64, "trusted-donor", clock.utc_now).or_panic
+    seed2 = "22222222222222222222222222222222"
+    pub2 = encode_public_key(Ed25519.public_key(seed2)).or_panic
+    enr2 = store.create_enrolment(EnrolRequest.new(pub2, "donor2-box", "linux", "x64", 4, 8192, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
+    vm_x64 = [Offer.new("linux", "x64", "vm", "firecracker")]
+    mach2 = store.approve_enrolment(enr2.user_code, donor2.id, pilot, vm_x64, clock.utc_now).or_panic
+    store.set_commitment(donor2.id, 3002_i64, 1).or_panic
+    store.set_max_public_jobs(3002_i64, 1, clock.utc_now).or_panic
+
+    pub_wh2 = workflow_job_webhook(3002_i64, "org/public-repo", false, 4001_i64, 7004_i64, 9104_i64, "queued", ["good-runner/linux-x64/9104"])
+    assert post_signed_webhook(handler, webhook_secret, "d-pub-2", "workflow_job", pub_wh2).status_code == 202
+
+    s7 = dispatch(handler, signed_sync_request(mach2.id, seed2, clock.utc_now.to_unix, 1_i64, SyncRequest.new("0.1.0", vm_x64, 1, false, [] of LeaseReport))).response
+    assert SyncResponse.from_json(s7.body).start.empty?
+
+    # Approved machine bypasses max_public_jobs cap
+    store.set_approval(3002_i64, mach2.id, "approved", "maint-1", clock.utc_now).or_panic
+    s8 = dispatch(handler, signed_sync_request(mach2.id, seed2, clock.utc_now.to_unix, 2_i64, SyncRequest.new("0.1.0", vm_x64, 1, false, [] of LeaseReport))).response
+    assert SyncResponse.from_json(s8.body).start.size == 1
+
+    # A stale public snapshot cannot authorize work after GitHub makes the repo private.
+    store.db.exec("UPDATE leases SET state = 'ended', end_reason = 'completed', ended_at = $1 WHERE repo_id = 3002 AND state <> 'ended'", clock.utc_now).or_panic
+    store.db.exec("UPDATE jobs SET status = 'completed' WHERE repo_id = 3002").or_panic
+    stale_wh = workflow_job_webhook(3002_i64, "org/public-repo", false, 4001_i64, 7005_i64, 9105_i64, "queued", ["good-runner/linux-x64/9105"])
+    assert post_signed_webhook(handler, webhook_secret, "d-pub-stale", "workflow_job", stale_wh).status_code == 202
+    _ = gh_state.lock { |s| s.repo_private = true }
+    stale = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 8_i64, SyncRequest.new("0.1.0", host_offers, 1, false, [] of LeaseReport))).response
+    assert SyncResponse.from_json(stale.body).start.empty?
+    assert store.db.query_one("SELECT private FROM repos WHERE github_id = 3002", as: Bool).or_panic
+    assert store.db.query_one("SELECT public_help_accepted_at IS NULL FROM repos WHERE github_id = 3002", as: Bool).or_panic
+
+    gh_listener.close
+  end
+  puts "  ok - unapproved machine gets nothing from private repo, and public help / allowlist / bare-metal gates hold"
+end
+
+def run_test_replay_freeze(store : Store) : Nil
+  reset_db(store)
+
+  signer = LocalRsaSigner.generate.or_panic
+  gh_state = Mutex.new { StubGitHubState.new }
+  gh_listener, gh_base = start_stub_github(gh_state)
+  clock = MutableClock.new
+  pilot = PilotAllowlist.from_csv("jwaldrip")
+
+  group do |g|
+    g.spawn(unit: :same) do
+      serve_stub_github(gh_listener, gh_state)
+      0
+    end
+
+    github = GitHubApiClient.new("1001", signer, gh_base)
+    scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "img@sha256:1", "img@sha256:2"))
+    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", "whsec", pilot, long_poll_ms: 0), TestTickAuth.new, clock))
+
+    donor = store.upsert_account(101_i64, "jwaldrip", clock.utc_now).or_panic
+    seed = "33333333333333333333333333333333"
+    pub_key = encode_public_key(Ed25519.public_key(seed)).or_panic
+    offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
+    enr = store.create_enrolment(EnrolRequest.new(pub_key, "box", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
+    mach = store.approve_enrolment(enr.user_code, donor.id, pilot, offers, clock.utc_now).or_panic
+
+    store.upsert_installation(5001_i64, "priv-org", "Organization", "active", clock.utc_now).or_panic
+    store.upsert_repo(6001_i64, 5001_i64, "priv-org/app", "private", true, "active", clock.utc_now).or_panic
+    store.set_approval(6001_i64, mach.id, "approved", "alice-maint", clock.utc_now).or_panic
+
+    # Valid sync seq=1, then seq=2
+    sync_req = SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport)
+    assert dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 1_i64, sync_req)).response.status_code == 200
+    clock.advance(5_i64)
+    assert dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 2_i64, sync_req)).response.status_code == 200
+
+    # Spoofed signature with older seq=1 must return 401 and NOT freeze machine
+    bad_seed = "44444444444444444444444444444444"
+    spoof_resp = dispatch(handler, signed_sync_request(mach.id, bad_seed, clock.utc_now.to_unix, 1_i64, sync_req)).response
+    assert spoof_resp.status_code == 401
+    assert must_machine(store, mach.id).state == "active"
+
+    # Clock skew > 300s must return 401 and NOT freeze machine
+    skew_resp = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix - 301_i64, 3_i64, sync_req)).response
+    assert skew_resp.status_code == 401
+    assert must_machine(store, mach.id).state == "active"
+
+    # Validly signed replay of seq=2 MUST freeze machine and notify donor + approving maintainer
+    replay_resp = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 2_i64, sync_req)).response
+    assert replay_resp.status_code == 403
+    assert replay_resp.body.includes?("machine_frozen")
+
+    frozen_mach = must_machine(store, mach.id)
+    assert frozen_mach.state == "frozen"
+    assert frozen_mach.frozen_reason == "sequence_replay"
+
+    donor_notes = store.list_notifications_for_recipient("jwaldrip").or_panic
+    maint_notes = store.list_notifications_for_recipient("alice-maint").or_panic
+    assert donor_notes.size == 1
+    assert maint_notes.size == 1
+    assert donor_notes[0].kind == "machine_frozen"
+    assert maint_notes[0].kind == "machine_frozen"
+
+    # Higher seq after freeze is still rejected
+    after_resp = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 10_i64, sync_req)).response
+    assert after_resp.status_code == 403
+    assert after_resp.body.includes?("machine_frozen")
+
+    gh_listener.close
+  end
+  puts "  ok - replayed seq freezes machine and notifies donor and approving maintainers, while spoofed sig does not freeze"
+end
+
+def run_test_webhook_security(store : Store) : Nil
+  reset_db(store)
+
+  signer = LocalRsaSigner.generate.or_panic
+  gh_state = Mutex.new { StubGitHubState.new }
+  gh_listener, gh_base = start_stub_github(gh_state)
+  clock = MutableClock.new
+  secret = "whsec_verify"
+
+  group do |g|
+    g.spawn(unit: :same) do
+      serve_stub_github(gh_listener, gh_state)
+      0
+    end
+
+    github = GitHubApiClient.new("1001", signer, gh_base)
+    scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "img@sha256:1", "img@sha256:2"))
+    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", secret, PilotAllowlist.from_csv("jwaldrip"), long_poll_ms: 0), TestTickAuth.new, clock))
+
+    # A write failure must roll back all effects while keeping the inbox retryable.
+    atomic = workflow_job_webhook(7710_i64, "jwaldrip/atomic", false, 8810_i64, 9910_i64, 5510_i64, "queued", ["good-runner/linux-arm64/5510"])
+    store.db.exec("CREATE FUNCTION fail_atomic_job() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.github_job_id = 9910 THEN RAISE EXCEPTION 'test failure'; END IF; RETURN NEW; END $$").or_panic
+    store.db.exec("CREATE TRIGGER fail_atomic_job BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION fail_atomic_job()").or_panic
+    failed = post_signed_webhook(handler, secret, "d-atomic", "workflow_job", atomic)
+    assert failed.status_code >= 500
+    assert store.db.query_one("SELECT count(*) FROM repos WHERE github_id = 7710", as: Int64).or_panic == 0_i64
+    assert !store.db.query_one("SELECT processed FROM webhook_deliveries WHERE delivery_id = 'd-atomic'", as: Bool).or_panic
+    store.db.exec("DROP TRIGGER fail_atomic_job ON jobs").or_panic
+    store.db.exec("DROP FUNCTION fail_atomic_job()").or_panic
+    assert post_signed_webhook(handler, secret, "d-atomic", "workflow_job", atomic).status_code == 202
+    assert store.db.query_one("SELECT count(*) FROM jobs WHERE github_job_id = 9910", as: Int64).or_panic == 1_i64
+    assert store.db.query_one("SELECT processed FROM webhook_deliveries WHERE delivery_id = 'd-atomic'", as: Bool).or_panic
+    store.db.exec("DELETE FROM jobs WHERE github_job_id = 9910").or_panic
+
+    body = workflow_job_webhook(7701_i64, "jwaldrip/bad-label", false, 8801_i64, 9901_i64, 5501_i64, "queued", ["good-runner/linux-arm64"])
+    bad_sig = dispatch(handler, json_request("POST", "/webhooks/github", body, {"X-Hub-Signature-256" => "sha256=deadbeef", "X-GitHub-Delivery" => "d-bad", "X-GitHub-Event" => "workflow_job"})).response
+    assert bad_sig.status_code == 401
+
+    bad_lbl_resp = post_signed_webhook(handler, secret, "d-lbl", "workflow_job", body)
+    assert bad_lbl_resp.status_code == 202
+    assert bad_lbl_resp.body.includes?("ignored")
+    assert store.db.scalar("SELECT count(*) FROM jobs").or_panic == 0_i64
+    audits = store.list_audit_for_subject("repo:7701").or_panic
+    assert audits.size == 1
+    assert audits[0].action == "setup_error.invalid_label"
+
+    # Enable public help, then receive repository.privatized webhook
+    store.accept_public_help(7701_i64, "jwaldrip", 1, clock.utc_now).or_panic
+    priv_event = %({"action":"privatized","installation":{"id":8801},"repository":{"id":7701,"full_name":"jwaldrip/bad-label","private":true,"description":"now private"}})
+    assert post_signed_webhook(handler, secret, "d-privatized", "repository", priv_event).status_code == 202
+
+    row = store.db.query_one("SELECT private, public_help_accepted_at FROM repos WHERE github_id = 7701", as: Tuple(Bool, Time?)).or_panic
+    assert row[0] == true
+    assert row[1].nil?
+
+    # A delivery saved before an interrupted handler is replayed by the sweep.
+    archived = %({"action":"archived","repository":{"id":7701,"full_name":"jwaldrip/bad-label","private":true}})
+    store.db.exec(
+      "INSERT INTO webhook_deliveries (delivery_id, event, action, payload) VALUES ($1, $2, $3, $4)",
+      "d-pending", "repository", "archived", archived
+    ).or_panic
+    scheduler.tick(clock.utc_now).or_panic
+    assert store.db.query_one("SELECT state FROM repos WHERE github_id = 7701", as: String).or_panic == "deleted"
+    assert store.db.query_one("SELECT processed FROM webhook_deliveries WHERE delivery_id = 'd-pending'", as: Bool).or_panic
+
+    gh_listener.close
+  end
+  puts "  ok - webhook rejects bad HMAC, logs invalid label setup error, and clears public help on privatize"
+end
+
+def run_test_omitted_lease_tick_and_backoff(store : Store) : Nil
+  reset_db(store)
+
+  signer = LocalRsaSigner.generate.or_panic
+  gh_state = Mutex.new { StubGitHubState.new }
+  gh_listener, gh_base = start_stub_github(gh_state)
+  clock = MutableClock.new
+  secret = "whsec_tick"
+  pilot = PilotAllowlist.from_csv("jwaldrip")
+
+  group do |g|
+    g.spawn(unit: :same) do
+      serve_stub_github(gh_listener, gh_state)
+      0
+    end
+
+    github = GitHubApiClient.new("1001", signer, gh_base)
+    scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "img@sha256:1", "img@sha256:2"))
+    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", secret, pilot, long_poll_ms: 0), TestTickAuth.new("tick-ok"), clock))
+
+    donor = store.upsert_account(101_i64, "jwaldrip", clock.utc_now).or_panic
+    seed = "55555555555555555555555555555555"
+    pub_key = encode_public_key(Ed25519.public_key(seed)).or_panic
+    offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
+    enr = store.create_enrolment(EnrolRequest.new(pub_key, "tick-box", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
+    mach = store.approve_enrolment(enr.user_code, donor.id, pilot, offers, clock.utc_now).or_panic
+
+    wh = workflow_job_webhook(9010_i64, "jwaldrip/tick-repo", false, 9020_i64, 9030_i64, 9040_i64, "queued", ["good-runner/linux-arm64/9040"])
+    assert post_signed_webhook(handler, secret, "d-tick-1", "workflow_job", wh).status_code == 202
+    store.accept_public_help(9010_i64, "jwaldrip", 1, clock.utc_now).or_panic
+    store.set_commitment(donor.id, 9010_i64, 1).or_panic
+
+    # 1. Lease offered then omitted on next sync -> ends with machine_lost, runner deleted, immediately re-leased!
+    s1 = SyncResponse.from_json(dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 1_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response.body)
+    assert s1.start.size == 1
+    first_lease_id = s1.start[0].id
+
+    clock.advance(5_i64)
+    s2 = SyncResponse.from_json(dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 2_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response.body)
+    assert s2.start.size == 1
+    assert s2.start[0].id != first_lease_id
+    assert store.db.query_one("SELECT end_reason FROM leases WHERE id = $1", first_lease_id, as: String).or_panic == "machine_lost"
+    deleted = gh_state.get { |s| s.deleted_runners.size }
+    assert deleted == 1
+
+    # 2. /internal/tick auth check + an omission and two expiries pause the machine
+    unauth_tick = dispatch(handler, json_request("POST", "/internal/tick", "{}", {"Authorization" => "Bearer " + "wrong"})).response
+    assert unauth_tick.status_code == 401
+
+    # Expire #1 (60s offered timeout)
+    clock.advance(61_i64)
+    ok_tick1 = dispatch(handler, json_request("POST", "/internal/tick", "{}", {"Authorization" => "Bearer " + "tick-ok"})).response
+    assert ok_tick1.status_code == 204
+    assert must_machine(store, mach.id).consecutive_no_shows == 2
+    assert !must_machine(store, mach.id).paused
+
+    # Claim again and expire #2, reaching the three-no-show threshold.
+    s3 = SyncResponse.from_json(dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 3_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response.body)
+    assert s3.start.size == 1
+    clock.advance(61_i64)
+    assert dispatch(handler, json_request("POST", "/internal/tick", "{}", {"Authorization" => "Bearer " + "tick-ok"})).response.status_code == 204
+    paused_mach = must_machine(store, mach.id)
+    assert paused_mach.consecutive_no_shows == 3
+    assert paused_mach.paused
+
+    # Paused machine gets nothing on sync
+    s5 = SyncResponse.from_json(dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 5_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response.body)
+    assert s5.start.empty?
+
+    # 3. Unpause machine, verify missed webhook heals on tick, and GitHub failure triggers repo backoff
+    store.db.exec("UPDATE machines SET paused = FALSE, consecutive_no_shows = 0 WHERE id = $1", mach.id).or_panic
+    store.db.exec("UPDATE jobs SET status = 'completed' WHERE github_job_id = 9030").or_panic
+    _ = gh_state.lock do |s|
+      s.queued_jobs_json = %({"workflow_runs":[{"id":9041}]})
+      s.run_jobs_json = %({"jobs":[{"id":9031,"run_id":9041,"name":"healed","status":"queued","labels":["good-runner/linux-arm64/9041"]}]})
+      s.fail_jit = true
+    end
+    assert dispatch(handler, json_request("POST", "/internal/sweep", "{}", {"Authorization" => "Bearer " + "tick-ok"})).response.status_code == 204
+    assert store.db.query_one("SELECT status FROM jobs WHERE github_job_id = 9031", as: String).or_panic == "queued"
+
+    # Sync triggers GitHub failure -> lease ends driver_error & repo backs off
+    s6 = SyncResponse.from_json(dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 6_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response.body)
+    assert s6.start.empty?
+    backoff = store.db.query_one("SELECT consecutive_failures, backoff_until FROM repos WHERE github_id = 9010", as: Tuple(Int32, Time?)).or_panic
+    assert backoff[0] == 1
+    assert !backoff[1].nil?
+
+    # Next sync immediately succeeds once backoff passes and GitHub recovers
+    clock.advance(20_i64)
+    _ = gh_state.lock { |s| s.fail_jit = false }
+    s7 = SyncResponse.from_json(dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 7_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response.body)
+    assert s7.start.size == 1
+    assert s7.start[0].repo == "jwaldrip/tick-repo"
+
+    # If persistence fails after JIT creation, a later sweep finds the orphan by name.
+    store.db.exec("UPDATE jobs SET status = 'completed' WHERE repo_id = 9010").or_panic
+    store.db.exec("UPDATE leases SET state = 'ended', end_reason = 'completed', ended_at = $1 WHERE repo_id = 9010 AND state <> 'ended'", clock.utc_now).or_panic
+    orphan_wh = workflow_job_webhook(9010_i64, "jwaldrip/tick-repo", false, 9020_i64, 9032_i64, 9042_i64, "queued", ["good-runner/linux-arm64/9042"])
+    assert post_signed_webhook(handler, secret, "d-orphan", "workflow_job", orphan_wh).status_code == 202
+    store.db.exec("CREATE FUNCTION fail_runner_persist() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.github_runner_id IS NOT NULL THEN RAISE EXCEPTION 'test database failure'; END IF; RETURN NEW; END $$").or_panic
+    store.db.exec("CREATE TRIGGER fail_runner_persist BEFORE UPDATE ON leases FOR EACH ROW EXECUTE FUNCTION fail_runner_persist()").or_panic
+    failed_sync = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 8_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response
+    assert failed_sync.status_code >= 500
+    orphan = gh_state.get { |s| s.runners[s.runners.size - 1] }.or_panic
+    store.db.exec("DROP TRIGGER fail_runner_persist ON leases").or_panic
+    store.db.exec("DROP FUNCTION fail_runner_persist()").or_panic
+    clock.advance(61_i64)
+    scheduler.tick(clock.utc_now).or_panic
+    assert gh_state.get { |s| s.deleted_runners.includes?(orphan[0]) } == true
+
+    gh_listener.close
+  end
+  puts "  ok - omitted offers count toward the no-show pause, tick heals missed webhook, and GitHub failure backs off"
+end
+
+def run_test_long_poll_wakeup(store : Store) : Nil
+  reset_db(store)
+
+  signer = LocalRsaSigner.generate.or_panic
+  gh_state = Mutex.new { StubGitHubState.new }
+  gh_listener, gh_base = start_stub_github(gh_state)
+  clock = PollGateClock.new
+  secret = "whsec_lp"
+  pilot = PilotAllowlist.from_csv("jwaldrip")
+
+  group do |g|
+    g.spawn(unit: :same) do
+      serve_stub_github(gh_listener, gh_state)
+      0
+    end
+
+    github = GitHubApiClient.new("1001", signer, gh_base)
+    scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "img@sha256:1", "img@sha256:2"))
+    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", secret, pilot, long_poll_ms: 1500, long_poll_step_ms: 50), TestTickAuth.new, clock))
+
+    donor = store.upsert_account(101_i64, "jwaldrip", clock.utc_now).or_panic
+    seed = "66666666666666666666666666666666"
+    pub_key = encode_public_key(Ed25519.public_key(seed)).or_panic
+    offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
+    enr = store.create_enrolment(EnrolRequest.new(pub_key, "lp-box", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
+    mach = store.approve_enrolment(enr.user_code, donor.id, pilot, offers, clock.utc_now).or_panic
+
+    store.upsert_installation(9501_i64, "jwaldrip", "User", "active", clock.utc_now).or_panic
+    store.upsert_repo(9502_i64, 9501_i64, "jwaldrip/lp-repo", "lp", false, "active", clock.utc_now).or_panic
+    store.accept_public_help(9502_i64, "jwaldrip", 1, clock.utc_now).or_panic
+    store.set_commitment(donor.id, 9502_i64, 1).or_panic
+
+    sync_time = clock.utc_now.to_unix
+    clock.arm
+    g.spawn(unit: :same) do
+      clock.wait_for_poll
+      wh = workflow_job_webhook(9502_i64, "jwaldrip/lp-repo", false, 9501_i64, 9503_i64, 9504_i64, "queued", ["good-runner/linux-arm64/9504"])
+      _ = post_signed_webhook(handler, secret, "d-lp-1", "workflow_job", wh)
+      clock.release
+      0
+    end
+
+    resp = dispatch(handler, signed_sync_request(mach.id, seed, sync_time, 1_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response
+    assert resp.status_code == 200
+    parsed = SyncResponse.from_json(resp.body)
+    jobs_seen = store.db.scalar("SELECT count(*) FROM jobs WHERE repo_id = 9502").or_panic
+    deliveries_seen = store.db.scalar("SELECT count(*) FROM webhook_deliveries WHERE delivery_id = 'd-lp-1'").or_panic
+    assert parsed.start.size == 1, "long poll returned #{parsed.start.size} leases; jobs=#{jobs_seen} deliveries=#{deliveries_seen}"
+    assert parsed.start[0].repo == "jwaldrip/lp-repo"
+
+    # A replay that freezes the machine while another sync waits cannot release work.
+    sync_time2 = clock.utc_now.to_unix
+    clock.arm
+    g.spawn(unit: :same) do
+      clock.wait_for_poll
+      replay = signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 1_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))
+      _ = dispatch(handler, replay)
+      wh = workflow_job_webhook(9502_i64, "jwaldrip/lp-repo", false, 9501_i64, 9505_i64, 9506_i64, "queued", ["good-runner/linux-arm64/9506"])
+      _ = post_signed_webhook(handler, secret, "d-lp-2", "workflow_job", wh)
+      clock.release
+      0
+    end
+    waiting = SyncRequest.new("0.1.0", offers, 1, false, [LeaseReport.new(parsed.start[0].id, LeaseState::Started, nil)])
+    frozen_response = dispatch(handler, signed_sync_request(mach.id, seed, sync_time2, 2_i64, waiting)).response
+    assert frozen_response.status_code == 200
+    assert SyncResponse.from_json(frozen_response.body).start.empty?
+    assert must_machine(store, mach.id).state == "frozen"
+
+    gh_listener.close
+  end
+  puts "  ok - long-poll sync waits and wakes up when webhook queues job"
+end
+
+class ClaimRaceState
+  property locked : Bool = false
+  property release : Bool = false
+  property claimed : Int32 = 0
+end
+
+def run_test_concurrent_public_cap(store : Store) : Nil
+  reset_db(store)
+  now = Time.utc
+  pilot = PilotAllowlist.from_csv("donor-a,donor-b")
+  offers = [Offer.new("linux", "arm64", "vm", "firecracker")]
+  offers_json = JSON.to_json(offers)
+  store.upsert_installation(12001_i64, "owner", "User", "active", now).or_panic
+  store.upsert_repo(12002_i64, 12001_i64, "owner/cap", "", false, "active", now).or_panic
+  store.accept_public_help(12002_i64, "owner", 1, now).or_panic
+  store.set_max_public_jobs(12002_i64, 1, now).or_panic
+  store.upsert_job(12003_i64, 12002_i64, 12005_i64, "test", "one", "good-runner/linux-arm64/12005", "linux", "arm64", "queued", nil, nil, now).or_panic
+  store.upsert_job(12004_i64, 12002_i64, 12006_i64, "test", "two", "good-runner/linux-arm64/12006", "linux", "arm64", "queued", nil, nil, now).or_panic
+
+  contexts = [] of SyncMachineContext
+  ["donor-a", "donor-b"].each_with_index do |login, index|
+    account = store.upsert_account(12100_i64 + index.to_i64, login, now).or_panic
+    seed = index == 0 ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    key = encode_public_key(Ed25519.public_key(seed)).or_panic
+    enrol = store.create_enrolment(EnrolRequest.new(key, login, "linux", "arm64", 4, 4096, "0.1.0"), "https://goodrunner.dev", now).or_panic
+    machine = store.approve_enrolment(enrol.user_code, account.id, pilot, offers, now).or_panic
+    store.set_commitment(account.id, 12002_i64, 1).or_panic
+    contexts << SyncMachineContext.new(machine.id, account.id, login, false, 4, 4096, 0, false, 0, offers_json, 0_i64)
+  end
+
+  gate = Mutex.new { ClaimRaceState.new }
+  group do |g|
+    g.spawn(unit: :same) do
+      store.db.transaction do |tx|
+        _ = tx.connection.query_one("SELECT github_id FROM repos WHERE github_id = 12002 FOR UPDATE", as: Int64).or_panic
+        _ = gate.lock { |s| s.locked = true }
+        while gate.get { |s| s.release } != true
+          sleep(1)
+        end
+      end.or_panic
+      0
+    end
+    while gate.get { |s| s.locked } != true
+      sleep(1)
+    end
+    contexts.each do |ctx|
+      g.spawn(unit: :same) do
+        result = store.claim_next_lease(ctx, now).or_panic
+        _ = gate.lock { |s| s.claimed = s.claimed + 1 } unless result.nil?
+        0
+      end
+    end
+    while store.db.query_one("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT github_id FROM repos%'", as: Int64).or_panic < 2_i64
+      sleep(1)
+    end
+    _ = gate.lock { |s| s.release = true }
+  end
+  assert gate.get { |s| s.claimed } == 1
+  assert store.db.query_one("SELECT count(*) FROM leases WHERE repo_id = 12002 AND state <> 'ended'", as: Int64).or_panic == 1_i64
+
+  # Queue replay first behind the machine lock, then expiration. If expiration
+  # takes the lease first, releasing the lock deadlocks the replay.
+  machine_id = store.db.query_one("SELECT machine_id FROM leases WHERE repo_id = 12002 AND state <> 'ended'", as: String).or_panic
+  selected = contexts[0].machine_id == machine_id ? 0 : 1
+  seed = selected == 0 ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  store.db.exec("UPDATE machines SET last_seq = 2 WHERE id = $1", machine_id).or_panic
+  store.db.exec("UPDATE leases SET ready_by = $1 WHERE machine_id = $2 AND state <> 'ended'", now - Span.seconds(1), machine_id).or_panic
+  request = SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport)
+  raw = request.to_json
+  header = parse_header(sign_header(machine_id, seed, "POST", "/v1/machine/sync", now.to_unix, 1_i64, raw).or_panic).or_panic
+  lock_gate = Mutex.new { ClaimRaceState.new }
+  group do |g|
+    g.spawn(unit: :same) do
+      store.db.transaction do |tx|
+        _ = tx.connection.query_one("SELECT id FROM machines WHERE id = $1 FOR UPDATE", machine_id, as: String).or_panic
+        _ = lock_gate.lock { |s| s.locked = true }
+        while lock_gate.get { |s| s.release } != true
+          sleep(1)
+        end
+      end.or_panic
+      0
+    end
+    while lock_gate.get { |s| s.locked } != true
+      sleep(1)
+    end
+    g.spawn(unit: :same) do
+      result = store.verify_and_begin_sync(header, "POST", "/v1/machine/sync", raw, "198.51.100.42", request, pilot, now)
+      assert result.is_a?(SyncAuthFailure) && result.kind == SyncAuthKind::Frozen
+      0
+    end
+    while store.db.query_one("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT m.id, m.account_id%'", as: Int64).or_panic < 1_i64
+      sleep(1)
+    end
+    g.spawn(unit: :same) do
+      _ = store.expire_stale_leases(now).or_panic
+      0
+    end
+    while store.db.query_one("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'", as: Int64).or_panic < 2_i64
+      sleep(1)
+    end
+    _ = lock_gate.lock { |s| s.release = true }
+  end
+  assert must_machine(store, machine_id).state == "frozen"
+end
+
+if store = setup_pg_store
+  run_test_webhook_to_lease(store)
+  run_test_private_repo_and_gates(store)
+  run_test_replay_freeze(store)
+  run_test_webhook_security(store)
+  run_test_omitted_lease_tick_and_backoff(store)
+  run_test_long_poll_wakeup(store)
+  run_test_concurrent_public_cap(store)
+end

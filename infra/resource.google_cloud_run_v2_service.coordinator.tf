@@ -45,6 +45,36 @@ resource "google_cloud_run_v2_service" "coordinator" {
       }
 
       env {
+        name  = "GOOD_RUNNER_SCHEDULER_AUDIENCE"
+        value = var.public_base_url
+      }
+
+      env {
+        name  = "GOOD_RUNNER_SCHEDULER_EMAIL"
+        value = google_service_account.accounts["scheduler"].email
+      }
+
+      env {
+        name  = "GOOD_RUNNER_PILOT_LOGINS"
+        value = var.pilot_logins
+      }
+
+      env {
+        name  = "GOOD_RUNNER_RUNNER_VERSION"
+        value = var.runner_version
+      }
+
+      env {
+        name  = "GOOD_RUNNER_LINUX_ARM64_IMAGE"
+        value = var.linux_arm64_image
+      }
+
+      env {
+        name  = "GOOD_RUNNER_LINUX_X64_IMAGE"
+        value = var.linux_x64_image
+      }
+
+      env {
         name  = "CLOUD_SQL_CONNECTION_NAME"
         value = google_sql_database_instance.postgres.connection_name
       }
@@ -71,19 +101,19 @@ resource "google_cloud_run_v2_service" "coordinator" {
 
       env {
         name  = "GITHUB_APP_KMS_KEY"
-        value = google_kms_crypto_key.github_app_rsa.id
+        value = data.google_kms_crypto_key.github_app_rsa.id
       }
 
       env {
         name  = "RELEASE_KMS_KEY"
-        value = google_kms_crypto_key.release_ed25519.id
+        value = data.google_kms_crypto_key.release_ed25519.id
       }
 
       env {
         name = "GITHUB_APP_CLIENT_SECRET"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.secrets["github-app-client-secret"].secret_id
+            secret  = data.google_secret_manager_secret.secrets["github-app-client-secret"].secret_id
             version = "latest"
           }
         }
@@ -93,7 +123,7 @@ resource "google_cloud_run_v2_service" "coordinator" {
         name = "GITHUB_APP_WEBHOOK_SECRET"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.secrets["github-app-webhook-secret"].secret_id
+            secret  = data.google_secret_manager_secret.secrets["github-app-webhook-secret"].secret_id
             version = "latest"
           }
         }
@@ -103,7 +133,7 @@ resource "google_cloud_run_v2_service" "coordinator" {
         name = "SESSION_SECRET"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.secrets["session-secret"].secret_id
+            secret  = data.google_secret_manager_secret.secrets["session-secret"].secret_id
             version = "latest"
           }
         }
@@ -113,7 +143,7 @@ resource "google_cloud_run_v2_service" "coordinator" {
         name = "DB_PASSWORD"
         value_source {
           secret_key_ref {
-            secret  = google_secret_manager_secret.secrets["db-password"].secret_id
+            secret  = data.google_secret_manager_secret.secrets["db-password"].secret_id
             version = "latest"
           }
         }

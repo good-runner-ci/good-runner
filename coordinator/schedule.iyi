@@ -1,0 +1,243 @@
+# Job scheduler, JIT config assignment, lease timeouts, and tick reconciliation.
+module coordinator/schedule
+
+import std/time::{Time}
+import db/db/errors::{DBError}
+import wire/label::{Label}
+import wire/lease::{ISOLATION_HOST, Lease, Limits}
+import wire/sync::{SyncRequest}
+import coordinator/github::{GitHubClient, GitHubError, JitConfigResult, RemoteRunner, RemoteWorkflowJob}
+import coordinator/store::{ClaimedLease, Store, SyncMachineContext}
+import coordinator/webhook::{process_webhook}
+
+pub struct SchedulerConfig
+  getter runner_version : String
+  getter linux_arm64_image : String
+  getter linux_x64_image : String
+
+  def initialize(
+    @runner_version : String,
+    @linux_arm64_image : String,
+    @linux_x64_image : String,
+  )
+  end
+
+  pub def image_for(os : String, arch : String, isolation : String) : String
+    return "" if isolation == ISOLATION_HOST
+    if os == "linux" && arch == "arm64"
+      return @linux_arm64_image
+    end
+    if os == "linux" && arch == "x64"
+      return @linux_x64_image
+    end
+    ""
+  end
+end
+
+pub struct SyncWorkResult
+  getter start : Array(Lease)
+  getter stop : Array(String)
+
+  def initialize(@start : Array(Lease), @stop : Array(String))
+  end
+end
+
+pub struct TickSummary
+  getter expired_leases : Int32
+  getter reconciled_jobs : Int32
+
+  def initialize(@expired_leases : Int32, @reconciled_jobs : Int32)
+  end
+end
+
+pub class Scheduler
+  MAX_LEASES_PER_SYNC = 4
+
+  @store : Store
+  @github : GitHubClient
+  @config : SchedulerConfig
+
+  def initialize(@store : Store, @github : GitHubClient, @config : SchedulerConfig)
+  end
+
+  pub def process_sync_reports(
+    ctx : SyncMachineContext,
+    req : SyncRequest,
+    now : Time = Time.utc,
+  ) : Array(String) | DBError
+    to_delete = @store.process_sync_leases(ctx.machine_id, req.leases, now)!
+    to_delete.each do |r|
+      _ = @github.delete_runner(r.repo_full_name, r.installation_id, r.repo_id, r.github_runner_id)
+    end
+    @store.list_stop_leases_for_machine(ctx.machine_id)
+  end
+
+  pub def assign_leases(
+    ctx : SyncMachineContext,
+    req : SyncRequest,
+    now : Time = Time.utc,
+  ) : Array(Lease) | DBError
+    leases = [] of Lease
+    return leases if req.draining || ctx.paused || req.slots_free <= 0
+
+    limit = req.slots_free > MAX_LEASES_PER_SYNC ? MAX_LEASES_PER_SYNC : req.slots_free
+    attempts = 0
+    while leases.size < limit && attempts < limit + 2
+      attempts = attempts + 1
+      claimed = @store.claim_next_lease(ctx, now)!
+      break if claimed.nil?
+
+      unless claimed.approved_lease
+        visibility = @github.repository_public?(claimed.repo_full_name, claimed.installation_id, claimed.repo_id)
+        unless visibility == true
+          @store.mark_repo_private(claimed.repo_id, now)! if visibility == false
+          @store.fail_lease_assignment(claimed.lease_id, claimed.repo_id, "visibility_unavailable_or_private", now)!
+          next
+        end
+      end
+      runner_name = "gr-#{claimed.lease_id}"
+      jit_res = @github.generate_jitconfig(
+        claimed.repo_full_name,
+        claimed.installation_id,
+        claimed.repo_id,
+        runner_name,
+        [claimed.job_label]
+      )
+      case jit_res
+      in GitHubError
+        @store.fail_lease_assignment(claimed.lease_id, claimed.repo_id, jit_res.message, now)!
+      in JitConfigResult
+        unless claimed.approved_lease
+          visibility = @github.repository_public?(claimed.repo_full_name, claimed.installation_id, claimed.repo_id)
+          if visibility != true
+            @store.mark_repo_private(claimed.repo_id, now)! if visibility == false
+            @store.fail_lease_assignment(claimed.lease_id, claimed.repo_id, "visibility_unavailable_or_private", now)!
+          end
+        end
+        authorized = @store.mark_lease_github_runner(ctx, claimed.lease_id, claimed.repo_id, jit_res.runner_id, now)!
+        unless authorized
+          next
+        end
+        wall_seconds = claimed.approved_lease ? 21600 : 3600
+        image = @config.image_for(claimed.os, claimed.arch, claimed.isolation)
+        leases << Lease.new(
+          claimed.lease_id,
+          claimed.repo_full_name,
+          claimed.os,
+          claimed.arch,
+          claimed.isolation,
+          image,
+          jit_res.encoded_jit_config,
+          @config.runner_version,
+          claimed.ready_by_unix,
+          Limits.new(claimed.cpus, claimed.memory_mb, claimed.disk_mb, wall_seconds)
+        )
+      end
+    end
+
+    leases
+  end
+
+  pub def tick(now : Time = Time.utc) : TickSummary | DBError
+    pending_webhooks = @store.pending_webhooks!
+    pending_webhooks.each do |delivery|
+      delivery_id, event, payload = delivery
+      result = process_webhook(@store, delivery_id, event, payload, now)
+      return result if result.is_a?(DBError)
+    end
+    expired = @store.expire_stale_leases(now)!
+    pending = @store.pending_runner_deletions!
+    pending.each do |r|
+      result = @github.delete_runner(r.repo_full_name, r.installation_id, r.repo_id, r.github_runner_id)
+      unless result.is_a?(GitHubError)
+        @store.confirm_runner_deleted(r.repo_id, r.github_runner_id)!
+      end
+    end
+
+    cleanup_repos = @store.list_repos_with_ended_leases!
+    cleanup_repos.each do |repo|
+      runners = @github.list_runners(repo.full_name, repo.installation_id, repo.github_id)
+      if runners.is_a?(Array(RemoteRunner))
+        runners.each do |runner|
+          next unless @store.ended_lease_for_runner?(repo.github_id, runner.name)!
+          _ = @github.delete_runner(repo.full_name, repo.installation_id, repo.github_id, runner.id)
+        end
+      end
+    end
+
+    reconciled = 0
+    repos = @store.list_active_repos_for_tick!
+    repos.each do |repo|
+      queued = @github.list_queued_jobs(repo.full_name, repo.installation_id, repo.github_id)
+      if queued.is_a?(Array(RemoteWorkflowJob))
+        queued.each do |job|
+          reconciled = reconciled + ingest_remote_job(repo.github_id, job, now)!
+        end
+      end
+
+      active_runs = @store.list_active_run_ids_for_repo(repo.github_id)!
+      active_runs.each do |run_id|
+        jobs = @github.list_jobs_for_run(repo.full_name, repo.installation_id, repo.github_id, run_id)
+        if jobs.is_a?(Array(RemoteWorkflowJob))
+          jobs.each do |job|
+            reconciled = reconciled + ingest_remote_job(repo.github_id, job, now)!
+          end
+        end
+      end
+    end
+
+    TickSummary.new(expired.size, reconciled)
+  end
+
+  private def ingest_remote_job(repo_id : Int64, job : RemoteWorkflowJob, now : Time) : Int32 | DBError
+    matched_label = nil.as(Label?)
+    job.labels.each do |raw_lbl|
+      case parsed = Label.parse(raw_lbl)
+      in Label
+        if parsed.run_id == job.run_id
+          matched_label = parsed
+          break
+        end
+      in Error
+        nil
+      end
+    end
+    lbl = matched_label
+    return 0 if lbl.nil?
+
+    status = case job.status
+             when "queued", "in_progress", "completed" then job.status
+             else                                           ""
+             end
+    return 0 if status.empty?
+
+    @store.upsert_job(
+      job.github_job_id,
+      repo_id,
+      job.run_id,
+      "tick",
+      job.name,
+      lbl.to_s,
+      lbl.os.to_wire,
+      lbl.arch.to_wire,
+      status,
+      job.runner_name,
+      job.conclusion,
+      now
+    )!
+
+    if status == "queued"
+      @store.notify_queued_job
+    elsif status == "in_progress"
+      if rname = job.runner_name
+        @store.rebind_lease_on_job_start(rname, job.github_job_id, job.run_id, repo_id, now)!
+      end
+    elsif status == "completed"
+      if rname = job.runner_name
+        @store.complete_lease_from_github(rname, job.github_job_id, job.run_id, repo_id, job.conclusion, now)!
+      end
+    end
+
+    1
+  end
+end

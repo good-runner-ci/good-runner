@@ -1,0 +1,494 @@
+# GitHub App authentication, scoped installation tokens, and Actions runner API client.
+module coordinator/github
+
+import std/base64::{Base64}
+import std/http::{HTTP, HTTPError, Response}
+import std/json::{Any, JSON}
+import std/socket::{SocketError}
+import std/time::{Time}
+import coordinator/kms::{JwtSigner, KmsError}
+
+pub struct GitHubError
+  getter status : Int32
+  getter message : String
+
+  def initialize(@status : Int32, @message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for GitHubError
+  def message : String
+    @message
+  end
+end
+
+pub struct JitConfigResult
+  getter runner_id : Int64
+  getter encoded_jit_config : String
+
+  def initialize(@runner_id : Int64, @encoded_jit_config : String)
+  end
+end
+
+pub struct RemoteWorkflowJob
+  getter github_job_id : Int64
+  getter run_id : Int64
+  getter name : String
+  getter status : String
+  getter conclusion : String?
+  getter labels : Array(String)
+  getter runner_name : String?
+
+  def initialize(
+    @github_job_id : Int64,
+    @run_id : Int64,
+    @name : String,
+    @status : String,
+    @conclusion : String?,
+    @labels : Array(String),
+    @runner_name : String?,
+  )
+  end
+end
+
+pub struct RemoteRunner
+  getter id : Int64
+  getter name : String
+
+  def initialize(@id : Int64, @name : String)
+  end
+end
+
+pub trait GitHubClient
+  abstract def generate_jitconfig(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+    runner_name : String,
+    labels : Array(String),
+  ) : JitConfigResult | GitHubError
+
+  abstract def delete_runner(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+    runner_id : Int64,
+  ) : Nil | GitHubError
+
+  abstract def list_runners(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+  ) : Array(RemoteRunner) | GitHubError
+
+  abstract def list_queued_jobs(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+  ) : Array(RemoteWorkflowJob) | GitHubError
+
+  abstract def list_jobs_for_run(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+    run_id : Int64,
+  ) : Array(RemoteWorkflowJob) | GitHubError
+
+  abstract def repository_public?(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+  ) : Bool | GitHubError
+
+  abstract def maintainer?(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+    login : String,
+  ) : Bool | GitHubError
+end
+
+pub class GitHubApiClient
+  DEFAULT_API_URL = "https://api.github.com"
+  API_VERSION     = "2022-11-28"
+  USER_AGENT      = "good-runner-coordinator/0.1.0"
+
+  @app_id : String
+  @signer : JwtSigner
+  @api_url : String
+
+  def initialize(@app_id : String, @signer : JwtSigner, api_url : String = DEFAULT_API_URL)
+    @api_url = trim_trailing_slash(api_url)
+  end
+
+  pub def build_app_jwt(now_unix : Int64 = Time.utc.to_unix) : String | GitHubError
+    if @app_id.empty?
+      return GitHubError.new(0, "missing GitHub App ID")
+    end
+    header = JSON.build do |b|
+      b.object do
+        b.field("alg", "RS256")
+        b.field("typ", "JWT")
+      end
+    end
+    payload = JSON.build do |b|
+      b.object do
+        b.field("iat", now_unix - 60_i64)
+        b.field("exp", now_unix + 540_i64)
+        b.field("iss", @app_id)
+      end
+    end
+    signing_input = "#{b64url(header)}.#{b64url(payload)}"
+    sig = @signer.sign_rs256(signing_input)
+    if sig.is_a?(KmsError)
+      return GitHubError.new(0, "GitHub App JWT signing failed: #{sig.message}")
+    end
+    "#{signing_input}.#{b64url_bytes(sig)}"
+  end
+
+  pub def create_installation_token(
+    installation_id : Int64,
+    repo_id : Int64,
+    permissions : Hash(String, String),
+  ) : String | GitHubError
+    jwt = build_app_jwt!
+    body = JSON.build do |b|
+      b.object do
+        b.field("repository_ids") do
+          b.array { b.number(repo_id) }
+        end
+        b.field("permissions") do
+          b.object do
+            permissions.each do |k, v|
+              b.field(k, v)
+            end
+          end
+        end
+      end
+    end
+
+    url = "#{@api_url}/app/installations/#{installation_id}/access_tokens"
+    resp = request_github("POST", url, jwt, body)!
+    if resp.status < 200 || resp.status >= 300
+      return GitHubError.new(resp.status, "installation token request failed (#{resp.status}): #{clip_body(resp.body)}")
+    end
+    parsed = JSON.parse?(resp.body)
+    obj = parsed ? parsed.as_h? : nil
+    if obj.nil?
+      return GitHubError.new(resp.status, "invalid JSON from installation access_tokens")
+    end
+    tok_val = obj["token"]?
+    tok = tok_val ? (tok_val.as_s? || "") : ""
+    if tok.empty?
+      return GitHubError.new(resp.status, "missing token in installation access_tokens response")
+    end
+    tok
+  end
+
+  def generate_jitconfig(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+    runner_name : String,
+    labels : Array(String),
+  ) : JitConfigResult | GitHubError
+    token = create_installation_token(installation_id, repo_id, {"administration" => "write"})!
+    body = JSON.build do |b|
+      b.object do
+        b.field("name", runner_name)
+        b.field("runner_group_id", 1)
+        b.field("labels") do
+          b.array do
+            labels.each { |lbl| b.string(lbl) }
+          end
+        end
+      end
+    end
+
+    url = "#{@api_url}/repos/#{repo_full_name}/actions/runners/generate-jitconfig"
+    resp = request_github("POST", url, token, body)!
+    if resp.status < 200 || resp.status >= 300
+      return GitHubError.new(resp.status, "generate-jitconfig failed (#{resp.status}): #{clip_body(resp.body)}")
+    end
+    parsed = JSON.parse?(resp.body)
+    obj = parsed ? parsed.as_h? : nil
+    if obj.nil?
+      return GitHubError.new(resp.status, "invalid JSON from generate-jitconfig")
+    end
+
+    runner_val = obj["runner"]?
+    runner_obj = runner_val ? runner_val.as_h? : nil
+    runner_id_val = runner_obj ? runner_obj["id"]? : nil
+    runner_id = runner_id_val ? (runner_id_val.as_i64? || 0_i64) : 0_i64
+    jit_val = obj["encoded_jit_config"]?
+    jit = jit_val ? (jit_val.as_s? || "") : ""
+    if runner_id <= 0_i64 || jit.empty?
+      return GitHubError.new(resp.status, "missing runner.id or encoded_jit_config in generate-jitconfig response")
+    end
+    JitConfigResult.new(runner_id, jit)
+  end
+
+  def delete_runner(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+    runner_id : Int64,
+  ) : Nil | GitHubError
+    return nil if runner_id <= 0_i64
+    token = create_installation_token(installation_id, repo_id, {"administration" => "write"})!
+    url = "#{@api_url}/repos/#{repo_full_name}/actions/runners/#{runner_id}"
+    resp = request_github("DELETE", url, token, "")!
+    if resp.status == 204 || resp.status == 200 || resp.status == 404
+      return nil
+    end
+    GitHubError.new(resp.status, "delete runner failed (#{resp.status}): #{clip_body(resp.body)}")
+  end
+
+  def list_runners(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+  ) : Array(RemoteRunner) | GitHubError
+    token = create_installation_token(installation_id, repo_id, {"administration" => "read"})!
+    runners = [] of RemoteRunner
+    page = 1
+    loop do
+      url = "#{@api_url}/repos/#{repo_full_name}/actions/runners?per_page=100&page=#{page}"
+      resp = request_github("GET", url, token, "")!
+      if resp.status < 200 || resp.status >= 300
+        return GitHubError.new(resp.status, "list runners failed (#{resp.status})")
+      end
+      parsed = JSON.parse?(resp.body)
+      obj = parsed ? parsed.as_h? : nil
+      val = obj ? obj["runners"]? : nil
+      entries = val ? val.as_a? : nil
+      return GitHubError.new(0, "invalid runner list") if entries.nil?
+      entries.each do |entry|
+        runner = entry.as_h?
+        next unless runner
+        id = json_i64(runner, "id", 0_i64)
+        name = json_str(runner, "name")
+        runners << RemoteRunner.new(id, name) if id > 0_i64 && !name.empty?
+      end
+      break if entries.size < 100
+      page = page + 1
+    end
+    runners
+  end
+
+  def list_queued_jobs(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+  ) : Array(RemoteWorkflowJob) | GitHubError
+    token = create_installation_token(installation_id, repo_id, {"actions" => "read"})!
+    collected = [] of RemoteWorkflowJob
+    seen_runs = [] of Int64
+    ["queued", "in_progress"].each do |status|
+      page = 1
+      loop do
+        runs_url = "#{@api_url}/repos/#{repo_full_name}/actions/runs?status=#{status}&per_page=100&page=#{page}"
+        runs_resp = request_github("GET", runs_url, token, "")!
+        if runs_resp.status < 200 || runs_resp.status >= 300
+          return GitHubError.new(runs_resp.status, "list workflow runs failed (#{runs_resp.status}): #{clip_body(runs_resp.body)}")
+        end
+        parsed = JSON.parse?(runs_resp.body)
+        obj = parsed ? parsed.as_h? : nil
+        runs_val = obj ? obj["workflow_runs"]? : nil
+        runs_arr = runs_val ? runs_val.as_a? : nil
+        break if runs_arr.nil? || runs_arr.empty?
+        runs_arr.each do |run_any|
+          run_obj = run_any.as_h?
+          next unless run_obj
+          run_id_val = run_obj["id"]?
+          run_id = run_id_val ? (run_id_val.as_i64? || 0_i64) : 0_i64
+          next if run_id <= 0_i64 || seen_runs.includes?(run_id)
+          seen_runs << run_id
+          jobs = list_jobs_with_token(repo_full_name, token, run_id)!
+          jobs.each { |j| collected << j }
+        end
+        break if runs_arr.size < 100
+        page = page + 1
+      end
+    end
+    collected
+  end
+
+  def list_jobs_for_run(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+    run_id : Int64,
+  ) : Array(RemoteWorkflowJob) | GitHubError
+    token = create_installation_token(installation_id, repo_id, {"actions" => "read"})!
+    list_jobs_with_token(repo_full_name, token, run_id)
+  end
+
+  def repository_public?(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+  ) : Bool | GitHubError
+    token = create_installation_token(installation_id, repo_id, {"metadata" => "read"})!
+    resp = request_github("GET", "#{@api_url}/repos/#{repo_full_name}", token, "")!
+    if resp.status < 200 || resp.status >= 300
+      return GitHubError.new(resp.status, "repository visibility lookup failed")
+    end
+    parsed = JSON.parse?(resp.body)
+    obj = parsed ? parsed.as_h? : nil
+    private_value = obj ? obj["private"]? : nil
+    return GitHubError.new(0, "repository visibility missing") if private_value.nil?
+    value = private_value.as_bool?
+    return GitHubError.new(0, "repository visibility invalid") if value.nil?
+    !value
+  end
+
+  def maintainer?(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+    login : String,
+  ) : Bool | GitHubError
+    return false if login.empty?
+    token = create_installation_token(installation_id, repo_id, {"administration" => "read"})!
+    url = "#{@api_url}/repos/#{repo_full_name}/collaborators/#{login}/permission"
+    resp = request_github("GET", url, token, "")!
+    if resp.status == 404
+      return false
+    end
+    if resp.status < 200 || resp.status >= 300
+      return GitHubError.new(resp.status, "collaborator permission check failed (#{resp.status}): #{clip_body(resp.body)}")
+    end
+    parsed = JSON.parse?(resp.body)
+    obj = parsed ? parsed.as_h? : nil
+    perm_val = obj ? obj["permission"]? : nil
+    perm = perm_val ? (perm_val.as_s? || "") : ""
+    role_val = obj ? obj["role_name"]? : nil
+    role = role_val ? (role_val.as_s? || "") : ""
+    perm == "admin" || role == "maintain"
+  end
+
+  private def list_jobs_with_token(repo_full_name : String, token : String, run_id : Int64) : Array(RemoteWorkflowJob) | GitHubError
+    out = [] of RemoteWorkflowJob
+    page = 1
+    loop do
+      url = "#{@api_url}/repos/#{repo_full_name}/actions/runs/#{run_id}/jobs?filter=latest&per_page=100&page=#{page}"
+      resp = request_github("GET", url, token, "")!
+      if resp.status < 200 || resp.status >= 300
+        return GitHubError.new(resp.status, "list run jobs failed (#{resp.status}): #{clip_body(resp.body)}")
+      end
+      parsed = JSON.parse?(resp.body)
+      obj = parsed ? parsed.as_h? : nil
+      jobs_val = obj ? obj["jobs"]? : nil
+      jobs_arr = jobs_val ? jobs_val.as_a? : nil
+      break if jobs_arr.nil? || jobs_arr.empty?
+      jobs_arr.each do |job_any|
+        job_obj = job_any.as_h?
+        next unless job_obj
+        jid = json_i64(job_obj, "id", 0_i64)
+        jrun = json_i64(job_obj, "run_id", run_id)
+        jname = json_str(job_obj, "name")
+        jstatus = json_str(job_obj, "status")
+        jconc = json_opt_str(job_obj, "conclusion")
+        jrunner = json_opt_str(job_obj, "runner_name")
+        labels = [] of String
+        if lbl_val = job_obj["labels"]?
+          if lbl_arr = lbl_val.as_a?
+            lbl_arr.each do |lbl_any|
+              if s = lbl_any.as_s?
+                labels << s
+              end
+            end
+          end
+        end
+        next if jid <= 0_i64 || jstatus.empty?
+        out << RemoteWorkflowJob.new(jid, jrun, jname, jstatus, jconc, labels, jrunner)
+      end
+      break if jobs_arr.size < 100
+      page = page + 1
+    end
+    out
+  end
+
+  private def request_github(method : String, url : String, bearer : String, body : String) : Response | GitHubError
+    headers = {
+      "Authorization"        => "Bearer #{bearer}",
+      "Accept"               => "application/vnd.github+json",
+      "X-GitHub-Api-Version" => API_VERSION,
+      "User-Agent"           => USER_AGENT,
+    }
+    if !body.empty?
+      headers["Content-Type"] = "application/json"
+    end
+    resp = HTTP.request(method, url, headers: headers, body: body, timeout_ms: 15000)
+    case resp
+    in Cancelled
+      GitHubError.new(0, "GitHub API request cancelled")
+    in SocketError
+      GitHubError.new(0, "GitHub API socket error: #{resp.message}")
+    in HTTPError
+      GitHubError.new(0, "GitHub API HTTP error: #{resp.message}")
+    in Response
+      resp
+    end
+  end
+end
+
+impl GitHubClient for GitHubApiClient
+end
+
+private def b64url(text : String) : String
+  strip_padding(Base64.urlsafe_encode(text))
+end
+
+private def b64url_bytes(bytes : Array(UInt8)) : String
+  strip_padding(Base64.urlsafe_encode(String.new(bytes)))
+end
+
+private def strip_padding(s : String) : String
+  end_pos = s.bytesize
+  while end_pos > 0 && s.byte_at(end_pos - 1) == 61_u8
+    end_pos = end_pos - 1
+  end
+  s[0, end_pos]
+end
+
+private def trim_trailing_slash(s : String) : String
+  end_pos = s.bytesize
+  while end_pos > 0 && s.byte_at(end_pos - 1) == 47_u8
+    end_pos = end_pos - 1
+  end
+  s[0, end_pos]
+end
+
+private def json_str(obj : Hash(String, Any), key : String) : String
+  if v = obj[key]?
+    v.as_s? || ""
+  else
+    ""
+  end
+end
+
+private def json_opt_str(obj : Hash(String, Any), key : String) : String?
+  if v = obj[key]?
+    v.as_s?
+  else
+    nil
+  end
+end
+
+private def json_i64(obj : Hash(String, Any), key : String, default : Int64) : Int64
+  if v = obj[key]?
+    v.as_i64? || default
+  else
+    default
+  end
+end
+
+private def clip_body(body : String) : String
+  body.bytesize > 300 ? body[0, 300] : body
+end
