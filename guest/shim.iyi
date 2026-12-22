@@ -1,0 +1,686 @@
+# Guest-side network shim: gr-guest/1 socket pool, hello control, DNS stub, and TCP redirect proxy.
+@[Unsafe("reads SO_ORIGINAL_DST via Linux getsockopt syscall and proxies raw byte buffers")]
+module guest/shim
+
+import std/file::{File}
+import std/json::{JSON}
+import std/process::{Process, ProcessResult}
+import std/slice::{Bytes}
+import std/socket::{IyiSocket, SocketError}
+import std/udp::{UdpSocket}
+import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
+
+pub DEFAULT_PROXY_PORT    =     0
+pub DEFAULT_DNS_PORT      =    53
+pub MAX_DNS_PACKET        =  4096
+pub MAX_HELLO_REPLY_BYTES = 65536
+# TEST-NET-1: never a real destination, and denied by the host egress policy.
+pub GUEST_SOURCE_IP = "192.0.2.1"
+
+pub enum ListenKind
+  Unix
+  Vsock
+end
+
+pub struct ListenSpec
+  getter kind : ListenKind
+  getter path : String
+  getter port : Int32
+
+  def initialize(@kind : ListenKind, @path : String, @port : Int32)
+  end
+
+  pub def self.parse(raw : String) : ListenSpec | GuestError
+    if raw.starts_with?("unix:")
+      path = raw[5, raw.bytesize - 5]
+      return GuestError.new("unix: listener requires a non-empty socket path") if path.empty?
+      return ListenSpec.new(ListenKind::Unix, path, 0)
+    elsif raw.starts_with?("vsock:")
+      port_str = raw[6, raw.bytesize - 6]
+      port = port_str.to_i?
+      if port.nil? || port <= 0 || port > 65535
+        return GuestError.new("vsock: listener requires a valid port (1..65535)")
+      end
+      return ListenSpec.new(ListenKind::Vsock, "", port)
+    end
+    GuestError.new("invalid --listen #{raw.inspect}; expected unix:PATH or vsock:PORT")
+  end
+end
+
+pub struct GuestControl
+  @event_ch : Channel(String)
+
+  def initialize(@event_ch : Channel(String))
+  end
+
+  def send_event(kind : GuestEventKind, detail : String? = nil) : Nil
+    line = "#{GuestEvent.new(kind, detail).to_json}\n"
+    select
+    when @event_ch.send(line)
+      nil
+    when timeout(2000)
+      nil
+    end
+  end
+
+  def close : Nil
+    _ = @event_ch.close
+  end
+end
+
+pub class GuestShim
+  getter control_listener : IyiSocket
+  getter tcp_listener : IyiSocket
+  getter dns_udp : UdpSocket
+  getter dns_tcp : IyiSocket
+  getter tcp_port : Int32
+  getter dns_port : Int32
+  @pool_ch : Channel(Tuple(Int32, Int32))
+  @dns_ch : Channel(Tuple(Int32, Int32))
+  @stop_ch : Channel(Bool)
+
+  def initialize(
+    @control_listener : IyiSocket,
+    @tcp_listener : IyiSocket,
+    @dns_udp : UdpSocket,
+    @dns_tcp : IyiSocket,
+  )
+    @tcp_port = @tcp_listener.local_port
+    @dns_port = @dns_tcp.local_port
+    @pool_ch = Channel(Tuple(Int32, Int32)).new(32)
+    @dns_ch = Channel(Tuple(Int32, Int32)).new(8)
+    @stop_ch = Channel(Bool).new(1)
+  end
+
+  pub def self.bind(
+    listen_spec : ListenSpec,
+    tcp_port : Int32 = DEFAULT_PROXY_PORT,
+    dns_port : Int32 = DEFAULT_DNS_PORT,
+    bind_host : String = "0.0.0.0",
+  ) : GuestShim | GuestError
+    unless listen_spec.kind == ListenKind::Unix
+      return GuestError.new("vsock transport is not implemented yet (scheduled for S12)")
+    end
+
+    if File.exists?(listen_spec.path)
+      File.delete(listen_spec.path)
+    end
+    ctrl = IyiSocket.listen_unix(listen_spec.path)
+    tcp = IyiSocket.listen(bind_host, tcp_port)
+    udp_res = UdpSocket.bind?(bind_host, dns_port)
+    if udp_res.is_a?(SocketError)
+      ctrl.close
+      tcp.close
+      return GuestError.new("bind guest UDP DNS stub: #{udp_res.message}")
+    end
+    actual_dns_port = dns_port == 0 ? udp_res.local_port : dns_port
+    dns_tcp = IyiSocket.listen(bind_host, actual_dns_port)
+    GuestShim.new(ctrl, tcp, udp_res, dns_tcp)
+  end
+
+  # Configures Linux guest routing, /etc/resolv.conf, and iptables-legacy NAT redirect.
+  pub def self.setup_linux_network(tcp_port : Int32, dns_port : Int32) : Nil | GuestError
+    {% unless flag?(:linux) %}
+      return GuestError.new("setup_linux_network is only supported on Linux")
+    {% else %}
+      resolv = File.write?("/etc/resolv.conf", "nameserver 127.0.0.1\noptions timeout:5 attempts:2\n")
+      if resolv.is_a?(Error)
+        return GuestError.new("write /etc/resolv.conf: #{resolv.message}")
+      end
+
+      # Without a non-loopback source address the kernel picks 0.0.0.0, and redirected
+      # connections stall once data flows. docker0 only hides this once dockerd has made it.
+      run_net_cmd("ip", ["addr", "replace", "#{GUEST_SOURCE_IP}/32", "dev", "lo"])!
+      run_net_cmd("ip", ["route", "replace", "default", "dev", "lo", "src", GUEST_SOURCE_IP])!
+
+      _ = Process.run("update-alternatives", ["--set", "iptables", "/usr/sbin/iptables-legacy"])
+      run_net_cmd("iptables-legacy", ["-t", "nat", "-F", "OUTPUT"])!
+      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-j", "RETURN"])!
+      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!
+      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!
+      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j", "REDIRECT", "--to-ports", tcp_port.to_s])!
+
+      run_net_cmd("iptables-legacy", ["-t", "nat", "-F", "PREROUTING"])!
+      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "PREROUTING", "!", "-i", "lo", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!
+      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "PREROUTING", "!", "-i", "lo", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!
+      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "PREROUTING", "!", "-i", "lo", "-p", "tcp", "-j", "REDIRECT", "--to-ports", tcp_port.to_s])!
+
+      run_net_cmd("iptables-legacy", ["-t", "filter", "-F", "OUTPUT"])!
+      run_net_cmd("iptables-legacy", ["-t", "filter", "-A", "OUTPUT", "-p", "udp", "!", "--dport", "53", "!", "-d", "127.0.0.0/8", "-j", "REJECT"])!
+      nil
+    {% end %}
+  end
+
+  private def self.run_net_cmd(cmd : String, args : Array(String)) : Nil | GuestError
+    res = Process.run(cmd, args)
+    case res
+    in ProcessResult
+      unless res.success?
+        detail = res.stderr.strip.empty? ? res.stdout.strip : res.stderr.strip
+        return GuestError.new("#{cmd} #{args.join(" ")} failed (exit #{res.exit_code}): #{detail}")
+      end
+      nil
+    in Cancelled
+      GuestError.new("#{cmd} cancelled")
+    in Error
+      GuestError.new("#{cmd} failed: #{res.message}")
+    end
+  end
+
+  # Starts pool acceptor, TCP proxy, and UDP/TCP DNS listeners; performs hello handshake.
+  pub def serve_with_hello(
+    dst_resolver : Proc(IyiSocket, Tuple(String, Int32)?)? = nil,
+    hello_timeout_ms : Int32 = 30000,
+    &on_ready : HelloReply, GuestControl -> Int32
+  ) : Int32 | GuestError
+    eff_dst = dst_resolver || ->(s : IyiSocket) : Tuple(String, Int32)? { GuestShim.original_dst(s) }
+    exit_code = 3
+
+    group do |g|
+      # 1. Host pool acceptor
+      g.spawn(unit: :same) do
+        accept_pool_loop
+        0
+      end
+
+      # 2. TCP redirect acceptor
+      g.spawn(unit: :same) do
+        accept_tcp_loop(eff_dst)
+        0
+      end
+
+      # 3. UDP DNS stub loop
+      g.spawn(unit: :same) do
+        serve_udp_dns_loop
+        0
+      end
+
+      # 4. TCP DNS stub loop
+      g.spawn(unit: :same) do
+        serve_tcp_dns_loop
+        0
+      end
+
+      # 5. Claim first host connection and exchange hello
+      hello_res = perform_hello(hello_timeout_ms)
+      if hello_res.is_a?(GuestError)
+        stop
+        return hello_res
+      end
+
+      reply, ctrl_sock = hello_res
+      event_ch = Channel(String).new(32)
+      ctrl = GuestControl.new(event_ch)
+
+      # Drain the terminal event before closing the control socket.
+      writer_done = Channel(Bool).new(1)
+      g.spawn(unit: :same) do
+        write_event_loop(ctrl_sock, event_ch)
+        _ = writer_done.send(true)
+        0
+      end
+
+      exit_code = on_ready.call(reply, ctrl)
+      ctrl.close
+      _ = writer_done.receive
+      stop
+    end
+
+    exit_code
+  end
+
+  pub def stop : Nil
+    select
+    when @stop_ch.send(true)
+      nil
+    when timeout(1)
+      nil
+    end
+    _ = @pool_ch.close
+    _ = @dns_ch.close
+    drain_channel(@pool_ch)
+    drain_channel(@dns_ch)
+    @control_listener.close unless @control_listener.closed?
+    @tcp_listener.close unless @tcp_listener.closed?
+    @dns_tcp.close unless @dns_tcp.closed?
+    @dns_udp.close unless @dns_udp.closed?
+  end
+
+  private def drain_channel(ch : Channel(Tuple(Int32, Int32))) : Nil
+    while true
+      select
+      when pair = ch.receive
+        if pair.is_a?(Tuple(Int32, Int32))
+          IyiSocket.new(pair[0], pair[1]).close
+        else
+          break
+        end
+      when timeout(0)
+        break
+      end
+    end
+  end
+
+  private def accept_pool_loop : Nil
+    while true
+      got = @control_listener.accept
+      case got
+      in IyiSocket
+        pair = {got.fd, got.family}
+        sent = false
+        select
+        when @pool_ch.send(pair)
+          sent = true
+        when _ = @stop_ch.receive
+          break
+        end
+        unless sent
+          got.close
+          break
+        end
+      in Cancelled
+        break
+      in SocketError
+        break
+      end
+    end
+  end
+
+  private def claim_host_socket(timeout_ms : Int32 = 15000) : IyiSocket?
+    select
+    when p = @pool_ch.receive
+      if p.is_a?(Tuple(Int32, Int32))
+        return IyiSocket.new(p[0], p[1])
+      end
+      return nil
+    when timeout(timeout_ms)
+      return nil
+    end
+  end
+
+  private def perform_hello(timeout_ms : Int32) : Tuple(HelloReply, IyiSocket) | GuestError
+    sock = claim_host_socket(timeout_ms)
+    if sock.nil?
+      return GuestError.new("timed out waiting for host hello connection")
+    end
+    req_line = "#{GuestRequest.hello.to_json}\n"
+    wrote = sock.write(req_line)
+    unless wrote.is_a?(Int32)
+      sock.close
+      return GuestError.new("failed to send gr-guest/1 hello")
+    end
+    line = GuestShim.read_line_limited(sock, MAX_HELLO_REPLY_BYTES)
+    if line.nil? || line.empty?
+      sock.close
+      return GuestError.new("host closed connection before hello reply")
+    end
+    parsed = JSON.parse?(line)
+    if parsed.nil?
+      sock.close
+      return GuestError.new("invalid hello reply JSON")
+    end
+    obj = parsed.as_h?
+    if obj.nil? || obj["lease_id"]?.nil? || obj["jit_config"]?.nil? || obj["runner_version"]?.nil?
+      sock.close
+      return GuestError.new("hello reply missing required fields")
+    end
+    reply = HelloReply.from_json(line)
+    {reply, sock}
+  end
+
+  private def write_event_loop(ctrl_sock : IyiSocket, event_ch : Channel(String)) : Nil
+    defer close_socket(ctrl_sock)
+    while true
+      line = event_ch.receive
+      break unless line.is_a?(String)
+      w = ctrl_sock.write(line)
+      break unless w.is_a?(Int32)
+    end
+  end
+
+  private def close_socket(sock : IyiSocket) : Nil
+    sock.close unless sock.closed?
+  end
+
+  private def accept_tcp_loop(dst_resolver : Proc(IyiSocket, Tuple(String, Int32)?)) : Nil
+    group do |g|
+      while true
+        client = @tcp_listener.accept
+        case client
+        in IyiSocket
+          spawn_tcp_client(g, client, dst_resolver)
+        in Cancelled
+          break
+        in SocketError
+          break
+        end
+      end
+    end
+  end
+
+  private def spawn_tcp_client(
+    g,
+    client : IyiSocket,
+    dst_resolver : Proc(IyiSocket, Tuple(String, Int32)?),
+  ) : Nil
+    g.spawn(unit: :same) do
+      handle_tcp_client(client, dst_resolver)
+      0
+    end
+  end
+
+  private def handle_tcp_client(
+    client : IyiSocket,
+    dst_resolver : Proc(IyiSocket, Tuple(String, Int32)?),
+  ) : Nil
+    defer client.close
+
+    dst = dst_resolver.call(client)
+    if dst.nil?
+      return
+    end
+    orig_ip, orig_port = dst
+    if orig_ip == "127.0.0.1" && orig_port == @tcp_port
+      return
+    end
+
+    host_sock = claim_and_open_tcp(orig_ip, orig_port)
+    if host_sock.nil?
+      return
+    end
+    defer host_sock.close
+
+    GuestShim.pipe_bidirectional(client, host_sock)
+  end
+
+  private def claim_and_open_tcp(orig_ip : String, orig_port : Int32) : IyiSocket?
+    req_line = "#{GuestRequest.tcp(orig_ip, orig_port).to_json}\n"
+    attempts = 0
+    while attempts < 4
+      attempts = attempts + 1
+      host_sock = claim_host_socket(10000)
+      return nil if host_sock.nil?
+
+      wrote = host_sock.write(req_line)
+      unless wrote.is_a?(Int32)
+        host_sock.close
+        next
+      end
+
+      reply_line = GuestShim.read_line_limited(host_sock)
+      if reply_line.nil? || reply_line.empty?
+        host_sock.close
+        next
+      end
+
+      parsed = JSON.parse?(reply_line)
+      obj = parsed ? parsed.as_h? : nil
+      if obj.nil? || obj["ok"]?.nil?
+        host_sock.close
+        return nil
+      end
+      reply = TcpReply.from_json(reply_line)
+      unless reply.ok
+        host_sock.close
+        return nil
+      end
+      return host_sock
+    end
+    nil
+  end
+
+  private def serve_udp_dns_loop : Nil
+    group do |g|
+      while true
+        got = @dns_udp.receive_from(MAX_DNS_PACKET)
+        case got
+        in Tuple(Bytes, String, Int32)
+          spawn_udp_dns(g, got[0], got[1], got[2])
+        in Cancelled
+          break
+        end
+      end
+    end
+  end
+
+  private def spawn_udp_dns(g, query : Bytes, peer_host : String, peer_port : Int32) : Nil
+    g.spawn(unit: :same) do
+      if reply = exchange_dns(query)
+        _ = @dns_udp.send_to(reply, peer_host, peer_port) unless @dns_udp.closed?
+      end
+      0
+    end
+  end
+
+  private def serve_tcp_dns_loop : Nil
+    group do |g|
+      while true
+        client = @dns_tcp.accept
+        case client
+        in IyiSocket
+          spawn_tcp_dns(g, client)
+        in Cancelled
+          break
+        in SocketError
+          break
+        end
+      end
+    end
+  end
+
+  private def spawn_tcp_dns(g, client : IyiSocket) : Nil
+    g.spawn(unit: :same) do
+      handle_tcp_dns_client(client)
+      0
+    end
+  end
+
+  private def handle_tcp_dns_client(client : IyiSocket) : Nil
+    defer client.close
+    while true
+      len_b = GuestShim.read_exact_socket(client, 2)
+      break if len_b.nil?
+      qlen = (len_b[0].to_i32 << 8) | len_b[1].to_i32
+      break if qlen <= 0 || qlen > MAX_DNS_PACKET
+      q = GuestShim.read_exact_socket(client, qlen)
+      break if q.nil?
+      reply = exchange_dns(q)
+      break if reply.nil?
+      frame = GuestShim.length_prefix(reply)
+      w = client.write(frame)
+      break unless w.is_a?(Int32)
+    end
+  end
+
+  private def exchange_dns(query : Bytes) : Bytes?
+    frame = GuestShim.length_prefix(query)
+    attempts = 0
+    while attempts < 3
+      attempts = attempts + 1
+      sock = acquire_dns_stream
+      return nil if sock.nil?
+
+      w = sock.write(frame)
+      unless w.is_a?(Int32)
+        sock.close
+        next
+      end
+      len_b = GuestShim.read_exact_socket(sock, 2)
+      if len_b.nil?
+        sock.close
+        next
+      end
+      rlen = (len_b[0].to_i32 << 8) | len_b[1].to_i32
+      if rlen <= 0 || rlen > MAX_DNS_PACKET
+        sock.close
+        next
+      end
+      reply = GuestShim.read_exact_socket(sock, rlen)
+      if reply.nil?
+        sock.close
+        next
+      end
+      release_dns_stream(sock)
+      return reply
+    end
+    nil
+  end
+
+  private def acquire_dns_stream : IyiSocket?
+    select
+    when pair = @dns_ch.receive
+      return IyiSocket.new(pair[0], pair[1]) if pair.is_a?(Tuple(Int32, Int32))
+      nil
+    when timeout(0)
+      nil
+    end
+
+    attempts = 0
+    while attempts < 4
+      attempts = attempts + 1
+      sock = claim_host_socket(10000)
+      return nil if sock.nil?
+      w = sock.write("#{GuestRequest.dns.to_json}\n")
+      if w.is_a?(Int32)
+        return sock
+      end
+      sock.close
+    end
+    nil
+  end
+
+  private def release_dns_stream(sock : IyiSocket) : Nil
+    pair = {sock.fd, sock.family}
+    sent = false
+    select
+    when @dns_ch.send(pair)
+      sent = true
+    when timeout(0)
+      nil
+    end
+    sock.close unless sent
+  end
+
+  pub def self.length_prefix(payload : Bytes) : Bytes
+    frame = Bytes.new(2 + payload.size)
+    frame[0] = ((payload.size >> 8) & 0xFF).to_u8
+    frame[1] = (payload.size & 0xFF).to_u8
+    (frame.to_unsafe + 2).copy_from(payload.to_unsafe, payload.size) if payload.size > 0
+    frame
+  end
+
+  pub def self.read_line_limited(sock : IyiSocket, max_bytes : Int32 = MAX_LINE_BYTES) : String?
+    buf = Bytes.new(max_bytes + 1)
+    used = 0
+    one = Bytes.new(1)
+    while used < max_bytes + 1
+      n = sock.read(one)
+      case n
+      in Int32
+        return nil if n == 0
+        b = one[0]
+        if b == 10_u8
+          return String.new(used) { |dst| dst.copy_from(buf.to_unsafe, used) }
+        end
+        buf[used] = b
+        used = used + 1
+      in Cancelled
+        return nil
+      in SocketError
+        return nil
+      end
+    end
+    nil
+  end
+
+  pub def self.read_exact_socket(sock : IyiSocket, needed : Int32) : Bytes?
+    buf = Bytes.new(needed)
+    have = 0
+    while have < needed
+      got = sock.read(buf.to_unsafe + have, needed - have)
+      case got
+      in Int32
+        return nil if got == 0
+        have = have + got
+      in Cancelled
+        return nil
+      in SocketError
+        return nil
+      end
+    end
+    buf
+  end
+
+  pub def self.pipe_bidirectional(a : IyiSocket, b : IyiSocket) : Nil
+    group do |g|
+      g.spawn(unit: :same) do
+        copy_one_way(a, b)
+        0
+      end
+      copy_one_way(b, a)
+    end
+  end
+
+  private def self.copy_one_way(src : IyiSocket, dst : IyiSocket) : Nil
+    buf = Bytes.new(32768)
+    while !src.closed? && !dst.closed?
+      n = src.read(buf)
+      case n
+      in Int32
+        break if n == 0 || dst.closed?
+        w = dst.write(buf[0, n])
+        break unless w.is_a?(Int32)
+      in Cancelled
+        break
+      in SocketError
+        break
+      end
+    end
+    _ = dst.close_write unless dst.closed?
+  end
+
+  # Reads SO_ORIGINAL_DST (SOL_IP=0, SO_ORIGINAL_DST=80) on a Linux redirected TCP socket.
+  pub def self.original_dst(sock : IyiSocket) : Tuple(String, Int32)?
+    {% if flag?(:linux) %}
+      addr = Pointer(UInt8).malloc(16_u64)
+      i = 0
+      while i < 16
+        addr[i] = 0_u8
+        i = i + 1
+      end
+      len = 16_i32
+      rc = sys_getsockopt(sock.fd, 0_i64, 80_i64, addr.address.to_i64, pointerof(len).address.to_i64)
+      return nil unless rc == 0_i64 && len >= 8
+      return nil unless addr[0] == 2_u8 && addr[1] == 0_u8
+      port = (addr[2].to_i32 << 8) | addr[3].to_i32
+      ip = "#{addr[4]}.#{addr[5]}.#{addr[6]}.#{addr[7]}"
+      {ip, port}
+    {% else %}
+      nil
+    {% end %}
+  end
+
+  {% if flag?(:linux) %}
+    {% if flag?(:x86_64) %}
+      SYS_GETSOCKOPT = 55_i64
+    {% else %}
+      SYS_GETSOCKOPT = 209_i64
+    {% end %}
+
+    private def self.sys_getsockopt(fd : Int32, level : Int64, optname : Int64, optval : Int64, optlen : Int64) : Int64
+      result = uninitialized Int64
+      {% if flag?(:x86_64) %}
+        asm("syscall" : "={rax}"(result)
+                      : "{rax}"(SYS_GETSOCKOPT), "{rdi}"(fd.to_i64), "{rsi}"(level), "{rdx}"(optname), "{r10}"(optval), "{r8}"(optlen)
+                      : "rcx", "r11", "memory"
+                      : "volatile")
+      {% else %}
+        asm("svc #0" : "={x0}"(result)
+                     : "{x8}"(SYS_GETSOCKOPT), "{x0}"(fd.to_i64), "{x1}"(level), "{x2}"(optname), "{x3}"(optval), "{x4}"(optlen)
+                     : "memory"
+                     : "volatile")
+      {% end %}
+      result
+    end
+  {% end %}
+end

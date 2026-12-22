@@ -1,0 +1,203 @@
+module guest/shim_test
+
+import std/dns::{DnsMessage, DnsRecord, ResolvConf}
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/random::{Random}
+import std/slice::{Bytes}
+import std/socket::{IPv4Address, IyiSocket, Resolver, SocketError}
+import std/udp::{UdpSocket}
+import guest/shim::{GuestControl, GuestShim, ListenKind, ListenSpec}
+import sandbox/driver::{Sandbox, SandboxError}
+import sandbox/egress::{DnsResponder, EgressPolicy, HostRelay, HostRelayResult}
+import wire/guest::{GuestError, GuestEventKind, HelloReply}
+
+class UnixSandbox
+  getter path : String
+  property is_running : Bool
+
+  def initialize(@path : String)
+    @is_running = true
+  end
+end
+
+impl Sandbox for UnixSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    IyiSocket.connect_unix(@path)
+  end
+
+  def running? : Bool
+    @is_running
+  end
+
+  def destroy : Nil | SandboxError
+    @is_running = false
+    nil
+  end
+end
+
+test "parses valid and invalid listen specs" do
+  u = ListenSpec.parse("unix:/run/gr-guest.sock")
+  assert u.is_a?(ListenSpec)
+  if u.is_a?(ListenSpec)
+    assert u.kind == ListenKind::Unix
+    assert u.path == "/run/gr-guest.sock"
+  end
+
+  v = ListenSpec.parse("vsock:5000")
+  assert v.is_a?(ListenSpec)
+  if v.is_a?(ListenSpec)
+    assert v.kind == ListenKind::Vsock
+    assert v.port == 5000
+  end
+
+  assert ListenSpec.parse("unix:").is_a?(GuestError)
+  assert ListenSpec.parse("vsock:0").is_a?(GuestError)
+  assert ListenSpec.parse("vsock:70000").is_a?(GuestError)
+  assert ListenSpec.parse("tcp:8080").is_a?(GuestError)
+  assert ListenSpec.parse("").is_a?(GuestError)
+end
+
+test "guest shim serves hello, UDP and TCP DNS stub, and TCP redirect denials over gr-guest/1" do
+  tmp = "/tmp/gr-shim-test-#{Random::Secure.hex(6)}"
+  Dir.mkdir_p(tmp)
+  defer FileUtils.rm_rf(tmp)
+  sock_path = "#{tmp}/guest.sock"
+
+  # Local test UDP DNS responder on loopback
+  upstream_dns = UdpSocket.bind("127.0.0.1", 0)
+  defer upstream_dns.close
+  upstream_port = upstream_dns.local_port
+
+  spec = ListenSpec.parse("unix:#{sock_path}").or_panic
+  shim = GuestShim.bind(spec, tcp_port: 0, dns_port: 0, bind_host: "127.0.0.1").or_panic
+  defer shim.stop
+
+  sb = UnixSandbox.new(sock_path)
+  policy = EgressPolicy.from_subnets(["192.168.1.0/24"], observed_ip: "9.9.9.9").or_panic
+  conf = ResolvConf.new(nameservers: ["127.0.0.1:#{upstream_port}"], search: [] of String, ndots: 1, timeout_ms: 2000, attempts: 1)
+  resolver = Resolver.from_config(conf, "")
+
+  # Sequential destinations to test TCP denials
+  dst_list = [
+    {"192.168.1.1", 80},
+    {"169.254.169.254", 80},
+    {"1.1.1.1", 25},
+    {"9.9.9.9", 443},
+  ]
+  dst_idx = [0]
+
+  jit_builder = String::Builder.new
+  5000.times { jit_builder << "x" }
+  jit_blob = jit_builder.to_s
+  relay_done = Channel(Int32).new(1)
+  group do |g|
+    g.spawn(unit: :same) do
+      while true
+        got = upstream_dns.receive_from(4096)
+        break unless got.is_a?(Tuple(Bytes, String, Int32))
+        qm = DnsMessage.parse(got[0]).or_panic
+        ans = qm.question_type == DnsRecord::A ? [IPv4Address.new(93_u8, 184_u8, 216_u8, 34_u8)] : [] of IPv4Address
+        resp = DnsResponder.build_response(
+          qm.id,
+          qm.flags,
+          qm.question_name,
+          qm.question_type,
+          qm.question_class,
+          DnsMessage::RCODE_NOERROR,
+          ans
+        )
+        _ = upstream_dns.send_to(resp, got[1], got[2])
+      end
+      0
+    end
+
+    g.spawn(unit: :same) do
+      res = HostRelay.serve(sb, "lease_99", jit_blob, "2.339.0", policy, resolver: resolver, upstream_servers: ["127.0.0.1:#{upstream_port}"])
+      assert res.is_a?(HostRelayResult)
+      if res.is_a?(HostRelayResult)
+        assert res.finished
+        assert res.tcp_denied == 4
+        assert res.events.size == 3
+        assert res.events[0].ev == GuestEventKind::Listening
+        assert res.events[1].ev == GuestEventKind::JobStarted
+        assert res.events[2].ev == GuestEventKind::JobFinished
+      end
+      _ = relay_done.send(1)
+      0
+    end
+
+    dst_fn = ->(_s : IyiSocket) : Tuple(String, Int32)? {
+      idx = dst_idx[0]
+      dst_idx[0] = idx + 1
+      return nil if idx >= dst_list.size
+      dst_list[idx]
+    }
+
+    code = shim.serve_with_hello(dst_resolver: dst_fn) do |reply, ctrl|
+      assert reply.lease_id == "lease_99"
+      assert reply.jit_config == jit_blob
+      assert reply.runner_version == "2.339.0"
+
+      ctrl.send_event(GuestEventKind::Listening, reply.lease_id)
+      ctrl.send_event(GuestEventKind::JobStarted, "job_99")
+
+      # 1. UDP DNS AAAA -> NOERROR with 0 answers
+      c_udp = UdpSocket.client
+      defer c_udp.close
+      _ = c_udp.send_to(DnsMessage.query(0x1111_u16, "example.com", DnsRecord::AAAA), "127.0.0.1", shim.dns_port)
+      raw_aaaa = c_udp.receive_from(4096).or_panic[0]
+      m_aaaa = DnsMessage.parse(raw_aaaa).or_panic
+      assert m_aaaa.id == 0x1111_u16
+      assert m_aaaa.rcode == DnsMessage::RCODE_NOERROR
+      assert m_aaaa.answers.empty?
+
+      # 2. UDP DNS A -> resolved via host
+      _ = c_udp.send_to(DnsMessage.query(0x2222_u16, "example.com", DnsRecord::A), "127.0.0.1", shim.dns_port)
+      raw_a = c_udp.receive_from(4096).or_panic[0]
+      m_a = DnsMessage.parse(raw_a).or_panic
+      assert m_a.id == 0x2222_u16
+      assert m_a.answers.size == 1
+      assert m_a.answers[0].data[0] == 93_u8
+
+      # 3. TCP DNS A -> resolved via host
+      c_tcp_dns = IyiSocket.connect("127.0.0.1", shim.dns_port, timeout_ms: 2000).or_panic
+      defer c_tcp_dns.close
+      _ = c_tcp_dns.write(GuestShim.length_prefix(DnsMessage.query(0x3333_u16, "example.com", DnsRecord::A))).or_panic
+      len_b = GuestShim.read_exact_socket(c_tcp_dns, 2)
+      assert !len_b.nil?
+      if lb = len_b
+        rlen = (lb[0].to_i32 << 8) | lb[1].to_i32
+        tcp_ans = GuestShim.read_exact_socket(c_tcp_dns, rlen)
+        assert !tcp_ans.nil?
+        if ta = tcp_ans
+          m_tcp = DnsMessage.parse(ta).or_panic
+          assert m_tcp.id == 0x3333_u16
+          assert m_tcp.answers.size == 1
+        end
+      end
+
+      # 4. 4 TCP redirect denials (LAN, metadata, port 25, observed_ip)
+      k = 0
+      while k < dst_list.size
+        tc = IyiSocket.connect("127.0.0.1", shim.tcp_port, timeout_ms: 2000).or_panic
+        _ = tc.write("GET / HTTP/1.0\r\n\r\n")
+        got = tc.read(64)
+        # Denied connections are closed with EOF (""), never return data
+        if got.is_a?(String)
+          assert got.empty?
+        end
+        tc.close
+        k = k + 1
+      end
+
+      ctrl.send_event(GuestEventKind::JobFinished, "0")
+      0
+    end
+
+    assert code == 0
+    _ = sb.destroy
+    _ = relay_done.receive
+    upstream_dns.close
+  end
+end

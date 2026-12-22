@@ -12,6 +12,19 @@ on:
         description: Fresh nonce echoed to the job log
         required: true
         type: string
+      sandbox_checks:
+        description: Check isolated guest networking
+        required: false
+        default: false
+        type: boolean
+      test_host:
+        description: Donor interface address for the sandbox denial check
+        required: false
+        type: string
+      test_lan:
+        description: Donor gateway address for the sandbox denial check
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -28,3 +41,36 @@ jobs:
           echo "github_sha=${GITHUB_SHA}"
           echo "runner_name=${RUNNER_NAME}"
           echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"
+      - name: Check sandbox egress
+        if: ${{ inputs.sandbox_checks }}
+        env:
+          TEST_HOST: ${{ inputs.test_host }}
+          TEST_LAN: ${{ inputs.test_lan }}
+        shell: bash
+        run: |
+          set -eu
+          test -n "$TEST_HOST" && test -n "$TEST_LAN"
+          getent ahostsv4 github.com >/dev/null
+          curl --fail --silent --show-error --max-time 20 https://github.com/ >/dev/null
+          for kind in host lan metadata; do
+            case "$kind" in
+              host) target="$TEST_HOST" ;;
+              lan) target="$TEST_LAN" ;;
+              metadata) target=169.254.169.254 ;;
+            esac
+            if curl --noproxy '*' --silent --max-time 5 "http://${target}/" >/dev/null; then
+              echo "sandbox received an HTTP response from denied ${kind}" >&2
+              exit 1
+            fi
+          done
+          if curl --noproxy '*' --silent --max-time 5 http://1.1.1.1:25/ >/dev/null; then
+            echo "sandbox received an HTTP response from TCP port 25" >&2
+            exit 1
+          fi
+          docker run --rm --network host ubuntu:24.04 sh -ec '
+            getent ahostsv4 github.com >/dev/null
+            apt-get update -qq
+            apt-get install -y -qq curl ca-certificates >/dev/null
+            curl --fail --silent --show-error --max-time 20 https://github.com/ >/dev/null
+          '
+          echo "sandbox network checks passed"

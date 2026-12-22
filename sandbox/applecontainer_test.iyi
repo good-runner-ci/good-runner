@@ -1,0 +1,100 @@
+module sandbox/applecontainer_test
+
+import sandbox/applecontainer::{AppleContainerDriver, GUEST_ENTRYPOINT, GUEST_SOCKET_PATH, LEASE_LABEL}
+import sandbox/driver::{Driver, SandboxError, Spec}
+import wire/lease::{Limits}
+
+test "container_name sanitizes lease ids" do
+  assert AppleContainerDriver.container_name("lease_123/ABC") == "gr-lease_123-abc"
+  assert AppleContainerDriver.container_name("") == "gr-0"
+end
+
+test "build_run_args enforces no network card, no dns, no host mounts, and publish-socket" do
+  spec = Spec.new("l-42", "linux", "arm64", "vm", "ghcr.io/jwaldrip/good-runner-linux:latest", Limits.new(4, 4096, 20480, 3600))
+  args = AppleContainerDriver.build_run_args(spec, "gr-l-42-abc", "/tmp/gr-sb-test/guest.sock")
+
+  net_idx = args.index("--network")
+  assert !net_idx.nil?
+  if idx = net_idx
+    assert args[idx + 1] == "none"
+  end
+
+  assert args.includes?("--no-dns")
+  assert args.includes?("--rm")
+  assert args.includes?("CAP_NET_ADMIN")
+  assert args.includes?("#{LEASE_LABEL}=l-42")
+  assert args.includes?("/tmp/gr-sb-test/guest.sock:#{GUEST_SOCKET_PATH}")
+  assert args.includes?(GUEST_ENTRYPOINT)
+  assert args.includes?("unix:#{GUEST_SOCKET_PATH}")
+
+  # Never mount host paths
+  assert !args.includes?("-v")
+  assert !args.includes?("--volume")
+  assert !args.includes?("--mount")
+  assert !args.includes?("--read-only-path")
+end
+
+test "parse_reap_targets only reaps dead good-runner leases and ignores unrelated containers" do
+  sample_json = %([
+    {
+      "id": "wow-5042-e2e-1794323950",
+      "configuration": {
+        "labels": {},
+        "publishedSockets": []
+      },
+      "status": {"state": "stopped"}
+    },
+    {
+      "id": "buildkit",
+      "configuration": {
+        "labels": {},
+        "publishedSockets": []
+      },
+      "status": {"state": "running"}
+    },
+    {
+      "id": "gr-live-1-aaa",
+      "configuration": {
+        "labels": {"good-runner.lease": "live-1"},
+        "publishedSockets": [{"hostPath": "/tmp/gr-sb-gr-live-1-aaa/guest.sock", "containerPath": "/run/gr-guest.sock"}]
+      },
+      "status": {"state": "running"}
+    },
+    {
+      "id": "gr-dead-2-bbb",
+      "configuration": {
+        "labels": {"good-runner.lease": "dead-2"},
+        "publishedSockets": [{"hostPath": "/tmp/gr-sb-gr-dead-2-bbb/guest.sock", "containerPath": "/run/gr-guest.sock"}]
+      },
+      "status": {"state": "running"}
+    }
+  ])
+
+  assert AppleContainerDriver.container_running?(sample_json, "gr-live-1-aaa")
+  assert !AppleContainerDriver.container_running?(sample_json, "wow-5042-e2e-1794323950")
+  assert !AppleContainerDriver.container_running?(sample_json, "missing")
+
+  targets = AppleContainerDriver.parse_reap_targets(sample_json, ["live-1"]).or_panic
+  assert targets.size == 1
+  assert targets[0].container_id == "gr-dead-2-bbb"
+  assert targets[0].lease_id == "dead-2"
+  assert targets[0].host_sock_dir == "/tmp/gr-sb-gr-dead-2-bbb"
+end
+
+test "driver rejects unsupported platforms and probes host" do
+  driver = AppleContainerDriver.new
+  assert driver.name == "applecontainer"
+
+  bad = driver.start(Spec.new("l1", "linux", "x64", "vm", "img", Limits.new(2, 1024, 10240, 600)))
+  assert bad.is_a?(SandboxError)
+
+  bad_iso = driver.start(Spec.new("l1", "linux", "arm64", "host", "img", Limits.new(2, 1024, 10240, 600)))
+  assert bad_iso.is_a?(SandboxError)
+
+  p = driver.probe
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    assert p == ["linux-arm64"]
+  {% else %}
+    assert p == [] of String
+  {% end %}
+end

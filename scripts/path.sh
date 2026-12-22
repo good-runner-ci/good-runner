@@ -29,6 +29,8 @@ runner_id=""
 run_id=""
 engine_pid=""
 tmp_dir="$(mktemp -d)"
+guest_image="good-runner-path-${run_id_num}:local"
+guest_lease="path-${nonce}"
 
 cleanup() {
   if [ -n "$engine_pid" ] && kill -0 "$engine_pid" 2>/dev/null; then
@@ -43,6 +45,12 @@ cleanup() {
   fi
   if [ -n "$runner_id" ]; then
     gh api -X DELETE "repos/${repo}/actions/runners/${runner_id}" >/dev/null 2>&1 || true
+  fi
+  if [ "$mode" != "hosted" ] && [ "$path_miss" != "1" ]; then
+    container ls --all --format json 2>/dev/null | jq -r --arg lease "$guest_lease" '.[] | select(.configuration.labels["good-runner.lease"] == $lease) | .id' | while IFS= read -r id; do
+      container delete --force "$id" >/dev/null 2>&1 || true
+    done
+    container image delete "$guest_image" >/dev/null 2>&1 || true
   fi
   rm -rf "$tmp_dir"
 }
@@ -93,9 +101,17 @@ if [ "$mode" != "hosted" ]; then
         echo "iyi compiler not found in PATH" >&2
         exit 1
       fi
-      node_dir="$(ensure_node_bundle)"
-      echo "Cross-compiling gr-engine for linux-arm64..."
+      echo "Building the isolated Linux guest..."
       "$iyi_bin" build --cross-compile --target aarch64-linux-gnu -o "${tmp_dir}/gr-engine" cmd/gr_engine/main.iyi
+      "$iyi_bin" build cmd/gr_engine/path_guest.iyi -o "${tmp_dir}/path-guest" --no-color
+      mkdir -p "${tmp_dir}/image/.build"
+      container run --rm -v "${tmp_dir}:/opt/gr" ubuntu:24.04 sh -c '
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq && apt-get install -y -qq gcc libc6-dev >/dev/null 2>&1
+        cc -static /opt/gr/gr-engine.o -o /opt/gr/image/.build/gr-engine -lm -lpthread -ldl
+      '
+      cp images/linux/Dockerfile "${tmp_dir}/image/Dockerfile"
+      container build --arch arm64 --build-arg TARGETARCH=arm64 -t "$guest_image" "${tmp_dir}/image"
     fi
   else
     echo "cmd/gr_engine/main.iyi not present yet; skipping engine build and container start."
@@ -116,7 +132,17 @@ fi
 
 before_id="$(gh api "repos/${repo}/actions/workflows/${workflow_file}/runs?per_page=1" --jq '.workflow_runs[0].id // 0')"
 echo "Dispatching ${workflow_file} on ${repo} (${ref})..."
-if [ "$mode" != "hosted" ]; then
+if [ "$mode" = "engine" ] && [ "$path_miss" != "1" ]; then
+  default_route="$(route -n get default)"
+  host_if="$(printf '%s\n' "$default_route" | awk '/interface:/{print $2; exit}')"
+  lan_ip="$(printf '%s\n' "$default_route" | awk '/gateway:/{print $2; exit}')"
+  host_ip="$(ipconfig getifaddr "$host_if")"
+  if [ -z "$host_ip" ] || [ -z "$lan_ip" ]; then
+    echo "cannot determine donor interface and gateway for sandbox checks" >&2
+    exit 1
+  fi
+  gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f sandbox_checks=true -f "test_host=${host_ip}" -f "test_lan=${lan_ip}"
+elif [ "$mode" != "hosted" ]; then
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}"
 else
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "nonce=${nonce}"
@@ -140,20 +166,14 @@ run_url="$(gh api "repos/${repo}/actions/runs/${run_id}" --jq .html_url)"
 echo "Dispatched run ${run_id}: ${run_url}"
 
 if [ "$mode" != "hosted" ] && [ "$has_engine" = "1" ] && [ "$path_miss" != "1" ]; then
-  echo "Starting gr-engine in temporary Apple container..."
-  printf '%s' "$jit_config" | container run --rm -i --dns 1.1.1.1 \
-    -v "${tmp_dir}:/opt/gr:ro" \
-    -v "${node_dir}:/opt/node:ro" \
-    ubuntu:24.04 \
-    sh -c '
-      exec 3<&0 </dev/null
-      export DEBIAN_FRONTEND=noninteractive
-      apt-get update -qq && apt-get install -y -qq gcc libc6-dev git ca-certificates >/dev/null 2>&1
-      cc -static /opt/gr/gr-engine.o -o /tmp/gr-engine -lm -lpthread -ldl
-      export PATH="/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-      mkdir -p /tmp/work /tmp/tools
-      exec /tmp/gr-engine run --work /tmp/work --tools /tmp/tools <&3
-    ' >"${tmp_dir}/engine.log" 2>&1 &
+  echo "Starting gr-engine in an isolated guest..."
+  observed_ip="${GOOD_RUNNER_OBSERVED_IP:-}"
+  if [ -z "$observed_ip" ]; then
+    observed_ip="203.0.113.1"
+    echo "No observed public IP supplied; this run does not exercise router-hairpin refusal."
+  fi
+  GOOD_RUNNER_GUEST_IMAGE="$guest_image" GOOD_RUNNER_PATH_LEASE="$guest_lease" GOOD_RUNNER_OBSERVED_IP="$observed_ip" GOOD_RUNNER_TEST_HOST="${host_ip:-}" GOOD_RUNNER_TEST_LAN="${lan_ip:-}" \
+    "${tmp_dir}/path-guest" <<<"$jit_config" >"${tmp_dir}/engine.log" 2>&1 &
   engine_pid="$!"
 fi
 
@@ -174,11 +194,13 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     break
   fi
   if [ -n "$engine_pid" ] && ! kill -0 "$engine_pid" 2>/dev/null; then
-    wait "$engine_pid" || {
-      echo "gr-engine exited early; container output:" >&2
+    engine_status=0
+    wait "$engine_pid" || engine_status=$?
+    if [ "$engine_status" != "0" ]; then
+      echo "gr-engine exited early (status ${engine_status}); container output:" >&2
       cat "${tmp_dir}/engine.log" >&2 || true
       exit 1
-    }
+    fi
     engine_pid=""
   fi
   sleep 2
@@ -192,6 +214,10 @@ fi
 if [ "$conclusion" != "success" ]; then
   echo "canary run failed (run_id=${run_id}, conclusion=${conclusion}, url=${run_url})" >&2
   gh run view "$run_id" --repo "$repo" --log >&2 || true
+  if [ -f "${tmp_dir}/engine.log" ]; then
+    echo "isolated guest output:" >&2
+    cat "${tmp_dir}/engine.log" >&2
+  fi
   exit 1
 fi
 
@@ -221,11 +247,39 @@ else
     echo "checked-out commit missing from GitHub log" >&2
     exit 1
   fi
+  if [ "$mode" = "engine" ] && ! printf '%s' "$log_text" | grep -Fq "sandbox network checks passed"; then
+    echo "sandbox network check result missing from GitHub log" >&2
+    exit 1
+  fi
 fi
 
 if ! printf '%s' "$log_text" | grep -Eq "engine_rev=[^[:space:]]+" || printf '%s' "$log_text" | grep -Fq "engine_rev=unknown"; then
   echo "engine revision missing from GitHub log" >&2
   exit 1
+fi
+
+if [ -n "$engine_pid" ]; then
+  if ! wait "$engine_pid"; then
+    echo "isolated guest did not finish cleanly:" >&2
+    cat "${tmp_dir}/engine.log" >&2
+    exit 1
+  fi
+  engine_pid=""
+fi
+if [ "$mode" = "engine" ]; then
+  for denial in host lan metadata port25; do
+    if ! grep -Fq "egress denied ${denial}: " "${tmp_dir}/engine.log"; then
+      echo "host relay did not record the ${denial} denial" >&2
+      exit 1
+    fi
+  done
+fi
+if [ "$mode" != "hosted" ]; then
+  remaining="$(container ls --all --format json | jq --arg lease "$guest_lease" '[.[] | select(.configuration.labels["good-runner.lease"] == $lease)] | length')"
+  if [ "$remaining" != "0" ]; then
+    echo "canary sandbox remains after completion" >&2
+    exit 1
+  fi
 fi
 
 echo "Canary passed: ${run_url} (runner=${actual_runner})"

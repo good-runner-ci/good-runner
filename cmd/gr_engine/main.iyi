@@ -1,9 +1,11 @@
 # gr-engine binary entrypoint: run (--work DIR --tools DIR, JIT config on stdin) and guest (S3).
 module cmd/gr_engine/main
 
+import std/dir::{Dir}
 import std/env::{ENV}
 import std/file::{File}
 import std/http::{HTTP}
+import std/process::{ChildProcess, Process, ProcessStatus, Redirect}
 import std/tls::{TlsConfig, TlsVersion}
 import engine/broker::{BrokerClient, BrokerError, BrokerErrorKind, TaskAgentMessage, TaskAgentSession}
 import engine/jit::{JitConfig, JitError}
@@ -11,6 +13,8 @@ import engine/message::{RunnerJobRequestRef}
 import engine/oauth::{OAuthError, TokenClient}
 import engine/runservice::{RunServiceClient, RunServiceError}
 import engine/steps::{ENGINE_REVISION, StepsError, run_job}
+import guest/shim::{GuestShim, ListenSpec}
+import wire/guest::{GuestError, GuestEventKind}
 
 EXIT_OK              = 0
 EXIT_NO_JOB          = 2
@@ -28,10 +32,9 @@ def main : Int32
 
   sub = args[0]
   if sub == "guest"
-    print_err("gr-engine guest mode is not implemented in E1 (scheduled for S3)")
-    return EXIT_PROTOCOL_ERROR
+    return run_guest_mode(args)
   elsif sub != "run"
-    print_err("unknown subcommand #{sub.inspect}; expected 'run'")
+    print_err("unknown subcommand #{sub.inspect}; expected 'run' or 'guest'")
     return EXIT_PROTOCOL_ERROR
   end
 
@@ -214,6 +217,10 @@ def main : Int32
           return EXIT_PROTOCOL_ERROR
         end
 
+        if ENV["GOOD_RUNNER_EVENT_STREAM"]? == "1"
+          print_err("@@GR_EVENT:job_started:#{job_msg.job_id}")
+        end
+
         cancel_ch = Channel(Bool).new(1)
         stop_poll_ch = Channel(Bool).new(1)
         job_id = job_msg.job_id
@@ -268,6 +275,186 @@ private def print_err(msg : String) : Nil
     _ = f.close?
   else
     puts msg
+  end
+end
+
+private def run_guest_mode(args : Array(String)) : Int32
+  listen_arg = ""
+  work_dir = "/tmp/work"
+  tools_dir = "/tmp/tools"
+
+  i = 1
+  while i < args.size
+    arg = args[i]
+    if arg == "--listen" && i + 1 < args.size
+      listen_arg = args[i + 1]
+      i = i + 2
+    elsif arg == "--work" && i + 1 < args.size
+      work_dir = args[i + 1]
+      i = i + 2
+    elsif arg == "--tools" && i + 1 < args.size
+      tools_dir = args[i + 1]
+      i = i + 2
+    else
+      print_err("unknown or incomplete guest argument #{arg.inspect}")
+      return EXIT_PROTOCOL_ERROR
+    end
+  end
+
+  if listen_arg.empty?
+    print_err("usage: gr-engine guest --listen unix:PATH|vsock:PORT [--work DIR] [--tools DIR]")
+    return EXIT_PROTOCOL_ERROR
+  end
+
+  listen_spec = ListenSpec.parse(listen_arg)
+  if listen_spec.is_a?(GuestError)
+    print_err("invalid --listen: #{listen_spec.message}")
+    return EXIT_PROTOCOL_ERROR
+  end
+
+  dns_port = 53
+  if env_dns = ENV["GOOD_RUNNER_GUEST_DNS_PORT"]?
+    if p = env_dns.to_i?
+      dns_port = p
+    end
+  end
+
+  shim = GuestShim.bind(listen_spec, tcp_port: 0, dns_port: dns_port, bind_host: "0.0.0.0")
+  if shim.is_a?(GuestError)
+    print_err("failed to bind guest shim: #{shim.message}")
+    return EXIT_PROTOCOL_ERROR
+  end
+  defer shim.stop
+
+  {% if flag?(:linux) %}
+    if ENV["GOOD_RUNNER_SKIP_NET_SETUP"]? != "1"
+      net_res = GuestShim.setup_linux_network(shim.tcp_port, shim.dns_port)
+      if net_res.is_a?(GuestError)
+        print_err("failed to configure guest network redirect: #{net_res.message}")
+        return EXIT_PROTOCOL_ERROR
+      end
+    end
+  {% end %}
+
+  docker_proc = start_guest_dockerd
+
+  res = shim.serve_with_hello do |reply, ctrl|
+    ctrl.send_event(GuestEventKind::Listening, reply.lease_id)
+
+    Dir.mkdir_p(work_dir)
+    Dir.mkdir_p(tools_dir)
+
+    exe = Process.executable || "/usr/local/bin/gr-engine"
+    child = Process.spawn(
+      exe,
+      args: ["run", "--work", work_dir, "--tools", tools_dir],
+      input: Redirect::Pipe,
+      output: Redirect::Inherit,
+      error: Redirect::Pipe,
+      env: {
+        "GOOD_RUNNER_VERSION"      => reply.runner_version,
+        "GOOD_RUNNER_EVENT_STREAM" => "1",
+      }
+    )
+    if child.is_a?(Error)
+      print_err("failed to spawn gr-engine run: #{child.message}")
+      ctrl.send_event(GuestEventKind::JobFinished, "spawn_error")
+      EXIT_PROTOCOL_ERROR
+    else
+      _ = child.stdin.write(reply.jit_config)
+      _ = child.stdin.close
+
+      while true
+        line_res = child.stderr.read_line
+        case line_res
+        in String
+          if line_res.starts_with?("@@GR_EVENT:job_started:")
+            job_id = line_res[23, line_res.bytesize - 23]
+            ctrl.send_event(GuestEventKind::JobStarted, job_id)
+          else
+            if line_res.starts_with?("OAuth initialization failed:")
+              ctrl.send_event(GuestEventKind::Listening, "oauth_init_failed")
+            elsif line_res.starts_with?("broker create_session failed:")
+              lower = line_res.downcase
+              if lower.includes?("timeout") || lower.includes?("timed out") || lower.includes?("took past the time")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_timeout")
+              elsif lower.includes?("closed during the handshake") || lower.includes?("closed before answering")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_tls_peer_closed")
+              elsif lower.includes?("closed the connection without close_notify")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_tls_unexpected_eof")
+              elsif lower.includes?("certificate")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_certificate")
+              elsif lower.includes?("record that does not decrypt")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_tls_record")
+              elsif lower.includes?("dns") || lower.includes?("resolv") || lower.includes?("name lookup")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_dns")
+              elsif lower.includes?("tls") || lower.includes?("ssl")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_tls")
+              elsif lower.includes?("refused")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_refused")
+              else
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_failed")
+              end
+            elsif line_res.starts_with?("broker get_message")
+              ctrl.send_event(GuestEventKind::Listening, "broker_poll_failed")
+            end
+            print_err(line_res)
+          end
+        in Nil
+          break
+        in Cancelled
+          break
+        end
+      end
+
+      status = child.wait
+      code = status.is_a?(ProcessStatus) ? status.exit_code : EXIT_PROTOCOL_ERROR
+      stop_guest_dockerd(docker_proc)
+      docker_proc = nil
+      if code == EXIT_OK
+        ctrl.send_event(GuestEventKind::JobFinished, "0")
+        EXIT_OK
+      elsif code == EXIT_VERSION_REFUSED
+        ctrl.send_event(GuestEventKind::Refused, "runner_version")
+        EXIT_VERSION_REFUSED
+      elsif code == EXIT_NO_JOB
+        ctrl.send_event(GuestEventKind::JobFinished, "no_job")
+        EXIT_NO_JOB
+      else
+        ctrl.send_event(GuestEventKind::JobFinished, "error:#{code}")
+        EXIT_PROTOCOL_ERROR
+      end
+    end
+  end
+
+  stop_guest_dockerd(docker_proc)
+  if res.is_a?(GuestError)
+    print_err("guest shim failed: #{res.message}")
+    return EXIT_PROTOCOL_ERROR
+  end
+  res
+end
+
+private def start_guest_dockerd : ChildProcess?
+  {% if flag?(:linux) %}
+    return nil if ENV["GOOD_RUNNER_SKIP_DOCKERD"]? == "1"
+    return nil unless File.exists?("/usr/bin/dockerd")
+    proc = Process.spawn(
+      "sh",
+      args: ["-c", "exec dockerd --iptables=false --ip-forward=false --storage-driver=overlay2 >/tmp/dockerd.log 2>&1"],
+      input: Redirect::Null,
+      output: Redirect::Null,
+      error: Redirect::Null
+    )
+    return proc if proc.is_a?(ChildProcess)
+  {% end %}
+  nil
+end
+
+private def stop_guest_dockerd(proc : ChildProcess?) : Nil
+  if p = proc
+    _ = p.terminate
+    _ = p.wait
   end
 end
 

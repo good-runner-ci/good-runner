@@ -1,0 +1,119 @@
+# Runs a JIT canary through the same guest session and egress policy as the agent.
+module cmd/gr_engine/path_guest
+
+import std/env::{ENV}
+import std/file::{File}
+import std/process::{ChildProcess, Process, Redirect}
+import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
+import sandbox/applecontainer::{AppleContainerDriver, AppleContainerSandbox}
+import sandbox/driver::{Driver, SandboxError, Spec}
+import sandbox/egress::{HostEgress}
+import wire/lease::{Lease, Limits}
+
+def progress(message : String) : Nil
+  out = File.open?("/dev/stderr", "w")
+  if out.is_a?(Std::File::FileIO)
+    _ = out.write?("#{message}\n")
+    _ = out.close?
+  end
+end
+
+def watch_logs(g : IyiGroup, logs : ChildProcess) : Nil
+  g.spawn(unit: :same) do
+    while true
+      line = logs.stdout.read_line
+      break unless line.is_a?(String)
+      if line.includes?("OAuth initialization failed")
+        progress("guest log: oauth initialization failed")
+      elsif line.includes?("broker create_session failed")
+        progress("guest log: broker session failed")
+      elsif line.includes?("failed to configure guest network")
+        progress("guest log: network setup failed")
+      elsif line.includes?("panic:")
+        progress("guest log: runtime panic")
+      end
+    end
+    0
+  end
+end
+
+image = ENV["GOOD_RUNNER_GUEST_IMAGE"]? || ""
+observed = ENV["GOOD_RUNNER_OBSERVED_IP"]? || ""
+if image.empty? || observed.empty?
+  puts "guest image and observed IP are required"
+  exit 1
+end
+jit = STDIN.read_all.strip
+if jit.empty?
+  puts "missing JIT configuration"
+  exit 1
+end
+progress("checking host egress policy")
+test_host = ENV["GOOD_RUNNER_TEST_HOST"]? || ""
+test_lan = ENV["GOOD_RUNNER_TEST_LAN"]? || ""
+egress = HostEgress.new(->(ip : String, port : Int32, reason : String) do
+  if port == 80 && ip == test_host && !test_host.empty? && (reason.includes?("non-global") || reason.includes?("inside host interface subnet"))
+    progress("egress denied host: #{reason.includes?("inside host interface subnet") ? "host-subnet" : "non-global"}")
+  end
+  if port == 80 && ip == test_lan && !test_lan.empty? && (reason.includes?("non-global") || reason.includes?("inside host interface subnet"))
+    progress("egress denied lan: #{reason.includes?("inside host interface subnet") ? "host-subnet" : "non-global"}")
+  end
+  if port == 80 && ip == "169.254.169.254" && reason.includes?("non-global")
+    progress("egress denied metadata: non-global")
+  end
+  if port == 25 && ip == "1.1.1.1" && reason.includes?("only TCP 80 and 443")
+    progress("egress denied port25: port-policy")
+  end
+end)
+unless egress.update_observed_ip(observed)
+  puts "unable to establish a safe egress policy"
+  exit 1
+end
+limits = Limits.new(2, 4096, 20480, 600)
+lease_id = ENV["GOOD_RUNNER_PATH_LEASE"]? || ""
+if lease_id.empty?
+  puts "canary lease ID is required"
+  exit 1
+end
+lease = Lease.new(lease_id, "jwaldrip/good-runner", "linux", "arm64", "vm", image, jit, "2.339.0", 0_i64, limits)
+driver = AppleContainerDriver.new
+progress("starting guest sandbox")
+sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))
+if sandbox.is_a?(SandboxError)
+  puts "sandbox start failed: #{sandbox.message}"
+  exit 1
+end
+progress("starting guest session")
+stop_ch = Channel(Bool).new(1)
+result = group do |g|
+  log_process = nil.as(ChildProcess?)
+  if sandbox.is_a?(AppleContainerSandbox)
+    logs = Process.spawn("container", args: ["logs", "--follow", sandbox.container_id], input: Redirect::Null, output: Redirect::Pipe, error: Redirect::Null)
+    if logs.is_a?(ChildProcess)
+      log_process = logs
+      watch_logs(g, logs)
+    end
+  end
+  outcome = run_guest_session(lease, sandbox, stop_ch, egress) do |event|
+    detail = event.detail || ""
+    if detail == "oauth_init_failed" || detail.starts_with?("broker_session_") || detail == "broker_poll_failed"
+      progress("guest diagnostic: #{detail}")
+    else
+      progress("guest event: #{event.ev}")
+    end
+  end
+  if logs = log_process
+    _ = logs.terminate
+    _ = logs.wait
+  end
+  g.cancel_children
+  outcome
+end
+progress("guest session ended: #{result.kind}, #{result.detail || ""}")
+progress("destroying guest sandbox")
+destroyed = sandbox.destroy
+if destroyed.is_a?(SandboxError)
+  puts "sandbox cleanup failed: #{destroyed.message}"
+  exit 1
+end
+exit(result.kind == GuestSessionOutcomeKind::Completed ? 0 : 1)

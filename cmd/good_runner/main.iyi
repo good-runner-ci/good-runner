@@ -11,6 +11,8 @@ import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, enrol}
 import agent/loop::{AgentConfig, AgentError, RunnerAgent, StartupRecovery}
 import agent/state::{StateError, StateStore}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
+import sandbox/applecontainer::{AppleContainerDriver}
+import sandbox/egress::{HostEgress}
 
 DEFAULT_COORDINATOR_URL = "https://goodrunner.dev"
 
@@ -173,7 +175,7 @@ private def cmd_run(args : Array(String)) : Int32
 
   drivers = build_drivers(allow_bare_metal)
   cfg = AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms)
-  agent = RunnerAgent.new(store, drivers, cfg)
+  agent = RunnerAgent.new(store, drivers, cfg, HostEgress.new)
   stop_ch = Channel(Bool).new(1)
 
   group do |g|
@@ -278,10 +280,10 @@ private def cmd_status(args : Array(String)) : Int32
 end
 
 # Only cmd/* wires concrete sandbox drivers together (section 4.1).
-# Concrete sandbox drivers (applecontainer, firecracker, host, hyperv) are
-# registered here as their slices land.
 private def build_drivers(_allow_bare_metal : Bool) : DriverRegistry
-  DriverRegistry.new
+  registry = DriverRegistry.new
+  registry.register_with_policy(AppleContainerDriver.new)
+  registry
 end
 
 private def parse_positive_int(text : String) : Int32?
