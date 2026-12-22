@@ -336,7 +336,7 @@ impl Driver for FirecrackerDriver
       if failed
         return cleanup_after_failure(id, failed)
       end
-      config = %({"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/gr-init"},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":false}],"machine-config":{"vcpu_count":#{spec.limits.cpus},"mem_size_mib":#{spec.limits.memory_mb}},"vsock":{"guest_cid":3,"uds_path":"/vsock.sock"}})
+      config = %({"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 reboot=k panic=1 root=/dev/vda rw init=/sbin/gr-init"},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":false}],"machine-config":{"vcpu_count":#{spec.limits.cpus},"mem_size_mib":#{spec.limits.memory_mb}},"vsock":{"guest_cid":3,"uds_path":"/vsock.sock"}})
       written = File.write?("#{root}/config.json", config)
       if written.is_a?(Error)
         return cleanup_after_failure(id, SandboxError.new("cannot write Firecracker configuration"))
