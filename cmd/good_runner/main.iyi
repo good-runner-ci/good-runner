@@ -9,6 +9,7 @@ import std/tls::{TlsConfig, TlsVersion}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, enrol}
 import agent/loop::{AgentConfig, AgentError, RunnerAgent, StartupRecovery}
+import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
 import agent/state::{StateError, StateStore}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import sandbox/applecontainer::{AppleContainerDriver}
@@ -160,16 +161,12 @@ private def cmd_run(args : Array(String)) : Int32
     end
   end
 
-  lock = File.open?("/tmp/good-runner-agent.lock", "a", perm: 0o600)
-  if lock.is_a?(Error)
-    print_err("cannot open agent lock: #{lock.message}")
+  lock = acquire_agent_lock(host_lock_path)
+  if lock.is_a?(AgentLockError)
+    print_err(lock.message)
     return 1
   end
   defer lock.close
-  unless lock.try_flock_exclusive
-    print_err("another good-runner agent or reaper is active")
-    return 1
-  end
 
   store = StateStore.load(state_path)
   if store.is_a?(StateError)
@@ -229,16 +226,12 @@ private def cmd_reap(args : Array(String)) : Int32
     end
   end
 
-  lock = File.open?("/tmp/good-runner-agent.lock", "a", perm: 0o600)
-  if lock.is_a?(Error)
-    print_err("cannot open agent lock: #{lock.message}")
+  lock = acquire_agent_lock(host_lock_path)
+  if lock.is_a?(AgentLockError)
+    print_err(lock.message)
     return 1
   end
   defer lock.close
-  unless lock.try_flock_exclusive
-    print_err("another good-runner agent or reaper is active")
-    return 1
-  end
 
   store = StateStore.load(state_path)
   if store.is_a?(StateError)

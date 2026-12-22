@@ -802,6 +802,12 @@ pub struct HostRelay
     state.snapshot
   end
 
+  pub def self.reply_if_open(sock : IyiSocket, reply : TcpReply) : Bool
+    return false if sock.closed?
+    result = sock.write("#{reply.to_json}\n")
+    result.is_a?(Int32)
+  end
+
   pub def self.handle_tcp(
     guest_sock : IyiSocket,
     ip : String,
@@ -828,18 +834,17 @@ pub struct HostRelay
     end
     case upstream
     in Cancelled
-      _ = guest_sock.write("#{TcpReply.new(false, "cancelled").to_json}\n")
+      _ = reply_if_open(guest_sock, TcpReply.new(false, "cancelled"))
       return
     in SocketError
-      _ = guest_sock.write("#{TcpReply.new(false, upstream.reason).to_json}\n")
+      _ = reply_if_open(guest_sock, TcpReply.new(false, upstream.reason))
       return
     in IyiSocket
       nil
     end
     defer upstream.close
 
-    w = guest_sock.write("#{TcpReply.new(true).to_json}\n")
-    return unless w.is_a?(Int32)
+    return unless reply_if_open(guest_sock, TcpReply.new(true))
 
     if leftover.size > 0
       lw = upstream.write(leftover)
@@ -958,7 +963,7 @@ pub struct HostRelay
     {buf, pending}
   end
 
-  private def self.pipe_bidirectional(a : IyiSocket, b : IyiSocket) : Nil
+  pub def self.pipe_bidirectional(a : IyiSocket, b : IyiSocket) : Nil
     done = false
     group do |g|
       g.spawn(unit: :same) do

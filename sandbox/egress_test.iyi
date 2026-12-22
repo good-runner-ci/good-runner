@@ -6,17 +6,22 @@ import std/json::{JSON}
 import std/netip::{IP}
 import std/slice::{Bytes}
 import std/socket::{IPv4Address, IyiSocket, Resolver, SocketError}
+import std/time::{Time}
 import std/udp::{UdpSocket}
 import sandbox/driver::{Sandbox, SandboxError}
 import sandbox/egress::{DnsResponder, EgressPolicy, HostEgress, HostRelay, HostRelayResult, MAX_CONNECTIONS}
+import agent/guest::{GuestEgress, run_guest_session}
 import wire/guest::{GuestEvent, GuestEventKind, GuestRequest, HelloReply, POOL_SIZE, TcpReply}
+import wire/lease::{Lease, Limits}
 
 class LoopbackSandbox
   getter port : Int32
   property is_running : Bool
+  getter liveness_checks : Int32
 
   def initialize(@port : Int32)
     @is_running = true
+    @liveness_checks = 0
   end
 end
 
@@ -26,12 +31,140 @@ impl Sandbox for LoopbackSandbox
   end
 
   def running? : Bool
+    @liveness_checks = @liveness_checks + 1
     @is_running
   end
 
   def destroy : Nil | SandboxError
     @is_running = false
     nil
+  end
+end
+
+class BlockingEgress
+  property active : Int32
+
+  def initialize
+    @active = 0
+  end
+end
+
+impl GuestEgress for BlockingEgress
+  def update_observed_ip(ip : String) : Bool
+    true
+  end
+
+  def try_claim_stream : Bool
+    true
+  end
+
+  def release_stream : Nil
+  end
+
+  def handle_tcp(sock : IyiSocket, ip : String, port : Int32) : Nil
+    _ = sock.read(1)
+  end
+
+  def handle_dns(sock : IyiSocket) : Nil
+    @active = @active + 1
+    _ = sock.read(1)
+    @active = @active - 1
+  end
+end
+
+test "a completed TCP dial cannot reply to a closed lease socket" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  defer listener.close
+  guest = IyiSocket.connect("127.0.0.1", listener.local_port).or_panic
+  relay = listener.accept.or_panic
+  guest.close
+  relay.close
+  assert !HostRelay.reply_if_open(relay, TcpReply.new(false, "cancelled"))
+end
+
+test "closing a lease socket closes a silent upstream connection" do
+  first = IyiSocket.listen("127.0.0.1", 0)
+  second = IyiSocket.listen("127.0.0.1", 0)
+  defer first.close
+  defer second.close
+  guest = IyiSocket.connect("127.0.0.1", first.local_port).or_panic
+  guest_relay = first.accept.or_panic
+  upstream_relay = IyiSocket.connect("127.0.0.1", second.local_port).or_panic
+  upstream = second.accept.or_panic
+  group do |g|
+    g.spawn(unit: :same) do
+      HostRelay.pipe_bidirectional(guest_relay, upstream_relay)
+      0
+    end
+    _ = sleep(20)
+    guest_relay.close
+    upstream.read_timeout_ms = 2000
+    result = upstream.read(1)
+    assert result.is_a?(String) && result.empty?
+  end
+  guest.close unless guest.closed?
+  upstream.close unless upstream.closed?
+end
+
+test "invalid guest requests cannot force a liveness probe per connection" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  defer listener.close
+  sandbox = LoopbackSandbox.new(listener.local_port)
+  lease = Lease.new("churn", "", "linux", "arm64", "vm", "", "", "", 0_i64, Limits.new(0, 0, 0, 0))
+  stop = Channel(Bool).new(1)
+  group do |g|
+    g.spawn(unit: :same) do
+      _ = run_guest_session(lease, sandbox, stop, BlockingEgress.new, dial_retry_ms: 1) { |_event| nil }
+      0
+    end
+    started = Time.monotonic_nanoseconds.to_i64
+    20.times do
+      sock = listener.accept.or_panic
+      _ = sock.write("invalid\n").or_panic
+      sock.read_timeout_ms = 2000
+      result = sock.read(1)
+      assert result.is_a?(String) && result.empty?
+      sock.close
+    end
+    elapsed = Time.monotonic_nanoseconds.to_i64 - started
+    max_checks = ((elapsed + 999_999_999_i64) / 1_000_000_000_i64).to_i32 + 1
+    assert sandbox.liveness_checks <= max_checks
+    _ = stop.send(true)
+  end
+end
+
+test "one lease cannot hold more than 128 claimed DNS streams" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  defer listener.close
+  sandbox = LoopbackSandbox.new(listener.local_port)
+  lease = Lease.new("claim-limit", "", "linux", "arm64", "vm", "", "", "", 0_i64, Limits.new(0, 0, 0, 0))
+  stop = Channel(Bool).new(1)
+  egress = BlockingEgress.new
+  group do |g|
+    g.spawn(unit: :same) do
+      _ = run_guest_session(lease, sandbox, stop, egress) { |_event| nil }
+      0
+    end
+    held = [] of IyiSocket
+    128.times do
+      sock = listener.accept.or_panic
+      _ = sock.write("#{GuestRequest.dns.to_json}\n").or_panic
+      held << sock
+    end
+    waited = 0
+    while egress.active < 128 && waited < 2000
+      _ = sleep(10)
+      waited = waited + 10
+    end
+    assert egress.active == 128
+    refused = listener.accept.or_panic
+    _ = refused.write("#{GuestRequest.dns.to_json}\n").or_panic
+    refused.read_timeout_ms = 2000
+    result = refused.read(1)
+    assert result.is_a?(String) && result.empty?
+    refused.close
+    _ = stop.send(true)
+    held.each { |sock| sock.close unless sock.closed? }
   end
 end
 

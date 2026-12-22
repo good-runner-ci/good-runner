@@ -36,6 +36,21 @@ impl Sandbox for UnixSandbox
   end
 end
 
+test "loopback TCP DNS reaches a nonstandard listener before the loopback exemption" do
+  rules = GuestShim.output_nat_rules(8080, 1053)
+  redirect = rules[0]
+  assert redirect.includes?("127.0.0.0/8")
+  assert redirect.includes?("--dport")
+  assert redirect.includes?("53")
+  assert redirect.includes?("REDIRECT")
+  assert redirect.includes?("1053")
+  assert rules[1].includes?("RETURN")
+
+  default_rules = GuestShim.output_nat_rules(8080, 53)
+  assert default_rules[0].includes?("RETURN")
+  assert !default_rules[0].includes?("--dport")
+end
+
 test "parses valid and invalid listen specs" do
   u = ListenSpec.parse("unix:/run/gr-guest.sock")
   assert u.is_a?(ListenSpec)

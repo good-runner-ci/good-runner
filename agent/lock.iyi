@@ -1,0 +1,36 @@
+# Serialize the running agent and recovery command on the host.
+module agent/lock
+
+import std/env::{ENV}
+import std/file::{File, FileIO}
+
+pub struct AgentLockError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+impl Error for AgentLockError
+  def message : String
+    @message
+  end
+end
+
+pub def host_lock_path : String
+  {% if flag?(:win32) %}
+    "#{ENV["TEMP"]? || "C:/Windows/Temp"}/good-runner-agent.lock"
+  {% else %}
+    "/tmp/good-runner-agent.lock"
+  {% end %}
+end
+
+pub def acquire_agent_lock(path : String) : FileIO | AgentLockError
+  lock = File.open?(path, "a", perm: 0o600)
+  return AgentLockError.new("cannot open agent lock: #{lock.message}") if lock.is_a?(Error)
+  unless lock.try_flock_exclusive
+    lock.close
+    return AgentLockError.new("another good-runner agent or reaper is active")
+  end
+  lock
+end

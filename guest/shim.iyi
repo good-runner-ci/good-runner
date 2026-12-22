@@ -118,6 +118,18 @@ pub class GuestShim
     GuestShim.new(ctrl, tcp, udp_res, dns_tcp)
   end
 
+  pub def self.output_nat_rules(tcp_port : Int32, dns_port : Int32) : Array(Array(String))
+    rules = [] of Array(String)
+    if dns_port != 53
+      rules << ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s]
+    end
+    rules << ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-j", "RETURN"]
+    rules << ["-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s]
+    rules << ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s]
+    rules << ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j", "REDIRECT", "--to-ports", tcp_port.to_s]
+    rules
+  end
+
   # Configures Linux guest routing, /etc/resolv.conf, and iptables-legacy NAT redirect.
   pub def self.setup_linux_network(tcp_port : Int32, dns_port : Int32) : Nil | GuestError
     {% unless flag?(:linux) %}
@@ -135,13 +147,9 @@ pub class GuestShim
 
       _ = Process.run("update-alternatives", ["--set", "iptables", "/usr/sbin/iptables-legacy"])
       run_net_cmd("iptables-legacy", ["-t", "nat", "-F", "OUTPUT"])!
-      if dns_port != 53
-        run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!
+      output_nat_rules(tcp_port, dns_port).each do |rule|
+        run_net_cmd("iptables-legacy", rule)!
       end
-      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-j", "RETURN"])!
-      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!
-      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!
-      run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j", "REDIRECT", "--to-ports", tcp_port.to_s])!
 
       run_net_cmd("iptables-legacy", ["-t", "nat", "-F", "PREROUTING"])!
       run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "PREROUTING", "!", "-i", "lo", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!

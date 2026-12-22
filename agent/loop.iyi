@@ -69,6 +69,16 @@ pub struct SyncStepResult
   end
 end
 
+pub def ipv4_hosts(host : String, addresses : Array(IPAddress)) : String
+  hosts = String::Builder.new
+  addresses.each do |address|
+    if address.is_a?(IPv4Address)
+      hosts << address.to_s << " " << host << "\n"
+    end
+  end
+  hosts.to_s
+end
+
 pub class CoordinatorClient
   pub def self.sync(store : StateStore, req : SyncRequest, timeout_ms : Int32 = 35000) : SyncResponse | AgentError
     unless store.enrolled?
@@ -114,16 +124,11 @@ pub class CoordinatorClient
     in Array(IPAddress)
       nil
     end
-    hosts = String::Builder.new
-    addresses.each do |address|
-      if address.is_a?(IPv4Address)
-        hosts << address.to_s << " " << host << "\n"
-      end
-    end
-    if hosts.bytesize == 0
+    hosts = ipv4_hosts(host, addresses)
+    if hosts.empty?
       return AgentError.new(AgentErrorKind::HttpFailure, "coordinator has no IPv4 address")
     end
-    resolver = Resolver.from_config(ResolvConf.new, hosts.to_s)
+    resolver = Resolver.from_config(ResolvConf.new, hosts)
     client = HTTPClient.new(timeout_ms: timeout_ms, resolver: resolver)
     defer client.close
     resp = client.request("POST", url, headers: headers, body: body, redirects: 0)
