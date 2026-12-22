@@ -272,8 +272,20 @@ impl Driver for FirecrackerDriver
       return SandboxError.new("rootfs exceeds disk limit") if File.size(spec.image) > size
       id = "gr-#{Random::Secure.hex(16)}"
       root = "#{jail_dir(id)}/root"
-      failed = command("mkdir", ["-p", record_dir, root])
+      parent = "#{@jail_base}/#{@firecracker_path.split('/').last}"
+      failed = command("mkdir", ["-p", record_dir, parent])
       return failed if failed
+      failed = command("mkdir", [jail_dir(id)])
+      return failed if failed
+      failed = command("mkdir", [root])
+      if failed
+        _ = command("rm", ["-rf", jail_dir(id)])
+        return failed
+      end
+      if File.exists?("#{record_dir}/#{id}")
+        _ = command("rm", ["-rf", jail_dir(id)])
+        return SandboxError.new("Firecracker instance record already exists")
+      end
       recorded = File.write?("#{record_dir}/#{id}", spec.lease_id)
       if recorded.is_a?(Error)
         failed = command("rm", ["-rf", jail_dir(id)])
@@ -282,7 +294,13 @@ impl Driver for FirecrackerDriver
       end
       failed = command("ip", ["netns", "add", id])
       if failed
-        return cleanup_after_failure(id, failed)
+        # A failed add does not establish ownership of a namespace with this
+        # name. Never delete it: it may belong to another VM.
+        jail_failure = command("rm", ["-rf", jail_dir(id)])
+        return jail_failure if jail_failure
+        record_failure = command("rm", ["-f", "#{record_dir}/#{id}"])
+        return record_failure if record_failure
+        return SandboxError.new("#{failed.message}; namespace ownership was not established")
       end
       failed = command("cp", [spec.image, "#{root}/rootfs.ext4"])
       if failed
