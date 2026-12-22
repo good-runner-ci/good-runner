@@ -16,6 +16,7 @@ require_cmd() {
 
 require_cmd gcloud
 require_cmd gh
+require_cmd jq
 
 if ! gcloud auth list --filter=status:ACTIVE --format="value(account)" | grep -q .; then
   echo "No active gcloud account. Run: gcloud auth login" >&2
@@ -108,9 +109,11 @@ gcloud services enable \
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format="value(projectNumber)")"
 
 # 5. Create $100/month budget alert on the billing account (idempotent)
-if ! gcloud billing budgets list --billing-account="$BILLING_ACCOUNT" --format="value(displayName)" | grep -Fxq "$BUDGET_NAME"; then
+budgets="$(gcloud billing budgets list --billing-account="$BILLING_ACCOUNT" --billing-project="$PROJECT_ID" --format="value(displayName)")"
+if ! grep -Fxq "$BUDGET_NAME" <<<"$budgets"; then
   gcloud billing budgets create \
     --billing-account="$BILLING_ACCOUNT" \
+    --billing-project="$PROJECT_ID" \
     --display-name="$BUDGET_NAME" \
     --budget-amount=100USD \
     --filter-projects="projects/${PROJECT_NUMBER}" \
@@ -288,13 +291,18 @@ fi
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${DEPLOYER_SA}" \
   --role="projects/${PROJECT_ID}/roles/${DEPLOYER_ROLE_ID}" \
+  --condition=None \
   --quiet >/dev/null
 
-ALLOWED_ROLES="'roles/artifactregistry.repoAdmin', 'roles/artifactregistry.writer', 'roles/cloudscheduler.admin', 'roles/cloudsql.admin', 'roles/cloudsql.client', 'roles/dns.admin', 'roles/iam.serviceAccountAdmin', 'roles/iam.serviceAccountUser', 'roles/iam.workloadIdentityPoolAdmin', 'roles/iam.workloadIdentityPoolViewer', 'roles/logging.configWriter', 'roles/run.admin', 'roles/secretmanager.viewer', 'roles/serviceusage.serviceUsageAdmin', 'roles/viewer', 'projects/${PROJECT_ID}/roles/${DEPLOYER_ROLE_ID}', 'projects/${PROJECT_ID}/roles/${PROJECT_IAM_ROLE_ID}'"
+ALLOWED_ROLES="'roles/cloudsql.client', 'roles/iam.workloadIdentityPoolViewer', 'roles/secretmanager.viewer', 'roles/viewer'"
+condition_file="$(mktemp "${TMPDIR:-/tmp}/good-runner-iam-condition.XXXXXX")"
+trap 'rm -f -- "$condition_file"' EXIT
+jq -n --arg expression "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly([${ALLOWED_ROLES}])" \
+  '{title: "terraform-managed-roles-only", description: "Restrict setIamPolicy grants to the exact roles declared in Terraform.", expression: $expression}' > "$condition_file"
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${DEPLOYER_SA}" \
   --role="projects/${PROJECT_ID}/roles/${PROJECT_IAM_ROLE_ID}" \
-  --condition="title=terraform-managed-roles-only,description=Restrict setIamPolicy grants to the exact roles declared in Terraform.,expression=api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly([${ALLOWED_ROLES}])" \
+  --condition-from-file="$condition_file" \
   --quiet >/dev/null
 
 for role in \
@@ -312,6 +320,7 @@ for role in \
   gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:${DEPLOYER_SA}" \
     --role="$role" \
+    --condition=None \
     --quiet >/dev/null
 done
 
@@ -322,6 +331,7 @@ for role in \
   gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:${PLANNER_SA}" \
     --role="$role" \
+    --condition=None \
     --quiet >/dev/null
 done
 
