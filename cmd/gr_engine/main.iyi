@@ -11,6 +11,7 @@ import engine/broker::{BrokerClient, BrokerError, BrokerErrorKind, TaskAgentMess
 import engine/jit::{JitConfig, JitError}
 import engine/message::{RunnerJobRequestRef}
 import engine/oauth::{OAuthError, TokenClient}
+import engine/platform::{runner_os, runner_arch}
 import engine/runservice::{RunServiceClient, RunServiceError}
 import engine/steps::{ENGINE_REVISION, StepsError, run_job}
 import guest/shim::{GuestShim, ListenSpec}
@@ -97,9 +98,9 @@ def main : Int32
 
   runner_version = ENV["GOOD_RUNNER_VERSION"]? || DEFAULT_RUNNER_VERSION
   broker = BrokerClient.new(cfg.runner.server_url_v2, oauth)
-  os_desc = "Linux"
-  runner_os = "Linux"
-  runner_arch = "ARM64"
+  os_desc = runner_os
+  platform_os = runner_os
+  platform_arch = runner_arch
 
   sess_res = broker.create_session(
     "#{cfg.runner.agent_name} (#{ENGINE_REVISION})",
@@ -129,8 +130,8 @@ def main : Int32
       session_id,
       poll_status,
       runner_version,
-      runner_os,
-      runner_arch,
+      platform_os,
+      platform_arch,
       cfg.runner.disable_update
     )
     case msg_res
@@ -167,8 +168,8 @@ def main : Int32
             req_ref.runner_request_id,
             "Busy",
             runner_version,
-            runner_os,
-            runner_arch
+            platform_os,
+            platform_arch
           )
           if ack_res.is_a?(BrokerError)
             broker.delete_session(session_id)
