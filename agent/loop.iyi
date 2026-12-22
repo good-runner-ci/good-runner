@@ -244,6 +244,10 @@ pub class RunnerAgent
     end
 
     @last_observed_ip = resp.observed_ip
+    egress_ready = true
+    if egress = @egress
+      egress_ready = egress.update_observed_ip(resp.observed_ip)
+    end
     @pending_update = resp.update
 
     stopped_count = 0
@@ -255,7 +259,10 @@ pub class RunnerAgent
 
     started_count = 0
     resp.start.each do |lease|
-      if start_lease(g, lease)
+      if !egress_ready
+        _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
+        signal_wake
+      elsif start_lease(g, lease)
         started_count = started_count + 1
       end
     end

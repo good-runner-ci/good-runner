@@ -7,7 +7,7 @@ import std/slice::{Bytes}
 import std/socket::{IPv4Address, IyiSocket, Resolver, SocketError}
 import std/udp::{UdpSocket}
 import sandbox/driver::{Sandbox, SandboxError}
-import sandbox/egress::{DnsResponder, EgressPolicy, HostRelay, HostRelayResult, MAX_CONNECTIONS}
+import sandbox/egress::{DnsResponder, EgressPolicy, HostEgress, HostRelay, HostRelayResult, MAX_CONNECTIONS}
 import wire/guest::{GuestEvent, GuestEventKind, GuestRequest, HelloReply, POOL_SIZE, TcpReply}
 
 class LoopbackSandbox
@@ -91,11 +91,19 @@ test "egress policy allows global IPv4 on 80 and 443 and refuses everything else
 end
 
 test "discover_host_subnets detects host loopback subnet" do
-  subnets = EgressPolicy.discover_host_subnets
+  subnets = EgressPolicy.discover_host_subnets.or_panic
   assert !subnets.empty?
-  policy = EgressPolicy.from_host(observed_ip: "93.184.216.34")
+  policy = EgressPolicy.from_host(observed_ip: "93.184.216.34").or_panic
   assert !policy.check_tcp("127.0.0.1", 443).nil?
   assert !policy.check_tcp("93.184.216.34", 443).nil?
+end
+
+test "egress refuses missing or invalid observed host address" do
+  egress = HostEgress.new
+  assert !egress.update_observed_ip("")
+  assert !egress.update_observed_ip("invalid")
+  assert egress.update_observed_ip("8.8.4.4")
+  assert !egress.update_observed_ip("")
 end
 
 test "dns responder returns empty NOERROR for AAAA and resolves A against local DNS" do

@@ -9,6 +9,7 @@ import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestOp, GuestReques
 import wire/lease::{EndReason, Lease}
 
 pub trait GuestEgress
+  abstract def update_observed_ip(ip : String) : Bool
   abstract def handle_tcp(sock : IyiSocket, ip : String, port : Int32) : Nil
   abstract def handle_dns(sock : IyiSocket) : Nil
 end
@@ -216,21 +217,27 @@ pub def run_guest_session(
               end
               break
             in GuestOp::Tcp
-              if eg = egress
-                ip = req.ip || ""
-                port = req.port || 0
-                eg.handle_tcp(sock, ip, port)
-              else
-                _ = sock.write(TcpReply.new(false, "egress policy disabled").to_json + "\n")
+              ip = req.ip || ""
+              port = req.port || 0
+              g.spawn(unit: :same) do
+                if eg = egress
+                  eg.handle_tcp(sock, ip, port)
+                else
+                  _ = sock.write(TcpReply.new(false, "egress policy disabled").to_json + "\n")
+                end
+                open_sockets.delete(sid)
+                sock.close unless sock.closed?
+                0
               end
-              open_sockets.delete(sid)
-              sock.close unless sock.closed?
             in GuestOp::Dns
-              if eg = egress
-                eg.handle_dns(sock)
+              g.spawn(unit: :same) do
+                if eg = egress
+                  eg.handle_dns(sock)
+                end
+                open_sockets.delete(sid)
+                sock.close unless sock.closed?
+                0
               end
-              open_sockets.delete(sid)
-              sock.close unless sock.closed?
             end
           end
         end

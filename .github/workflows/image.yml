@@ -1,0 +1,51 @@
+name: Linux guest image
+
+on:
+  pull_request:
+    paths:
+      - 'images/linux/**'
+      - 'guest/**'
+      - 'engine/**'
+      - 'wire/**'
+      - 'cmd/gr_engine/**'
+      - 'iyi.mod'
+      - 'iyi.sum'
+      - '.github/workflows/image.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'images/linux/**'
+      - 'guest/**'
+      - 'engine/**'
+      - 'wire/**'
+      - 'cmd/gr_engine/**'
+      - 'iyi.mod'
+      - 'iyi.sum'
+      - '.github/workflows/image.yml'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  image:
+    name: Build Linux guest image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: image-${{ matrix.arch }}
+      - name: Build guest image
+        run: docker build --build-arg TARGETARCH=${{ matrix.arch }} -f images/linux/Dockerfile -t good-runner-guest:${{ matrix.arch }} .

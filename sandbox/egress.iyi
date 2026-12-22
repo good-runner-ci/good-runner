@@ -12,6 +12,7 @@ import std/slice::{Bytes}
 import std/socket::{IPv4Address, IPAddress, IyiSocket, Resolver, SocketError}
 import std/udp::{UdpSocket}
 import sandbox/driver::{Sandbox, SandboxError}
+import agent/guest::{GuestEgress}
 import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestOp, GuestRequest, HelloReply, MAX_LINE_BYTES, POOL_SIZE, PROTO_VERSION, TcpReply}
 
 pub MAX_CONNECTIONS  = 256
@@ -60,15 +61,19 @@ pub struct EgressPolicy
   pub def self.from_host(
     observed_ip : String = "",
     max_connections : Int32 = MAX_CONNECTIONS,
-  ) : EgressPolicy
+  ) : EgressPolicy | SandboxError
+    return SandboxError.new("observed host IP is required") if observed_ip.empty?
+    subnets = discover_host_subnets
+    return subnets if subnets.is_a?(SandboxError)
     set = PrefixSet.new
-    discover_host_subnets.each do |pref|
+    subnets.each do |pref|
       set.add(pref)
     end
     obs = nil.as(IP?)
     unless observed_ip.empty?
       parsed = IP.parse_v4(observed_ip)
-      obs = parsed if parsed.is_a?(IP)
+      return SandboxError.new("invalid observed host IP") if parsed.is_a?(NetipError)
+      obs = parsed
     end
     EgressPolicy.new(set, obs, max_connections)
   end
@@ -97,7 +102,7 @@ pub struct EgressPolicy
   end
 
   # Discovers all IPv4 subnets attached to local host interfaces.
-  pub def self.discover_host_subnets : Array(Prefix)
+  pub def self.discover_host_subnets : Array(Prefix) | SandboxError
     found = [] of Prefix
     {% if flag?(:darwin) %}
       head = Pointer(UInt8).new(0_u64)
@@ -112,15 +117,22 @@ pub struct EgressPolicy
           mask_ptr = (cur + 32_i64).as(Pointer(Pointer(UInt8))).value
           if addr_ptr.address != 0_u64 && addr_ptr[1] == 2_u8
             ip = IP.v4(addr_ptr[4], addr_ptr[5], addr_ptr[6], addr_ptr[7])
-            plen = 32
-            if mask_ptr.address != 0_u64 && (mask_ptr[1] == 2_u8 || mask_ptr[1] == 0_u8)
-              plen = netmask_prefix_len(mask_ptr[4], mask_ptr[5], mask_ptr[6], mask_ptr[7])
+            if mask_ptr.address == 0_u64 || (mask_ptr[1] != 2_u8 && mask_ptr[1] != 0_u8)
+              LibC.freeifaddrs(head)
+              return SandboxError.new("missing IPv4 interface netmask")
+            end
+            plen = netmask_prefix_len(mask_ptr[4], mask_ptr[5], mask_ptr[6], mask_ptr[7])
+            if plen < 0
+              LibC.freeifaddrs(head)
+              return SandboxError.new("invalid IPv4 interface netmask")
             end
             found << ip.prefix(plen)
           end
           cur = next_ptr
         end
         LibC.freeifaddrs(head.as(Pointer(UInt8)))
+      else
+        return SandboxError.new("cannot discover host interfaces")
       end
     {% elsif flag?(:linux) %}
       res = Process.run("ip", ["-4", "-o", "addr", "show"])
@@ -132,31 +144,36 @@ pub struct EgressPolicy
             if tokens[idx] == "inet"
               cand = tokens[idx + 1]
               slash_or = Prefix.parse(cand, mask: true)
-              if slash_or.is_a?(Prefix)
-                found << slash_or
-              end
+              return SandboxError.new("invalid IPv4 interface prefix") if slash_or.is_a?(NetipError)
+              found << slash_or
               break
             end
             idx = idx + 1
           end
         end
+      else
+        return SandboxError.new("cannot discover host interfaces")
       end
+    {% else %}
+      return SandboxError.new("host interface discovery is unsupported")
     {% end %}
+    return SandboxError.new("no IPv4 host interfaces discovered") if found.empty?
     found
   end
 
   private def self.netmask_prefix_len(b0 : UInt8, b1 : UInt8, b2 : UInt8, b3 : UInt8) : Int32
     val = (b0.to_u32 << 24) | (b1.to_u32 << 16) | (b2.to_u32 << 8) | b3.to_u32
-    return 32 if val == 0_u32
     len = 0
     bit = 31
+    saw_zero = false
     while bit >= 0
       if ((val >> bit) & 1_u32) == 1_u32
+        return -1 if saw_zero
         len = len + 1
-        bit = bit - 1
       else
-        break
+        saw_zero = true
       end
+      bit = bit - 1
     end
     len
   end
@@ -375,7 +392,7 @@ pub struct HostRelayResult
 end
 
 class RelayState
-  getter policy : EgressPolicy
+  property policy : EgressPolicy
   getter lease_id : String
   getter jit_config : String
   getter runner_version : String
@@ -501,6 +518,43 @@ class RelayCounters
     @tcp_allowed = 0
     @tcp_denied = 0
     @event_lines = [] of String
+  end
+end
+
+# The agent owns the connection pool. This object handles only claimed egress
+# streams and shares the TCP limit across all active leases.
+pub class HostEgress
+  @state : RelayState
+  @ready : Bool
+
+  def initialize
+    resolver, servers = DnsResponder.clean_system_resolver
+    @state = RelayState.new(EgressPolicy.new(PrefixSet.new), "", "", "", resolver, servers)
+    @ready = false
+  end
+end
+
+impl GuestEgress for HostEgress
+  def update_observed_ip(ip : String) : Bool
+    @ready = false
+    policy = EgressPolicy.from_host(ip)
+    return false if policy.is_a?(SandboxError)
+    @state.policy = policy
+    @ready = true
+    true
+  end
+
+  def handle_tcp(sock : IyiSocket, ip : String, port : Int32) : Nil
+    unless @ready
+      _ = sock.write("#{TcpReply.new(false, "host egress policy unavailable").to_json}\n")
+      return
+    end
+    HostRelay.handle_tcp(sock, ip, port, Bytes.new(0), @state)
+  end
+
+  def handle_dns(sock : IyiSocket) : Nil
+    return unless @ready
+    HostRelay.handle_dns(sock, Bytes.new(0), @state)
   end
 end
 
@@ -786,7 +840,7 @@ pub struct HostRelay
     GuestEvent.new(kind, detail)
   end
 
-  private def self.handle_tcp(
+  pub def self.handle_tcp(
     guest_sock : IyiSocket,
     ip : String,
     port : Int32,
@@ -829,7 +883,7 @@ pub struct HostRelay
     pipe_bidirectional(guest_sock, upstream)
   end
 
-  private def self.handle_dns(
+  pub def self.handle_dns(
     guest_sock : IyiSocket,
     leftover : Bytes,
     state : RelayState,
