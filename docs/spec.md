@@ -213,8 +213,9 @@ Without that acceptance, only donors the maintainer approves by name get the rep
 |---|---|---|
 | Donor steals code or secrets | Maintainer's explicit public-help acceptance, or per-machine approval, each with a plain warning | A donor can read everything the job sees. The UI says so |
 | Donor fakes a green result | UI and docs say donated results are not release evidence | Not detectable. Rerun on a trusted runner |
-| Job attacks the donor's host or LAN | VM per job, no network card, egress policy, destroyed after | Hypervisor escape |
+| Job attacks the donor's host or LAN | VM per job, no network card, egress policy, destroyed after | Hypervisor escape. A host route change between the route lookup and the TCP connect can send a connection over a non-default route |
 | Job abuses the donor's IP | Ports 80/443 only, connection cap, wall limit (60 min unapproved, 360 approved) | Web abuse is possible. The donor sees each run link and can block a repo |
+| Job exhausts donor storage | Apple container applies CPU and memory limits, and the agent applies the wall limit | Apple container exposes no per-container writable-disk quota or host stdout/stderr log cap. Both can consume donor storage |
 | Maintainer mines coins | Donors choose repos; per-repo cap; report and suspend | Needs a human to handle reports |
 | Donor hoards leases | 60 s and 180 s deadlines, pause after three | A stalled running job ends at GitHub's timeout |
 | Stolen machine key | Sequence check freezes both copies; approval is per key; one-click revoke | Jobs taken before the real machine next syncs |
