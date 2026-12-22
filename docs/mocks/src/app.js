@@ -609,17 +609,26 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("pointerdown", (e) => {
   const grip = e.target.closest(".grip"); if (!grip || e.button) return;
   e.preventDefault();
-  const li = grip.closest("li"), ol = li.parentNode; let from = e.clientY, moved = false;
+  const li = grip.closest("li"), ol = li.parentNode; let from = e.clientY, y = from, moved = false, frame = 0;
   grip.setPointerCapture(e.pointerId); li.classList.add("drag");
-  const move = (ev) => {
-    let dy = ev.clientY - from; if (Math.abs(dy) > 3) moved = true;
-    const prev = li.previousElementSibling, nxt = li.nextElementSibling;
-    if (dy < 0 && prev && -dy > prev.offsetHeight / 2) { from -= prev.offsetHeight; ol.insertBefore(li, prev); }
-    else if (dy > 0 && nxt && dy > nxt.offsetHeight / 2) { from += nxt.offsetHeight; ol.insertBefore(nxt, li); }
-    li.style.transform = `translateY(${ev.clientY - from}px)`;
+  const place = () => {
+    if (Math.abs(y - from) > 3) moved = true;
+    // Only the neighbours move in the document: detaching the dragged row would drop its pointer capture.
+    for (let prev; (prev = li.previousElementSibling) && from - y > prev.offsetHeight / 2;) { from -= prev.offsetHeight; ol.insertBefore(prev, li.nextElementSibling); }
+    for (let nxt; (nxt = li.nextElementSibling) && y - from > nxt.offsetHeight / 2;) { from += nxt.offsetHeight; ol.insertBefore(nxt, li); }
+    const low = li.previousElementSibling ? -Infinity : -12, high = li.nextElementSibling ? Infinity : 12;
+    li.style.transform = `translateY(${Math.min(high, Math.max(low, y - from))}px)`;
     $$("li", ol).forEach((x, i) => { const n = $(".n", x); if (n) n.textContent = i + 1; });
   };
+  const move = (ev) => { y = ev.clientY; place(); };
+  const edge = () => { // the page follows when the finger nears the top or bottom
+    const by = y < 90 ? -9 : y > innerHeight - 90 ? 9 : 0;
+    if (by && moved) { const was = scrollY; scrollBy(0, by); from -= scrollY - was; place(); }
+    frame = requestAnimationFrame(edge);
+  };
+  frame = requestAnimationFrame(edge);
   const up = () => {
+    cancelAnimationFrame(frame);
     grip.removeEventListener("pointermove", move); grip.removeEventListener("pointerup", up); grip.removeEventListener("pointercancel", up);
     S.order = $$("li", ol).map((x) => x.dataset.repo); render();
     if (moved) toast(`${li.dataset.repo} is now number ${S.order.indexOf(li.dataset.repo) + 1}`);

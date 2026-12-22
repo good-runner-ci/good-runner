@@ -306,7 +306,9 @@ dialog p, dialog .field, dialog .tick, dialog .row { margin-top: 14px; }
   .sides a:last-child { background: var(--pink); }
   .sides a:not([aria-current]) { box-shadow: inset 0 -9px 9px -8px rgb(18 57 43 / 0.45); font-weight: 550; }
   header.top { padding-top: 10px; gap: 0 20px; }
-  .who { gap: 0; } .who .link { display: none; }
+  .mark { font-size: 20px; }
+  .who { gap: 12px; font-size: 14px; }
+  .hero .who { font-size: 16px; }
   .nav { order: 3; width: 100%; justify-content: space-between; gap: 0 12px; }
   .rank > li { grid-template-columns: 50px minmax(0, 1fr); }
   .rank .n { font-size: 42px; }
