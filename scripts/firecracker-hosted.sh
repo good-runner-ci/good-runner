@@ -13,15 +13,19 @@ lan_ip=$(printf '%s\n' "$route" | awk '{for(i=1;i<=NF;i++) if($i=="via") {print 
 host_ip=$(ip -4 -o addr show dev "$host_if" | awk '{split($4,a,"/"); print a[1]; exit}')
 test -n "$host_ip" && test -n "$lan_ip"
 
-run_dir="$RUNNER_TEMP/gr-firecracker"
-mkdir -p "$run_dir"
-gunzip -c "$RUNNER_TEMP/firecracker-rootfs/guest.ext4.gz" > "$run_dir/root.ext4"
+ run_dir="$RUNNER_TEMP/gr-firecracker"
+ mkdir -p "$run_dir"
+ trap 'if [ -s "$run_dir/engine.log" ]; then cat "$run_dir/engine.log" >&2; fi' EXIT
+ gunzip -c "$RUNNER_TEMP/firecracker-rootfs/guest.ext4.gz" > "$run_dir/root.ext4"
 install -m 0755 "$RUNNER_TEMP/firecracker-bin/firecracker" "$run_dir/firecracker"
 install -m 0755 "$RUNNER_TEMP/firecracker-bin/jailer" "$run_dir/jailer"
 sudo useradd --system --no-create-home --user-group grfirecracker
 uid=$(id -u grfirecracker)
 gid=$(id -g grfirecracker)
 
+if [ -z "${GR_FC_OBSERVED_IP:-}" ]; then
+  echo 'No observed public IP supplied; router-hairpin refusal is not exercised.'
+fi
 before=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/path.yml/runs?per_page=1" --jq '.workflow_runs[0].id // 0')
 gh workflow run path.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_HEAD_REF" \
   -f "label=$GR_FC_LABEL" -f "nonce=$GR_FC_LABEL" -f sandbox_checks=true \
@@ -46,8 +50,8 @@ run_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/path.yml/runs?per_
 test -n "$run_id"
 gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status
 log=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --log)
-printf '%s\n' "$log" | grep -Fq "good-runner-canary nonce=$GR_FC_LABEL"
-printf '%s\n' "$log" | grep -Fq 'sandbox network checks passed'
+ grep -Fq "good-runner-canary nonce=$GR_FC_LABEL" <<< "$log"
+ grep -Fq 'sandbox network checks passed' <<< "$log"
 if sudo find "$run_dir/jails" -mindepth 2 -maxdepth 2 -type d -name root -print -quit | grep -q .; then
   echo 'a Firecracker jail remains' >&2
   exit 1

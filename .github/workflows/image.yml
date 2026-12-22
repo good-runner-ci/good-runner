@@ -99,8 +99,10 @@ jobs:
       - name: Build guest image
         shell: bash
         run: chmod +x .build/gr-engine && docker build --build-arg TARGETARCH=${{ matrix.arch }} -f images/linux/Dockerfile -t good-runner-guest:${{ matrix.arch }} .
+      # Stoop's no_new_privs blocks sudo; root is needed to preserve image ownership.
       - name: Build Firecracker root filesystem
         if: matrix.arch == 'amd64'
+        shell: bash
         run: |
           images/linux/build-ext4.sh good-runner-guest:amd64 "$RUNNER_TEMP/guest.ext4" 8192
           gzip -1 "$RUNNER_TEMP/guest.ext4"
@@ -234,7 +236,9 @@ jobs:
       - uses: jwaldrip/stoop@v0
         with:
           scope: firecracker-canary
+      # The jailer requires root and Stoop's no_new_privs blocks sudo.
       - name: Run canary
+        shell: bash
         env:
           GR_FC_JIT: ${{ secrets.GR_FC_JIT }}
           GR_FC_LABEL: ${{ secrets.GR_FC_LABEL }}
