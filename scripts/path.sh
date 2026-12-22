@@ -264,7 +264,7 @@ if [ -n "$engine_pid" ]; then
 fi
 if [ "$mode" = "engine" ]; then
   for denial in host lan metadata port25; do
-    if ! grep -Fxq "egress denied ${denial}" "${tmp_dir}/engine.log"; then
+    if ! grep -Fq "egress denied ${denial}: " "${tmp_dir}/engine.log"; then
       echo "host relay did not record the ${denial} denial" >&2
       exit 1
     fi

@@ -53,16 +53,16 @@ test_host = ENV["GOOD_RUNNER_TEST_HOST"]? || ""
 test_lan = ENV["GOOD_RUNNER_TEST_LAN"]? || ""
 egress = HostEgress.new(->(ip : String, port : Int32, reason : String) do
   if port == 80 && ip == test_host && !test_host.empty? && (reason.includes?("non-global") || reason.includes?("inside host interface subnet"))
-    progress("egress denied host")
+    progress("egress denied host: #{reason.includes?("inside host interface subnet") ? "host-subnet" : "non-global"}")
   end
   if port == 80 && ip == test_lan && !test_lan.empty? && (reason.includes?("non-global") || reason.includes?("inside host interface subnet"))
-    progress("egress denied lan")
+    progress("egress denied lan: #{reason.includes?("inside host interface subnet") ? "host-subnet" : "non-global"}")
   end
   if port == 80 && ip == "169.254.169.254" && reason.includes?("non-global")
-    progress("egress denied metadata")
+    progress("egress denied metadata: non-global")
   end
   if port == 25 && ip == "1.1.1.1" && reason.includes?("only TCP 80 and 443")
-    progress("egress denied port25")
+    progress("egress denied port25: port-policy")
   end
 end)
 unless egress.update_observed_ip(observed)
