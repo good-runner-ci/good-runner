@@ -106,6 +106,30 @@ private def match_segment(name : String, pattern : String, ni : Int32 = 0, pi : 
   c == name.byte_at(ni) && match_segment(name, pattern, ni + 1, pi + 1)
 end
 
+private def slash_path(path : String) : String
+  {% if flag?(:win32) %}
+    path.gsub("\\", "/")
+  {% else %}
+    path
+  {% end %}
+end
+
+private def comparable_path(path : String) : String
+  {% if flag?(:win32) %}
+    path.downcase
+  {% else %}
+    path
+  {% end %}
+end
+
+private def segment_matches(name : String, pattern : String) : Bool
+  {% if flag?(:win32) %}
+    match_segment(name.downcase, pattern.downcase)
+  {% else %}
+    match_segment(name, pattern)
+  {% end %}
+end
+
 private def match_segments(path : Array(String), pattern : Array(String), i : Int32 = 0, j : Int32 = 0) : Bool
   return i == path.size if j == pattern.size
   if pattern[j] == "**"
@@ -113,7 +137,7 @@ private def match_segments(path : Array(String), pattern : Array(String), i : In
     return i < path.size && match_segments(path, pattern, i + 1, j)
   end
   return false if i == path.size
-  match_segment(path[i], pattern[j]) && match_segments(path, pattern, i + 1, j + 1)
+  segment_matches(path[i], pattern[j]) && match_segments(path, pattern, i + 1, j + 1)
 end
 
 private def glob_segment?(segment : String) : Bool
@@ -124,7 +148,7 @@ private def parse_patterns(workspace : String, inputs : Array(String)) : Array(H
   result = [] of HashPattern
   inputs.each do |input|
     input.split('\n').each do |line|
-      text = line.strip
+      text = slash_path(line.strip)
       next if text.empty? || text.starts_with?("#")
       exclude = false
       while text.starts_with?("!")
@@ -143,23 +167,29 @@ private def parse_patterns(workspace : String, inputs : Array(String)) : Array(H
       directory_only = text.ends_with?("/")
       escaped_workspace = workspace.gsub("[", "[[]").gsub("*", "[*]").gsub("?", "[?]")
       path = if text == "~" || text.starts_with?("~/")
-        home = ENV["HOME"]?
-        return HashFilesError.new("cannot determine HOME for glob pattern #{text}") unless home && home.starts_with?("/")
-        escaped_home = home.gsub("[", "[[]").gsub("*", "[*]").gsub("?", "[?]")
-        escaped_home + text[1, text.bytesize - 1]
-      elsif text.starts_with?("/")
-        text
-      else
-        Path[escaped_workspace, text].to_s
-      end
-      path = Path[path].normalize.to_s
+               home = ENV["HOME"]? || ENV["USERPROFILE"]?
+               return HashFilesError.new("cannot determine HOME for glob pattern #{text}") unless home && Path[home].absolute?
+               escaped_home = slash_path(home).gsub("[", "[[]").gsub("*", "[*]").gsub("?", "[?]")
+               escaped_home + text[1, text.bytesize - 1]
+             elsif Path[text].absolute?
+               text
+             else
+               Path[escaped_workspace, text].to_s
+             end
+      path = slash_path(Path[path].normalize.to_s)
       segments = path.split('/').reject { |s| s.empty? }
       root_parts = [] of String
       segments.each do |segment|
         break if glob_segment?(segment)
         root_parts << segment
       end
-      root = "/" + root_parts.join("/")
+      root = if path.starts_with?("//")
+               "//" + root_parts.join("/")
+             elsif root_parts.size > 0 && root_parts[0].ends_with?(":")
+               root_parts.size == 1 ? root_parts[0] + "/" : root_parts.join("/")
+             else
+               "/" + root_parts.join("/")
+             end
       result << HashPattern.new(segments, exclude, directory_only, root)
       unless segments.size > 0 && segments.last == "**"
         result << HashPattern.new(segments + ["**"], exclude, true, root)
@@ -190,24 +220,25 @@ private def partial_match?(path : Array(String), pattern : Array(String), i : In
   if pattern[j] == "**"
     return partial_match?(path, pattern, i, j + 1) || partial_match?(path, pattern, i + 1, j)
   end
-  match_segment(path[i], pattern[j]) && partial_match?(path, pattern, i + 1, j + 1)
+  segment_matches(path[i], pattern[j]) && partial_match?(path, pattern, i + 1, j + 1)
 end
 
 private def visit_hash_path(path : String, workspace : String, patterns : Array(HashPattern), follow : Bool, ancestors : Array(String), seen : Hash(String, Bool), digest : SHA256) : Int32 | HashFilesError
-  return 0 if seen.has_key?(path)
-  seen[path] = true
+  key = comparable_path(path)
+  return 0 if seen.has_key?(key)
+  seen[key] = true
   return 0 unless File.exists?(path) || File.symlink?(path)
   link = File.symlink?(path)
   is_dir = Dir.exists?(path) && (!link || follow)
   if is_dir
     segments = path.split('/').reject { |s| s.empty? }
     return 0 unless patterns.any? { |p| !p.exclude && partial_match?(segments, p.segments) }
-    real = File.real_path(path)
+    real = comparable_path(slash_path(File.real_path(path)))
     return 0 if ancestors.includes?(real)
     ancestors << real
     count = 0
     Dir.each_child(path) do |name|
-      child = Path[path, name].to_s
+      child = slash_path(Path[path, name].to_s)
       found = visit_hash_path(child, workspace, patterns, follow, ancestors, seen, digest)
       return found if found.is_a?(HashFilesError)
       count += found
@@ -215,7 +246,7 @@ private def visit_hash_path(path : String, workspace : String, patterns : Array(
     ancestors.pop
     return count
   end
-  return 0 unless path.starts_with?(workspace + "/") && pattern_matches?(path, false, patterns)
+  return 0 unless comparable_path(path).starts_with?(comparable_path(workspace + "/")) && pattern_matches?(path, false, patterns)
   return 0 if Dir.exists?(path)
   content = File.read?(path)
   return HashFilesError.new("cannot read #{path}: #{content}") unless content.is_a?(String)
@@ -224,7 +255,7 @@ private def visit_hash_path(path : String, workspace : String, patterns : Array(
 end
 
 pub def hash_files(workspace : String, patterns : Array(String)) : String | HashFilesError
-  root = Path[workspace].expand.to_s
+  root = slash_path(Path[workspace].expand.to_s)
   follow = false
   args = patterns
   if patterns.size > 0 && patterns[0].starts_with?("--")
@@ -238,8 +269,9 @@ pub def hash_files(workspace : String, patterns : Array(String)) : String | Hash
   parsed.each do |pattern|
     next if pattern.exclude
     candidate = pattern.root
-    next if roots.any? { |existing| candidate == existing || candidate.starts_with?(existing + "/") }
-    roots = roots.reject { |existing| existing.starts_with?(candidate + "/") }
+    candidate_key = comparable_path(candidate)
+    next if roots.any? { |existing| candidate_key == comparable_path(existing) || candidate_key.starts_with?(comparable_path(existing) + "/") }
+    roots = roots.reject { |existing| comparable_path(existing).starts_with?(candidate_key + "/") }
     roots << candidate
   end
   digest = SHA256.new
