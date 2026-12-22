@@ -1,0 +1,72 @@
+<a class="back" href="/setup">Back to your repos</a>
+<% if k.suspended? -%>
+<div class="head"><div><h1><%= t_repo(k.full_name) %></h1></div></div>
+<section class="halt box"><div><h2>This repo is suspended</h2><p><% if at = k.suspended_at %>It was suspended on <%= moment(at, "day") %>. <% end %><%= k.suspended_reason %> No donated machine takes its jobs. Jobs that ask for a good-runner label stay queued on GitHub until they time out.</p><%= asks("write", "Write to good-runner’s maintainer", "btn") %></div></section>
+<% else -%>
+<div class="head"><div><h1><%= t_repo(k.full_name) %></h1><p class="lede"><span class="state <%= state.kind %>"><%= state.words %></span><% if k.pending > 0 %>. <a href="/donors"><%= plural(k.pending, "machine") %> waiting for your answer</a><% end %></p></div></div>
+<% unless problem.empty? -%>
+<p class="err" role="alert"><%= problem %></p>
+<% end -%>
+<ol class="setup">
+<li class="<%= k.installed ? "done" : "now" %>"><span class="n"><%= k.installed ? icon("pass") : 1 %></span><div><h2><%= k.installed ? "The GitHub App is installed" : "Install the GitHub App" %></h2>
+<% if k.installed -%>
+  <details><summary>What the App can do</summary><%= render "_app_can.eiy" %></details>
+<% else -%>
+  <%= render "_app_can.eiy" %><a class="btn" href="/setup/install?to=<%= k.path %>">Install on GitHub</a>
+<% end -%>
+</div></li>
+<li class="<%= !k.installed ? "later" : (now_at == 2 ? "now" : "done") %>"><span class="n"><%= k.installed && k.seen && !bad ? icon("pass") : 2 %></span><div><h2><%= k.seen && !bad ? "A workflow asks for donated machines" : "Change one line in a workflow" %></h2>
+<% if !k.installed -%>
+  <p>Tell GitHub which jobs may go to a donated machine.</p>
+<% else -%>
+<% if bad -%>
+  <p class="note caution">A job asked for a label good-runner can’t use, so it ignores that job. <%= run_link(k.full_name, bad) %></p><div class="diff typed"><p><span>Now</span>runs-on: <%= k.bad_label || "good-runner" %></p><p><span>Change to</span>runs-on: good-runner/<%= meant %>/<mark class="next">${{ github.run_id }}</mark></p></div>
+<% end -%>
+<% if k.used? -%>
+  <details<%= raw(chosen ? " open" : "") %>><summary>Get the label<%= bad ? " for another system" : "" %></summary><%= render "_label.eiy" %></details>
+<% else -%>
+  <%= render "_label.eiy" %>
+<% end -%>
+<% end -%>
+</div></li>
+<li class="<%= !k.installed || (now_at < 3 && !k.helped?) ? "later" : (now_at == 3 ? "now" : "done") %>"><span class="n"><%= k.installed && k.helped? ? icon("pass") : 3 %></span><div><h2><%= k.open? ? "Any donor may help" : (k.helped? ? "Only machines you approve may help" : (k.is_private ? "Invite a donor and approve a machine" : "Choose who may help")) %></h2>
+<% if !k.installed -%>
+  <p>Only machines you approve, or any donor who picks the repo.</p>
+<% elsif k.is_private -%>
+  <p>Public help isn’t available for private repos. You invite donors by name, then approve each of their machines.</p>
+  <p class="note caution">A donor can read this repo’s code and secrets. good-runner uses iyi’s own TLS, which has not been independently audited. Signing keys do not belong on donated hardware.</p>
+  <form class="labels two" method="post" action="<%= k.path %>/invite"><%= frame.token %><label class="field">Invite a donor by GitHub login<input type="text" name="login" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" required></label><button class="btn">Send invitation</button></form>
+<% unless invited.empty? -%>
+  <p>Invited, no answer yet: <%= names(invited) %></p>
+<% end -%>
+<% if k.approved > 0 -%>
+  <p>You have approved <%= plural(k.approved, "machine") %>. <a href="/donors">See <%= k.approved > 1 ? "them" : "it" %></a></p>
+<% end -%>
+<% elsif at = k.help_at -%>
+  <p><%= t(k.help_by) %> accepted public help notice version <%= k.notice_version %> on <%= moment(at, "day") %>. Every job that asks for a good-runner label may go to any donor who chose this repo.</p>
+  <div class="limits">
+<% limit_action = k.path + "/public-jobs" -%>
+<% limit_key = "public" -%>
+<% limit_label = "Jobs at once on machines you haven’t approved" -%>
+<% limit_value = k.max_public_jobs.to_s -%>
+<%= render "_limit.eiy" %>
+  </div>
+  <%= asks("help-off", "Turn off public help", "btn stop") %>
+  <%= question(frame, "help-off", "Turn off public help?", "<p>Only machines you approved get new jobs. Jobs already running finish. Donors keep whatever they have already read.</p>", k.path + "/public-help-off", "Turn off public help", danger: true) %>
+<% else -%>
+  <p><% if k.approved > 0 %>You have approved <%= plural(k.approved, "machine") %>. <a href="/donors">See <%= k.approved > 1 ? "them" : "it" %></a><% else %>You haven’t approved any machine. Requests appear here when a donor asks to help.<% end %></p>
+  <p>You can also take help from any donor who picks this repo. You get more machines, but strangers run your jobs.</p><a class="btn plain" href="<%= k.path %>/public-help">Read the public help notice</a>
+<% end -%>
+</div></li>
+<li class="<%= !jobs.empty? ? "done" : (now_at == 4 ? "now" : "later") %>"><span class="n"><%= jobs.empty? ? 4 : icon("pass") %></span><div><h2><%= jobs.empty? ? "Your first donated job" : "Jobs on donated machines" %></h2>
+<% if jobs.empty? -%>
+  <p role="status"><%= k.installed && k.seen && k.helped? ? "Waiting for a donor’s machine to take it. It appears here when one does." : "It appears here once the steps above are done." %></p>
+<% else -%>
+  <table class="runs"><tbody>
+<% jobs.each do |j| -%>
+    <tr><td><% if j.live %><mark>Running</mark><% else %><%= result_mark(outcome(j.end_reason, j.conclusion)) %><% end %></td><td><b class="typed"><%= j.job %></b><span><% if j.live %>Now, since <%= moment(j.at, "inline") %><% else %><%= moment(j.at, "recent") %><% end %></span></td><td><%= t(j.machine) %><span><%= j.login %></span></td><td><%= run_link(k.full_name, j.run_id) %></td></tr>
+<% end -%>
+  </tbody></table><p class="soft">A result from a donated machine is not release evidence. Rerun on a runner you trust before you ship.</p>
+<% end -%>
+</div></li></ol>
+<% end -%>

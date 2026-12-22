@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<title>good-runner: dedicate your idle hardware to the repos you choose</title>
+<meta name="description" content="good-runner turns a machine you aren’t using into a GitHub Actions runner for the repos you pick. Each job runs in a throwaway VM.">
+<%= render "_head.eiy" %></head>
+<body class="donor out">
+<header class="band"><div class="in"><a class="mark" href="/">good-runner</a><nav class="nav" aria-label="Pages"><a href="#machines">Which machines work</a><a href="#maintainers">For maintainers</a></nav><div class="who"><a class="link" href="/auth/github">Sign in</a></div></div></header>
+<main class="front">
+<div class="hero"><img src="/img/hero.webp" alt="A small desktop computer sitting idle on a bookshelf between old books, a jar of screws and a lamp">
+  <div class="in"><h1>Dedicate your idle hardware to the repos you choose</h1>
+    <p>good-runner turns a machine you aren’t using into a GitHub Actions runner. Each job runs in a throwaway VM that is destroyed when the job ends.</p>
+    <a class="btn" href="/auth/github">Sign in with GitHub</a></div></div>
+<section class="in demo"><h2>You put the repos in order</h2><p class="lede">Try it with these three examples.</p><div class="g" id="demo">
+  <div><ol class="rank">
+<% [{"brightwater/flood-gauge", "River level alerts for towns downstream of a dam", "gauge", "A river gauge post standing in high water across from a small town"}, {"kerbline/routes", "Wheelchair routing from surveyed kerb heights", "kerb", "A person in a wheelchair rolling up a dropped kerb"}, {"seedbank/catalogue", "Catalogue software for community seed libraries", "seeds", "Hands lifting a jar of beans from a seed library shelf"}].each_with_index do |example, i| -%>
+    <li data-name="<%= example[0] %>" data-about="<%= example[1] %>" data-img="/img/<%= example[2] %>.webp" data-alt="<%= example[3] %>"><span class="n"><%= i + 1 %></span><div class="body"><h3><%= example[0] %></h3><p><%= example[1] %></p></div>
+      <div class="move"><button type="button" data-by="-1" aria-label="Move <%= example[0] %> up"<%= raw(i == 0 ? " disabled" : "") %>><%= icon("up") %></button><button type="button" data-by="1" aria-label="Move <%= example[0] %> down"<%= raw(i == 2 ? " disabled" : "") %>><%= icon("down") %></button></div></li>
+<% end -%>
+    </ol>
+    <p class="demo-say" role="status">Your machine takes its next job from <mark class="typed next">brightwater/flood-gauge</mark>. When that repo has nothing waiting, it moves on to <span class="typed second">kerbline/routes</span>.</p></div>
+  <figure class="ph"><img src="/img/gauge.webp" alt="A river gauge post standing in high water across from a small town"><figcaption>River level alerts for towns downstream of a dam</figcaption></figure></div></section>
+<section class="in kinds" id="machines"><h2>What do you have?</h2><p class="lede">Only Macs with Apple silicon can take jobs today. good-runner can’t start VMs on Linux or Windows PCs yet.</p><div class="g">
+  <figure class="ph k1"><img src="/img/mini.webp" loading="lazy" alt="A small desktop computer on a workbench"><figcaption><h3>A Mac with Apple silicon</h3><p>Runs Linux jobs, each in its own VM. Needs macOS 26 or later. It can run macOS jobs too, once you have read the Apple licence warning.</p></figcaption></figure>
+  <figure class="ph k2"><img src="/img/tower.webp" loading="lazy" alt="A tower computer in a garage beside a bicycle wheel"><figcaption><h3>A Linux PC</h3><p>Runs Linux jobs, each in its own VM. Needs KVM, which most recent PCs have.</p></figcaption></figure>
+  <figure class="ph k3"><img src="/img/desk.webp" loading="lazy" alt="A gaming computer under a desk"><figcaption><h3>A Windows PC</h3><p>Runs Linux jobs, each in its own VM. Needs Windows Pro or better, with Hyper-V.</p></figcaption></figure>
+  <figure class="ph k4"><img src="/img/laptop.webp" loading="lazy" alt="An old laptop on a cardboard box"><figcaption><h3>An old Linux machine without KVM</h3><p>Only without a VM, and only after you accept the bare-metal warning.</p></figcaption></figure>
+  </div><p class="cant">Intel Macs and Windows Home can’t take part. good-runner doesn’t build for Intel Macs, and Windows Home has no Hyper-V.</p></section>
+<section class="life"><div class="in"><h2>What happens to one job</h2><ol>
+  <li>A workflow asks for a good-runner machine by its label.</li>
+  <li>An idle machine checks in and gets a job from the highest repo on its owner’s list.</li>
+  <li>The machine starts a VM with no network card. Connections go through good-runner, which refuses your home network.</li>
+  <li>The runner inside the VM runs the steps and sends the logs to GitHub. This site never sees them.</li>
+  <li>The VM and its disk are destroyed, and the run is listed on your activity page.</li></ol></div></section>
+<section class="accept"><div class="in"><h2>What you accept as a donor</h2><ul>
+  <li>The jobs run code you haven’t read.</li><li>They use your internet connection and can see your public IP address.</li><li>good-runner sandboxes jobs as well as it can. There are no guarantees.</li></ul><a class="btn" href="/auth/github">Sign in with GitHub</a></div></section>
+<section class="maints" id="maintainers"><div class="in"><figure class="ph"><img src="/img/bench.webp" loading="lazy" alt="A person working at a laptop on a kitchen table beside a rainy window"></figure>
+  <div><h2>For maintainers: donated machines for your repo</h2><p>Install the GitHub App, change one line in your workflow and choose who may help.</p>
+  <h3>What you accept</h3><ul><li>The machine’s owner can read the code, the job’s <%= t("GITHUB_TOKEN") %> and its secrets.</li><li>They can fake results or poison caches.</li><li>good-runner sandboxes jobs as well as it can. There are no guarantees.</li></ul>
+  <a class="btn" href="/auth/github?to=/setup">Set up a repo</a></div></div></section>
+</main>
+<footer class="foot"><div class="in"><a href="<%= SOURCE_URL %>">Source on GitHub, Apache-2.0</a><a href="/auth/github?to=/repos">Sign in to report abuse</a></div></footer>
+</body>
+</html>

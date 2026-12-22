@@ -7,6 +7,8 @@ on:
       - 'iyi.sum'
       - '**/*.iyi'
       - 'coordinator/Dockerfile'
+      - 'coordinator/views/**'
+      - 'coordinator/public/**'
       - 'db/migrations/**'
       - 'scripts/register-github-app.sh'
       - 'cmd/register_app/**'
@@ -18,6 +20,8 @@ on:
       - 'iyi.sum'
       - '**/*.iyi'
       - 'coordinator/Dockerfile'
+      - 'coordinator/views/**'
+      - 'coordinator/public/**'
       - 'db/migrations/**'
       - 'scripts/register-github-app.sh'
       - 'cmd/register_app/**'
@@ -405,7 +409,7 @@ jobs:
           scope: coordinator-check
       - name: Type-check coordinator modules
         run: |
-          for f in coordinator/*.iyi cmd/coordinator/main.iyi; do
+          for f in coordinator/*.iyi coordinator/web/*.iyi cmd/coordinator/main.iyi; do
             case "$f" in *_test.iyi) continue ;; esac
             iyi check "$f" --no-color
           done
@@ -500,6 +504,51 @@ jobs:
           scope: coordinator-test
       - name: Run coordinator tests against Postgres
         run: iyi test -v coordinator/kms_test.iyi coordinator/github_test.iyi coordinator/api_test.iyi coordinator/coordinator_test.iyi
+
+  web-test:
+    name: Web pages Postgres Tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: goodrunner
+          POSTGRES_PASSWORD: goodrunner
+          POSTGRES_DB: goodrunner_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+      DATABASE_URL: postgres://goodrunner:goodrunner@127.0.0.1:5432/goodrunner_test?sslmode=disable
+      GOOD_RUNNER_REQUIRE_PG: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before iyi test (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: web-test
+      - name: Run web page tests against Postgres
+        run: iyi test -v coordinator/web/web_test.iyi
 
   test-guest:
     name: Test guest and sandbox

@@ -1,0 +1,272 @@
+# Signing in with GitHub, the session cookie and the token every form carries.
+# GitHub's user token is used while the callback runs and then forgotten.
+module coordinator/web/signin
+
+import std/base64::{Base64}
+import std/crypto::{HMAC, Subtle}
+import std/digest::{SHA256}
+import std/http::{HTTP, HTTPError, Response}
+import std/json::{Any, JSON}
+import std/random::{Random}
+import std/socket::{SocketError}
+import std/time::{Time}
+import std/uri::{URI}
+import web/iyi_web/context::{Context}
+import coordinator/github::{GitHubError}
+import coordinator/web/data::{Maintained, SESSION_SECONDS}
+
+pub APP_SLUG = "goodrunner-app"
+
+pub struct WebConfig
+  getter base_url : String
+  getter client_id : String
+  getter client_secret : String
+  getter session_secret : String
+  getter github_url : String
+  getter api_url : String
+
+  def initialize(
+    @base_url : String,
+    @client_id : String,
+    @client_secret : String,
+    @session_secret : String,
+    @github_url : String = "https://github.com",
+    @api_url : String = "https://api.github.com",
+  )
+  end
+
+  pub def secure? : Bool
+    base_url.starts_with?("https://")
+  end
+
+  pub def callback_url : String
+    base_url + "/auth/callback"
+  end
+end
+
+pub struct GitHubUser
+  getter id : Int64
+  getter login : String
+  getter created_at : Time?
+
+  def initialize(@id : Int64, @login : String, @created_at : Time?)
+  end
+end
+
+# What a sign-in has to remember while the visitor is at GitHub.
+pub struct Departure
+  getter state : String
+  # Empty for an install, which GitHub finishes without a challenge.
+  getter verifier : String
+  getter back : String
+
+  def initialize(@state : String, @verifier : String, @back : String)
+  end
+end
+
+pub class Signin
+  getter config : WebConfig
+
+  def initialize(@config : WebConfig)
+  end
+
+  # ---- Cookies ----
+
+  # The __Host- prefix keeps another site on a sibling domain from setting it.
+  private def cookie(name : String) : String
+    config.secure? ? "__Host-" + name : name
+  end
+
+  pub def session_token(env : Context) : String
+    env.cookies[cookie("gr_session")]? || ""
+  end
+
+  pub def start_session(env : Context, token : String) : Nil
+    env.set_cookie(cookie("gr_session"), token, http_only: true, secure: config.secure?, max_age: SESSION_SECONDS.to_i, same_site: "Lax")
+  end
+
+  pub def end_session(env : Context) : Nil
+    env.delete_cookie(cookie("gr_session"), secure: config.secure?)
+  end
+
+  # The token a signed-in page puts in its forms: bound to this session, and
+  # worth nothing in another.
+  pub def form_token(session : String) : String
+    HMAC.hexdigest(SHA256, config.session_secret, "form:" + session)
+  end
+
+  pub def form_token?(session : String, sent : String) : Bool
+    !session.empty? && !sent.empty? && Subtle.constant_time_compare(form_token(session), sent)
+  end
+
+  # One line said on the next page, then gone.
+  pub def say(env : Context, words : String) : Nil
+    env.set_cookie(cookie("gr_said"), words, http_only: true, secure: config.secure?, max_age: 60, same_site: "Lax")
+  end
+
+  pub def said(env : Context) : String
+    words = env.cookies[cookie("gr_said")]? || ""
+    env.delete_cookie(cookie("gr_said"), secure: config.secure?) unless words.empty?
+    words
+  end
+
+  # ---- Going to GitHub and coming back ----
+
+  pub def leave_to_sign_in(env : Context, back : String) : Nil
+    verifier = Random::Secure.urlsafe_base64(48)
+    departure = Departure.new(Random::Secure.hex(24), verifier, own_path(back))
+    remember(env, departure)
+    challenge = unpadded(Base64.urlsafe_encode(String.new(SHA256.digest(verifier))))
+    env.redirect(config.github_url + "/login/oauth/authorize?client_id=" + URI.encode_www_form(config.client_id) +
+                 "&redirect_uri=" + URI.encode_www_form(config.callback_url) + "&state=" + departure.state +
+                 "&code_challenge=" + challenge + "&code_challenge_method=S256")
+  end
+
+  pub def leave_to_install(env : Context, back : String) : Nil
+    departure = Departure.new(Random::Secure.hex(24), "", own_path(back))
+    remember(env, departure)
+    env.redirect("#{config.github_url}/apps/#{APP_SLUG}/installations/new?state=#{departure.state}")
+  end
+
+  private def remember(env : Context, departure : Departure) : Nil
+    value = departure.state + "|" + departure.verifier + "|" + departure.back
+    env.set_cookie(cookie("gr_oauth"), value, http_only: true, secure: config.secure?, max_age: 900, same_site: "Lax")
+  end
+
+  # The departure this callback belongs to, when its state is the one this
+  # browser left with. It can be used once.
+  pub def returned(env : Context) : Departure?
+    value = env.cookies[cookie("gr_oauth")]? || ""
+    env.delete_cookie(cookie("gr_oauth"), secure: config.secure?) unless value.empty?
+    parts = value.split('|', 3)
+    return nil unless parts.size == 3 && !parts[0].empty?
+    sent = env.params.query["state"]? || ""
+    return nil unless Subtle.constant_time_compare(parts[0], sent)
+    Departure.new(parts[0], parts[1], own_path(parts[2]))
+  end
+
+  # ---- GitHub, as the person signing in ----
+
+  pub def exchange(code : String, verifier : String) : String | GitHubError
+    form = "client_id=" + URI.encode_www_form(config.client_id) + "&client_secret=" + URI.encode_www_form(config.client_secret) +
+           "&code=" + URI.encode_www_form(code) + "&redirect_uri=" + URI.encode_www_form(config.callback_url)
+    form = form + "&code_verifier=" + URI.encode_www_form(verifier) unless verifier.empty?
+    answer = call("POST", config.github_url + "/login/oauth/access_token", "", form)!
+    token = text(answer, "access_token")
+    token.empty? ? GitHubError.new(0, "GitHub refused the sign-in: #{text(answer, "error")}") : token
+  end
+
+  pub def user(token : String) : GitHubUser | GitHubError
+    answer = call("GET", config.api_url + "/user", token)!
+    id = number(answer, "id")
+    login = text(answer, "login")
+    return GitHubError.new(0, "GitHub sent no user") if id <= 0 || login.empty?
+    created = Time.parse_iso8601(text(answer, "created_at"))
+    GitHubUser.new(id, login, created.is_a?(Time) ? created : nil)
+  end
+
+  # The repos this person can administer: those the App is on, and their own
+  # public ones, which are the only others GitHub shows an App.
+  pub def maintained(token : String, login : String) : Array(Maintained) | GitHubError
+    found = [] of Maintained
+    installations = list(config.api_url + "/user/installations", token, "installations")!
+    installations.each do |installation|
+      id = number(installation, "id")
+      next if id <= 0
+      list("#{config.api_url}/user/installations/#{id}/repositories", token, "repositories")!.each do |repo|
+        next unless maintains?(repo)
+        found << maintained_repo(repo, id)
+      end
+    end
+    list("#{config.api_url}/users/#{URI.encode_path_segment(login)}/repos", token, "", "type=owner&sort=pushed&")!.each do |repo|
+      next if flag(repo, "archived") || flag(repo, "fork")
+      id = number(repo, "id")
+      found << maintained_repo(repo, 0_i64) unless found.any? { |r| r.github_id == id }
+    end
+    found
+  end
+
+  private def maintained_repo(repo : Hash(String, Any), installation_id : Int64) : Maintained
+    owner = (value = repo["owner"]?) ? value.as_h? : nil
+    kind = owner ? text(owner, "type") : ""
+    Maintained.new(number(repo, "id"), text(repo, "full_name"), flag(repo, "private"), installation_id,
+      owner ? text(owner, "login") : "", kind.empty? ? "User" : kind, text(repo, "description"))
+  end
+
+  private def maintains?(repo : Hash(String, Any)) : Bool
+    granted = (value = repo["permissions"]?) ? value.as_h? : nil
+    granted ? flag(granted, "admin") || flag(granted, "maintain") : false
+  end
+
+  private def list(url : String, token : String, key : String, query : String = "") : Array(Hash(String, Any)) | GitHubError
+    found = [] of Hash(String, Any)
+    page = 1
+    while page <= 10
+      entries = page_of(url + "?#{query}per_page=100&page=#{page}", token, key)!
+      entries.each do |entry|
+        if fields = entry.as_h?
+          found << fields
+        end
+      end
+      break if entries.size < 100
+      page = page + 1
+    end
+    found
+  end
+
+  private def page_of(url : String, token : String, key : String) : Array(Any) | GitHubError
+    root = request("GET", url, token)!
+    entries = if key.empty?
+                root.as_a?
+              else
+                fields = root.as_h?
+                value = fields ? fields[key]? : nil
+                value ? value.as_a? : nil
+              end
+    entries || GitHubError.new(0, "GitHub sent no list")
+  end
+
+  private def call(method : String, url : String, token : String, form : String = "") : Hash(String, Any) | GitHubError
+    request(method, url, token, form)!.as_h? || GitHubError.new(0, "GitHub sent something else")
+  end
+
+  private def request(method : String, url : String, token : String, form : String = "") : Any | GitHubError
+    headers = {"Accept" => "application/json", "User-Agent" => "good-runner-coordinator/0.1.0"}
+    headers["Authorization"] = "Bearer " + token unless token.empty?
+    headers["Content-Type"] = "application/x-www-form-urlencoded" unless form.empty?
+    answer = HTTP.request(method, url, headers: headers, body: form, timeout_ms: 15000)
+    case answer
+    in Cancelled              then GitHubError.new(0, "the request to GitHub was cancelled")
+    in SocketError, HTTPError then GitHubError.new(0, "GitHub couldn't be reached: #{answer.message}")
+    in Response
+      return GitHubError.new(answer.status, "GitHub answered #{answer.status}") unless answer.status == 200
+      JSON.parse?(answer.body) || GitHubError.new(0, "GitHub sent something that isn't JSON")
+    end
+  end
+end
+
+# Where to go after signing in: a path on this site, or the donor's list. A
+# path that starts with two slashes, or a slash and a backslash, is another host.
+pub def own_path(path : String) : String
+  safe = path.starts_with?("/") && !path.starts_with?("//") && !path.includes?("\\") && !path.includes?("|") && path.chars.all? { |c| c.ord >= 32 }
+  safe ? path : "/repos"
+end
+
+private def unpadded(text : String) : String
+  text.rstrip('=')
+end
+
+private def text(fields : Hash(String, Any), key : String) : String
+  value = fields[key]?
+  value ? value.as_s? || "" : ""
+end
+
+private def number(fields : Hash(String, Any), key : String) : Int64
+  value = fields[key]?
+  value ? value.as_i64? || 0_i64 : 0_i64
+end
+
+private def flag(fields : Hash(String, Any), key : String) : Bool
+  value = fields[key]?
+  value ? value.as_bool? || false : false
+end

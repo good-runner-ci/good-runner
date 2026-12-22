@@ -1,0 +1,16 @@
+<ul class="found">
+<% rows.each do |r| -%>
+<% can = donor.able(r) -%>
+<% every = r.queue.keys.all? { |p| !donor.able(r, p).empty? } -%>
+  <li><div><h3><a href="<%= r.path %>"><%= repo_name(r.name) %></a></h3><p><%= r.about %></p></div>
+    <div class="q">
+<% if r.waiting == 0 -%>
+      <strong>No jobs waiting</strong><span><%= donor_count(r) %><%= r.open? ? "" : ". The maintainer approves each machine" %></span>
+<% else -%>
+      <strong><%= plural(r.waiting, "job") %> waiting<% if oldest = r.oldest %>, the oldest for <%= lasted(oldest, now) %><% end %></strong>
+      <span><% if can.empty? %><%= r.queue_words %><% else %><%= names(can.map { |m| m.name }) %> could run <%= r.waiting == 1 ? "it" : (every ? "these" : "some of these") %><% end %></span>
+      <span><%= donor_count(r) %><%= r.open? ? "" : ". The maintainer approves each machine" %></span>
+<% end -%>
+    </div><div class="go"><%= repo_action(frame, r) %></div></li>
+<% end -%>
+</ul>

@@ -112,6 +112,7 @@ pub struct SyncMachineContext
   getter apple_notice_version : Int32
   getter offers_json : String
   getter seq : Int64
+  getter slots : Int32
 
   def initialize(
     @machine_id : String,
@@ -125,6 +126,7 @@ pub struct SyncMachineContext
     @apple_notice_version : Int32,
     @offers_json : String,
     @seq : Int64,
+    @slots : Int32 = 1,
   )
   end
 end
@@ -277,7 +279,8 @@ pub class Store
   end
 
   pub def set_account_status(account_id : String, status : String, now : Time = Time.utc) : Nil | DBError
-    _ = @db.exec("UPDATE accounts SET status = $1, updated_at = $2 WHERE id = $3", status, now, account_id)!
+    suspended_at = status == "suspended" ? now : nil
+    _ = @db.exec("UPDATE accounts SET status = $1, suspended_at = $2, updated_at = $3 WHERE id = $4", status, suspended_at, now, account_id)!
     nil
   end
 
@@ -402,8 +405,8 @@ pub class Store
       machine_id = "mach_" + Random::Secure.hex(12)
       offers_json = JSON.to_json(offers)
       mach = conn.query_one(
-        "INSERT INTO machines (id, account_id, name, public_key, key_fingerprint, last_seq, state, os, arch, cpus, memory_mb, agent_version, offers, last_seen_at) " \
-        "VALUES ($1, $2, $3, $4, $5, 0, 'active', $6, $7, $8, $9, $10, $11::jsonb, $12) " \
+        "INSERT INTO machines (id, account_id, name, public_key, key_fingerprint, last_seq, state, os, arch, cpus, memory_mb, agent_version, offers, last_seen_at, use_cpus, use_memory_mb) " \
+        "VALUES ($1, $2, $3, $4, $5, 0, 'active', $6, $7, $8, $9, $10, $11::jsonb, $12, GREATEST(1, ($8 + 1) / 2), GREATEST(1, $9 / 2)) " \
         "RETURNING id, account_id, name, public_key, key_fingerprint, last_seq, state, paused, consecutive_no_shows, os, arch, cpus, memory_mb, disk_mb, agent_version, offers::text AS offers_json, bare_metal_accepted_at, apple_notice_version, observed_ip, frozen_reason",
         machine_id, account_id, name, pub_key, fp, os, arch, cpus, mem_mb, agent_ver, offers_json, now,
         as: MachineRecord
@@ -490,19 +493,19 @@ pub class Store
       conn = tx.connection
       row = conn.query_one?(
         "SELECT m.id, m.account_id, m.public_key, m.last_seq, m.state, m.paused, " \
-        "m.cpus, m.memory_mb, m.disk_mb, m.bare_metal_accepted_at, m.apple_notice_version, " \
-        "a.login, a.status " \
+        "GREATEST(1, m.use_cpus / m.slots), GREATEST(1, m.use_memory_mb / m.slots), GREATEST(1, m.use_disk_mb / m.slots), " \
+        "m.bare_metal_accepted_at, m.apple_notice_version, a.login, a.status, m.slots " \
         "FROM machines m JOIN accounts a ON a.id = m.account_id " \
         "WHERE m.id = $1 FOR UPDATE OF m",
         header.machine_id,
-        as: Tuple(String, String, String, Int64, String, Bool, Int32, Int32, Int32, Time?, Int32, String, String)
+        as: Tuple(String, String, String, Int64, String, Bool, Int32, Int32, Int32, Time?, Int32, String, String, Int32)
       )!
       if row.nil?
         outcome = SyncAuthFailure.new(SyncAuthKind::Unauthorized, "unknown machine")
         next
       end
 
-      mach_id, acc_id, pub_b64, last_seq, mach_state, paused, cpus, mem_mb, disk_mb, bare_metal_at, apple_ver, acc_login, acc_status = row
+      mach_id, acc_id, pub_b64, last_seq, mach_state, paused, cpus, mem_mb, disk_mb, bare_metal_at, apple_ver, acc_login, acc_status, slots = row
       raw_key = decode_public_key(pub_b64)
       if raw_key.is_a?(SignError)
         outcome = SyncAuthFailure.new(SyncAuthKind::Unauthorized, "invalid stored public key")
@@ -594,7 +597,8 @@ pub class Store
         !bare_metal_at.nil?,
         apple_ver,
         offers_json,
-        header.seq
+        header.seq,
+        slots
       )
     end
     if tx_err.is_a?(DBError)
@@ -684,6 +688,13 @@ pub class Store
       "updated_at = EXCLUDED.updated_at",
       github_id, installation_id, full_name, description, is_private, state, now
     )!
+    nil
+  end
+
+  # An upsert leaves a deleted repo deleted, because a late delivery for it
+  # says nothing about the App being back. Being granted it again does.
+  pub def readmit_repo(repo_id : Int64, now : Time = Time.utc, connection : Connection? = nil) : Nil | DBError
+    _ = executor_for(connection).exec("UPDATE repos SET state = 'active', updated_at = $1 WHERE github_id = $2 AND state = 'deleted'", now, repo_id)!
     nil
   end
 
@@ -894,8 +905,11 @@ pub class Store
       eligible = conn.query_one?(
         "SELECT m.id FROM machines m JOIN accounts a ON a.id = m.account_id " \
         "WHERE m.id = $1 AND m.account_id = $2 AND m.state = 'active' AND NOT m.paused " \
-        "AND m.last_seq = $3 AND a.status = 'active' FOR UPDATE OF m",
-        ctx.machine_id, ctx.account_id, ctx.seq, as: String
+        "AND m.last_seq = $3 AND a.status = 'active' " \
+        "AND (SELECT count(*) FROM leases l WHERE l.machine_id = m.id AND l.state <> 'ended') < m.slots " \
+        "AND (m.hours_mask >> extract(hour FROM ($4::timestamptz AT TIME ZONE m.time_zone))::int) & 1 = 1 " \
+        "FOR UPDATE OF m",
+        ctx.machine_id, ctx.account_id, ctx.seq, now, as: String
       )!
       next if eligible.nil?
       row = conn.query_one?(
@@ -911,7 +925,7 @@ pub class Store
         "AND r.state = 'active' " \
         "AND inst.state = 'active' " \
         "AND (r.backoff_until IS NULL OR r.backoff_until <= $3) " \
-        "AND (j.os <> 'macos' OR $6 > 0) " \
+        "AND (j.os <> 'macos' OR ($6 > 0 AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $2 AND mr.repo_id = j.repo_id))) " \
         "AND NOT EXISTS ( " \
         "  SELECT 1 FROM leases l " \
         "  WHERE l.state <> 'ended' " \
@@ -1215,8 +1229,9 @@ pub class Store
       "SELECT l.id FROM leases l " \
       "JOIN repos r ON r.github_id = l.repo_id " \
       "JOIN installations inst ON inst.github_id = r.installation_id " \
+      "JOIN machines m ON m.id = l.machine_id " \
       "WHERE l.machine_id = $1 AND l.state <> 'ended' " \
-      "AND (r.state <> 'active' OR inst.state <> 'active')",
+      "AND (r.state <> 'active' OR inst.state <> 'active' OR m.paused)",
       machine_id,
       as: String
     )

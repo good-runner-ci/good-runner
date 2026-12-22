@@ -1,0 +1,21 @@
+<div class="head"><div><h1>Find a repo to help</h1><p class="lede"><%= donor.machines.empty? ? "Repos with the most jobs waiting come first." : "Repos your machines could help right now come first." %></p></div></div>
+<%= render "_alerts.eiy" %>
+<form class="search" method="get" action="/find" data-search><label class="field">Search public repos<input type="search" id="q" name="q" value="<%= query %>" placeholder="Name or what it does"></label>
+<% unless donor.machines.empty? -%>
+  <label class="tick"><input type="checkbox" name="mine" value="1"<%= raw(only_mine ? " checked" : "") %>><span>Only show repos my machines can help now</span></label>
+<% end -%>
+  <noscript><button class="btn plain">Search</button></noscript></form>
+<div id="found">
+<% if others.empty? -%>
+<div class="nothing"><h3><%= listed.empty? ? (query.empty? ? "No public repo matches" : "No public repo matches “#{query}”") : "Every match is already on your list" %></h3><p>Private repos never appear in search. Ask the maintainer to invite you by your GitHub login.</p></div>
+<% else -%>
+<% rows = others -%>
+<%= render "_found.eiy" %>
+<% end -%>
+<% unless listed.empty? -%>
+<h2 class="sub">Already on your list</h2>
+<% rows = listed -%>
+<%= render "_found.eiy" %>
+<% end -%>
+</div>
+<p class="soft">Private repos are never listed or searchable. A maintainer has to invite <%= t(frame.me.login) %> by name.</p>

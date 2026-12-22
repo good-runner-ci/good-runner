@@ -1,0 +1,7 @@
+<% unless alerts.empty? -%>
+<ul class="alerts">
+<% alerts.each do |a| -%>
+  <li class="<%= a.kind %>"><p><%= raw(a.html) %></p><a class="btn <%= a.kind == "stop" ? "stop solid" : "plain" %>" href="<%= a.link %>"><%= a.words %></a></li>
+<% end -%>
+</ul>
+<% end -%>

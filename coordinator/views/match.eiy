@@ -1,0 +1,4 @@
+<a class="back" href="/machines/add">Start again</a>
+<div class="head"><div><h1>Is this your machine?</h1><p class="lede">Compare the fingerprint with the one on the machine’s screen. If a single group differs, it isn’t your machine.</p></div></div>
+<div class="match"><div><h2>This page received</h2><%= fingerprint(e.fingerprint) %><p><%= t(e.name) %><br><%= specs %></p></div><div class="screen"><h2>On <%= t(e.name) %></h2><p>Find the line that starts “Key fingerprint” under the code you typed. All sixteen groups have to be the same, in the same order.</p></div></div>
+<form class="row" method="post" action="/machines/enrol"><%= frame.token %><input type="hidden" name="code" value="<%= e.user_code %>"><input type="hidden" name="fingerprint" value="<%= e.fingerprint %>"><button class="btn" name="answer" value="match">They match, add this machine</button><button class="btn stop" name="answer" value="differ">They don’t match</button></form>

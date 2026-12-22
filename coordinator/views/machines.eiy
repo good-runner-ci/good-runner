@@ -1,0 +1,17 @@
+<% if all.empty? -%>
+<div class="head"><div><h1>You haven’t added a machine yet</h1><p class="lede">Any Apple silicon Mac that sits idle for part of the day will do. Each one gets its own key, limits and hours.</p></div><% unless donor.suspended %><a class="btn" href="/machines/add">Add a machine</a><% end %></div>
+<figure class="ph wide"><img src="/img/desk.webp" alt="A computer switched off under a desk"></figure>
+<% else -%>
+<div class="head"><div><h1><%= donor.suspended ? "Your machines are stopped" : (up > 0 ? "#{up} of #{plural(all.size, "machine")} taking jobs" : "None of your machines is taking jobs") %></h1></div><% unless donor.suspended %><a class="btn" href="/machines/add">Add a machine</a><% end %></div>
+<% groups.each do |group| -%>
+<% members = all.select { |m| group[1].includes?(donor.state_of(m).kind) } -%>
+<% unless members.empty? -%>
+<section class="group"><h2><%= donor.suspended ? "Stopped" : group[0] %></h2><ul class="wall">
+<% members.each do |m| -%>
+<% s = donor.state_of(m) -%>
+  <li class="<%= s.kind %>"><div><h3><a href="<%= m.path %>"><%= m.name %></a></h3><p><%= m.specs %></p></div><div><p class="state"><%= state_words(s) %></p><p><%= m.platforms.empty? ? (m.synced ? "Runs nothing until you choose how" : "Start good-runner on it") : "Runs #{platform_words(m)} jobs" %></p></div><div><% if donor.taking?(m) || !donor.jobs(m).empty? %><%= slots(donor, m) %><% end %></div><p class="hrs"><%= m.hours_given >= 0.05 ? tenths(m.hours_given) + " hours in the last day" : "" %></p></li>
+<% end -%>
+</ul></section>
+<% end -%>
+<% end -%>
+<% end -%>

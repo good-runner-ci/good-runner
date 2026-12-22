@@ -1,0 +1,11 @@
+<div class="notice warn"><a class="back" href="<%= m.path %>">Back to <%= m.name %></a>
+<div class="head"><div><h1>Without a VM, a job can do anything this computer can</h1><p class="lede">You are about to let jobs run directly on <%= t(m.name) %>. They run code from people you don’t know, and nothing stands between that code and the rest of the machine.</p></div></div>
+<table class="compare"><thead><tr><td></td><th>In a VM</th><th>On bare metal</th></tr></thead><tbody>
+  <tr><th>Your files</th><td data-k="In a VM">Not visible to the job</td><td data-k="On bare metal">The job can read, change or delete them</td></tr>
+  <tr><th>Your home network</th><td data-k="In a VM">Refused by good-runner</td><td data-k="On bare metal">The job can reach your router and other devices</td></tr>
+  <tr><th>After the job</th><td data-k="In a VM">The VM and its disk are destroyed</td><td data-k="On bare metal">Whatever the job left behind stays, and can keep running</td></tr>
+  <tr><th>Saved logins and keys</th><td data-k="In a VM">Not visible to the job</td><td data-k="On bare metal">The job can copy them</td></tr></tbody></table>
+<p>Only do this on a machine you would be willing to wipe, with nothing on it you mind losing. There are no guarantees.</p>
+<form class="sign" method="post" action="<%= m.path %>/bare-metal"><%= frame.token %><label class="field">Type <%= t(m.name) %> to accept this<input type="text" name="typed" data-match="<%= m.name %>" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+  <p class="err" role="alert"><%= problem %></p>
+  <div class="row"><button class="btn stop solid" data-gated>Run jobs on bare metal</button><a class="link" href="<%= m.path %>">Keep it off</a></div></form></div>

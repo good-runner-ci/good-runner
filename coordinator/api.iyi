@@ -333,7 +333,7 @@ pub def api_routes(
                   in Array(String) then allowed_result
                   end
     start_leases = start_leases.select { |lease| allowed_ids.includes?(lease.id) }
-    env.json(SyncResponse.new(config.sync_retry_ms, observed_ip, start_leases, stop_ids))
+    env.json(SyncResponse.new(config.sync_retry_ms, observed_ip, start_leases, stop_ids, slots: ctx.slots))
   end
 
   router.post "/webhooks/github" do |env|

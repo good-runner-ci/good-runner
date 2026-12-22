@@ -339,6 +339,7 @@ pub class CoordinatorStub
   property retry_ms : Int32
   property observed_ip : String
   property next_update : UpdateInfo?
+  property slots : Int32? = nil
 
   @queued_starts : Array(Lease)
   @queued_stops : Array(String)
@@ -501,7 +502,7 @@ pub class CoordinatorStub
 
       upd = @next_update
       @next_update = nil
-      sync_resp = SyncResponse.new(@retry_ms, @observed_ip, starts, stops, upd)
+      sync_resp = SyncResponse.new(@retry_ms, @observed_ip, starts, stops, upd, @slots)
       return Response.new(200, sync_resp.to_json, {"Content-Type" => "application/json"})
     end
 

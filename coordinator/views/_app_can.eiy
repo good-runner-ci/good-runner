@@ -1,0 +1,1 @@
+<p>The App asks for the <%= t("Administration: write") %> permission, because GitHub requires that to register a runner. The same permission can delete the repo, edit branch protection and manage collaborators. good-runner keeps the App’s key in Google Cloud KMS and uses it only to register and remove runners.</p>

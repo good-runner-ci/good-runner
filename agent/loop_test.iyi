@@ -239,6 +239,25 @@ test "sync refuses leases without an observed IP and refreshes it before startin
   end
 end
 
+test "takes the number of slots the coordinator sends" do
+  tmp = make_temp_dir("loop_slots")
+  defer FileUtils.rm_rf(tmp)
+  stub = CoordinatorStub.new(auto_approve: true)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "slots-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "slots-runner", poll_interval_ms: 10))
+    agent = RunnerAgent.new(store, DriverRegistry.new, AgentConfig.new(max_slots: 2))
+    _ = agent.sync_once(g).or_panic
+    assert agent.slots_free == 2
+    stub.slots = 3
+    _ = agent.sync_once(g).or_panic
+    assert agent.slots_free == 3
+    stub.close
+    g.cancel_children
+  end
+end
+
 test "handles refused version, no_job, and rejects seq replay with Frozen" do
   tmp = make_temp_dir("loop_edge")
   state_path = Path[tmp, "state.json"].to_s
