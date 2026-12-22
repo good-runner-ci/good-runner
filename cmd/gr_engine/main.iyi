@@ -337,7 +337,6 @@ private def run_guest_mode(args : Array(String)) : Int32
   {% end %}
 
   docker_proc = start_guest_dockerd
-  defer stop_guest_dockerd(docker_proc)
 
   res = shim.serve_with_hello do |reply, ctrl|
     ctrl.send_event(GuestEventKind::Listening, reply.lease_id)
@@ -410,6 +409,8 @@ private def run_guest_mode(args : Array(String)) : Int32
 
       status = child.wait
       code = status.is_a?(ProcessStatus) ? status.exit_code : EXIT_PROTOCOL_ERROR
+      stop_guest_dockerd(docker_proc)
+      docker_proc = nil
       if code == EXIT_OK
         ctrl.send_event(GuestEventKind::JobFinished, "0")
         EXIT_OK
@@ -426,6 +427,7 @@ private def run_guest_mode(args : Array(String)) : Int32
     end
   end
 
+  stop_guest_dockerd(docker_proc)
   if res.is_a?(GuestError)
     print_err("guest shim failed: #{res.message}")
     return EXIT_PROTOCOL_ERROR
