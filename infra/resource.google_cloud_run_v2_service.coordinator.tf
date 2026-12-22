@@ -45,6 +45,36 @@ resource "google_cloud_run_v2_service" "coordinator" {
       }
 
       env {
+        name  = "GOOD_RUNNER_SCHEDULER_AUDIENCE"
+        value = var.public_base_url
+      }
+
+      env {
+        name  = "GOOD_RUNNER_SCHEDULER_EMAIL"
+        value = google_service_account.accounts["scheduler"].email
+      }
+
+      env {
+        name  = "GOOD_RUNNER_PILOT_LOGINS"
+        value = var.pilot_logins
+      }
+
+      env {
+        name  = "GOOD_RUNNER_RUNNER_VERSION"
+        value = var.runner_version
+      }
+
+      env {
+        name  = "GOOD_RUNNER_LINUX_ARM64_IMAGE"
+        value = var.linux_arm64_image
+      }
+
+      env {
+        name  = "GOOD_RUNNER_LINUX_X64_IMAGE"
+        value = var.linux_x64_image
+      }
+
+      env {
         name  = "CLOUD_SQL_CONNECTION_NAME"
         value = google_sql_database_instance.postgres.connection_name
       }

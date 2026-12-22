@@ -1,0 +1,51 @@
+# Test-only local RSA JWT signer. Never import from cmd/coordinator.
+module coordinator/test_kms
+
+import std/process::{Process, ProcessError, ProcessResult}
+import std/rsa::{RsaError, RsaHash, RsaPrivateKey, RsaPublicKey}
+import coordinator/kms::{JwtSigner, KmsError}
+
+pub class LocalRsaSigner
+  @key : RsaPrivateKey
+
+  def initialize(@key : RsaPrivateKey)
+  end
+
+  def self.generate : LocalRsaSigner | KmsError
+    res = Process.run("openssl", ["genrsa", "2048"])
+    case res
+    in Cancelled
+      return KmsError.new("openssl genrsa cancelled")
+    in ProcessError
+      return KmsError.new("failed to run openssl genrsa: #{res.message}")
+    in ProcessResult
+      unless res.success?
+        return KmsError.new("openssl genrsa exited #{res.exit_code}: #{res.stderr}")
+      end
+      from_pem(res.stdout)
+    end
+  end
+
+  def self.from_pem(pem : String) : LocalRsaSigner | KmsError
+    key = RsaPrivateKey.from_pem(pem)
+    if key.is_a?(RsaError)
+      return KmsError.new("invalid test RSA private key: #{key.message}")
+    end
+    LocalRsaSigner.new(key)
+  end
+
+  pub def public_key : RsaPublicKey
+    @key.public_key
+  end
+
+  def sign_rs256(signing_input : String) : Array(UInt8) | KmsError
+    sig = @key.sign_pkcs1v15(RsaHash::SHA256, signing_input)
+    if sig.is_a?(RsaError)
+      return KmsError.new("RSA signing failed: #{sig.message}")
+    end
+    sig
+  end
+end
+
+impl JwtSigner for LocalRsaSigner
+end

@@ -1,0 +1,109 @@
+# Coordinator service entrypoint for Cloud Run.
+module cmd/coordinator/main
+
+import std/env::{ENV}
+import std/uri::{URI}
+import db/db/errors::{DBError}
+import web/iyi_web/config::{config}
+import web/iyi_web/dsl::{mount, run}
+import miyrate/miyrate/errors::{MiyrateError}
+import coordinator/api::{CoordinatorConfig, GoogleOidcTickVerifier, api_routes}
+import coordinator/github::{GitHubApiClient}
+import coordinator/kms::{CloudKmsSigner}
+import coordinator/schedule::{Scheduler, SchedulerConfig}
+import coordinator/store::{PilotAllowlist, Store}
+
+def first_env(names : Array(String)) : String
+  names.each do |name|
+    val = (ENV[name]? || "").strip
+    return val unless val.empty?
+  end
+  ""
+end
+
+def require_any_env(names : Array(String)) : String
+  val = first_env(names)
+  if val.empty?
+    STDERR.puts "missing required environment variable (#{names.join(" or ")})"
+    exit 1
+  end
+  val
+end
+
+def resolve_database_url : String
+  direct = first_env(["DATABASE_URL"])
+  return direct unless direct.empty?
+
+  conn = first_env(["CLOUD_SQL_CONNECTION_NAME"])
+  db_name = first_env(["DB_NAME"])
+  db_user = first_env(["DB_USER"])
+  db_pass = first_env(["DB_PASSWORD"])
+  if !conn.empty? && !db_name.empty? && !db_user.empty?
+    enc_user = URI.encode_www_form(db_user)
+    enc_pass = URI.encode_www_form(db_pass)
+    enc_db = URI.encode_path_segment(db_name)
+    socket_dir = URI.encode_www_form("/cloudsql/#{conn}")
+    return "postgres://#{enc_user}:#{enc_pass}@/#{enc_db}?host=#{socket_dir}&sslmode=disable"
+  end
+
+  STDERR.puts "missing DATABASE_URL or Cloud SQL variables (CLOUD_SQL_CONNECTION_NAME, DB_NAME, DB_USER, DB_PASSWORD)"
+  exit 1
+end
+
+def resolve_kms_key_version : String
+  raw = require_any_env(["GOOD_RUNNER_KMS_KEY_VERSION", "GITHUB_APP_KMS_KEY"])
+  return raw if raw.includes?("/cryptoKeyVersions/")
+  ver = first_env(["GOOD_RUNNER_KMS_KEY_VERSION_NUM"])
+  ver = "1" if ver.empty?
+  "#{raw}/cryptoKeyVersions/#{ver}"
+end
+
+def main : Nil
+  port_str = ENV["PORT"]? || "8080"
+  port = port_str.to_i?
+  if port.nil? || port <= 0 || port > 65535
+    STDERR.puts "invalid PORT: #{port_str}"
+    exit 1
+  end
+  config.host = ENV["GOOD_RUNNER_HOST"]? || "0.0.0.0"
+  config.port = port
+
+  db_url = resolve_database_url
+  base_url = require_any_env(["GOOD_RUNNER_BASE_URL", "PUBLIC_BASE_URL"])
+  app_id = require_any_env(["GOOD_RUNNER_GITHUB_APP_ID", "GITHUB_APP_ID"])
+  webhook_secret = require_any_env(["GOOD_RUNNER_GITHUB_WEBHOOK_SECRET", "GITHUB_APP_WEBHOOK_SECRET"])
+  kms_key_version = resolve_kms_key_version
+  pilot_csv = first_env(["GOOD_RUNNER_PILOT_LOGINS"])
+  runner_version = require_any_env(["GOOD_RUNNER_RUNNER_VERSION"])
+  linux_arm64_image = require_any_env(["GOOD_RUNNER_LINUX_ARM64_IMAGE"])
+  linux_x64_image = require_any_env(["GOOD_RUNNER_LINUX_X64_IMAGE"])
+  scheduler_audience = first_env(["GOOD_RUNNER_SCHEDULER_AUDIENCE", "PUBLIC_BASE_URL"])
+  scheduler_email = first_env(["GOOD_RUNNER_SCHEDULER_EMAIL"])
+  github_api_url = ENV["GOOD_RUNNER_GITHUB_API_URL"]? || GitHubApiClient::DEFAULT_API_URL
+  kms_endpoint = ENV["GOOD_RUNNER_KMS_ENDPOINT"]? || CloudKmsSigner::DEFAULT_ENDPOINT
+
+  store = case opened = Store.open_and_migrate(db_url)
+          in Store
+            opened
+          in MiyrateError, DBError
+            STDERR.puts "coordinator database startup failed: #{opened.message}"
+            exit 1
+          end
+
+  signer = CloudKmsSigner.new(kms_key_version, endpoint: kms_endpoint)
+  github = GitHubApiClient.new(app_id, signer, api_url: github_api_url)
+  sched_cfg = SchedulerConfig.new(runner_version, linux_arm64_image, linux_x64_image)
+  scheduler = Scheduler.new(store, github, sched_cfg)
+
+  coord_cfg = CoordinatorConfig.new(
+    base_url,
+    webhook_secret,
+    PilotAllowlist.from_csv(pilot_csv)
+  )
+  tick_auth = GoogleOidcTickVerifier.new(scheduler_audience, scheduler_email)
+
+  mount api_routes(store, scheduler, coord_cfg, tick_auth)
+  run
+end
+
+main

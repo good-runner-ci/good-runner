@@ -1,0 +1,1392 @@
+# Postgres store, migrations, pilot allowlist, and atomic scheduler queries.
+module coordinator/store
+
+import std/digest::{SHA256}
+import std/json::{JSON}
+import std/list::{List}
+import std/random::{Random}
+import std/time::{Span, Time}
+import db
+import pg
+import db/db/core::{Connection, Database}
+import db/db/errors::{DBError}
+import db/db/serializable::{db_serializable}
+import miyrate
+import miyrate/miyrate/errors::{MiyrateError}
+import wire/enrol::{EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
+import wire/lease::{EndReason, ISOLATION_HOST, ISOLATION_VM, LeaseState}
+import wire/sign::{AuthHeader, SignError, SignFailureKind, decode_public_key, encode_public_key, key_fingerprint, verify_request}
+import wire/sync::{LeaseReport, Offer, SyncRequest}
+
+pub enum StoreErrorKind
+  InvalidInput
+  NotFound
+  Conflict
+  Forbidden
+end
+
+pub struct StoreError
+  getter kind : StoreErrorKind
+  getter message : String
+
+  def initialize(@kind : StoreErrorKind, @message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for StoreError
+  def message : String
+    @message
+  end
+end
+
+pub struct PilotAllowlist
+  getter logins : List(String)
+
+  def initialize(logins : Array(String))
+    normalized = [] of String
+    logins.each do |login|
+      trimmed = login.strip.downcase
+      normalized << trimmed unless trimmed.empty? || normalized.includes?(trimmed)
+    end
+    @logins = List.new(normalized)
+  end
+
+  pub def self.from_csv(csv : String) : PilotAllowlist
+    PilotAllowlist.new(csv.split(','))
+  end
+
+  pub def allowed?(login : String) : Bool
+    return false if @logins.empty?
+    needle = login.strip.downcase
+    @logins.any? { |item| item == needle }
+  end
+end
+
+pub struct AccountRecord
+  getter id : String
+  getter github_id : Int64
+  getter login : String
+  getter status : String
+
+  derive db_serializable
+end
+
+pub struct MachineRecord
+  getter id : String
+  getter account_id : String
+  getter name : String
+  getter public_key : String
+  getter key_fingerprint : String
+  getter last_seq : Int64
+  getter state : String
+  getter paused : Bool
+  getter consecutive_no_shows : Int32
+  getter os : String
+  getter arch : String
+  getter cpus : Int32
+  getter memory_mb : Int32
+  getter disk_mb : Int32
+  getter agent_version : String
+  getter offers_json : String
+  getter bare_metal_accepted_at : Time?
+  getter apple_notice_version : Int32
+  getter observed_ip : String
+  getter frozen_reason : String?
+
+  derive db_serializable
+end
+
+pub struct SyncMachineContext
+  getter machine_id : String
+  getter account_id : String
+  getter account_login : String
+  getter paused : Bool
+  getter cpus : Int32
+  getter memory_mb : Int32
+  getter disk_mb : Int32
+  getter bare_metal_accepted : Bool
+  getter apple_notice_version : Int32
+  getter offers_json : String
+  getter seq : Int64
+
+  def initialize(
+    @machine_id : String,
+    @account_id : String,
+    @account_login : String,
+    @paused : Bool,
+    @cpus : Int32,
+    @memory_mb : Int32,
+    @disk_mb : Int32,
+    @bare_metal_accepted : Bool,
+    @apple_notice_version : Int32,
+    @offers_json : String,
+    @seq : Int64,
+  )
+  end
+end
+
+pub enum SyncAuthKind
+  Unauthorized
+  Frozen
+  Forbidden
+end
+
+pub struct SyncAuthFailure
+  getter kind : SyncAuthKind
+  getter message : String
+
+  def initialize(@kind : SyncAuthKind, @message : String)
+  end
+end
+
+pub struct ClaimedLease
+  getter lease_id : String
+  getter repo_id : Int64
+  getter repo_full_name : String
+  getter installation_id : Int64
+  getter github_job_id : Int64
+  getter run_id : Int64
+  getter job_label : String
+  getter os : String
+  getter arch : String
+  getter isolation : String
+  getter approved_lease : Bool
+  getter ready_by_unix : Int64
+  getter cpus : Int32
+  getter memory_mb : Int32
+  getter disk_mb : Int32
+
+  def initialize(
+    @lease_id : String,
+    @repo_id : Int64,
+    @repo_full_name : String,
+    @installation_id : Int64,
+    @github_job_id : Int64,
+    @run_id : Int64,
+    @job_label : String,
+    @os : String,
+    @arch : String,
+    @isolation : String,
+    @approved_lease : Bool,
+    @ready_by_unix : Int64,
+    @cpus : Int32,
+    @memory_mb : Int32,
+    @disk_mb : Int32,
+  )
+  end
+end
+
+pub struct RunnerToDelete
+  getter repo_full_name : String
+  getter installation_id : Int64
+  getter repo_id : Int64
+  getter github_runner_id : Int64
+
+  def initialize(@repo_full_name : String, @installation_id : Int64, @repo_id : Int64, @github_runner_id : Int64)
+  end
+
+  derive db_serializable
+end
+
+pub struct RepoTarget
+  getter github_id : Int64
+  getter installation_id : Int64
+  getter full_name : String
+
+  derive db_serializable
+end
+
+pub struct NotificationRecord
+  getter id : Int64
+  getter account_id : String?
+  getter recipient_login : String
+  getter kind : String
+  getter subject : String
+  getter message : String
+
+  derive db_serializable
+end
+
+pub struct AuditRecord
+  getter id : Int64
+  getter actor : String
+  getter action : String
+  getter subject : String
+  getter detail_json : String
+
+  derive db_serializable
+end
+
+pub class Store
+  @db : Database
+
+  def initialize(@db : Database)
+  end
+
+  private def executor_for(connection : Connection?) : Database | Connection
+    connection || @db
+  end
+
+  pub def db : Database
+    @db
+  end
+
+  pub def self.open_and_migrate(url : String) : Store | MiyrateError | DBError
+    database = Db.open(url)!
+    Miyrate.connection_url = url
+    migration_error = nil.as(MiyrateError | DBError | Nil)
+    lock_result = database.transaction do |tx|
+      _ = tx.connection.exec("SELECT pg_advisory_xact_lock(1735551204)")!
+      result = Miyrate.up(database)
+      if result.is_a?(MiyrateError) || result.is_a?(DBError)
+        migration_error = result
+      end
+    end
+    if lock_result.is_a?(DBError)
+      _ = database.close
+      return lock_result
+    end
+    if err = migration_error
+      _ = database.close
+      return err
+    end
+    Store.new(database)
+  end
+
+  pub def ping : Nil | DBError
+    _ = @db.scalar("SELECT 1")!
+    nil
+  end
+
+  # ---- Accounts ----
+
+  pub def upsert_account(github_id : Int64, login : String, now : Time = Time.utc) : AccountRecord | DBError
+    new_id = "acc_" + Random::Secure.hex(12)
+    @db.query_one(
+      "INSERT INTO accounts (id, github_id, login, updated_at) " \
+      "VALUES ($1, $2, $3, $4) " \
+      "ON CONFLICT (github_id) DO UPDATE SET login = EXCLUDED.login, updated_at = EXCLUDED.updated_at " \
+      "RETURNING id, github_id, login, status",
+      new_id, github_id, login, now,
+      as: AccountRecord
+    )
+  end
+
+  pub def set_account_status(account_id : String, status : String, now : Time = Time.utc) : Nil | DBError
+    _ = @db.exec("UPDATE accounts SET status = $1, updated_at = $2 WHERE id = $3", status, now, account_id)!
+    nil
+  end
+
+  # ---- Enrolments ----
+
+  pub def create_enrolment(req : EnrolRequest, base_url : String, now : Time = Time.utc) : EnrolResponse | StoreError | DBError
+    if req.name.strip.empty? || req.os.strip.empty? || req.arch.strip.empty? || req.agent_version.strip.empty?
+      return StoreError.new(StoreErrorKind::InvalidInput, "name, os, arch, and agent_version are required")
+    end
+    if req.cpus <= 0 || req.memory_mb <= 0
+      return StoreError.new(StoreErrorKind::InvalidInput, "cpus and memory_mb must be positive")
+    end
+
+    raw_key = decode_public_key(req.public_key)
+    if raw_key.is_a?(SignError)
+      return StoreError.new(StoreErrorKind::InvalidInput, raw_key.message)
+    end
+    canonical_key = encode_public_key(raw_key)
+    if canonical_key.is_a?(SignError)
+      return StoreError.new(StoreErrorKind::InvalidInput, canonical_key.message)
+    end
+    fp = key_fingerprint(raw_key)
+
+    existing = @db.query_one?("SELECT id FROM machines WHERE public_key = $1", canonical_key, as: String)!
+    unless existing.nil?
+      return StoreError.new(StoreErrorKind::Conflict, "machine key is already enrolled")
+    end
+
+    enrol_id = "enr_" + Random::Secure.hex(12)
+    user_code = generate_user_code
+    poll_secret = Random::Secure.urlsafe_base64(24)
+    poll_hash = SHA256.hexdigest(poll_secret)
+    expires_at = now + Span.seconds(900)
+
+    _ = @db.exec(
+      "INSERT INTO enrolments (id, user_code, poll_secret_hash, public_key, key_fingerprint, name, os, arch, cpus, memory_mb, agent_version, state, expires_at) " \
+      "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', $12)",
+      enrol_id, user_code, poll_hash, canonical_key, fp, req.name, req.os, req.arch, req.cpus, req.memory_mb, req.agent_version, expires_at
+    )!
+
+    clean_base = trim_trailing_slash(base_url)
+    verify_url = "#{clean_base}/enrol?code=#{user_code}"
+    EnrolResponse.new(user_code, verify_url, poll_secret, expires_at.to_unix)
+  end
+
+  pub def poll_enrolment(poll_secret : String, now : Time = Time.utc) : EnrolPollResponse? | DBError
+    return nil if poll_secret.empty?
+    poll_hash = SHA256.hexdigest(poll_secret)
+    row = @db.query_one?(
+      "SELECT state, machine_id, expires_at FROM enrolments WHERE poll_secret_hash = $1",
+      poll_hash,
+      as: Tuple(String, String?, Time)
+    )!
+    return nil if row.nil?
+
+    state_str, machine_id, expires_at = row
+    if state_str == "pending" && expires_at <= now
+      return EnrolPollResponse.new(EnrolState::Denied)
+    end
+    case state_str
+    when "approved"
+      EnrolPollResponse.new(EnrolState::Approved, machine_id)
+    when "denied"
+      EnrolPollResponse.new(EnrolState::Denied)
+    else
+      EnrolPollResponse.new(EnrolState::Pending)
+    end
+  end
+
+  pub def approve_enrolment(
+    user_code : String,
+    account_id : String,
+    pilot : PilotAllowlist,
+    offers : Array(Offer) = [] of Offer,
+    now : Time = Time.utc,
+  ) : MachineRecord | StoreError | DBError
+    outcome = nil.as(MachineRecord | StoreError | Nil)
+    tx_err = @db.transaction do |tx|
+      conn = tx.connection
+      acc = conn.query_one?(
+        "SELECT id, github_id, login, status FROM accounts WHERE id = $1",
+        account_id,
+        as: AccountRecord
+      )!
+      if acc.nil?
+        outcome = StoreError.new(StoreErrorKind::NotFound, "account not found")
+        next
+      end
+      if acc.status != "active" || !pilot.allowed?(acc.login)
+        outcome = StoreError.new(StoreErrorKind::Forbidden, "account is not allowlisted for pilot")
+        next
+      end
+
+      enr = conn.query_one?(
+        "SELECT id, public_key, key_fingerprint, name, os, arch, cpus, memory_mb, agent_version, state, expires_at " \
+        "FROM enrolments WHERE user_code = $1 FOR UPDATE",
+        user_code,
+        as: Tuple(String, String, String, String, String, String, Int32, Int32, String, String, Time)
+      )!
+      if enr.nil?
+        outcome = StoreError.new(StoreErrorKind::NotFound, "enrolment code not found")
+        next
+      end
+      enr_id, pub_key, fp, name, os, arch, cpus, mem_mb, agent_ver, enr_state, expires_at = enr
+      if enr_state != "pending"
+        outcome = StoreError.new(StoreErrorKind::Conflict, "enrolment is already #{enr_state}")
+        next
+      end
+      if expires_at <= now
+        _ = conn.exec("UPDATE enrolments SET state = 'denied' WHERE id = $1", enr_id)!
+        tx.commit!
+        outcome = StoreError.new(StoreErrorKind::Conflict, "enrolment expired")
+        next
+      end
+
+      existing = conn.query_one?("SELECT id FROM machines WHERE public_key = $1", pub_key, as: String)!
+      unless existing.nil?
+        outcome = StoreError.new(StoreErrorKind::Conflict, "machine key is already enrolled")
+        next
+      end
+
+      machine_id = "mach_" + Random::Secure.hex(12)
+      offers_json = JSON.to_json(offers)
+      mach = conn.query_one(
+        "INSERT INTO machines (id, account_id, name, public_key, key_fingerprint, last_seq, state, os, arch, cpus, memory_mb, agent_version, offers, last_seen_at) " \
+        "VALUES ($1, $2, $3, $4, $5, 0, 'active', $6, $7, $8, $9, $10, $11::jsonb, $12) " \
+        "RETURNING id, account_id, name, public_key, key_fingerprint, last_seq, state, paused, consecutive_no_shows, os, arch, cpus, memory_mb, disk_mb, agent_version, offers::text AS offers_json, bare_metal_accepted_at, apple_notice_version, observed_ip, frozen_reason",
+        machine_id, account_id, name, pub_key, fp, os, arch, cpus, mem_mb, agent_ver, offers_json, now,
+        as: MachineRecord
+      )!
+
+      _ = conn.exec(
+        "UPDATE enrolments SET state = 'approved', account_id = $1, machine_id = $2 WHERE id = $3",
+        account_id, machine_id, enr_id
+      )!
+
+      detail = JSON.build do |b|
+        b.object do
+          b.field("name", name)
+          b.field("key_fingerprint", fp)
+        end
+      end
+      _ = conn.exec(
+        "INSERT INTO audit (actor, action, subject, detail, created_at) VALUES ($1, 'machine.enrolled', $2, $3::jsonb, $4)",
+        account_id, "machine:#{machine_id}", detail, now
+      )!
+
+      outcome = mach
+    end
+    if tx_err.is_a?(DBError)
+      return tx_err
+    end
+    res = outcome
+    return StoreError.new(StoreErrorKind::NotFound, "enrolment transaction produced no result") if res.nil?
+    res
+  end
+
+  pub def get_machine(machine_id : String) : MachineRecord? | DBError
+    @db.query_one?(
+      "SELECT id, account_id, name, public_key, key_fingerprint, last_seq, state, paused, consecutive_no_shows, " \
+      "os, arch, cpus, memory_mb, disk_mb, agent_version, offers::text AS offers_json, bare_metal_accepted_at, " \
+      "apple_notice_version, observed_ip, frozen_reason " \
+      "FROM machines WHERE id = $1",
+      machine_id,
+      as: MachineRecord
+    )
+  end
+
+  pub def set_machine_bare_metal(machine_id : String, accepted_at : Time?, now : Time = Time.utc) : Nil | DBError
+    _ = @db.exec("UPDATE machines SET bare_metal_accepted_at = $1, updated_at = $2 WHERE id = $3", accepted_at, now, machine_id)!
+    nil
+  end
+
+  pub def set_machine_apple_notice(machine_id : String, version : Int32, now : Time = Time.utc) : Nil | DBError
+    _ = @db.exec("UPDATE machines SET apple_notice_version = $1, updated_at = $2 WHERE id = $3", version, now, machine_id)!
+    nil
+  end
+
+  pub def revoke_machine(machine_id : String, actor : String, now : Time = Time.utc) : Nil | DBError
+    tx_err = @db.transaction do |tx|
+      conn = tx.connection
+      _ = conn.exec("UPDATE machines SET state = 'revoked', updated_at = $1 WHERE id = $2", now, machine_id)!
+      _ = conn.exec(
+        "UPDATE leases SET state = 'ended', end_reason = 'stopped', ended_at = $1, updated_at = $1, detail = 'machine_revoked' " \
+        "WHERE machine_id = $2 AND state = 'offered'",
+        now, machine_id
+      )!
+      _ = conn.exec(
+        "INSERT INTO audit (actor, action, subject, detail, created_at) VALUES ($1, 'machine.revoked', $2, '{}'::jsonb, $3)",
+        actor, "machine:#{machine_id}", now
+      )!
+    end
+    tx_err.is_a?(DBError) ? tx_err : nil
+  end
+
+  # ---- Signed sync verification & sequence replay freeze ----
+
+  pub def verify_and_begin_sync(
+    header : AuthHeader,
+    method : String,
+    path : String,
+    raw_body : String,
+    observed_ip : String,
+    req : SyncRequest,
+    pilot : PilotAllowlist,
+    now : Time = Time.utc,
+  ) : SyncMachineContext | SyncAuthFailure | DBError
+    outcome = nil.as(SyncMachineContext | SyncAuthFailure | Nil)
+    tx_err = @db.transaction do |tx|
+      conn = tx.connection
+      row = conn.query_one?(
+        "SELECT m.id, m.account_id, m.public_key, m.last_seq, m.state, m.paused, " \
+        "m.cpus, m.memory_mb, m.disk_mb, m.bare_metal_accepted_at, m.apple_notice_version, " \
+        "a.login, a.status " \
+        "FROM machines m JOIN accounts a ON a.id = m.account_id " \
+        "WHERE m.id = $1 FOR UPDATE OF m",
+        header.machine_id,
+        as: Tuple(String, String, String, Int64, String, Bool, Int32, Int32, Int32, Time?, Int32, String, String)
+      )!
+      if row.nil?
+        outcome = SyncAuthFailure.new(SyncAuthKind::Unauthorized, "unknown machine")
+        next
+      end
+
+      mach_id, acc_id, pub_b64, last_seq, mach_state, paused, cpus, mem_mb, disk_mb, bare_metal_at, apple_ver, acc_login, acc_status = row
+      raw_key = decode_public_key(pub_b64)
+      if raw_key.is_a?(SignError)
+        outcome = SyncAuthFailure.new(SyncAuthKind::Unauthorized, "invalid stored public key")
+        next
+      end
+
+      verify_res = verify_request(raw_key, header, method, path, raw_body, now.to_unix, last_seq)
+      if verify_res.is_a?(SignError)
+        if verify_res.kind == SignFailureKind::Replay
+          if mach_state != "revoked" && mach_state != "frozen"
+            _ = conn.exec(
+              "UPDATE machines SET state = 'frozen', frozen_reason = 'sequence_replay', frozen_at = $1, updated_at = $1 WHERE id = $2",
+              now, mach_id
+            )!
+            _ = conn.exec(
+              "UPDATE leases SET state = 'ended', end_reason = 'stopped', ended_at = $1, updated_at = $1, detail = 'machine_frozen_replay' " \
+              "WHERE machine_id = $2 AND state = 'offered'",
+              now, mach_id
+            )!
+            detail = JSON.build do |b|
+              b.object do
+                b.field("seq", header.seq)
+                b.field("last_seq", last_seq)
+                b.field("observed_ip", observed_ip)
+              end
+            end
+            _ = conn.exec(
+              "INSERT INTO audit (actor, action, subject, detail, created_at) VALUES ($1, 'machine.frozen_replay', $2, $3::jsonb, $4)",
+              mach_id, "machine:#{mach_id}", detail, now
+            )!
+
+            freeze_msg = "Machine #{mach_id} was frozen because a signed request replayed sequence #{header.seq} (last seen #{last_seq})."
+            _ = conn.exec(
+              "INSERT INTO notifications (account_id, recipient_login, kind, subject, message, created_at) " \
+              "VALUES ($1, $2, 'machine_frozen', $3, $4, $5)",
+              acc_id, acc_login, "machine:#{mach_id}", freeze_msg, now
+            )!
+
+            approvers = conn.query_all(
+              "SELECT DISTINCT decided_by FROM approvals WHERE machine_id = $1 AND state = 'approved' AND decided_by IS NOT NULL",
+              mach_id,
+              as: String
+            )!
+            approvers.each do |approver_login|
+              next if approver_login.downcase == acc_login.downcase
+              approver_acc = conn.query_one?("SELECT id FROM accounts WHERE lower(login) = lower($1)", approver_login, as: String)!
+              _ = conn.exec(
+                "INSERT INTO notifications (account_id, recipient_login, kind, subject, message, created_at) " \
+                "VALUES ($1, $2, 'machine_frozen', $3, $4, $5)",
+                approver_acc, approver_login, "machine:#{mach_id}", freeze_msg, now
+              )!
+            end
+          end
+          tx.commit!
+          outcome = SyncAuthFailure.new(SyncAuthKind::Frozen, "sequence replay detected; machine frozen")
+          next
+        end
+        outcome = SyncAuthFailure.new(SyncAuthKind::Unauthorized, verify_res.message)
+        next
+      end
+
+      if mach_state == "frozen"
+        outcome = SyncAuthFailure.new(SyncAuthKind::Frozen, "machine is frozen")
+        next
+      end
+      if mach_state == "revoked"
+        outcome = SyncAuthFailure.new(SyncAuthKind::Forbidden, "machine is revoked")
+        next
+      end
+      if acc_status != "active" || !pilot.allowed?(acc_login)
+        outcome = SyncAuthFailure.new(SyncAuthKind::Forbidden, "account is suspended or not allowlisted for pilot")
+        next
+      end
+
+      offers_json = JSON.to_json(req.offers)
+      _ = conn.exec(
+        "UPDATE machines SET last_seq = $1, last_seen_at = $2, observed_ip = $3, agent_version = $4, offers = $5::jsonb, updated_at = $2 WHERE id = $6",
+        header.seq, now, observed_ip, req.agent_version, offers_json, mach_id
+      )!
+
+      outcome = SyncMachineContext.new(
+        mach_id,
+        acc_id,
+        acc_login,
+        paused,
+        cpus,
+        mem_mb,
+        disk_mb,
+        !bare_metal_at.nil?,
+        apple_ver,
+        offers_json,
+        header.seq
+      )
+    end
+    if tx_err.is_a?(DBError)
+      return tx_err
+    end
+    res = outcome
+    return SyncAuthFailure.new(SyncAuthKind::Unauthorized, "sync verification failed") if res.nil?
+    res
+  end
+
+  # ---- Installations, Repos, Commitments, Approvals ----
+
+  pub def ensure_installation(
+    github_id : Int64,
+    account_login : String,
+    account_type : String = "User",
+    now : Time = Time.utc,
+    connection : Connection? = nil,
+  ) : Nil | DBError
+    kind = account_type == "Organization" ? "Organization" : "User"
+    _ = executor_for(connection).exec(
+      "INSERT INTO installations (github_id, account_login, account_type, state, updated_at) " \
+      "VALUES ($1, $2, $3, 'active', $4) " \
+      "ON CONFLICT (github_id) DO NOTHING",
+      github_id, account_login, kind, now
+    )!
+    nil
+  end
+
+  pub def upsert_installation(
+    github_id : Int64,
+    account_login : String,
+    account_type : String = "User",
+    state : String = "active",
+    now : Time = Time.utc,
+    connection : Connection? = nil,
+  ) : Nil | DBError
+    kind = account_type == "Organization" ? "Organization" : "User"
+    _ = executor_for(connection).exec(
+      "INSERT INTO installations (github_id, account_login, account_type, state, updated_at) " \
+      "VALUES ($1, $2, $3, $4, $5) " \
+      "ON CONFLICT (github_id) DO UPDATE SET account_login = EXCLUDED.account_login, account_type = EXCLUDED.account_type, state = EXCLUDED.state, updated_at = EXCLUDED.updated_at",
+      github_id, account_login, kind, state, now
+    )!
+    nil
+  end
+
+  pub def set_installation_state(github_id : Int64, state : String, now : Time = Time.utc, connection : Connection? = nil) : Nil | DBError
+    if conn = connection
+      return set_installation_state_on(conn, github_id, state, now)
+    end
+    tx_err = @db.transaction do |tx|
+      set_installation_state_on(tx.connection, github_id, state, now)!
+    end
+    tx_err.is_a?(DBError) ? tx_err : nil
+  end
+
+  private def set_installation_state_on(conn : Connection, github_id : Int64, state : String, now : Time) : Nil | DBError
+    _ = conn.exec("UPDATE installations SET state = $1, updated_at = $2 WHERE github_id = $3", state, now, github_id)!
+    if state == "deleted"
+      _ = conn.exec("UPDATE repos SET state = 'deleted', updated_at = $1 WHERE installation_id = $2", now, github_id)!
+    end
+    nil
+  end
+
+  pub def upsert_repo(
+    github_id : Int64,
+    installation_id : Int64,
+    full_name : String,
+    description : String,
+    is_private : Bool,
+    state : String = "active",
+    now : Time = Time.utc,
+    connection : Connection? = nil,
+  ) : Nil | DBError
+    _ = executor_for(connection).exec(
+      "INSERT INTO repos (github_id, installation_id, full_name, description, private, state, updated_at) " \
+      "VALUES ($1, $2, $3, $4, $5, $6, $7) " \
+      "ON CONFLICT (github_id) DO UPDATE SET " \
+      "installation_id = EXCLUDED.installation_id, " \
+      "full_name = EXCLUDED.full_name, " \
+      "description = CASE WHEN EXCLUDED.description = '' THEN repos.description ELSE EXCLUDED.description END, " \
+      "private = EXCLUDED.private, " \
+      "public_help_accepted_at = CASE WHEN EXCLUDED.private THEN NULL ELSE repos.public_help_accepted_at END, " \
+      "public_help_accepted_by = CASE WHEN EXCLUDED.private THEN NULL ELSE repos.public_help_accepted_by END, " \
+      "state = CASE WHEN repos.state <> 'active' AND EXCLUDED.state = 'active' THEN repos.state ELSE EXCLUDED.state END, " \
+      "updated_at = EXCLUDED.updated_at",
+      github_id, installation_id, full_name, description, is_private, state, now
+    )!
+    nil
+  end
+
+  pub def set_repo_state(repo_id : Int64, state : String, now : Time = Time.utc, connection : Connection? = nil) : Nil | DBError
+    _ = executor_for(connection).exec("UPDATE repos SET state = $1, updated_at = $2 WHERE github_id = $3", state, now, repo_id)!
+    nil
+  end
+
+  pub def accept_public_help(repo_id : Int64, accepted_by : String, notice_version : Int32, now : Time = Time.utc) : Nil | StoreError | DBError
+    if notice_version <= 0 || accepted_by.strip.empty?
+      return StoreError.new(StoreErrorKind::InvalidInput, "accepted_by and positive notice_version are required")
+    end
+    priv = @db.query_one?("SELECT private FROM repos WHERE github_id = $1", repo_id, as: Bool)!
+    if priv.nil?
+      return StoreError.new(StoreErrorKind::NotFound, "repo not found")
+    end
+    if priv
+      return StoreError.new(StoreErrorKind::Forbidden, "private repos cannot enable public help")
+    end
+    _ = @db.exec(
+      "UPDATE repos SET public_help_accepted_at = $1, public_help_accepted_by = $2, notice_version = $3, updated_at = $1 " \
+      "WHERE github_id = $4 AND private = FALSE",
+      now, accepted_by, notice_version, repo_id
+    )!
+    nil
+  end
+
+  pub def revoke_public_help(repo_id : Int64, now : Time = Time.utc) : Nil | DBError
+    _ = @db.exec(
+      "UPDATE repos SET public_help_accepted_at = NULL, public_help_accepted_by = NULL, updated_at = $1 WHERE github_id = $2",
+      now, repo_id
+    )!
+    nil
+  end
+
+  pub def set_max_public_jobs(repo_id : Int64, max_jobs : Int32, now : Time = Time.utc) : Nil | DBError
+    _ = @db.exec("UPDATE repos SET max_public_jobs = $1, updated_at = $2 WHERE github_id = $3", max_jobs, now, repo_id)!
+    nil
+  end
+
+  pub def set_commitment(account_id : String, repo_id : Int64, rank : Int32) : Nil | DBError
+    cid = "cmt_" + Random::Secure.hex(12)
+    _ = @db.exec(
+      "INSERT INTO commitments (id, account_id, repo_id, rank) VALUES ($1, $2, $3, $4) " \
+      "ON CONFLICT (account_id, repo_id) DO UPDATE SET rank = EXCLUDED.rank",
+      cid, account_id, repo_id, rank
+    )!
+    nil
+  end
+
+  pub def set_approval(repo_id : Int64, machine_id : String, state : String, decided_by : String, now : Time = Time.utc) : Nil | DBError
+    _ = @db.exec(
+      "INSERT INTO approvals (repo_id, machine_id, state, decided_by, decided_at) " \
+      "VALUES ($1, $2, $3, $4, $5) " \
+      "ON CONFLICT (repo_id, machine_id) DO UPDATE SET state = EXCLUDED.state, decided_by = EXCLUDED.decided_by, decided_at = EXCLUDED.decided_at",
+      repo_id, machine_id, state, decided_by, now
+    )!
+    nil
+  end
+
+  # ---- Webhooks & Jobs ----
+
+  pub def pending_webhooks : Array(Tuple(String, String, String)) | DBError
+    @db.query_all(
+      "SELECT delivery_id, event, payload FROM webhook_deliveries WHERE NOT processed ORDER BY received_at LIMIT 100",
+      as: Tuple(String, String, String)
+    )
+  end
+
+  pub def upsert_job(
+    github_job_id : Int64,
+    repo_id : Int64,
+    run_id : Int64,
+    event : String,
+    name : String,
+    label : String,
+    os : String,
+    arch : String,
+    status : String,
+    runner_name : String?,
+    conclusion : String?,
+    now : Time = Time.utc,
+    connection : Connection? = nil,
+  ) : Nil | DBError
+    started_at = status == "in_progress" ? now : nil
+    completed_at = status == "completed" ? now : nil
+    _ = executor_for(connection).exec(
+      "INSERT INTO jobs (github_job_id, repo_id, run_id, event, name, label, os, arch, status, runner_name, conclusion, queued_at, started_at, completed_at, updated_at) " \
+      "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $12) " \
+      "ON CONFLICT (github_job_id) DO UPDATE SET " \
+      "name = CASE WHEN EXCLUDED.name = '' THEN jobs.name ELSE EXCLUDED.name END, " \
+      "status = CASE " \
+      "  WHEN jobs.status = 'completed' THEN 'completed' " \
+      "  WHEN jobs.status = 'in_progress' AND EXCLUDED.status = 'queued' THEN 'in_progress' " \
+      "  ELSE EXCLUDED.status END, " \
+      "runner_name = COALESCE(EXCLUDED.runner_name, jobs.runner_name), " \
+      "conclusion = COALESCE(EXCLUDED.conclusion, jobs.conclusion), " \
+      "started_at = COALESCE(jobs.started_at, EXCLUDED.started_at), " \
+      "completed_at = COALESCE(jobs.completed_at, EXCLUDED.completed_at), " \
+      "updated_at = EXCLUDED.updated_at",
+      github_job_id, repo_id, run_id, event, name, label, os, arch, status, runner_name, conclusion, now, started_at, completed_at
+    )!
+    nil
+  end
+
+  pub def rebind_lease_on_job_start(
+    runner_name : String,
+    github_job_id : Int64,
+    run_id : Int64,
+    repo_id : Int64,
+    now : Time = Time.utc,
+    connection : Connection? = nil,
+  ) : Nil | DBError
+    return nil unless runner_name.starts_with?("gr-")
+    lease_id = runner_name[3, runner_name.bytesize - 3]
+    return nil if lease_id.empty?
+
+    if conn = connection
+      return rebind_lease_on(conn, lease_id, github_job_id, run_id, repo_id, now)
+    end
+    tx_err = @db.transaction do |tx|
+      rebind_lease_on(tx.connection, lease_id, github_job_id, run_id, repo_id, now)!
+    end
+    tx_err.is_a?(DBError) ? tx_err : nil
+  end
+
+  private def rebind_lease_on(conn : Connection, lease_id : String, github_job_id : Int64, run_id : Int64, repo_id : Int64, now : Time) : Nil | DBError
+    machines = conn.query_all(
+      "SELECT m.id FROM machines m WHERE EXISTS (SELECT 1 FROM leases l " \
+      "WHERE l.machine_id = m.id AND l.repo_id = $1 AND l.state <> 'ended' " \
+      "AND (l.id = $2 OR COALESCE(l.actual_job_id, l.hinted_job_id) = $3)) " \
+      "ORDER BY m.id FOR UPDATE OF m",
+      repo_id, lease_id, github_job_id, as: String
+    )!
+    return nil if machines.empty?
+    row = conn.query_one?(
+      "SELECT l.id, l.machine_id, hj.run_id " \
+      "FROM leases l JOIN jobs hj ON hj.github_job_id = l.hinted_job_id " \
+      "WHERE l.id = $1 AND l.repo_id = $2 AND l.state <> 'ended' FOR UPDATE OF l",
+      lease_id, repo_id,
+      as: Tuple(String, String, Int64)
+    )!
+    return nil if row.nil?
+    _, machine_id, hinted_run_id = row
+    return nil if hinted_run_id != run_id
+
+    blocked = conn.query_one?(
+      "SELECT id FROM leases WHERE id <> $1 AND state IN ('started', 'running') " \
+      "AND COALESCE(actual_job_id, hinted_job_id) = $2 LIMIT 1",
+      lease_id, github_job_id, as: String
+    )!
+    return nil unless blocked.nil?
+    _ = conn.exec(
+      "UPDATE leases SET state = 'ended', end_reason = 'stopped', ended_at = $1, updated_at = $1, " \
+      "detail = 'displaced_by_github_binding' WHERE id <> $2 AND state = 'offered' " \
+      "AND COALESCE(actual_job_id, hinted_job_id) = $3",
+      now, lease_id, github_job_id
+    )!
+    _ = conn.exec(
+      "UPDATE leases SET actual_job_id = $1, " \
+      "state = CASE WHEN state IN ('offered', 'started') THEN 'running' ELSE state END, " \
+      "started_at = COALESCE(started_at, $2), updated_at = $2 " \
+      "WHERE id = $3 AND state <> 'ended'",
+      github_job_id, now, lease_id
+    )!
+    _ = conn.exec(
+      "UPDATE machines SET consecutive_no_shows = 0, updated_at = $1 WHERE id = $2",
+      now, machine_id
+    )!
+    nil
+  end
+
+  pub def complete_lease_from_github(
+    runner_name : String,
+    github_job_id : Int64,
+    run_id : Int64,
+    repo_id : Int64,
+    conclusion : String?,
+    now : Time = Time.utc,
+    connection : Connection? = nil,
+  ) : Nil | DBError
+    return nil unless runner_name.starts_with?("gr-")
+    lease_id = runner_name[3, runner_name.bytesize - 3]
+    _ = executor_for(connection).exec(
+      "UPDATE leases l SET state = 'ended', end_reason = 'completed', ended_at = $1, " \
+      "updated_at = $1, detail = $2 FROM jobs j " \
+      "WHERE l.id = $3 AND l.repo_id = $4 AND l.state <> 'ended' " \
+      "AND j.github_job_id = l.hinted_job_id AND j.run_id = $5 " \
+      "AND (l.actual_job_id IS NULL OR l.actual_job_id = $6)",
+      now, conclusion, lease_id, repo_id, run_id, github_job_id
+    )!
+    nil
+  end
+
+  pub def notify_queued_job(connection : Connection? = nil) : Nil
+    _ = executor_for(connection).exec("NOTIFY good_runner_jobs")
+    nil
+  end
+
+  # ---- Scheduler & Lease Lifecycle ----
+
+  pub def claim_next_lease(ctx : SyncMachineContext, now : Time = Time.utc) : ClaimedLease? | DBError
+    return nil if ctx.paused
+
+    claimed = nil.as(ClaimedLease?)
+    tx_err = @db.transaction do |tx|
+      conn = tx.connection
+      eligible = conn.query_one?(
+        "SELECT m.id FROM machines m JOIN accounts a ON a.id = m.account_id " \
+        "WHERE m.id = $1 AND m.account_id = $2 AND m.state = 'active' AND NOT m.paused " \
+        "AND m.last_seq = $3 AND a.status = 'active' FOR UPDATE OF m",
+        ctx.machine_id, ctx.account_id, ctx.seq, as: String
+      )!
+      next if eligible.nil?
+      row = conn.query_one?(
+        "SELECT j.github_job_id, j.repo_id, j.run_id, j.label, j.os, j.arch, " \
+        "r.full_name, r.installation_id, " \
+        "COALESCE(a.state = 'approved', FALSE) AS is_approved " \
+        "FROM jobs j " \
+        "JOIN repos r ON r.github_id = j.repo_id " \
+        "JOIN installations inst ON inst.github_id = r.installation_id " \
+        "JOIN commitments c ON c.repo_id = j.repo_id AND c.account_id = $1 " \
+        "LEFT JOIN approvals a ON a.repo_id = j.repo_id AND a.machine_id = $2 " \
+        "WHERE j.status = 'queued' " \
+        "AND r.state = 'active' " \
+        "AND inst.state = 'active' " \
+        "AND (r.backoff_until IS NULL OR r.backoff_until <= $3) " \
+        "AND (j.os <> 'macos' OR $6 > 0) " \
+        "AND NOT EXISTS ( " \
+        "  SELECT 1 FROM leases l " \
+        "  WHERE l.state <> 'ended' " \
+        "    AND (l.actual_job_id = j.github_job_id OR (l.actual_job_id IS NULL AND l.hinted_job_id = j.github_job_id)) " \
+        ") " \
+        "AND EXISTS ( " \
+        "  SELECT 1 FROM jsonb_array_elements($4::jsonb) AS o " \
+        "  WHERE o->>'os' = j.os AND o->>'arch' = j.arch " \
+        "    AND (o->>'isolation' = 'vm' OR (o->>'isolation' = 'host' AND $5 = TRUE)) " \
+        ") " \
+        "AND ((NOT r.private AND r.public_help_accepted_at IS NOT NULL) OR a.state = 'approved') " \
+        "AND ( " \
+        "  a.state = 'approved' " \
+        "  OR (SELECT count(*) FROM leases ul WHERE ul.repo_id = r.github_id AND ul.state <> 'ended' AND ul.approved_lease = FALSE) < r.max_public_jobs " \
+        ") " \
+        "ORDER BY c.rank ASC, j.queued_at ASC " \
+        "LIMIT 1 " \
+        "FOR UPDATE OF j SKIP LOCKED",
+        ctx.account_id, ctx.machine_id, now, ctx.offers_json, ctx.bare_metal_accepted, ctx.apple_notice_version,
+        as: Tuple(Int64, Int64, Int64, String, String, String, String, Int64, Bool)
+      )!
+      next if row.nil?
+
+      job_id, repo_id, run_id, label, os, arch, full_name, inst_id, is_approved = row
+      repo_lock = conn.query_one?("SELECT github_id FROM repos WHERE github_id = $1 FOR UPDATE", repo_id, as: Int64)!
+      next if repo_lock.nil?
+      unless is_approved
+        has_capacity = conn.query_one?(
+          "SELECT r.github_id FROM repos r WHERE r.github_id = $1 AND r.state = 'active' " \
+          "AND NOT r.private AND r.public_help_accepted_at IS NOT NULL " \
+          "AND (SELECT count(*) FROM leases l WHERE l.repo_id = r.github_id AND l.state <> 'ended' AND NOT l.approved_lease) < r.max_public_jobs",
+          repo_id, as: Int64
+        )!
+        next if has_capacity.nil?
+      end
+      isolation = pick_isolation(ctx.offers_json, os, arch, ctx.bare_metal_accepted)
+      next if isolation.nil?
+
+      lease_id = "l_" + Random::Secure.hex(12)
+      ready_by = now + Span.seconds(60)
+      _ = conn.exec(
+        "INSERT INTO leases (id, machine_id, repo_id, hinted_job_id, os, arch, isolation, approved_lease, state, ready_by, created_at, updated_at) " \
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'offered', $9, $10, $10)",
+        lease_id, ctx.machine_id, repo_id, job_id, os, arch, isolation, is_approved, ready_by, now
+      )!
+
+      disk_val = ctx.disk_mb > 0 ? ctx.disk_mb : 20480
+      claimed = ClaimedLease.new(
+        lease_id,
+        repo_id,
+        full_name,
+        inst_id,
+        job_id,
+        run_id,
+        label,
+        os,
+        arch,
+        isolation,
+        is_approved,
+        ready_by.to_unix,
+        ctx.cpus,
+        ctx.memory_mb,
+        disk_val
+      )
+    end
+    if tx_err.is_a?(DBError)
+      return tx_err
+    end
+    claimed
+  end
+
+  pub def mark_lease_github_runner(ctx : SyncMachineContext, lease_id : String, repo_id : Int64, runner_id : Int64, now : Time = Time.utc) : Bool | DBError
+    accepted = false
+    tx_err = @db.transaction do |tx|
+      conn = tx.connection
+      machine = conn.query_one?(
+        "SELECT m.id FROM machines m JOIN accounts a ON a.id = m.account_id " \
+        "WHERE m.id = $1 AND m.account_id = $2 AND m.state = 'active' AND NOT m.paused " \
+        "AND m.last_seq = $3 AND a.status = 'active' FOR UPDATE OF m",
+        ctx.machine_id, ctx.account_id, ctx.seq, as: String
+      )!
+      if machine
+        permitted = conn.query_one?(
+          "SELECT l.id FROM leases l JOIN repos r ON r.github_id = l.repo_id " \
+          "JOIN installations i ON i.github_id = r.installation_id " \
+          "JOIN commitments c ON c.repo_id = r.github_id AND c.account_id = $1 " \
+          "LEFT JOIN approvals a ON a.repo_id = r.github_id AND a.machine_id = l.machine_id " \
+          "WHERE l.id = $2 AND l.machine_id = $3 AND l.state = 'offered' " \
+          "AND r.github_id = $4 AND r.state = 'active' AND i.state = 'active' " \
+          "AND ((l.approved_lease AND a.state = 'approved') OR " \
+          "(NOT l.approved_lease AND NOT r.private AND r.public_help_accepted_at IS NOT NULL)) " \
+          "FOR UPDATE OF l, r",
+          ctx.account_id, lease_id, ctx.machine_id, repo_id, as: String
+        )!
+        unless permitted.nil?
+          _ = conn.exec("UPDATE leases SET github_runner_id = $1, updated_at = $2 WHERE id = $3", runner_id, now, lease_id)!
+          _ = conn.exec("UPDATE repos SET consecutive_failures = 0, backoff_until = NULL, updated_at = $1 WHERE github_id = $2", now, repo_id)!
+          accepted = true
+        end
+      end
+      unless accepted
+        _ = conn.exec(
+          "UPDATE leases SET github_runner_id = $1, state = 'ended', end_reason = 'stopped', " \
+          "ended_at = $2, updated_at = $2, detail = 'authorization_changed' WHERE id = $3",
+          runner_id, now, lease_id
+        )!
+      end
+    end
+    return tx_err if tx_err.is_a?(DBError)
+    accepted
+  end
+
+  pub def authorized_offer_ids(ctx : SyncMachineContext, ids : Array(String), now : Time = Time.utc) : Array(String) | DBError
+    accepted = [] of String
+    tx_err = @db.transaction do |tx|
+      conn = tx.connection
+      machine = conn.query_one?(
+        "SELECT m.id FROM machines m JOIN accounts a ON a.id = m.account_id " \
+        "WHERE m.id = $1 AND m.account_id = $2 AND m.state = 'active' AND NOT m.paused " \
+        "AND m.last_seq = $3 AND a.status = 'active' FOR UPDATE OF m",
+        ctx.machine_id, ctx.account_id, ctx.seq, as: String
+      )!
+      ids.each do |id|
+        allowed = nil.as(String?)
+        unless machine.nil?
+          allowed = conn.query_one?(
+            "SELECT l.id FROM leases l JOIN repos r ON r.github_id = l.repo_id " \
+            "JOIN installations i ON i.github_id = r.installation_id " \
+            "JOIN commitments c ON c.repo_id = r.github_id AND c.account_id = $1 " \
+            "LEFT JOIN approvals a ON a.repo_id = r.github_id AND a.machine_id = l.machine_id " \
+            "WHERE l.id = $2 AND l.machine_id = $3 AND l.state = 'offered' " \
+            "AND r.state = 'active' AND i.state = 'active' " \
+            "AND ((l.approved_lease AND a.state = 'approved') OR " \
+            "(NOT l.approved_lease AND NOT r.private AND r.public_help_accepted_at IS NOT NULL)) " \
+            "FOR UPDATE OF l, r",
+            ctx.account_id, id, ctx.machine_id, as: String
+          )!
+        end
+        if allowed.nil?
+          _ = conn.exec(
+            "UPDATE leases SET state = 'ended', end_reason = 'stopped', ended_at = $1, updated_at = $1, " \
+            "detail = 'authorization_changed' WHERE id = $2 AND machine_id = $3 AND state = 'offered'",
+            now, id, ctx.machine_id
+          )!
+        else
+          accepted << id
+        end
+      end
+    end
+    return tx_err if tx_err.is_a?(DBError)
+    accepted
+  end
+
+  pub def mark_repo_private(repo_id : Int64, now : Time = Time.utc) : Nil | DBError
+    _ = @db.exec(
+      "UPDATE repos SET private = TRUE, public_help_accepted_at = NULL, public_help_accepted_by = NULL, updated_at = $1 WHERE github_id = $2",
+      now, repo_id
+    )!
+    nil
+  end
+
+  pub def fail_lease_assignment(lease_id : String, repo_id : Int64, detail : String, now : Time = Time.utc) : Nil | DBError
+    tx_err = @db.transaction do |tx|
+      conn = tx.connection
+      _ = conn.exec(
+        "UPDATE leases SET state = 'ended', end_reason = 'driver_error', ended_at = $1, updated_at = $1, detail = $2 " \
+        "WHERE id = $3 AND state <> 'ended'",
+        now, detail, lease_id
+      )!
+      failures = conn.query_one?(
+        "UPDATE repos SET consecutive_failures = consecutive_failures + 1, updated_at = $1 " \
+        "WHERE github_id = $2 RETURNING consecutive_failures",
+        now, repo_id,
+        as: Int32
+      )!
+      if f = failures
+        backoff_secs = 15
+        step = 1
+        while step < f && backoff_secs < 300
+          backoff_secs = backoff_secs * 2
+          step = step + 1
+        end
+        backoff_secs = 300 if backoff_secs > 300
+        backoff_until = now + Span.seconds(backoff_secs.to_i64)
+        _ = conn.exec("UPDATE repos SET backoff_until = $1 WHERE github_id = $2", backoff_until, repo_id)!
+      end
+    end
+    tx_err.is_a?(DBError) ? tx_err : nil
+  end
+
+  pub def process_sync_leases(
+    machine_id : String,
+    reported : Array(LeaseReport),
+    now : Time = Time.utc,
+  ) : Array(RunnerToDelete) | DBError
+    to_delete = [] of RunnerToDelete
+    tx_err = @db.transaction do |tx|
+      conn = tx.connection
+      _ = conn.query_one?("SELECT id FROM machines WHERE id = $1 FOR UPDATE", machine_id, as: String)!
+      reported_ids = [] of String
+      reported.each do |rep|
+        reported_ids << rep.id
+        row = conn.query_one?(
+          "SELECT l.state, l.github_runner_id, l.repo_id, r.full_name, r.installation_id " \
+          "FROM leases l JOIN repos r ON r.github_id = l.repo_id " \
+          "WHERE l.id = $1 AND l.machine_id = $2 FOR UPDATE OF l",
+          rep.id, machine_id,
+          as: Tuple(String, Int64?, Int64, String, Int64)
+        )!
+        next if row.nil?
+        cur_state, runner_id, repo_id, full_name, inst_id = row
+        next if cur_state == "ended"
+
+        case rep.state
+        when LeaseState::Started
+          if cur_state == "offered"
+            start_deadline = now + Span.seconds(180)
+            _ = conn.exec(
+              "UPDATE leases SET state = 'started', started_at = COALESCE(started_at, $1), ready_by = $2, updated_at = $1, detail = COALESCE($3, detail) " \
+              "WHERE id = $4",
+              now, start_deadline, rep.detail, rep.id
+            )!
+          end
+        when LeaseState::Running
+          if cur_state == "offered"
+            start_deadline = now + Span.seconds(180)
+            _ = conn.exec(
+              "UPDATE leases SET state = 'started', started_at = COALESCE(started_at, $1), ready_by = $2, updated_at = $1, detail = COALESCE($3, detail) " \
+              "WHERE id = $4",
+              now, start_deadline, rep.detail, rep.id
+            )!
+          end
+        when LeaseState::Ended
+          reason = normalize_end_reason(rep.detail)
+          _ = conn.exec(
+            "UPDATE leases SET state = 'ended', end_reason = $1, ended_at = $2, updated_at = $2, detail = $3 WHERE id = $4",
+            reason, now, rep.detail, rep.id
+          )!
+          if reason == "no_job"
+            increment_no_shows(conn, machine_id, now)!
+          elsif reason == "completed"
+            _ = conn.exec("UPDATE machines SET consecutive_no_shows = 0, updated_at = $1 WHERE id = $2", now, machine_id)!
+          end
+          if reason != "completed"
+            if rid = runner_id
+              to_delete << RunnerToDelete.new(full_name, inst_id, repo_id, rid)
+            end
+          end
+        else
+          nil
+        end
+      end
+
+      # Any lease still in 'offered' that was omitted from sync had its JIT config lost.
+      offered_rows = conn.query_all(
+        "SELECT l.id, l.github_runner_id, l.repo_id, r.full_name, r.installation_id " \
+        "FROM leases l JOIN repos r ON r.github_id = l.repo_id " \
+        "WHERE l.machine_id = $1 AND l.state = 'offered' FOR UPDATE OF l",
+        machine_id,
+        as: Tuple(String, Int64?, Int64, String, Int64)
+      )!
+      offered_rows.each do |orow|
+        oid, runner_id, repo_id, full_name, inst_id = orow
+        next if reported_ids.includes?(oid)
+        _ = conn.exec(
+          "UPDATE leases SET state = 'ended', end_reason = 'machine_lost', ended_at = $1, updated_at = $1, detail = 'omitted_from_sync' " \
+          "WHERE id = $2",
+          now, oid
+        )!
+        increment_no_shows(conn, machine_id, now)!
+        if rid = runner_id
+          to_delete << RunnerToDelete.new(full_name, inst_id, repo_id, rid)
+        end
+      end
+    end
+    if tx_err.is_a?(DBError)
+      return tx_err
+    end
+    to_delete
+  end
+
+  pub def pending_runner_deletions : Array(RunnerToDelete) | DBError
+    @db.query_all(
+      "SELECT r.full_name AS repo_full_name, r.installation_id, l.repo_id, l.github_runner_id " \
+      "FROM leases l JOIN repos r ON r.github_id = l.repo_id " \
+      "WHERE l.state = 'ended' AND l.github_runner_id IS NOT NULL",
+      as: RunnerToDelete
+    )
+  end
+
+  pub def confirm_runner_deleted(repo_id : Int64, runner_id : Int64) : Nil | DBError
+    _ = @db.exec(
+      "UPDATE leases SET github_runner_id = NULL WHERE repo_id = $1 AND github_runner_id = $2 AND state = 'ended'",
+      repo_id, runner_id
+    )!
+    nil
+  end
+
+  pub def list_stop_leases_for_machine(machine_id : String) : Array(String) | DBError
+    @db.query_all(
+      "SELECT l.id FROM leases l " \
+      "JOIN repos r ON r.github_id = l.repo_id " \
+      "JOIN installations inst ON inst.github_id = r.installation_id " \
+      "WHERE l.machine_id = $1 AND l.state <> 'ended' " \
+      "AND (r.state <> 'active' OR inst.state <> 'active')",
+      machine_id,
+      as: String
+    )
+  end
+
+  pub def expire_stale_leases(now : Time = Time.utc) : Array(RunnerToDelete) | DBError
+    to_delete = [] of RunnerToDelete
+    tx_err = @db.transaction do |tx|
+      conn = tx.connection
+      _ = conn.query_all(
+        "SELECT m.id FROM machines m WHERE EXISTS (SELECT 1 FROM leases l WHERE l.machine_id = m.id " \
+        "AND l.state IN ('offered', 'started', 'running') AND l.actual_job_id IS NULL AND l.ready_by <= $1) " \
+        "ORDER BY m.id FOR UPDATE OF m",
+        now, as: String
+      )!
+      rows = conn.query_all(
+        "SELECT l.id, l.machine_id, l.github_runner_id, l.repo_id, r.full_name, r.installation_id " \
+        "FROM leases l JOIN repos r ON r.github_id = l.repo_id " \
+        "WHERE l.state IN ('offered', 'started', 'running') AND l.actual_job_id IS NULL AND l.ready_by <= $1 FOR UPDATE OF l",
+        now,
+        as: Tuple(String, String, Int64?, Int64, String, Int64)
+      )!
+      rows.each do |row|
+        lid, mach_id, runner_id, repo_id, full_name, inst_id = row
+        _ = conn.exec(
+          "UPDATE leases SET state = 'ended', end_reason = 'expired', ended_at = $1, updated_at = $1, detail = 'ready_by_expired' WHERE id = $2",
+          now, lid
+        )!
+        increment_no_shows(conn, mach_id, now)!
+        if rid = runner_id
+          to_delete << RunnerToDelete.new(full_name, inst_id, repo_id, rid)
+        end
+      end
+    end
+    if tx_err.is_a?(DBError)
+      return tx_err
+    end
+    to_delete
+  end
+
+  pub def list_repos_with_ended_leases : Array(RepoTarget) | DBError
+    @db.query_all(
+      "SELECT DISTINCT r.github_id, r.installation_id, r.full_name FROM repos r " \
+      "JOIN installations i ON i.github_id = r.installation_id " \
+      "WHERE i.state = 'active' AND EXISTS " \
+      "(SELECT 1 FROM leases l WHERE l.repo_id = r.github_id AND l.state = 'ended')",
+      as: RepoTarget
+    )
+  end
+
+  pub def ended_lease_for_runner?(repo_id : Int64, runner_name : String) : Bool | DBError
+    return false unless runner_name.starts_with?("gr-l_")
+    lease_id = runner_name[3, runner_name.bytesize - 3]
+    ended = @db.query_one?(
+      "SELECT id FROM leases WHERE id = $1 AND repo_id = $2 AND state = 'ended'",
+      lease_id, repo_id, as: String
+    )!
+    !ended.nil?
+  end
+
+  pub def list_active_repos_for_tick : Array(RepoTarget) | DBError
+    @db.query_all(
+      "SELECT DISTINCT r.github_id, r.installation_id, r.full_name " \
+      "FROM repos r " \
+      "JOIN installations inst ON inst.github_id = r.installation_id " \
+      "WHERE r.state = 'active' AND inst.state = 'active' " \
+      "AND (EXISTS (SELECT 1 FROM commitments c WHERE c.repo_id = r.github_id) " \
+      "     OR EXISTS (SELECT 1 FROM jobs j WHERE j.repo_id = r.github_id AND j.status IN ('queued', 'in_progress')))",
+      as: RepoTarget
+    )
+  end
+
+  pub def list_active_run_ids_for_repo(repo_id : Int64) : Array(Int64) | DBError
+    @db.query_all(
+      "SELECT DISTINCT run_id FROM jobs WHERE repo_id = $1 AND status IN ('queued', 'in_progress')",
+      repo_id,
+      as: Int64
+    )
+  end
+
+  # ---- Audit & Notifications ----
+
+  pub def record_audit(actor : String, action : String, subject : String, detail_json : String = "{}", now : Time = Time.utc, connection : Connection? = nil) : Nil | DBError
+    _ = executor_for(connection).exec(
+      "INSERT INTO audit (actor, action, subject, detail, created_at) VALUES ($1, $2, $3, $4::jsonb, $5)",
+      actor, action, subject, detail_json, now
+    )!
+    nil
+  end
+
+  pub def list_notifications_for_recipient(login : String) : Array(NotificationRecord) | DBError
+    @db.query_all(
+      "SELECT id, account_id, recipient_login, kind, subject, message " \
+      "FROM notifications WHERE lower(recipient_login) = lower($1) ORDER BY id ASC",
+      login,
+      as: NotificationRecord
+    )
+  end
+
+  pub def list_audit_for_subject(subject : String) : Array(AuditRecord) | DBError
+    @db.query_all(
+      "SELECT id, actor, action, subject, detail::text AS detail_json " \
+      "FROM audit WHERE subject = $1 ORDER BY id ASC",
+      subject,
+      as: AuditRecord
+    )
+  end
+
+  private def increment_no_shows(conn : Connection, machine_id : String, now : Time) : Nil | DBError
+    count = conn.query_one?(
+      "UPDATE machines SET consecutive_no_shows = consecutive_no_shows + 1, updated_at = $1 " \
+      "WHERE id = $2 RETURNING consecutive_no_shows",
+      now, machine_id,
+      as: Int32
+    )!
+    if n = count
+      if n >= 3
+        _ = conn.exec("UPDATE machines SET paused = TRUE, updated_at = $1 WHERE id = $2", now, machine_id)!
+        _ = conn.exec(
+          "INSERT INTO audit (actor, action, subject, detail, created_at) " \
+          "VALUES ('scheduler', 'machine.paused_no_shows', $1, $2::jsonb, $3)",
+          "machine:#{machine_id}", %({"consecutive_no_shows":#{n}}), now
+        )!
+      end
+    end
+    nil
+  end
+end
+
+private def pick_isolation(offers_json : String, os : String, arch : String, bare_metal_accepted : Bool) : String?
+  offers = JSON.from_json(offers_json, Array(Offer))
+  offers.each do |o|
+    return ISOLATION_VM if o.os == os && o.arch == arch && o.isolation == ISOLATION_VM
+  end
+  if bare_metal_accepted
+    offers.each do |o|
+      return ISOLATION_HOST if o.os == os && o.arch == arch && o.isolation == ISOLATION_HOST
+    end
+  end
+  nil
+end
+
+private def normalize_end_reason(detail : String?) : String
+  return "completed" if detail.nil? || detail.empty?
+  case detail
+  when "completed", "no_job", "expired", "stopped", "machine_lost", "driver_error", "refused_version"
+    detail
+  else
+    "driver_error"
+  end
+end
+
+CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+
+private def generate_user_code : String
+  String.build do |s|
+    i = 0
+    while i < 8
+      s << '-' if i == 4
+      idx = Random::Secure.rand(CODE_ALPHABET.bytesize)
+      s << CODE_ALPHABET[idx]
+      i = i + 1
+    end
+  end
+end
+
+private def trim_trailing_slash(s : String) : String
+  end_pos = s.bytesize
+  while end_pos > 0 && s.byte_at(end_pos - 1) == 47_u8
+    end_pos = end_pos - 1
+  end
+  s[0, end_pos]
+end

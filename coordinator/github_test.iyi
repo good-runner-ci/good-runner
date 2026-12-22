@@ -1,0 +1,124 @@
+module coordinator/github_test
+
+import std/base64::{Base64, Base64Error}
+import std/http::{Request, Response, Server}
+import std/json::{JSON}
+import std/rsa::{RsaHash}
+import std/socket::{IyiSocket}
+import coordinator/github::{GitHubApiClient, GitHubError, JitConfigResult, RemoteWorkflowJob}
+import coordinator/test_kms::{LocalRsaSigner}
+
+def decode_b64url_bytes(text : String) : Array(UInt8)
+  raw = Base64.decode(text)
+  bytes = Array(UInt8).new(raw.bytesize, 0_u8)
+  i = 0
+  while i < raw.bytesize
+    bytes[i] = raw.byte_at(i)
+    i = i + 1
+  end
+  bytes
+end
+
+test "GitHubApiClient signs App JWT, scopes installation token to one repo, and calls generate-jitconfig" do
+  signer = LocalRsaSigner.generate.or_panic
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  port = listener.local_port
+  base = "http://127.0.0.1:#{port}"
+
+  saw_valid_jwt = false
+  saw_scoped_token_body = false
+  saw_jit_request = false
+  saw_delete_runner = false
+  saw_queued_runs = false
+  saw_maintainer_check = false
+
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(listener, workers: 1) do |req|
+        auth = req.headers["Authorization"]? || ""
+        if req.method == "POST" && req.path == "/app/installations/999/access_tokens"
+          if auth.starts_with?("Bearer ")
+            jwt = auth[7, auth.bytesize - 7]
+            parts = jwt.split('.')
+            if parts.size == 3
+              sig_bytes = decode_b64url_bytes(parts[2])
+              if signer.public_key.verify_pkcs1v15(RsaHash::SHA256, "#{parts[0]}.#{parts[1]}", sig_bytes)
+                claims = JSON.parse(Base64.decode(parts[1])).as_h
+                saw_valid_jwt = claims["iss"].as_s == "12345"
+              end
+            end
+          end
+
+          body_obj = JSON.parse(req.body).as_h
+          repo_ids = body_obj["repository_ids"].as_a
+          perms = body_obj["permissions"].as_h
+          if repo_ids.size == 1 && repo_ids[0].as_i64 == 777_i64
+            admin_perm = ""
+            if pv = perms["administration"]?
+              admin_perm = pv.as_s? || ""
+            end
+            if admin_perm == "write"
+              saw_scoped_token_body = true
+              next Response.new(201, %({"token":"stub_w_1"}), {"Content-Type" => "application/json"})
+            end
+            if perms.has_key?("actions")
+              next Response.new(201, %({"token":"stub_a_1"}), {"Content-Type" => "application/json"})
+            end
+            if admin_perm == "read"
+              next Response.new(201, %({"token":"stub_r_1"}), {"Content-Type" => "application/json"})
+            end
+          end
+          Response.new(400, "unexpected token scope")
+        elsif req.method == "POST" && req.path == "/repos/octo/demo/actions/runners/generate-jitconfig"
+          if auth == "Bearer " + "stub_w_1"
+            body_obj = JSON.parse(req.body).as_h
+            if body_obj["name"].as_s == "gr-lease1" && body_obj["labels"].as_a[0].as_s == "good-runner/linux-arm64/55"
+              saw_jit_request = true
+            end
+          end
+          Response.new(201, %({"runner":{"id":4242,"name":"gr-lease1"},"encoded_jit_config":"jit_b64_payload"}), {"Content-Type" => "application/json"})
+        elsif req.method == "DELETE" && req.path == "/repos/octo/demo/actions/runners/4242"
+          saw_delete_runner = auth == "Bearer " + "stub_w_1"
+          Response.new(204, "")
+        elsif req.method == "GET" && req.path == "/repos/octo/demo/actions/runs"
+          saw_queued_runs = auth == "Bearer " + "stub_a_1"
+          Response.new(200, %({"workflow_runs":[{"id":55}]}), {"Content-Type" => "application/json"})
+        elsif req.method == "GET" && req.path == "/repos/octo/demo/actions/runs/55/jobs"
+          Response.new(200, %({"jobs":[{"id":888,"run_id":55,"name":"build","status":"queued","labels":["good-runner/linux-arm64/55"]}]}), {"Content-Type" => "application/json"})
+        elsif req.method == "GET" && req.path == "/repos/octo/demo/collaborators/jwaldrip/permission"
+          saw_maintainer_check = auth == "Bearer " + "stub_r_1"
+          Response.new(200, %({"permission":"admin"}), {"Content-Type" => "application/json"})
+        elsif req.method == "GET" && req.path == "/repos/octo/demo/collaborators/maintainer/permission"
+          Response.new(200, %({"permission":"write","role_name":"maintain"}), {"Content-Type" => "application/json"})
+        elsif req.method == "GET" && req.path == "/repos/octo/demo/collaborators/writer/permission"
+          Response.new(200, %({"permission":"write","role_name":"write"}), {"Content-Type" => "application/json"})
+        else
+          Response.new(404, "not found")
+        end
+      end
+      0
+    end
+
+    client = GitHubApiClient.new("12345", signer, base)
+    jit = client.generate_jitconfig("octo/demo", 999_i64, 777_i64, "gr-lease1", ["good-runner/linux-arm64/55"]).or_panic
+    assert jit.runner_id == 4242_i64
+    assert jit.encoded_jit_config == "jit_b64_payload"
+
+    client.delete_runner("octo/demo", 999_i64, 777_i64, 4242_i64).or_panic
+    jobs = client.list_queued_jobs("octo/demo", 999_i64, 777_i64).or_panic
+    assert jobs.size == 1
+    assert jobs[0].github_job_id == 888_i64
+    assert client.maintainer?("octo/demo", 999_i64, 777_i64, "jwaldrip").or_panic
+    assert client.maintainer?("octo/demo", 999_i64, 777_i64, "maintainer").or_panic
+    assert !client.maintainer?("octo/demo", 999_i64, 777_i64, "writer").or_panic
+
+    listener.close
+
+    assert saw_valid_jwt
+    assert saw_scoped_token_body
+    assert saw_jit_request
+    assert saw_delete_runner
+    assert saw_queued_runs
+    assert saw_maintainer_check
+  end
+end
