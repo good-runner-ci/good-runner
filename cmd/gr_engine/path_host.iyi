@@ -2,11 +2,13 @@
 module cmd/gr_engine/path_host
 
 import std/env::{ENV}
+import std/file::{File}
 import std/path::{Path}
+import std/process::{Process, ProcessResult}
 import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
 import agent/sysinfo::{host_arch, host_os}
 import sandbox/driver::{Driver, SandboxError, Spec}
-import sandbox/host::{HostDriver}
+import sandbox/host::{HostDriver, HostSandbox}
 import wire/lease::{Lease, Limits}
 
 engine = ENV["GOOD_RUNNER_ENGINE"]? || ""
@@ -25,13 +27,36 @@ if sandbox.is_a?(SandboxError)
   STDERR.puts "host start failed: #{sandbox.message}"
   exit 1
 end
+def process_running(pid : String) : Bool
+  result = {% if flag?(:win32) %}
+    Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", "if (Get-Process -Id #{pid} -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"])
+  {% else %}
+    Process.run("kill", ["-0", pid])
+  {% end %}
+  result.is_a?(ProcessResult) && result.success?
+end
+
 stop_ch = Channel(Bool).new(1)
 result = run_guest_session(lease, sandbox, stop_ch, nil) do |event|
   STDERR.puts "host event: #{event.ev}"
 end
+pid_text = ""
+if sandbox.is_a?(HostSandbox)
+  raw = File.read?(Path[[sandbox.dir, "work", "_temp", "background.pid"]].to_s)
+  pid_text = raw.strip if raw.is_a?(String)
+end
+if pid_text.empty? || pid_text.to_i64?.nil? || !process_running(pid_text)
+  STDERR.puts "background process was not running before host teardown"
+  _ = sandbox.destroy
+  exit 1
+end
 destroyed = sandbox.destroy
 if destroyed.is_a?(SandboxError)
   STDERR.puts "host cleanup failed: #{destroyed.message}"
+  exit 1
+end
+if process_running(pid_text)
+  STDERR.puts "background process survived host teardown"
   exit 1
 end
 exit(result.kind == GuestSessionOutcomeKind::Completed ? 0 : 1)

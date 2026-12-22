@@ -20,6 +20,8 @@ import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 {% end %}
 
 pub class HostSandbox
+  getter dir : String
+
   def initialize(@child : ChildProcess, @dir : String, @socket_path : String)
   end
 end

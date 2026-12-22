@@ -153,6 +153,18 @@ jobs:
         if: inputs.native_platform != 'none' && runner.os == 'Windows'
         shell: cmd
         run: echo native-shell-cmd
+      - name: Start background process for host teardown
+        if: inputs.native_platform != 'none' && inputs.native_mode == 'host' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          sleep 300 >/dev/null 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/background.pid"
+      - name: Start Windows background process for host teardown
+        if: inputs.native_platform != 'none' && inputs.native_mode == 'host' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $child = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 300' -PassThru
+          Set-Content -Path "$env:RUNNER_TEMP/background.pid" -Value $child.Id
       - name: Check sandbox egress
         if: ${{ inputs.sandbox_checks }}
         env:
