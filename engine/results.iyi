@@ -97,7 +97,7 @@ pub class ResultsClient
     end
   end
 
-  # Best-effort live console streaming in 1 KiB frames, always masked first.
+  # Best-effort live console streaming, always masked first.
   pub def send_feed_lines(step_id : String, lines : Array(String), start_line : Int64) : Nil
     ws = @ws
     return if ws.nil? || lines.empty?
