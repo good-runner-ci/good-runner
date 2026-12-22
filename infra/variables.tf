@@ -26,6 +26,12 @@ variable "coordinator_image" {
   default     = ""
 }
 
+variable "enable_coordinator" {
+  description = "Deploy the coordinator once its real credentials, database user and image inputs are ready."
+  type        = bool
+  default     = false
+}
+
 variable "public_base_url" {
   description = "Public base URL for the coordinator service (for example, https://goodrunner.dev)."
   type        = string
@@ -54,9 +60,9 @@ variable "pilot_logins" {
 }
 
 variable "runner_version" {
-  description = "GitHub runner version offered to machines."
+  description = "GitHub runner version offered to machines; update when GitHub raises its minimum accepted version."
   type        = string
-  default     = ""
+  default     = "2.339.1"
 }
 
 variable "linux_arm64_image" {
