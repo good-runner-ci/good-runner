@@ -206,14 +206,17 @@ pub class GuestShim
       event_ch = Channel(String).new(32)
       ctrl = GuestControl.new(event_ch)
 
-      # Writer fiber for control events
+      # Drain the terminal event before closing the control socket.
+      writer_done = Channel(Bool).new(1)
       g.spawn(unit: :same) do
         write_event_loop(ctrl_sock, event_ch)
+        _ = writer_done.send(true)
         0
       end
 
       exit_code = on_ready.call(reply, ctrl)
       ctrl.close
+      _ = writer_done.receive
       stop
     end
 

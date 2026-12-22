@@ -224,8 +224,16 @@ private def read_hello_session(sock : IyiSocket, lease : Lease, on_event : Proc(
     on_event.call(ev)
     case ev.ev
     when GuestEventKind::JobFinished
-      kind = ev.detail == "no_job" ? GuestSessionOutcomeKind::NoJob : GuestSessionOutcomeKind::Completed
-      return GuestSessionOutcome.new(kind, ev.detail)
+      if ev.detail == "no_job"
+        return GuestSessionOutcome.new(GuestSessionOutcomeKind::NoJob, ev.detail)
+      elsif detail = ev.detail
+        if detail.starts_with?("error:") || detail == "spawn_error"
+          return GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, detail)
+        end
+        return GuestSessionOutcome.new(GuestSessionOutcomeKind::Completed, detail)
+      else
+        return GuestSessionOutcome.new(GuestSessionOutcomeKind::Completed)
+      end
     when GuestEventKind::Refused
       return GuestSessionOutcome.new(GuestSessionOutcomeKind::RefusedVersion, ev.detail)
     else

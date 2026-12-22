@@ -373,6 +373,13 @@ private def run_guest_mode(args : Array(String)) : Int32
             job_id = line_res[23, line_res.bytesize - 23]
             ctrl.send_event(GuestEventKind::JobStarted, job_id)
           else
+            if line_res.starts_with?("OAuth initialization failed:")
+              ctrl.send_event(GuestEventKind::Listening, "oauth_init_failed")
+            elsif line_res.starts_with?("broker create_session failed:")
+              ctrl.send_event(GuestEventKind::Listening, "broker_session_failed")
+            elsif line_res.starts_with?("broker get_message")
+              ctrl.send_event(GuestEventKind::Listening, "broker_poll_failed")
+            end
             print_err(line_res)
           end
         in Nil

@@ -51,7 +51,12 @@ end
 progress("starting guest session")
 stop_ch = Channel(Bool).new(1)
 result = run_guest_session(lease, sandbox, stop_ch, egress) do |event|
-  puts "guest event: #{event.ev}"
+  detail = event.detail || ""
+  if detail == "oauth_init_failed" || detail == "broker_session_failed" || detail == "broker_poll_failed"
+    progress("guest diagnostic: #{detail}")
+  else
+    progress("guest event: #{event.ev}")
+  end
 end
 progress("guest session ended: #{result.kind}, #{result.detail || ""}")
 progress("destroying guest sandbox")
