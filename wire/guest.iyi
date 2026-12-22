@@ -1,0 +1,143 @@
+# Host-to-guest protocol gr-guest/1.
+module wire/guest
+
+import std/json::{JSON, serializable}
+
+pub PROTOCOL       = "gr-guest/1"
+pub PROTO_VERSION  =    1
+pub POOL_SIZE      =    8
+pub MAX_LINE_BYTES = 4096
+
+pub enum GuestOp
+  Hello
+  Tcp
+  Dns
+end
+
+pub enum GuestEventKind
+  Listening
+  JobStarted
+  JobFinished
+  Refused
+end
+
+pub struct GuestError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for GuestError
+  def message : String
+    @message
+  end
+end
+
+pub struct GuestRequest
+  getter op : GuestOp
+  @[JSON::Field(emit_null: false)]
+  getter proto : Int32? = nil
+  @[JSON::Field(emit_null: false)]
+  getter ip : String? = nil
+  @[JSON::Field(emit_null: false)]
+  getter port : Int32? = nil
+
+  def initialize(
+    @op : GuestOp,
+    @proto : Int32? = nil,
+    @ip : String? = nil,
+    @port : Int32? = nil,
+  )
+  end
+
+  derive serializable
+
+  pub def self.hello : GuestRequest
+    GuestRequest.new(GuestOp::Hello, proto: PROTO_VERSION)
+  end
+
+  pub def self.tcp(ip : String, port : Int32) : GuestRequest
+    GuestRequest.new(GuestOp::Tcp, ip: ip, port: port)
+  end
+
+  pub def self.dns : GuestRequest
+    GuestRequest.new(GuestOp::Dns)
+  end
+
+  pub def self.parse_line(line : String) : GuestRequest | GuestError
+    trimmed = line.strip
+    if trimmed.bytesize > MAX_LINE_BYTES
+      return GuestError.new("guest request exceeds #{MAX_LINE_BYTES} bytes")
+    end
+    parsed = JSON.parse?(trimmed)
+    if parsed.nil?
+      return GuestError.new("invalid guest JSON")
+    end
+    obj = parsed.as_h?
+    if obj.nil?
+      return GuestError.new("guest request must be a JSON object")
+    end
+    op_val = obj["op"]?
+    op_str = op_val ? op_val.as_s? : nil
+    case op_str
+    when "hello"
+      proto_val = obj["proto"]?
+      proto_num = proto_val ? proto_val.as_i? : nil
+      if proto_num.nil?
+        return GuestError.new("hello requires integer proto")
+      end
+      GuestRequest.new(GuestOp::Hello, proto: proto_num)
+    when "tcp"
+      ip_val = obj["ip"]?
+      port_val = obj["port"]?
+      ip_str = ip_val ? ip_val.as_s? : nil
+      port_num = port_val ? port_val.as_i? : nil
+      if ip_str.nil? || ip_str.empty? || port_num.nil? || port_num <= 0 || port_num > 65535
+        return GuestError.new("tcp requires non-empty ip and valid port")
+      end
+      GuestRequest.new(GuestOp::Tcp, ip: ip_str, port: port_num)
+    when "dns"
+      GuestRequest.new(GuestOp::Dns)
+    else
+      GuestError.new("unknown guest op")
+    end
+  end
+end
+
+pub struct HelloReply
+  getter lease_id : String
+  getter jit_config : String
+  getter runner_version : String
+
+  def initialize(@lease_id : String, @jit_config : String, @runner_version : String)
+  end
+
+  derive serializable
+end
+
+pub struct TcpReply
+  getter ok : Bool
+  @[JSON::Field(emit_null: false)]
+  getter reason : String? = nil
+
+  def initialize(@ok : Bool, @reason : String? = nil)
+  end
+
+  derive serializable
+end
+
+pub struct GuestEvent
+  getter ev : GuestEventKind
+  @[JSON::Field(emit_null: false)]
+  getter detail : String? = nil
+
+  def initialize(@ev : GuestEventKind, @detail : String? = nil)
+  end
+
+  derive serializable
+end

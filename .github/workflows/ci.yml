@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  pull_request:
+    paths:
+      - 'iyi.mod'
+      - 'iyi.sum'
+      - '**/*.iyi'
+      - '.github/workflows/ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'iyi.mod'
+      - 'iyi.sum'
+      - '**/*.iyi'
+      - '.github/workflows/ci.yml'
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: fmt
+      - name: Check formatting
+        run: iyi fmt --check wire sandbox
+
+  check:
+    name: Check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before check/test (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: check
+      - name: Type-check modules
+        run: |
+          for f in wire/*.iyi sandbox/driver.iyi; do
+            iyi check "$f" --no-color
+          done
+
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before iyi test (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: test
+      - name: Run tests
+        run: iyi test -v

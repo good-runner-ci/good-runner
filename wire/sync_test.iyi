@@ -1,0 +1,43 @@
+module wire/sync_test
+
+import wire/lease::{Lease, LeaseState, Limits}
+import wire/sync::{LeaseReport, Offer, PROTO_VERSION, SyncRequest, SyncResponse, UpdateInfo}
+
+test "round-trips sync request and response payloads" do
+  req = SyncRequest.new(
+    "0.1.0",
+    [Offer.new("linux", "arm64", "vm", "applecontainer")],
+    2,
+    false,
+    [
+      LeaseReport.new("l1", LeaseState::Running),
+      LeaseReport.new("l2", LeaseState::Ended, "completed"),
+    ]
+  )
+  assert req.proto == PROTO_VERSION
+  req2 = SyncRequest.from_json(req.to_json)
+  assert req2.proto == 1
+  assert req2.offers.size == 1
+  assert req2.offers[0].driver == "applecontainer"
+  assert req2.leases[0].detail.nil?
+  assert req2.leases[1].state == LeaseState::Ended
+  assert req2.leases[1].detail == "completed"
+
+  lease = Lease.new("l3", "o/r", "linux", "arm64", "vm", "img@sha256:x", "jit", "2.321.0", 500_i64, Limits.new(2, 2048, 8192, 900))
+  update = UpdateInfo.new("0.2.0", "https://goodrunner.dev/dl", "deadbeef", "sig_b64")
+  resp = SyncResponse.new(5000, "203.0.113.10", [lease], ["l0"], update)
+  resp2 = SyncResponse.from_json(resp.to_json)
+  assert resp2.retry_ms == 5000
+  assert resp2.observed_ip == "203.0.113.10"
+  assert resp2.start.size == 1
+  assert resp2.start[0].id == "l3"
+  assert resp2.stop == ["l0"]
+  if u = resp2.update
+    assert u.version == "0.2.0"
+  else
+    assert false
+  end
+
+  no_update = SyncResponse.from_json(%({"retry_ms":1000,"observed_ip":"198.51.100.1","start":[],"stop":[],"unknown_server_hint":123}))
+  assert no_update.update.nil?
+end

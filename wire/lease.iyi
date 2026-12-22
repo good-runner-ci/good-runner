@@ -1,0 +1,70 @@
+# Lease and Limits contracts shared across coordinator, agent and sandbox.
+module wire/lease
+
+import std/json::{JSON, serializable}
+
+pub ISOLATION_VM   = "vm"
+pub ISOLATION_HOST = "host"
+
+pub enum LeaseState
+  Offered
+  Started
+  Running
+  Ended
+end
+
+pub enum EndReason
+  Completed
+  NoJob
+  Expired
+  Stopped
+  MachineLost
+  DriverError
+  RefusedVersion
+end
+
+pub struct Limits
+  getter cpus : Int32
+  getter memory_mb : Int32
+  getter disk_mb : Int32
+  getter wall_seconds : Int32
+
+  def initialize(
+    @cpus : Int32,
+    @memory_mb : Int32,
+    @disk_mb : Int32,
+    @wall_seconds : Int32,
+  )
+  end
+
+  derive serializable
+end
+
+pub struct Lease
+  getter id : String
+  getter repo : String
+  getter os : String
+  getter arch : String
+  getter isolation : String
+  getter image : String
+  getter jit_config : String
+  getter runner_version : String
+  getter ready_by : Int64
+  getter limits : Limits
+
+  def initialize(
+    @id : String,
+    @repo : String,
+    @os : String,
+    @arch : String,
+    @isolation : String,
+    @image : String,
+    @jit_config : String,
+    @runner_version : String,
+    @ready_by : Int64,
+    @limits : Limits,
+  )
+  end
+
+  derive serializable
+end

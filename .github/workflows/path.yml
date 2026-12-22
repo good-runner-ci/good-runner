@@ -1,0 +1,30 @@
+name: Canary Path
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: JIT runner label (defaults to good-runner/linux-arm64/<run_id>)
+        required: false
+        default: ''
+        type: string
+      nonce:
+        description: Fresh nonce echoed to the job log
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ${{ inputs.label != '' && startsWith(inputs.label, 'good-runner/') && inputs.label || format('good-runner/linux-arm64/{0}', github.run_id) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Report canary
+        run: |
+          echo "good-runner-canary nonce=${{ inputs.nonce }}"
+          echo "commit=$(git rev-parse HEAD)"
+          echo "github_sha=${GITHUB_SHA}"
+          echo "runner_name=${RUNNER_NAME}"
+          echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"

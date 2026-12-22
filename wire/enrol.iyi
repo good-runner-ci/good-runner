@@ -1,0 +1,70 @@
+# Enrolment HTTP API payloads.
+module wire/enrol
+
+import std/json::{JSON, serializable}
+
+pub enum EnrolState
+  Pending
+  Approved
+  Denied
+end
+
+pub struct EnrolRequest
+  getter public_key : String
+  getter name : String
+  getter os : String
+  getter arch : String
+  getter cpus : Int32
+  getter memory_mb : Int32
+  getter agent_version : String
+
+  def initialize(
+    @public_key : String,
+    @name : String,
+    @os : String,
+    @arch : String,
+    @cpus : Int32,
+    @memory_mb : Int32,
+    @agent_version : String,
+  )
+  end
+
+  derive serializable
+end
+
+pub struct EnrolResponse
+  getter user_code : String
+  getter verify_url : String
+  getter poll_secret : String
+  getter expires_at : Int64
+
+  def initialize(
+    @user_code : String,
+    @verify_url : String,
+    @poll_secret : String,
+    @expires_at : Int64,
+  )
+  end
+
+  derive serializable
+end
+
+pub struct EnrolPollRequest
+  getter poll_secret : String
+
+  def initialize(@poll_secret : String)
+  end
+
+  derive serializable
+end
+
+pub struct EnrolPollResponse
+  getter state : EnrolState
+  @[JSON::Field(emit_null: false)]
+  getter machine_id : String? = nil
+
+  def initialize(@state : EnrolState, @machine_id : String? = nil)
+  end
+
+  derive serializable
+end
