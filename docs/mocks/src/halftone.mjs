@@ -1,9 +1,10 @@
-// Turns a photograph into one-ink halftone art: node halftone.mjs in.webp out.webp width pitch black white fadeTop
+// Turns a photograph into one-ink halftone art: node halftone.mjs in.webp out.webp width pitch black white fadeTop [ink]
+// ink: "forest" (default, donor pages, printed on pale green) or "ink" (maintainer pages, printed on pink). Values match tokens.css.
 // Dots are ink coloured with an alpha channel, so the same file prints on any sheet colour.
 import { execFileSync } from "node:child_process";
 import { writeFileSync, unlinkSync } from "node:fs";
 const [src, out, w, pitch, black, white, fade] = process.argv.slice(2).map((v, i) => (i > 1 ? Number(v) : v));
-const INK = [18, 57, 43];
+const INK = process.argv[9] === "ink" ? [20, 36, 28] : [29, 107, 56];
 const probe = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", src]).toString().trim().split(",").map(Number);
 const h = Math.round((w * probe[1]) / probe[0]);
 const g = execFileSync("ffmpeg", ["-v", "error", "-i", src, "-vf", `scale=${w}:${h}:flags=area`, "-pix_fmt", "gray", "-f", "rawvideo", "-"], { maxBuffer: 1 << 28 });

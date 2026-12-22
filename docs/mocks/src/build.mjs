@@ -27,6 +27,7 @@ ${text("fonts/OFL-CourierPrime.txt").replaceAll("--", "- -")}
 -->
 <style>
 ${fonts}
+${text("tokens.css")}
 ${text("style.css")}</style>
 </head>
 <body class="donor">

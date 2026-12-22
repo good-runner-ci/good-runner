@@ -13,6 +13,7 @@ To change it, edit the files in `src/` and rebuild with `node docs/mocks/src/bui
 
 - `src/data.js`: sample accounts, repos, machines, runs and donors. All invented except the `iyilang` and `jwaldrip` repos. The install commands are placeholders.
 - `src/app.js`: the screens and what the buttons do, including the ranking rule from section 4.9.
-- `src/style.css`: work happens on white. The header is yellow for donors and pink for maintainers. A yellow highlight means a donated machine is working now. Red marks a stop.
+- `src/tokens.css`: the colours and the rule for using them. Forest green is good or working, amber is a warning, red is a stop. The donor header is forest green and the maintainer header is pink. The product pages inherit this file.
+- `src/style.css`: everything else about how the screens look. Work happens on white.
 - `src/img/`: generated photographs, screened to one ink with `src/halftone.mjs`. They show places and causes, never a donor's own machine.
 - `src/fonts/`: Encode Sans and Courier Prime, SIL Open Font License 1.1, licence texts alongside.
