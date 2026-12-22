@@ -82,6 +82,9 @@ jobs:
           scope: native-engine-${{ inputs.native_platform }}
       - name: Build native engine
         shell: stoop sh {0}
+        env:
+          # These binaries live in this job's temporary directory.
+          STOOP_FULL: '1'
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
             out="$(cygpath -m "$RUNNER_TEMP")"
@@ -130,6 +133,26 @@ jobs:
           echo "github_sha=${GITHUB_SHA}"
           echo "runner_name=${RUNNER_NAME}"
           echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"
+      - name: Exercise bash
+        if: inputs.native_platform != 'none'
+        shell: bash
+        run: echo native-shell-bash
+      - name: Exercise sh
+        if: inputs.native_platform != 'none'
+        shell: sh
+        run: echo native-shell-sh
+      - name: Exercise PowerShell Core
+        if: inputs.native_platform != 'none'
+        shell: pwsh
+        run: echo native-shell-pwsh
+      - name: Exercise Windows PowerShell
+        if: inputs.native_platform != 'none' && runner.os == 'Windows'
+        shell: powershell
+        run: echo native-shell-powershell
+      - name: Exercise Windows command prompt
+        if: inputs.native_platform != 'none' && runner.os == 'Windows'
+        shell: cmd
+        run: echo native-shell-cmd
       - name: Check sandbox egress
         if: ${{ inputs.sandbox_checks }}
         env:
