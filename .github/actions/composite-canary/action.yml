@@ -8,6 +8,13 @@ outputs:
 runs:
   using: composite
   steps:
+    - id: tolerated
+      continue-on-error: true
+      shell: bash
+      run: exit 7
+    - shell: bash
+      if: ${{ steps.tolerated.outcome == 'failure' && steps.tolerated.conclusion == 'success' }}
+      run: echo "COMPOSITE_CANARY_ENV=visible" >> "$GITHUB_ENV"
     - id: node
       uses: ./.github/actions/local-canary
       with:
@@ -21,4 +28,6 @@ runs:
     - shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-      run: test "$ACTION_PATH" = "$GITHUB_ACTION_PATH"
+      run: |
+        test "$ACTION_PATH" = "$GITHUB_ACTION_PATH"
+        test "$COMPOSITE_CANARY_ENV" = visible
