@@ -173,6 +173,11 @@ if ! gcloud iam workload-identity-pools providers describe "github-release" \
     --issuer-uri="https://token.actions.githubusercontent.com" \
     --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
     --attribute-condition="$RELEASE_CONDITION" --quiet
+else
+  gcloud iam workload-identity-pools providers update-oidc "github-release" \
+    --project="$PROJECT_ID" --location="global" --workload-identity-pool="github-release" \
+    --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
+    --attribute-condition="$RELEASE_CONDITION" --quiet
 fi
 RELEASE_SA="good-runner-release@${PROJECT_ID}.iam.gserviceaccount.com"
 if ! gcloud iam service-accounts describe "$RELEASE_SA" --project="$PROJECT_ID" >/dev/null 2>&1; then

@@ -219,6 +219,28 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
   FileUtils.rm_rf(tmp)
 end
 
+test "sync refuses a VM image not on the signed release manifest" do
+  tmp = make_temp_dir("loop_image_rejected")
+  defer FileUtils.rm_rf(tmp)
+  stub = CoordinatorStub.new(auto_approve: true, observed_ip: "8.8.4.4")
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "image-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "image-runner", poll_interval_ms: 10))
+    drv = FakeDriver.new(Path[tmp, "sandboxes"].to_s, "fake", ["linux-arm64"], behavior: FakeGuestBehavior::NoJob, group: g)
+    reg = DriverRegistry.new
+    reg.register(drv)
+    agent = RunnerAgent.new(store, reg, signed_test_config, RecordingEgress.new)
+    limits = Limits.new(2, 2048, 8192, 60)
+    stub.queue_start(Lease.new("unlisted", "o/r", "linux", "arm64", ISOLATION_VM, "img@sha256:unlisted", "jit", "2.339.0", Time.utc.to_unix + 60_i64, limits))
+    result = agent.sync_once(g).or_panic
+    assert result.started_count == 0
+    assert drv.sandboxes.empty?
+    stub.close
+    g.cancel_children
+  end
+end
+
 test "sync refuses leases without an observed IP and refreshes it before starting" do
   tmp = make_temp_dir("loop_egress")
   defer FileUtils.rm_rf(tmp)
