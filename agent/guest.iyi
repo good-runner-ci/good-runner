@@ -204,6 +204,8 @@ pub def run_guest_session(
               if hello_claimed || req.proto != PROTO_VERSION
                 open_sockets.delete(sid)
                 sock.close unless sock.closed?
+                slept = sleep(dial_delay)
+                break if slept.is_a?(Cancelled) || shutdown
                 next
               end
               hello_claimed = true

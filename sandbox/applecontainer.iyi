@@ -296,7 +296,14 @@ impl Driver for AppleContainerDriver
       targets.each do |t|
         del = Process.run("container", ["delete", "--force", t.container_id])
         unless del.is_a?(ProcessResult) && del.success?
-          return SandboxError.new("container delete failed for #{t.container_id}")
+          detail = if del.is_a?(ProcessResult)
+                     del.stderr.strip.empty? ? del.stdout.strip : del.stderr.strip
+                   elsif del.is_a?(Cancelled)
+                     "cancelled"
+                   else
+                     del.message
+                   end
+          return SandboxError.new("container delete failed for #{t.container_id}: #{detail}")
         end
         if dir = t.host_sock_dir
           sock = "#{dir}/guest.sock"
