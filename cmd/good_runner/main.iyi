@@ -11,7 +11,7 @@ import std/signal::{Signal}
 import std/tls::{TlsConfig, TlsVersion}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, enrol}
-import agent/loop::{AgentConfig, AgentError, RunnerAgent, StartupRecovery}
+import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, StartupRecovery}
 import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
 import agent/policy::{valid_policy}
 import agent/state::{StateError, StateStore}
@@ -206,7 +206,11 @@ private def cmd_run(args : Array(String)) : Int32
     res = agent.run(stop_ch)
     g.cancel_children
     if res.is_a?(AgentError)
-      print_err("agent stopped: #{res.message}")
+      if res.kind == AgentErrorKind::Updated
+        puts res.message
+      else
+        print_err("agent stopped: #{res.message}")
+      end
       return 1
     end
     return 0

@@ -31,6 +31,7 @@ pub enum AgentErrorKind
   ProtocolError
   StateFailure
   Cancelled
+  Updated
 end
 
 pub struct AgentError
@@ -370,7 +371,7 @@ pub class RunnerAgent
           if @active.empty?
             if update = @pending_update
               applied = apply_update(update, AGENT_VERSION)
-              return nil if applied.nil?
+              return AgentError.new(AgentErrorKind::Updated, "signed update installed; restart required") if applied.nil?
             end
           end
           backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
