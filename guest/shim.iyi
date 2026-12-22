@@ -331,6 +331,7 @@ pub class GuestShim
       in Cancelled
         break
       in SocketError
+        puts "guest pool accept failed: #{got.message}"
         break
       end
     end
