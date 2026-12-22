@@ -17,7 +17,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>good-runner</title>
+<title>good-runner mock</title>
 <!--
 Embedded typefaces: Encode Sans and Courier Prime, both under the SIL Open Font License 1.1.
 

@@ -102,7 +102,7 @@ function frame(side, route, body) {
     ${S.suspended ? `<section class="halt" role="alert">
       <h2>Your account is suspended</h2>
       <p>A maintainer reported a machine on this account on 20 Dec 2026. Your machines take no new jobs and the jobs they were running have been stopped. Your ranked list is kept.</p>
-      <button type="button" class="btn" data-act="appeal">Write to the maintainer of good-runner</button>
+      <button type="button" class="btn" data-act="appeal">Write to good-runner's maintainer</button>
     </section>` : ""}
     <main>${body}</main>
   </div>`;
@@ -402,7 +402,7 @@ function setup(repo) {
   const d = S.mine[repo]; if (!d) return missing();
   const label = `good-runner/${S.label}/\${{ github.run_id }}`;
   const head = `<h1 tabindex="-1">Get donated machines for a repo</h1>${picker(repo, "setup")}`;
-  if (d.suspended) return `${head}<section class="halt" style="margin:30px 0 0;padding-left:26px"><h2>This repo is suspended</h2><p>A donor reported it on 18 Dec 2026 for jobs that mined coins. No donated machine takes its jobs. Jobs that ask for a good-runner label stay queued on GitHub until they time out.</p><button type="button" class="btn" data-act="appeal">Write to the maintainer of good-runner</button></section>`;
+  if (d.suspended) return `${head}<section class="halt" style="margin:30px 0 0;padding-left:26px"><h2>This repo is suspended</h2><p>A donor reported it on 18 Dec 2026 for jobs that mined coins. No donated machine takes its jobs. Jobs that ask for a good-runner label stay queued on GitHub until they time out.</p><button type="button" class="btn" data-act="appeal">Write to good-runner's maintainer</button></section>`;
   const okd = S.donors[repo].approved.length;
   return `${head}
     <section class="panel"><h2>1. Install the GitHub App</h2><div>
