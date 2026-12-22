@@ -53,7 +53,7 @@ end
 private def dial_diagnostic(message : String) : Nil
   out = File.open?("/dev/stderr", "a")
   if out.is_a?(FileIO)
-    _ = out.write?("Firecracker vsock: #{message}\n")
+    _ = out.write?("Firecracker vsock: unix=#{Time.utc.to_unix} #{message}\n")
     _ = out.close?
   end
 end
@@ -175,7 +175,7 @@ impl Sandbox for FirecrackerSandbox
       root_text = root.is_a?(ProcessResult) && root.success? ? root.stdout.strip : "unavailable"
       out = File.open?("/dev/stderr", "a")
       if out.is_a?(FileIO)
-        _ = out.write?("Firecracker liveness: pid=#{@child.pid} id_match=#{identity} root=#{root_text} expected=#{@driver.jail_dir(@id)}/root\n")
+        _ = out.write?("Firecracker liveness: unix=#{Time.utc.to_unix} pid=#{@child.pid} id_match=#{identity} root=#{root_text} expected=#{@driver.jail_dir(@id)}/root\n")
         _ = out.close?
       end
     end
@@ -401,10 +401,12 @@ impl Driver for FirecrackerDriver
       end
       args = ["--id", id, "--exec-file", @firecracker_path, "--uid", @uid.to_s, "--gid", @gid.to_s, "--chroot-base-dir", @jail_base, "--netns", "/run/netns/#{id}", "--", "--no-api", "--config-file", "/config.json"]
       output = @console_output ? Redirect::Inherit : Redirect::Null
+      dial_diagnostic("launching jailer") if @console_output
       child = Process.spawn(@jailer_path, args, input: Redirect::Null, output: output, error: Redirect::Inherit)
       if !child.is_a?(ChildProcess)
         return cleanup_after_failure(id, SandboxError.new("cannot start jailer: #{child.message}"))
       end
+      dial_diagnostic("jailer spawned; waiting for host socket") if @console_output
       n = 0
       while !File.exists?(socket) && n < 200
         _ = sleep(50)
@@ -415,6 +417,7 @@ impl Driver for FirecrackerDriver
         _ = child.wait unless process_running?(id)
         return failure
       end
+      dial_diagnostic("host socket ready; returning sandbox") if @console_output
       FirecrackerSandbox.new(self, id, child, socket, @console_output)
     {% else %}
       SandboxError.new("Firecracker requires Linux x64")
