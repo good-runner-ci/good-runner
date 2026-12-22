@@ -64,7 +64,7 @@ unless egress.update_observed_ip(observed)
 end
 limits = Limits.new(2, 4096, 8192, 1200)
 lease = Lease.new(lease_id, repo, "linux", "x64", "vm", image, jit, "2.339.0", 0_i64, limits)
-driver = FirecrackerDriver.new(kernel, firecracker, jailer, jail_base, uid, gid)
+driver = FirecrackerDriver.new(kernel, firecracker, jailer, jail_base, uid, gid, console_output: true)
 sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))
 if sandbox.is_a?(SandboxError)
   progress("sandbox start failed: #{sandbox.message}")
