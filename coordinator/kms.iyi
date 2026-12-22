@@ -1,0 +1,196 @@
+# JWT RS256 signing interface and Cloud KMS production signer.
+module coordinator/kms
+
+import std/base64::{Base64, Base64Error}
+import std/digest::{SHA256}
+import std/env::{ENV}
+import std/http::{HTTP, HTTPError}
+import std/json::{JSON}
+import std/mutex::{Mutex}
+import std/socket::{SocketError}
+import std/time::{Time}
+
+pub struct KmsError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for KmsError
+  def message : String
+    @message
+  end
+end
+
+pub trait JwtSigner
+  abstract def sign_rs256(signing_input : String) : Array(UInt8) | KmsError
+end
+
+pub trait MetadataTokenSource
+  abstract def access_token : String | KmsError
+end
+
+class CachedToken
+  property token : String
+  property expires_at : Int64
+
+  def initialize(@token : String = "", @expires_at : Int64 = 0_i64)
+  end
+end
+
+pub class GcpMetadataTokenSource
+  DEFAULT_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+
+  @metadata_url : String
+  @static_token : String
+  @cache : Mutex(CachedToken)
+
+  def initialize(
+    @metadata_url : String = DEFAULT_URL,
+    @static_token : String = ENV["GOOD_RUNNER_GCP_ACCESS_TOKEN"]? || "",
+  )
+    @cache = Mutex.new { CachedToken.new }
+  end
+
+  def access_token : String | KmsError
+    unless @static_token.empty?
+      return @static_token
+    end
+
+    now = Time.utc.to_unix
+    cached = @cache.get do |state|
+      if !state.token.empty? && now < state.expires_at
+        state.token
+      else
+        ""
+      end
+    end
+    if cached.is_a?(Cancelled)
+      return KmsError.new("token cache lock cancelled")
+    end
+    return cached unless cached.empty?
+
+    resp = HTTP.get(@metadata_url, headers: {"Metadata-Flavor" => "Google"})
+    case resp
+    in Cancelled
+      return KmsError.new("metadata token fetch cancelled")
+    in SocketError
+      return KmsError.new("metadata token socket error: #{resp.message}")
+    in HTTPError
+      return KmsError.new("metadata token HTTP error: #{resp.message}")
+    in Std::Http::Response
+      if resp.status < 200 || resp.status >= 300
+        return KmsError.new("metadata server returned status #{resp.status}")
+      end
+      parsed = JSON.parse?(resp.body)
+      obj = parsed ? parsed.as_h? : nil
+      if obj.nil?
+        return KmsError.new("invalid JSON from GCP metadata server")
+      end
+      tok_val = obj["access_token"]?
+      tok = tok_val ? (tok_val.as_s? || "") : ""
+      if tok.empty?
+        return KmsError.new("missing access_token in metadata response")
+      end
+      exp_val = obj["expires_in"]?
+      exp_in = exp_val ? (exp_val.as_i64? || 300_i64) : 300_i64
+      fresh_until = now + (exp_in > 60_i64 ? exp_in - 60_i64 : 0_i64)
+      _ = @cache.lock do |state|
+        state.token = tok
+        state.expires_at = fresh_until
+      end
+      tok
+    end
+  end
+end
+
+impl MetadataTokenSource for GcpMetadataTokenSource
+end
+
+pub class CloudKmsSigner
+  DEFAULT_ENDPOINT = "https://cloudkms.googleapis.com"
+
+  @key_version_name : String
+  @token_source : MetadataTokenSource
+  @endpoint : String
+
+  def initialize(
+    @key_version_name : String,
+    @token_source : MetadataTokenSource = GcpMetadataTokenSource.new,
+    endpoint : String = DEFAULT_ENDPOINT,
+  )
+    @endpoint = trim_trailing_slash(endpoint)
+  end
+
+  def sign_rs256(signing_input : String) : Array(UInt8) | KmsError
+    if @key_version_name.empty?
+      return KmsError.new("missing Cloud KMS key version name")
+    end
+
+    token = @token_source.access_token!
+    digest_bytes = SHA256.hash_bytes(signing_input)
+    digest_b64 = Base64.encode(String.new(digest_bytes))
+
+    body = JSON.build do |b|
+      b.object do
+        b.field("digest") do
+          b.object do
+            b.field("sha256", digest_b64)
+          end
+        end
+      end
+    end
+
+    url = "#{@endpoint}/v1/#{@key_version_name}:asymmetricSign"
+    headers = {
+      "Authorization" => "Bearer #{token}",
+      "Content-Type"  => "application/json",
+      "Accept"        => "application/json",
+    }
+    resp = HTTP.post(url, body: body, headers: headers)
+    case resp
+    in Cancelled
+      return KmsError.new("Cloud KMS asymmetricSign cancelled")
+    in SocketError
+      return KmsError.new("Cloud KMS socket error: #{resp.message}")
+    in HTTPError
+      return KmsError.new("Cloud KMS HTTP error: #{resp.message}")
+    in Std::Http::Response
+      if resp.status < 200 || resp.status >= 300
+        snippet = resp.body.bytesize > 300 ? resp.body[0, 300] : resp.body
+        return KmsError.new("Cloud KMS asymmetricSign failed (#{resp.status}): #{snippet}")
+      end
+      parsed = JSON.parse?(resp.body)
+      obj = parsed ? parsed.as_h? : nil
+      if obj.nil?
+        return KmsError.new("invalid JSON from Cloud KMS asymmetricSign")
+      end
+      sig_val = obj["signature"]?
+      sig_b64 = sig_val ? (sig_val.as_s? || "") : ""
+      if sig_b64.empty?
+        return KmsError.new("missing signature in Cloud KMS response")
+      end
+      decoded = Base64.decode_secret(sig_b64)
+      if decoded.is_a?(Base64Error)
+        return KmsError.new("invalid base64 signature from Cloud KMS: #{decoded.message}")
+      end
+      decoded
+    end
+  end
+end
+
+impl JwtSigner for CloudKmsSigner
+end
+
+private def trim_trailing_slash(s : String) : String
+  end_pos = s.bytesize
+  while end_pos > 0 && s.byte_at(end_pos - 1) == 47_u8
+    end_pos = end_pos - 1
+  end
+  s[0, end_pos]
+end

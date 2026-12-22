@@ -1,0 +1,98 @@
+module coordinator/kms_test
+
+import std/base64::{Base64}
+import std/http::{Request, Response, Server}
+import std/json::{JSON}
+import std/rsa::{RsaHash}
+import std/socket::{IyiSocket}
+import coordinator/kms::{CloudKmsSigner, GcpMetadataTokenSource, KmsError}
+import coordinator/test_kms::{LocalRsaSigner}
+
+test "LocalRsaSigner signs RS256 verifiable by its public key" do
+  signer = LocalRsaSigner.generate.or_panic
+  msg = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiIxMjMifQ"
+  sig = signer.sign_rs256(msg).or_panic
+  assert signer.public_key.verify_pkcs1v15(RsaHash::SHA256, msg, sig)
+  assert !signer.public_key.verify_pkcs1v15(RsaHash::SHA256, msg + "x", sig)
+end
+
+test "CloudKmsSigner fetches metadata token and calls asymmetricSign" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  port = listener.local_port
+  base = "http://127.0.0.1:#{port}"
+
+  saw_metadata_flavor = false
+  saw_kms_auth = false
+  saw_digest = false
+  metadata_calls = 0
+  expected_sig = "kms-signature-bytes"
+
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(listener, workers: 1) do |req|
+        if req.path == "/token"
+          metadata_calls = metadata_calls + 1
+          if (req.headers["Metadata-Flavor"]? || "") == "Google"
+            saw_metadata_flavor = true
+          end
+          Response.new(200, %({"access_token":"gcp-tok-1","expires_in":3600}), {"Content-Type" => "application/json"})
+        elsif req.path == "/v1/projects/p/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1:asymmetricSign"
+          if (req.headers["Authorization"]? || "") == "Bearer gcp-tok-1"
+            saw_kms_auth = true
+          end
+          parsed = JSON.parse?(req.body)
+          if obj = parsed ? parsed.as_h? : nil
+            if dig_val = obj["digest"]?
+              if dig_obj = dig_val.as_h?
+                if sha_val = dig_obj["sha256"]?
+                  saw_digest = !(sha_val.as_s? || "").empty?
+                end
+              end
+            end
+          end
+          sig_b64 = Base64.encode(expected_sig)
+          Response.new(200, %({"signature":"#{sig_b64}"}), {"Content-Type" => "application/json"})
+        else
+          Response.new(404, "not found")
+        end
+      end
+      0
+    end
+
+    token_src = GcpMetadataTokenSource.new("#{base}/token", "")
+    signer = CloudKmsSigner.new("projects/p/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1", token_src, base)
+
+    sig1 = signer.sign_rs256("header.payload").or_panic
+    sig2 = signer.sign_rs256("header.payload2").or_panic
+
+    listener.close
+
+    assert String.new(sig1) == expected_sig
+    assert String.new(sig2) == expected_sig
+    assert saw_metadata_flavor
+    assert saw_kms_auth
+    assert saw_digest
+    assert metadata_calls == 1
+  end
+end
+
+test "CloudKmsSigner returns KmsError on non-2xx KMS response" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  port = listener.local_port
+  base = "http://127.0.0.1:#{port}"
+
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(listener, workers: 1) do |req|
+        Response.new(403, %({"error":{"message":"permission denied"}}))
+      end
+      0
+    end
+
+    token_src = GcpMetadataTokenSource.new("#{base}/token", "static-tok")
+    signer = CloudKmsSigner.new("projects/p/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1", token_src, base)
+    res = signer.sign_rs256("header.payload")
+    listener.close
+    assert res.is_a?(KmsError)
+  end
+end

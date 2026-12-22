@@ -1,0 +1,99 @@
+module coordinator/api_test
+
+import std/base64::{Base64}
+import std/big::{BigInt}
+import std/http::{Request, Response, Server}
+import std/json::{JSON}
+import std/socket::{IyiSocket}
+import std/time::{Time}
+import web/iyi_web/context::{Context}
+import web/iyi_web/harness::{http_request}
+import coordinator/api::{GoogleOidcTickVerifier}
+import coordinator/test_kms::{LocalRsaSigner}
+
+def b64url(text : String) : String
+  encoded = Base64.urlsafe_encode(text)
+  end_pos = encoded.bytesize
+  while end_pos > 0 && encoded.byte_at(end_pos - 1) == 61_u8
+    end_pos = end_pos - 1
+  end
+  encoded[0, end_pos]
+end
+
+def b64url_bytes(bytes : Array(UInt8)) : String
+  b64url(String.new(bytes))
+end
+
+def big_to_bytes(val : BigInt) : Array(UInt8)
+  # Convert positive BigInt to big-endian unsigned bytes via hex.
+  hex = val.to_s(16)
+  hex = "0" + hex if hex.bytesize % 2 == 1
+  out = Array(UInt8).new(hex.bytesize // 2, 0_u8)
+  i = 0
+  while i < out.size
+    hi = hex_nibble(hex.byte_at(i * 2))
+    lo = hex_nibble(hex.byte_at(i * 2 + 1))
+    out[i] = ((hi << 4) | lo).to_u8
+    i = i + 1
+  end
+  out
+end
+
+def hex_nibble(b : UInt8) : Int32
+  return (b - 48_u8).to_i32 if b >= 48_u8 && b <= 57_u8
+  return (b - 87_u8).to_i32 if b >= 97_u8 && b <= 102_u8
+  (b - 55_u8).to_i32
+end
+
+def make_oidc_jwt(signer : LocalRsaSigner, kid : String, aud : String, email : String, exp : Int64, verified : Bool = true) : String
+  header = %({"alg":"RS256","typ":"JWT","kid":"#{kid}"})
+  claims = %({"iss":"https://accounts.google.com","aud":"#{aud}","email":"#{email}","email_verified":#{verified},"exp":#{exp}})
+  signing_input = "#{b64url(header)}.#{b64url(claims)}"
+  sig = signer.sign_rs256(signing_input).or_panic
+  "#{signing_input}.#{b64url_bytes(sig)}"
+end
+
+test "GoogleOidcTickVerifier verifies RS256 OIDC JWT against JWKS and rejects bad audience/email/exp" do
+  signer = LocalRsaSigner.generate.or_panic
+  n_b64 = b64url_bytes(big_to_bytes(signer.public_key.modulus))
+  e_b64 = b64url_bytes(big_to_bytes(signer.public_key.exponent))
+  jwks = %({"keys":[{"kty":"RSA","kid":"k1","n":"#{n_b64}","e":"#{e_b64}"}]})
+
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  port = listener.local_port
+  jwks_url = "http://127.0.0.1:#{port}/certs"
+
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(listener, workers: 1) do |req|
+        Response.new(200, jwks, {"Content-Type" => "application/json"})
+      end
+      0
+    end
+
+    verifier = GoogleOidcTickVerifier.new("https://goodrunner.dev", "scheduler@good-runner.iam.gserviceaccount.com", jwks_url)
+    future_exp = Time.utc.to_unix + 300_i64
+
+    good_jwt = make_oidc_jwt(signer, "k1", "https://goodrunner.dev", "scheduler@good-runner.iam.gserviceaccount.com", future_exp)
+    req_good = http_request("POST", "/internal/sweep", "", "{}")
+    req_good.headers["Authorization"] = "Bearer " + good_jwt
+    assert verifier.verify(Context.for(req_good))
+
+    wrong_aud = make_oidc_jwt(signer, "k1", "https://other.dev", "scheduler@good-runner.iam.gserviceaccount.com", future_exp)
+    req_bad_aud = http_request("POST", "/internal/sweep", "", "{}")
+    req_bad_aud.headers["Authorization"] = "Bearer " + wrong_aud
+    assert !verifier.verify(Context.for(req_bad_aud))
+
+    wrong_email = make_oidc_jwt(signer, "k1", "https://goodrunner.dev", "evil@example.com", future_exp)
+    req_bad_email = http_request("POST", "/internal/sweep", "", "{}")
+    req_bad_email.headers["Authorization"] = "Bearer " + wrong_email
+    assert !verifier.verify(Context.for(req_bad_email))
+
+    expired_jwt = make_oidc_jwt(signer, "k1", "https://goodrunner.dev", "scheduler@good-runner.iam.gserviceaccount.com", Time.utc.to_unix - 10_i64)
+    req_expired = http_request("POST", "/internal/sweep", "", "{}")
+    req_expired.headers["Authorization"] = "Bearer " + expired_jwt
+    assert !verifier.verify(Context.for(req_expired))
+
+    listener.close
+  end
+end

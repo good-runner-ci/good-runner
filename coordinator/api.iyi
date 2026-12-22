@@ -1,0 +1,485 @@
+# Coordinator HTTP API routes: machine enrolment, signed sync, GitHub webhooks, and internal tick.
+module coordinator/api
+
+import std/base64::{Base64, Base64Error}
+import std/http::{HTTP, HTTPError, Response}
+import std/json::{Any, JSON}
+import std/mutex::{Mutex}
+import std/rsa::{RsaError, RsaHash, RsaPublicKey}
+import std/socket::{SocketError}
+import std/time::{Time}
+import db/db/errors::{DBError}
+import web/iyi_web/context::{Context}
+import web/iyi_web/router::{Router}
+import web/iyi_web/validation::{BodyError, decode_json}
+import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResponse}
+import wire/lease::{Lease}
+import wire/sign::{AuthHeader, SignError, parse_header}
+import wire/sync::{PROTO_VERSION, SyncRequest, SyncResponse}
+import coordinator/schedule::{Scheduler}
+import coordinator/store::{PilotAllowlist, Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
+import coordinator/webhook::{WebhookError, WebhookOutcome, process_webhook, verify_webhook_signature}
+
+pub trait Clock
+  abstract def utc_now : Time
+end
+
+pub class SystemClock
+  def initialize
+  end
+
+  def utc_now : Time
+    Time.utc
+  end
+end
+
+impl Clock for SystemClock
+end
+
+pub trait TickAuthenticator
+  abstract def verify(env : Context) : Bool
+end
+
+class CachedJwks
+  property keys : Hash(String, Tuple(String, String))
+  property expires_at : Int64
+
+  def initialize(@keys : Hash(String, Tuple(String, String)) = {} of String => Tuple(String, String), @expires_at : Int64 = 0_i64)
+  end
+end
+
+pub class GoogleOidcTickVerifier
+  DEFAULT_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+
+  @expected_audience : String
+  @expected_email : String
+  @jwks_url : String
+  @cache : Mutex(CachedJwks)
+
+  def initialize(
+    @expected_audience : String,
+    @expected_email : String,
+    @jwks_url : String = DEFAULT_JWKS_URL,
+  )
+    @cache = Mutex.new { CachedJwks.new }
+  end
+
+  def verify(env : Context) : Bool
+    return false if @expected_audience.empty? || @expected_email.empty?
+    auth = env.request.headers["Authorization"]? || ""
+    return false unless auth.starts_with?("Bearer ")
+    token = auth[7, auth.bytesize - 7].strip
+    parts = token.split('.')
+    return false unless parts.size == 3
+
+    header_json = decode_b64url_string(parts[0])
+    payload_json = decode_b64url_string(parts[1])
+    sig_bytes = decode_b64url_bytes(parts[2])
+    return false if header_json.nil? || payload_json.nil? || sig_bytes.nil?
+
+    hdr_any = JSON.parse?(header_json)
+    claims_any = JSON.parse?(payload_json)
+    hdr = hdr_any ? hdr_any.as_h? : nil
+    claims = claims_any ? claims_any.as_h? : nil
+    return false if hdr.nil? || claims.nil?
+
+    alg = json_str(hdr, "alg")
+    kid = json_str(hdr, "kid")
+    return false unless alg == "RS256" && !kid.empty?
+
+    iss = json_str(claims, "iss")
+    aud = json_str(claims, "aud")
+    exp = json_i64(claims, "exp")
+    email = json_str(claims, "email")
+    verified = json_bool(claims, "email_verified")
+
+    return false unless iss == "https://accounts.google.com" || iss == "accounts.google.com"
+    return false unless aud == @expected_audience
+    return false unless verified && email.downcase == @expected_email.downcase
+    return false if Time.utc.to_unix >= exp
+
+    pub_key = key_for_kid(kid)
+    return false if pub_key.nil?
+
+    signing_input = "#{parts[0]}.#{parts[1]}"
+    pub_key.verify_pkcs1v15(RsaHash::SHA256, signing_input, sig_bytes)
+  end
+
+  private def key_for_kid(kid : String) : RsaPublicKey?
+    now = Time.utc.to_unix
+    cached = @cache.get do |state|
+      now < state.expires_at ? state.keys[kid]? : nil
+    end
+    if cached.is_a?(Tuple(String, String))
+      return parse_rsa_jwk(cached[0], cached[1])
+    end
+
+    resp = HTTP.get(@jwks_url)
+    return nil unless resp.is_a?(Response) && resp.status >= 200 && resp.status < 300
+    body_text = resp.body
+
+    found = @cache.get do |state|
+      parsed_any = JSON.parse?(body_text)
+      parsed = parsed_any ? parsed_any.as_h? : nil
+      next nil.as(Tuple(String, String)?) if parsed.nil?
+      keys_val = parsed["keys"]?
+      keys_arr = keys_val ? keys_val.as_a? : nil
+      next nil.as(Tuple(String, String)?) if keys_arr.nil?
+
+      state.keys.clear
+      keys_arr.each do |item|
+        kobj = item.as_h?
+        next unless kobj
+        item_kid = json_str(kobj, "kid")
+        kty = json_str(kobj, "kty")
+        n_str = json_str(kobj, "n")
+        e_str = json_str(kobj, "e")
+        next if item_kid.empty? || kty != "RSA" || n_str.empty? || e_str.empty?
+        state.keys[item_kid] = {n_str, e_str}
+      end
+      state.expires_at = now + 300_i64
+      state.keys[kid]?
+    end
+    if found.is_a?(Tuple(String, String))
+      parse_rsa_jwk(found[0], found[1])
+    else
+      nil
+    end
+  end
+
+  private def parse_rsa_jwk(n_str : String, e_str : String) : RsaPublicKey?
+    n_bytes = decode_b64url_bytes(n_str)
+    e_bytes = decode_b64url_bytes(e_str)
+    return nil if n_bytes.nil? || e_bytes.nil?
+    key = RsaPublicKey.new(n_bytes, e_bytes)
+    key.is_a?(RsaPublicKey) ? key : nil
+  end
+end
+
+impl TickAuthenticator for GoogleOidcTickVerifier
+end
+
+pub struct CoordinatorConfig
+  getter base_url : String
+  getter webhook_secret : String
+  getter pilot : PilotAllowlist
+  getter sync_retry_ms : Int32
+  getter long_poll_ms : Int32
+  getter long_poll_step_ms : Int32
+
+  def initialize(
+    @base_url : String,
+    @webhook_secret : String,
+    @pilot : PilotAllowlist,
+    @sync_retry_ms : Int32 = 5000,
+    @long_poll_ms : Int32 = 20000,
+    @long_poll_step_ms : Int32 = 500,
+  )
+  end
+end
+
+pub def api_routes(
+  store : Store,
+  scheduler : Scheduler,
+  config : CoordinatorConfig,
+  tick_auth : TickAuthenticator,
+  clock : Clock = SystemClock.new,
+) : Router
+  router = Router.new
+
+  router.get "/health" do |env|
+    case res = store.ping
+    in DBError
+      env.response.status_code = 503
+      env.json(error_json("database_unavailable", res.message))
+    in Nil
+      env.text("ok")
+    end
+  end
+
+  router.get "/healthz" do |env|
+    case res = store.ping
+    in DBError
+      env.response.status_code = 503
+      env.json(error_json("database_unavailable", res.message))
+    in Nil
+      env.text("ok")
+    end
+  end
+
+  router.post "/v1/enrolments" do |env|
+    req = parse_json_body(env.request.body, EnrolRequest)
+    if req.is_a?(BodyError)
+      env.response.status_code = req.status
+      next env.json(error_json("invalid_request", req.message))
+    end
+
+    case res = store.create_enrolment(req, config.base_url, clock.utc_now)
+    in StoreError
+      status = case res.kind
+               when StoreErrorKind::InvalidInput then 400
+               when StoreErrorKind::Conflict     then 409
+               when StoreErrorKind::Forbidden    then 403
+               else                                   404
+               end
+      env.response.status_code = status
+      env.json(error_json("enrolment_error", res.message))
+    in DBError
+      res
+    in EnrolResponse
+      env.response.status_code = 201
+      env.json(res)
+    end
+  end
+
+  router.post "/v1/enrolments/poll" do |env|
+    req = parse_json_body(env.request.body, EnrolPollRequest)
+    if req.is_a?(BodyError)
+      env.response.status_code = req.status
+      next env.json(error_json("invalid_request", req.message))
+    end
+
+    case res = store.poll_enrolment(req.poll_secret, clock.utc_now)
+    in DBError
+      res
+    in Nil
+      env.response.status_code = 404
+      env.json(error_json("not_found", "enrolment not found"))
+    in EnrolPollResponse
+      env.json(res)
+    end
+  end
+
+  router.post "/v1/machine/sync" do |env|
+    auth_raw = env.request.headers["Authorization"]? || ""
+    header = parse_header(auth_raw)
+    if header.is_a?(SignError)
+      env.response.status_code = 401
+      next env.json(error_json("unauthorized", header.message))
+    end
+
+    raw_body = env.request.body
+    req = parse_json_body(raw_body, SyncRequest)
+    if req.is_a?(BodyError)
+      env.response.status_code = req.status
+      next env.json(error_json("invalid_request", req.message))
+    end
+    if req.proto != PROTO_VERSION
+      env.response.status_code = 400
+      next env.json(error_json("unsupported_proto", "unsupported proto version #{req.proto}"))
+    end
+
+    observed_ip = extract_client_ip(env)
+    now = clock.utc_now
+
+    auth_res = store.verify_and_begin_sync(
+      header,
+      env.request.method,
+      env.request.path,
+      raw_body,
+      observed_ip,
+      req,
+      config.pilot,
+      now
+    )
+
+    ctx = case auth_res
+          in DBError
+            next auth_res
+          in SyncAuthFailure
+            case auth_res.kind
+            when SyncAuthKind::Unauthorized
+              env.response.status_code = 401
+              next env.json(error_json("unauthorized", auth_res.message))
+            when SyncAuthKind::Frozen
+              env.response.status_code = 403
+              next env.json(error_json("machine_frozen", auth_res.message))
+            else
+              env.response.status_code = 403
+              next env.json(error_json("forbidden", auth_res.message))
+            end
+          in SyncMachineContext
+            auth_res
+          end
+
+    stop_res = scheduler.process_sync_reports(ctx, req, now)
+    stop_ids = case stop_res
+               in DBError       then next stop_res
+               in Array(String) then stop_res
+               end
+
+    assign_res = scheduler.assign_leases(ctx, req, now)
+    start_leases = case assign_res
+                   in DBError      then next assign_res
+                   in Array(Lease) then assign_res
+                   end
+
+    if start_leases.empty? && !req.draining && !ctx.paused && req.slots_free > 0 && config.long_poll_ms > 0
+      step_ms = config.long_poll_step_ms > 0 ? config.long_poll_step_ms : 500
+      wait_ms = config.long_poll_ms > 20000 ? 20000 : config.long_poll_ms
+      deadline = Time.monotonic_nanoseconds.to_i64 + wait_ms.to_i64 * 1_000_000_i64
+      while Time.monotonic_nanoseconds.to_i64 < deadline
+        sleep(step_ms)
+        poll_res = scheduler.assign_leases(ctx, req, clock.utc_now)
+        start_leases = case poll_res
+                       in DBError      then next poll_res
+                       in Array(Lease) then poll_res
+                       end
+        break unless start_leases.empty?
+      end
+    end
+
+    env.json(SyncResponse.new(config.sync_retry_ms, observed_ip, start_leases, stop_ids))
+  end
+
+  router.post "/webhooks/github" do |env|
+    raw_body = env.request.body
+    sig_hdr = env.request.headers["X-Hub-Signature-256"]? || ""
+    unless verify_webhook_signature(config.webhook_secret, raw_body, sig_hdr)
+      env.response.status_code = 401
+      next env.json(error_json("unauthorized", "invalid webhook signature"))
+    end
+
+    delivery_id = env.request.headers["X-GitHub-Delivery"]? || ""
+    event = env.request.headers["X-GitHub-Event"]? || ""
+
+    case res = process_webhook(store, delivery_id, event, raw_body, clock.utc_now)
+    in WebhookError
+      env.response.status_code = res.status
+      env.json(error_json("invalid_webhook", res.message))
+    in DBError
+      res
+    in WebhookOutcome
+      env.response.status_code = 202
+      status_label = case res
+                     in .processed? then "processed"
+                     in .duplicate? then "duplicate"
+                     in .ignored?   then "ignored"
+                     end
+      env.json(%({"status":"#{status_label}"}))
+    end
+  end
+
+  router.post "/internal/tick" do |env|
+    unless tick_auth.verify(env)
+      env.response.status_code = 401
+      next env.json(error_json("unauthorized", "invalid internal tick token"))
+    end
+
+    case tick_res = scheduler.tick(clock.utc_now)
+    in DBError
+      tick_res
+    in ::GoodRunner::Coordinator::Schedule::TickSummary
+      env.response.status_code = 204
+      ""
+    end
+  end
+
+  router.post "/internal/sweep" do |env|
+    unless tick_auth.verify(env)
+      env.response.status_code = 401
+      next env.json(error_json("unauthorized", "invalid internal tick token"))
+    end
+
+    case tick_res = scheduler.tick(clock.utc_now)
+    in DBError
+      tick_res
+    in ::GoodRunner::Coordinator::Schedule::TickSummary
+      env.response.status_code = 204
+      ""
+    end
+  end
+
+  router.error DBError do |env, err|
+    env.response.status_code = 503
+    env.json(error_json("database_unavailable", "database operation failed"))
+  end
+
+  router
+end
+
+private def parse_json_body(raw : String, type : T.class) : T | BodyError forall T
+  root = JSON.parse?(raw)
+  if root.nil?
+    return BodyError.new(400, "malformed JSON body")
+  end
+  decode_json(raw, root, type)
+end
+
+private def extract_client_ip(env : Context) : String
+  xff = env.request.headers["X-Forwarded-For"]? || ""
+  unless xff.empty?
+    parts = xff.split(',')
+    last = parts[parts.size - 1].strip
+    return strip_ip_port(last) unless last.empty?
+  end
+  if remote = env.request.remote_address
+    cleaned = strip_ip_port(remote.strip)
+    return cleaned unless cleaned.empty?
+  end
+  "0.0.0.0"
+end
+
+private def strip_ip_port(addr : String) : String
+  return addr if addr.empty?
+  if addr.starts_with?("[")
+    close = addr.index(']')
+    return addr[1, close - 1] if close && close > 1
+  end
+  first_colon = addr.index(':')
+  last_colon = addr.rindex(':')
+  if first_colon && last_colon && first_colon == last_colon
+    return addr[0, first_colon]
+  end
+  addr
+end
+
+private def error_json(code : String, message : String) : String
+  JSON.build do |b|
+    b.object do
+      b.field("error", code)
+      b.field("message", message)
+    end
+  end
+end
+
+private def json_str(obj : Hash(String, Any), key : String) : String
+  if v = obj[key]?
+    v.as_s? || ""
+  else
+    ""
+  end
+end
+
+private def json_i64(obj : Hash(String, Any), key : String) : Int64
+  if v = obj[key]?
+    v.as_i64? || 0_i64
+  else
+    0_i64
+  end
+end
+
+private def json_bool(obj : Hash(String, Any), key : String) : Bool
+  if v = obj[key]?
+    v.as_bool? || false
+  else
+    false
+  end
+end
+
+private def decode_b64url_string(text : String) : String?
+  res = Base64.decode?(text)
+  res.is_a?(Base64Error) ? nil : res
+end
+
+private def decode_b64url_bytes(text : String) : Array(UInt8)?
+  res = Base64.decode?(text)
+  return nil if res.is_a?(Base64Error)
+  bytes = Array(UInt8).new(res.bytesize, 0_u8)
+  i = 0
+  while i < res.bytesize
+    bytes[i] = res.byte_at(i)
+    i = i + 1
+  end
+  bytes
+end

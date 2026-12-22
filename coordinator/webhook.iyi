@@ -1,0 +1,375 @@
+# GitHub webhook HMAC-SHA256 verification, delivery deduplication, and event ingestion.
+module coordinator/webhook
+
+import std/crypto::{HMAC, Subtle}
+import std/digest::{SHA256}
+import std/json::{Any, JSON}
+import std/time::{Time}
+import db/db/errors::{DBError}
+import wire/label::{Label}
+import coordinator/store::{Store}
+
+pub struct WebhookError
+  getter status : Int32
+  getter message : String
+
+  def initialize(@status : Int32, @message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for WebhookError
+  def message : String
+    @message
+  end
+end
+
+pub enum WebhookOutcome
+  Processed
+  Duplicate
+  Ignored
+end
+
+pub def verify_webhook_signature(secret : String, raw_body : String, signature_header : String) : Bool
+  return false if secret.empty?
+  trimmed = signature_header.strip
+  prefix = "sha256="
+  return false unless trimmed.starts_with?(prefix)
+  sent_hex = trimmed[prefix.bytesize, trimmed.bytesize - prefix.bytesize].downcase
+  expected_hex = HMAC.hexdigest(SHA256, secret, raw_body)
+  Subtle.constant_time_compare(sent_hex, expected_hex)
+end
+
+pub def process_webhook(
+  store : Store,
+  delivery_id : String,
+  event : String,
+  raw_body : String,
+  now : Time = Time.utc,
+) : WebhookOutcome | WebhookError | DBError
+  if delivery_id.strip.empty?
+    return WebhookError.new(400, "missing X-GitHub-Delivery header")
+  end
+  if event.strip.empty?
+    return WebhookError.new(400, "missing X-GitHub-Event header")
+  end
+
+  parsed = JSON.parse?(raw_body)
+  obj = parsed ? parsed.as_h? : nil
+  if obj.nil?
+    return WebhookError.new(400, "invalid JSON webhook payload")
+  end
+
+  action = str_field(obj, "action")
+  inserted = store.record_webhook_delivery(delivery_id, event, action)!
+  unless inserted
+    return WebhookOutcome::Duplicate
+  end
+
+  case event
+  when "workflow_job"
+    handle_workflow_job(store, obj, action, now)
+  when "installation"
+    handle_installation(store, obj, action, now)
+  when "installation_repositories"
+    handle_installation_repositories(store, obj, action, now)
+  when "repository"
+    handle_repository(store, obj, action, now)
+  else
+    WebhookOutcome::Ignored
+  end
+end
+
+private def handle_workflow_job(store : Store, obj : Hash(String, Any), action : String, now : Time) : WebhookOutcome | WebhookError | DBError
+  repo_obj = obj_field(obj, "repository")
+  job_obj = obj_field(obj, "workflow_job")
+  if repo_obj.nil? || job_obj.nil?
+    return WebhookError.new(400, "workflow_job payload missing repository or workflow_job")
+  end
+
+  repo_id = int_field(repo_obj, "id")
+  full_name = str_field(repo_obj, "full_name")
+  is_private = bool_field(repo_obj, "private", false)
+  desc = str_field(repo_obj, "description")
+
+  inst_obj = obj_field(obj, "installation")
+  inst_id = inst_obj ? int_field(inst_obj, "id") : 0_i64
+  owner_obj = obj_field(repo_obj, "owner")
+  owner_login = owner_obj ? str_field(owner_obj, "login") : repo_owner_from_name(full_name)
+  owner_type = owner_obj ? str_field(owner_obj, "type") : "User"
+
+  if repo_id <= 0_i64 || full_name.empty?
+    return WebhookError.new(400, "workflow_job payload missing repository id or full_name")
+  end
+
+  if inst_id > 0_i64
+    store.ensure_installation(inst_id, owner_login, owner_type.empty? ? "User" : owner_type, now)!
+    store.upsert_repo(repo_id, inst_id, full_name, desc, is_private, "active", now)!
+  end
+
+  job_id = int_field(job_obj, "id")
+  run_id = int_field(job_obj, "run_id")
+  job_name = str_field(job_obj, "name")
+  raw_status = str_field(job_obj, "status")
+  conclusion = opt_str_field(job_obj, "conclusion")
+  runner_name = opt_str_field(job_obj, "runner_name")
+
+  if job_id <= 0_i64 || run_id <= 0_i64
+    return WebhookError.new(400, "workflow_job payload missing job id or run_id")
+  end
+
+  labels = extract_labels(job_obj)
+  matched_label = nil.as(Label?)
+  saw_good_runner_prefix = false
+
+  labels.each do |raw_lbl|
+    if raw_lbl == "good-runner" || raw_lbl.starts_with?("good-runner/")
+      saw_good_runner_prefix = true
+    end
+    case parsed = Label.parse(raw_lbl)
+    in Label
+      matched_label = parsed
+      break
+    in Error
+      nil
+    end
+  end
+
+  lbl = matched_label
+  if lbl.nil?
+    if saw_good_runner_prefix
+      detail = JSON.build do |b|
+        b.object do
+          b.field("job_id", job_id)
+          b.field("run_id", run_id)
+          b.field("labels") do
+            b.array do
+              labels.each { |s| b.string(s) }
+            end
+          end
+        end
+      end
+      store.record_audit("github_webhook", "setup_error.invalid_label", "repo:#{repo_id}", detail, now)!
+    end
+    return WebhookOutcome::Ignored
+  end
+
+  status = case action
+           when "queued"      then "queued"
+           when "in_progress" then "in_progress"
+           when "completed"   then "completed"
+           else
+             case raw_status
+             when "queued", "in_progress", "completed" then raw_status
+             else                                           ""
+             end
+           end
+  return WebhookOutcome::Ignored if status.empty?
+
+  store.upsert_job(
+    job_id,
+    repo_id,
+    run_id,
+    "workflow_job",
+    job_name,
+    lbl.to_s,
+    lbl.os.to_wire,
+    lbl.arch.to_wire,
+    status,
+    runner_name,
+    conclusion,
+    now
+  )!
+
+  if status == "queued"
+    store.notify_queued_job
+  elsif status == "in_progress"
+    if rname = runner_name
+      store.rebind_lease_on_job_start(rname, job_id, run_id, repo_id, now)!
+    end
+  elsif status == "completed"
+    if rname = runner_name
+      store.rebind_lease_on_job_start(rname, job_id, run_id, repo_id, now)!
+    end
+  end
+
+  WebhookOutcome::Processed
+end
+
+private def handle_installation(store : Store, obj : Hash(String, Any), action : String, now : Time) : WebhookOutcome | WebhookError | DBError
+  inst_obj = obj_field(obj, "installation")
+  return WebhookError.new(400, "installation payload missing installation") if inst_obj.nil?
+
+  inst_id = int_field(inst_obj, "id")
+  return WebhookError.new(400, "installation payload missing id") if inst_id <= 0_i64
+
+  account_obj = obj_field(inst_obj, "account")
+  login = account_obj ? str_field(account_obj, "login") : ""
+  acc_type = account_obj ? str_field(account_obj, "type") : "User"
+
+  case action
+  when "created"
+    store.upsert_installation(inst_id, login, acc_type.empty? ? "User" : acc_type, "active", now)!
+    if repos = arr_field(obj, "repositories")
+      repos.each do |r_any|
+        r_obj = r_any.as_h?
+        next unless r_obj
+        rid = int_field(r_obj, "id")
+        rname = str_field(r_obj, "full_name")
+        rpriv = bool_field(r_obj, "private", false)
+        next if rid <= 0_i64 || rname.empty?
+        store.upsert_repo(rid, inst_id, rname, "", rpriv, "active", now)!
+      end
+    end
+    WebhookOutcome::Processed
+  when "deleted"
+    store.ensure_installation(inst_id, login, acc_type.empty? ? "User" : acc_type, now)!
+    store.set_installation_state(inst_id, "deleted", now)!
+    WebhookOutcome::Processed
+  when "suspend"
+    store.ensure_installation(inst_id, login, acc_type.empty? ? "User" : acc_type, now)!
+    store.set_installation_state(inst_id, "suspended", now)!
+    WebhookOutcome::Processed
+  when "unsuspend"
+    store.ensure_installation(inst_id, login, acc_type.empty? ? "User" : acc_type, now)!
+    store.set_installation_state(inst_id, "active", now)!
+    WebhookOutcome::Processed
+  else
+    WebhookOutcome::Ignored
+  end
+end
+
+private def handle_installation_repositories(store : Store, obj : Hash(String, Any), action : String, now : Time) : WebhookOutcome | WebhookError | DBError
+  inst_obj = obj_field(obj, "installation")
+  return WebhookError.new(400, "installation_repositories payload missing installation") if inst_obj.nil?
+
+  inst_id = int_field(inst_obj, "id")
+  return WebhookError.new(400, "installation_repositories payload missing id") if inst_id <= 0_i64
+
+  account_obj = obj_field(inst_obj, "account")
+  login = account_obj ? str_field(account_obj, "login") : ""
+  acc_type = account_obj ? str_field(account_obj, "type") : "User"
+  store.ensure_installation(inst_id, login, acc_type.empty? ? "User" : acc_type, now)!
+
+  if added = arr_field(obj, "repositories_added")
+    added.each do |r_any|
+      r_obj = r_any.as_h?
+      next unless r_obj
+      rid = int_field(r_obj, "id")
+      rname = str_field(r_obj, "full_name")
+      rpriv = bool_field(r_obj, "private", false)
+      next if rid <= 0_i64 || rname.empty?
+      store.upsert_repo(rid, inst_id, rname, "", rpriv, "active", now)!
+    end
+  end
+
+  if removed = arr_field(obj, "repositories_removed")
+    removed.each do |r_any|
+      r_obj = r_any.as_h?
+      next unless r_obj
+      rid = int_field(r_obj, "id")
+      next if rid <= 0_i64
+      store.set_repo_state(rid, "deleted", now)!
+    end
+  end
+
+  WebhookOutcome::Processed
+end
+
+private def handle_repository(store : Store, obj : Hash(String, Any), action : String, now : Time) : WebhookOutcome | WebhookError | DBError
+  repo_obj = obj_field(obj, "repository")
+  return WebhookError.new(400, "repository payload missing repository") if repo_obj.nil?
+
+  rid = int_field(repo_obj, "id")
+  rname = str_field(repo_obj, "full_name")
+  rpriv = bool_field(repo_obj, "private", false)
+  desc = str_field(repo_obj, "description")
+  return WebhookError.new(400, "repository payload missing id or full_name") if rid <= 0_i64 || rname.empty?
+
+  inst_obj = obj_field(obj, "installation")
+  inst_id = inst_obj ? int_field(inst_obj, "id") : 0_i64
+
+  case action
+  when "deleted", "archived"
+    store.set_repo_state(rid, "deleted", now)!
+    WebhookOutcome::Processed
+  when "edited", "renamed", "privatized", "publicized", "unarchived"
+    if inst_id > 0_i64
+      owner_obj = obj_field(repo_obj, "owner")
+      owner_login = owner_obj ? str_field(owner_obj, "login") : repo_owner_from_name(rname)
+      owner_type = owner_obj ? str_field(owner_obj, "type") : "User"
+      store.ensure_installation(inst_id, owner_login, owner_type.empty? ? "User" : owner_type, now)!
+      store.upsert_repo(rid, inst_id, rname, desc, rpriv, "active", now)!
+    end
+    WebhookOutcome::Processed
+  else
+    WebhookOutcome::Ignored
+  end
+end
+
+private def extract_labels(job_obj : Hash(String, Any)) : Array(String)
+  out = [] of String
+  if arr = arr_field(job_obj, "labels")
+    arr.each do |item|
+      if s = item.as_s?
+        out << s
+      end
+    end
+  end
+  out
+end
+
+private def repo_owner_from_name(full_name : String) : String
+  slash = full_name.index('/')
+  slash ? full_name[0, slash] : ""
+end
+
+private def obj_field(obj : Hash(String, Any), key : String) : Hash(String, Any)?
+  if val = obj[key]?
+    val.as_h?
+  else
+    nil
+  end
+end
+
+private def arr_field(obj : Hash(String, Any), key : String) : Array(Any)?
+  if val = obj[key]?
+    val.as_a?
+  else
+    nil
+  end
+end
+
+private def str_field(obj : Hash(String, Any), key : String) : String
+  if val = obj[key]?
+    val.as_s? || ""
+  else
+    ""
+  end
+end
+
+private def opt_str_field(obj : Hash(String, Any), key : String) : String?
+  val = obj[key]?
+  return nil if val.nil?
+  val.as_s?
+end
+
+private def int_field(obj : Hash(String, Any), key : String) : Int64
+  if val = obj[key]?
+    val.as_i64? || 0_i64
+  else
+    0_i64
+  end
+end
+
+private def bool_field(obj : Hash(String, Any), key : String, default : Bool) : Bool
+  if val = obj[key]?
+    b = val.as_bool?
+    b.nil? ? default : b
+  else
+    default
+  end
+end
