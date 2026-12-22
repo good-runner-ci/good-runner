@@ -1,4 +1,5 @@
 name: Canary Path
+run-name: Canary ${{ inputs.nonce }}
 
 on:
   workflow_dispatch:
@@ -25,11 +26,102 @@ on:
         description: Donor gateway address for the sandbox denial check
         required: false
         type: string
+      native_platform:
+        description: Hosted platform for a native engine canary
+        required: false
+        type: choice
+        default: none
+        options: [none, macos-15, windows-2025]
+      jit_secret:
+        description: Name of the temporary JIT config secret
+        required: false
+        type: string
+      native_mode:
+        description: Run the engine directly or through the host driver
+        required: false
+        type: choice
+        default: engine
+        options: [engine, host]
 
 permissions:
   contents: read
 
 jobs:
+  native-engine:
+    if: ${{ inputs.native_platform != 'none' && startsWith(inputs.jit_secret, 'GR_JIT_') }}
+    runs-on: ${{ inputs.native_platform }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install iyi on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Install iyi on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $prefix = Join-Path $env:RUNNER_TEMP 'iyi'
+          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iyilang/iyi/v$($env:IYI_VERSION)/install.ps1" -OutFile $script
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: native-engine-${{ inputs.native_platform }}
+      - name: Build native engine
+        shell: stoop sh {0}
+        env:
+          # These binaries live in this job's temporary directory.
+          STOOP_FULL: '1'
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            out="$(cygpath -m "$RUNNER_TEMP")"
+            iyi build cmd/gr_engine/main.iyi -o "$out/gr-engine.exe" --no-color
+            iyi build cmd/gr_engine/path_host.iyi -o "$out/path-host.exe" --no-color
+          else
+            iyi build cmd/gr_engine/main.iyi -o "$RUNNER_TEMP/gr-engine" --no-color
+            iyi build cmd/gr_engine/path_host.iyi -o "$RUNNER_TEMP/path-host" --no-color
+          fi
+      - name: Run native engine
+        shell: bash
+        env:
+          JIT_CONFIG: ${{ secrets[inputs.jit_secret] }}
+          NATIVE_MODE: ${{ inputs.native_mode }}
+          LEASE_ID: ${{ inputs.nonce }}
+        run: |
+          set -eu
+          test -n "$JIT_CONFIG"
+          if [ "$RUNNER_OS" = Windows ]; then
+            engine="$(cygpath -u "$RUNNER_TEMP")/gr-engine.exe"
+            native_engine="$(cygpath -m "$RUNNER_TEMP")/gr-engine.exe"
+            path_host="$(cygpath -u "$RUNNER_TEMP")/path-host.exe"
+            work="$(cygpath -m "$RUNNER_TEMP")/gr-work"
+            tools="$(cygpath -m "$RUNNER_TEMP")/gr-tools"
+          else
+            engine="$RUNNER_TEMP/gr-engine"
+            native_engine="$engine"
+            path_host="$RUNNER_TEMP/path-host"
+            work="$RUNNER_TEMP/gr-work"
+            tools="$RUNNER_TEMP/gr-tools"
+          fi
+          if [ "$NATIVE_MODE" = host ]; then
+            printf '%s' "$JIT_CONFIG" | env -u JIT_CONFIG GOOD_RUNNER_ENGINE="$native_engine" GOOD_RUNNER_HOST_ROOT="$work" GOOD_RUNNER_PATH_LEASE="$LEASE_ID" "$path_host"
+          else
+            printf '%s' "$JIT_CONFIG" | env -u JIT_CONFIG "$engine" run --work "$work" --tools "$tools"
+          fi
+
   canary:
     runs-on: ${{ inputs.label != '' && startsWith(inputs.label, 'good-runner/') && inputs.label || format('good-runner/linux-arm64/{0}', github.run_id) }}
     steps:
@@ -41,6 +133,38 @@ jobs:
           echo "github_sha=${GITHUB_SHA}"
           echo "runner_name=${RUNNER_NAME}"
           echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"
+      - name: Exercise bash
+        if: inputs.native_platform != 'none'
+        shell: bash
+        run: echo native-shell-bash
+      - name: Exercise sh
+        if: inputs.native_platform != 'none'
+        shell: sh
+        run: echo native-shell-sh
+      - name: Exercise PowerShell Core
+        if: inputs.native_platform != 'none'
+        shell: pwsh
+        run: echo native-shell-pwsh
+      - name: Exercise Windows PowerShell
+        if: inputs.native_platform != 'none' && runner.os == 'Windows'
+        shell: powershell
+        run: echo native-shell-powershell
+      - name: Exercise Windows command prompt
+        if: inputs.native_platform != 'none' && runner.os == 'Windows'
+        shell: cmd
+        run: echo native-shell-cmd
+      - name: Start background process for host teardown
+        if: inputs.native_platform != 'none' && inputs.native_mode == 'host' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          sleep 300 >/dev/null 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/background.pid"
+      - name: Start Windows background process for host teardown
+        if: inputs.native_platform != 'none' && inputs.native_mode == 'host' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $child = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 300' -PassThru
+          Set-Content -Path "$env:RUNNER_TEMP/background.pid" -Value $child.Id
       - name: Check sandbox egress
         if: ${{ inputs.sandbox_checks }}
         env:

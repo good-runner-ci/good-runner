@@ -49,8 +49,21 @@ pub def run_script(
   resolved_cmd, resolved_args = resolve_shell(shell_name)!
 
   Dir.mkdir_p(temp_dir)
-  script_path = Path[temp_dir, "step_#{step_id}.sh"].to_s
+  low_shell = shell_name.strip.downcase
+  extension = if low_shell == "cmd"
+                "cmd"
+              elsif low_shell == "pwsh" || low_shell == "powershell"
+                "ps1"
+              else
+                {% if flag?(:win32) %} low_shell.empty? ? "ps1" : "sh" {% else %} "sh" {% end %}
+              end
+  script_path = Path[temp_dir, "step_#{step_id}.#{extension}"].to_s
   normalized = replace_crlf(script)
+  if extension == "ps1"
+    normalized = "$ErrorActionPreference = 'stop'\n#{normalized}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }\n"
+  elsif extension == "cmd"
+    normalized = "@echo off\r\n#{normalized}\r\n"
+  end
   File.write?(script_path, normalized)!
 
   argv = resolved_args.map { |arg| arg == "{0}" ? script_path : arg }
@@ -112,10 +125,10 @@ pub def run_script(
             nil
           when cch.receive
             was_cancelled = true
-            child.terminate
+            child.kill
           when timeout(timeout_ms.to_i32)
             timed_out = true
-            child.terminate
+            child.kill
           end
         elsif timeout_ms > 0_i64
           select
@@ -123,7 +136,7 @@ pub def run_script(
             nil
           when timeout(timeout_ms.to_i32)
             timed_out = true
-            child.terminate
+            child.kill
           end
         elsif cch = cancel_ch
           select
@@ -131,7 +144,7 @@ pub def run_script(
             nil
           when cch.receive
             was_cancelled = true
-            child.terminate
+            child.kill
           end
         end
         0
@@ -162,6 +175,14 @@ private def resolve_shell(shell_name : String) : Tuple(String, Array(String)) | 
   trimmed = shell_name.strip
   low = trimmed.downcase
   if low.empty?
+    {% if flag?(:win32) %}
+      if pwsh_path = find_on_path("pwsh")
+        return {pwsh_path, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", "{0}"]}
+      elsif powershell_path = find_on_path("powershell")
+        return {powershell_path, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", "{0}"]}
+      end
+      return ShellError.new("neither 'pwsh' nor 'powershell' was found on PATH")
+    {% end %}
     if bash_path = find_on_path("bash")
       return {bash_path, ["--noprofile", "--norc", "-e", "-o", "pipefail", "{0}"]}
     elsif sh_path = find_on_path("sh")
@@ -178,15 +199,27 @@ private def resolve_shell(shell_name : String) : Tuple(String, Array(String)) | 
       return {sh_path, ["-e", "{0}"]}
     end
     return ShellError.new("shell 'sh' requested but 'sh' was not found on PATH")
+  elsif low == "pwsh" || low == "powershell"
+    if shell_path = find_on_path(low)
+      return {shell_path, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", "{0}"]}
+    end
+    return ShellError.new("shell #{trimmed.inspect} was not found on PATH")
+  elsif low == "cmd"
+    if shell_path = find_on_path("cmd")
+      return {shell_path, ["/D", "/E:ON", "/V:OFF", "/S", "/C", "CALL", "{0}"]}
+    end
+    return ShellError.new("shell 'cmd' was not found on PATH")
   end
-  ShellError.new("unsupported shell #{trimmed.inspect} (E1 supports bash and sh)")
+  ShellError.new("unsupported shell #{trimmed.inspect}")
 end
 
 private def find_on_path(bin : String) : String?
   path_env = ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  path_env.split(':').each do |dir|
+  separator = {% if flag?(:win32) %} ';' {% else %} ':' {% end %}
+  path_env.split(separator).each do |dir|
     next if dir.empty?
-    cand = Path[dir, bin].to_s
+    executable = {% if flag?(:win32) %} "#{bin}.exe" {% else %} bin {% end %}
+    cand = Path[dir, executable].to_s
     return cand if File.exists?(cand)
   end
   nil

@@ -6,6 +6,7 @@ import std/file::{File, IOError}
 import std/http::{HTTP, HTTPError}
 import std/json::{JSON}
 import std/path::{Path}
+import std/zip::{ZipReader, ZipError}
 import std/socket::{SocketError}
 import std/tar::{TarError, TarReader}
 import std/yaml::{YAML}
@@ -34,6 +35,7 @@ pub struct ActionDownloadInfo
   getter resolved_sha : String
   getter tar_url : String
   getter auth_token : String
+  getter zip_url : String
 
   def initialize(
     @key : String,
@@ -41,6 +43,7 @@ pub struct ActionDownloadInfo
     @resolved_sha : String,
     @tar_url : String,
     @auth_token : String,
+    @zip_url : String = "",
   )
   end
 end
@@ -196,13 +199,14 @@ pub struct LaunchClient
               r_name = json_str(v_obj, "resolved_name") if r_name.empty?
               r_sha = json_str(v_obj, "resolved_sha")
               tar_url = json_str(v_obj, "tar_url")
+              zip_url = json_str(v_obj, "zip_url")
               tok = ""
               if auth_any = v_obj["authentication"]?
                 if auth_obj = auth_any.as_h?
                   tok = json_str(auth_obj, "token")
                 end
               end
-              result[k] = ActionDownloadInfo.new(k, r_name, r_sha, tar_url, tok)
+              result[k] = ActionDownloadInfo.new(k, r_name, r_sha, tar_url, tok, zip_url)
             end
           end
         end
@@ -220,29 +224,36 @@ pub struct LaunchClient
     dest_dir : String,
     subpath : String = "",
   ) : String | LaunchError | TarError | IOError | Cancelled | SocketError | HTTPError
-    if info.tar_url.empty?
-      return LaunchError.new("missing tar_url for action #{info.key}")
+    url = {% if flag?(:win32) %} info.zip_url {% else %} info.tar_url {% end %}
+    if url.empty?
+      return LaunchError.new("missing archive URL for action #{info.key}")
     end
     Dir.mkdir_p(dest_dir)
-    tar_path = Path[dest_dir, "_download.tar.gz"].to_s
 
     tok = info.auth_token.empty? ? fallback_token : info.auth_token
     headers = {} of String => String
     headers["Authorization"] = "Bearer #{tok}" unless tok.empty?
 
-    resp = HTTP.request("GET", info.tar_url, headers: headers, redirects: 10, timeout_ms: 60000)!
+    resp = HTTP.request("GET", url, headers: headers, redirects: 10, timeout_ms: 60000)!
     if resp.status < 200 || resp.status >= 300
       return LaunchError.new("action download #{info.key} failed with HTTP #{resp.status}")
     end
-    File.write?(tar_path, resp.body)!
-
-    file = File.open?(tar_path, "r")!
-    extract_err = TarReader.new(file).extract(dest_dir)
-    _ = file.close?
-    File.delete(tar_path) if File.exists?(tar_path)
-    if extract_err.is_a?(TarError)
-      return extract_err
-    end
+    {% if flag?(:win32) %}
+      archive = ZipReader.open(resp.body)
+      return LaunchError.new(archive.message) if archive.is_a?(ZipError)
+      extract_err = archive.extract(dest_dir)
+      return LaunchError.new(extract_err.message) if extract_err.is_a?(ZipError)
+    {% else %}
+      tar_path = Path[dest_dir, "_download.tar.gz"].to_s
+      File.write?(tar_path, resp.body)!
+      file = File.open?(tar_path, "r")!
+      extract_err = TarReader.new(file).extract(dest_dir)
+      _ = file.close?
+      File.delete(tar_path) if File.exists?(tar_path)
+      if extract_err.is_a?(TarError)
+        return extract_err
+      end
+    {% end %}
 
     root_dir = find_extracted_root(dest_dir)
     if subpath.empty?

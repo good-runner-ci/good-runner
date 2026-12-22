@@ -136,7 +136,7 @@ pub trait Driver
 end
 ```
 
-A driver never mounts host paths and never attaches a network card.
+A sandbox driver never mounts host paths and never attaches a network card. The opt-in `host` driver runs directly on the donor's machine and is not sandboxed: jobs can access the donor's files and local network. It is offered only after the donor accepts bare-metal execution.
 
 ### 4.6 Host to guest protocol, `gr-guest/1`
 The host keeps 8 idle connections open to the guest. The guest claims one by writing a JSON line of at most 4 KiB:
