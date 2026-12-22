@@ -170,10 +170,36 @@ jobs:
             echo 'Canary not configured for this run.'
           fi
 
+  canary-build:
+    name: Build Firecracker canary
+    if: github.event_name == 'pull_request' && needs.canary-config.outputs.enabled == 'true'
+    needs: [canary-config]
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/v0.22.0/install.sh | IYI_VERSION=0.22.0 IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: firecracker-canary-build
+      - name: Build canary
+        run: iyi build cmd/gr_firecracker_canary.iyi -o "$RUNNER_TEMP/gr-firecracker-canary" --no-color
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firecracker-canary
+          path: ${{ runner.temp }}/gr-firecracker-canary
+          if-no-files-found: error
+
   firecracker-canary:
     name: Firecracker Linux x64 canary
     if: github.event_name == 'pull_request' && needs.canary-config.outputs.enabled == 'true'
-    needs: [image, kernel, canary-config]
+    needs: [image, kernel, canary-config, canary-build]
     runs-on: ubuntu-24.04
     permissions:
       actions: write
@@ -191,6 +217,10 @@ jobs:
         with:
           name: firecracker-kernel
           path: ${{ runner.temp }}/firecracker-kernel
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-canary
+          path: ${{ runner.temp }}/firecracker-canary
       - name: Install canary dependencies
         shell: bash
         run: |
@@ -200,16 +230,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/firecracker-bin" "$RUNNER_TEMP/gr-firecracker"
           install -m 0755 "$RUNNER_TEMP/release-v1.10.1-x86_64/firecracker-v1.10.1-x86_64" "$RUNNER_TEMP/firecracker-bin/firecracker"
           install -m 0755 "$RUNNER_TEMP/release-v1.10.1-x86_64/jailer-v1.10.1-x86_64" "$RUNNER_TEMP/firecracker-bin/jailer"
-          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/v0.22.0/install.sh | IYI_VERSION=0.22.0 IYI_PREFIX="$HOME/.iyi" sh
-          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+          install -m 0755 "$RUNNER_TEMP/firecracker-canary/gr-firecracker-canary" "$RUNNER_TEMP/gr-firecracker/canary"
       - uses: jwaldrip/stoop@v0
         with:
           scope: firecracker-canary
-      - name: Build and run canary
+      - name: Run canary
         env:
           GR_FC_JIT: ${{ secrets.GR_FC_JIT }}
           GR_FC_LABEL: ${{ secrets.GR_FC_LABEL }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          iyi build cmd/gr_firecracker_canary.iyi -o "$RUNNER_TEMP/gr-firecracker/canary" --no-color
-          bash scripts/firecracker-hosted.sh
+        run: bash scripts/firecracker-hosted.sh
