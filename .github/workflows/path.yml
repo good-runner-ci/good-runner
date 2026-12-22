@@ -4,6 +4,12 @@ run-name: Canary ${{ inputs.nonce }}
 on:
   workflow_dispatch:
     inputs:
+      feature:
+        description: Feature canary to run
+        required: false
+        type: choice
+        default: path
+        options: [path, local-action, live-console]
       label:
         description: JIT runner label (defaults to good-runner/linux-arm64/<run_id>)
         required: false
@@ -47,6 +53,20 @@ permissions:
   contents: read
 
 jobs:
+  local-action-canary:
+    if: ${{ inputs.feature == 'local-action' }}
+    uses: ./.github/workflows/path-local-action.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  live-console-canary:
+    if: ${{ inputs.feature == 'live-console' }}
+    uses: ./.github/workflows/path-live-console.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
   native-engine:
     if: ${{ inputs.native_platform != 'none' && startsWith(inputs.jit_secret, 'GR_JIT_') }}
     runs-on: ${{ inputs.native_platform }}
@@ -123,6 +143,7 @@ jobs:
           fi
 
   canary:
+    if: ${{ inputs.feature == 'path' }}
     runs-on: ${{ inputs.label != '' && startsWith(inputs.label, 'good-runner/') && inputs.label || format('good-runner/linux-arm64/{0}', github.run_id) }}
     steps:
       - uses: actions/checkout@v4

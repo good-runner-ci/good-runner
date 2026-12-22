@@ -10,10 +10,8 @@ elif [ "${1:-}" = "--secret" ]; then
   workflow_file="path-secret.yml"
 elif [ "${1:-}" = "--local-action" ]; then
   mode="local-action"
-  workflow_file="path-local-action.yml"
 elif [ "${1:-}" = "--live-console" ]; then
   mode="live-console"
-  workflow_file="path-live-console.yml"
 elif [ "$#" -gt 0 ]; then
   echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action|--live-console]" >&2
   exit 2
@@ -148,6 +146,8 @@ if [ "$mode" = "engine" ] && [ "$path_miss" != "1" ]; then
     exit 1
   fi
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f sandbox_checks=true -f "test_host=${host_ip}" -f "test_lan=${lan_ip}"
+elif [ "$mode" = "local-action" ] || [ "$mode" = "live-console" ]; then
+  gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f "feature=${mode}"
 elif [ "$mode" != "hosted" ]; then
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}"
 else
@@ -228,7 +228,7 @@ if [ "$conclusion" != "success" ]; then
 fi
 
 jobs_json="$(gh api "repos/${repo}/actions/runs/${run_id}/jobs")"
-actual_runner="$(printf '%s' "$jobs_json" | jq -r '.jobs[0].runner_name // ""')"
+actual_runner="$(printf '%s' "$jobs_json" | jq -r '[.jobs[] | select(.runner_name != null and .runner_name != "")][0].runner_name // ""')"
 if [ "$mode" != "hosted" ] && [ "$actual_runner" != "$runner_name" ]; then
   echo "runner_name mismatch: expected ${runner_name}, got ${actual_runner}" >&2
   exit 1

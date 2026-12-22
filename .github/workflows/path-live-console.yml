@@ -1,6 +1,14 @@
 name: Canary Live Console
 
 on:
+  workflow_call:
+    inputs:
+      label:
+        required: true
+        type: string
+      nonce:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       label:
