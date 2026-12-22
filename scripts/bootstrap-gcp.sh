@@ -294,7 +294,7 @@ gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --condition=None \
   --quiet >/dev/null
 
-ALLOWED_ROLES="'roles/artifactregistry.repoAdmin', 'roles/artifactregistry.writer', 'roles/cloudscheduler.admin', 'roles/cloudsql.admin', 'roles/cloudsql.client', 'roles/dns.admin', 'roles/iam.serviceAccountAdmin', 'roles/iam.serviceAccountUser', 'roles/iam.workloadIdentityPoolAdmin', 'roles/iam.workloadIdentityPoolViewer', 'roles/logging.configWriter', 'roles/run.admin', 'roles/secretmanager.viewer', 'roles/serviceusage.serviceUsageAdmin', 'roles/viewer', 'projects/${PROJECT_ID}/roles/${DEPLOYER_ROLE_ID}', 'projects/${PROJECT_ID}/roles/${PROJECT_IAM_ROLE_ID}'"
+ALLOWED_ROLES="'roles/cloudsql.client', 'roles/iam.workloadIdentityPoolViewer', 'roles/secretmanager.viewer', 'roles/viewer'"
 condition_file="$(mktemp "${TMPDIR:-/tmp}/good-runner-iam-condition.XXXXXX")"
 trap 'rm -f -- "$condition_file"' EXIT
 jq -n --arg expression "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly([${ALLOWED_ROLES}])" \
