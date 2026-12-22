@@ -52,9 +52,9 @@ case "$1 $2 $3" in
   'secrets versions add')
     value="$(cat)"
     case "$4" in
-      github-app-webhook-secret) [[ "$value" == fake-webhook-secret-value ]] ;;
-      github-app-client-secret) [[ "$value" == fake-client-secret-value ]] ;;
-      db-password|session-secret) [[ "$value" =~ ^[a-f0-9]{64}$ ]] ;;
+      good-runner-github-app-webhook-secret) [[ "$value" == fake-webhook-secret-value ]] ;;
+      good-runner-github-app-client-secret) [[ "$value" == fake-client-secret-value ]] ;;
+      good-runner-db-password|good-runner-session-secret) [[ "$value" =~ ^[a-f0-9]{64}$ ]] ;;
       *) exit 1 ;;
     esac ;;
   'secrets versions access') printf 'fake-db-password-value' ;;
