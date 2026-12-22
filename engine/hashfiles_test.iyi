@@ -59,3 +59,12 @@ import engine/hashfiles::{hash_files}
     FileUtils.rm_rf(root)
   end
 {% end %}
+
+test "hashFiles streams files larger than a chunk" do
+  root = Path[ENV["RUNNER_TEMP"]? || "/tmp", "gr_hashfiles_stream"].to_s
+  FileUtils.rm_rf(root)
+  Dir.mkdir_p(root)
+  File.write?(Path[root, "large"].to_s, "a" * 65537).or_panic
+  assert hash_files(root, ["large"]) == "58c24db99ab4c8d8527f665a8610fd3122bdc0b4b8a30973f24e7812b0500413"
+  FileUtils.rm_rf(root)
+end

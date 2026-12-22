@@ -1,7 +1,7 @@
 module engine/hashfiles
 
 import std/dir::{Dir}
-import std/file::{File}
+import std/file::{File, IOError}
 import std/path::{Path}
 import std/digest::{SHA256}
 import std/text
@@ -248,9 +248,19 @@ private def visit_hash_path(path : String, workspace : String, patterns : Array(
   end
   return 0 unless comparable_path(path).starts_with?(comparable_path(workspace + "/")) && pattern_matches?(path, false, patterns)
   return 0 if Dir.exists?(path)
-  content = File.read?(path)
-  return HashFilesError.new("cannot read #{path}: #{content}") unless content.is_a?(String)
-  digest.update(SHA256.digest(content))
+  io = File.open?(path)
+  return HashFilesError.new(io.message) if io.is_a?(IOError)
+  defer io.close
+  file_digest = SHA256.new
+  loop do
+    chunk = io.read_bytes(65536)
+    break if chunk.empty?
+    file_digest.update(chunk)
+  end
+  if error = io.read_error
+    return HashFilesError.new(error.message)
+  end
+  digest.update(file_digest.final)
   1
 end
 
