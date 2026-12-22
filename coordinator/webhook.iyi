@@ -257,6 +257,7 @@ private def handle_installation(store : Store, obj : Hash(String, Any), action :
         rpriv = bool_field(r_obj, "private", false)
         next if rid <= 0_i64 || rname.empty?
         store.upsert_repo(rid, inst_id, rname, "", rpriv, "active", now, conn)!
+        store.readmit_repo(rid, now, conn)!
       end
     end
     WebhookOutcome::Processed
@@ -298,6 +299,7 @@ private def handle_installation_repositories(store : Store, obj : Hash(String, A
       rpriv = bool_field(r_obj, "private", false)
       next if rid <= 0_i64 || rname.empty?
       store.upsert_repo(rid, inst_id, rname, "", rpriv, "active", now, conn)!
+      store.readmit_repo(rid, now, conn)!
     end
   end
 

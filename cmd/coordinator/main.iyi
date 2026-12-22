@@ -1,17 +1,23 @@
 # Coordinator service entrypoint for Cloud Run.
 module cmd/coordinator/main
 
+import std/digest::{SHA256}
 import std/env::{ENV}
+import std/file::{File}
 import std/uri::{URI}
 import db/db/errors::{DBError}
 import web/iyi_web/config::{config}
-import web/iyi_web/dsl::{mount, run}
+import web/iyi_web/dsl::{mount, run, serve_static, static_headers}
 import miyrate/miyrate/errors::{MiyrateError}
-import coordinator/api::{CoordinatorConfig, GoogleOidcTickVerifier, api_routes}
+import coordinator/api::{CoordinatorConfig, GoogleOidcTickVerifier, SystemClock, api_routes}
 import coordinator/github::{GitHubApiClient}
 import coordinator/kms::{CloudKmsSigner}
 import coordinator/schedule::{Scheduler, SchedulerConfig}
 import coordinator/store::{PilotAllowlist, Store}
+import coordinator/web/data::{WebStore}
+import coordinator/web/pages::{Pages}
+import coordinator/web/routes::{Site, web_routes}
+import coordinator/web/signin::{Signin, WebConfig}
 
 def first_env(names : Array(String)) : String
   names.each do |name|
@@ -58,6 +64,20 @@ def resolve_kms_key_version : String
   "#{raw}/cryptoKeyVersions/#{ver}"
 end
 
+# Changes with the stylesheets and the script, and goes in their addresses, so
+# a browser never runs a copy it kept from an older version of the site.
+def asset_version(folder : String) : String
+  text = ["tokens.css", "style.css", "app.js"].map do |name|
+    path = "#{folder}/#{name}"
+    unless File.exists?(path)
+      STDERR.puts "missing #{path}: set GOOD_RUNNER_PUBLIC_DIR to the site's public folder"
+      exit 1
+    end
+    File.read(path)
+  end
+  SHA256.hexdigest(text.join(""))[0, 12]
+end
+
 def main : Nil
   port_str = ENV["PORT"]? || "8080"
   port = port_str.to_i?
@@ -71,6 +91,15 @@ def main : Nil
   db_url = resolve_database_url
   base_url = require_any_env(["GOOD_RUNNER_BASE_URL", "PUBLIC_BASE_URL"])
   app_id = require_any_env(["GOOD_RUNNER_GITHUB_APP_ID", "GITHUB_APP_ID"])
+  client_id = require_any_env(["GITHUB_APP_CLIENT_ID"])
+  client_secret = require_any_env(["GITHUB_APP_CLIENT_SECRET"])
+  session_secret = require_any_env(["SESSION_SECRET"])
+  if session_secret.bytesize < 32
+    STDERR.puts "SESSION_SECRET must be at least 32 bytes"
+    exit 1
+  end
+  github_url = ENV["GOOD_RUNNER_GITHUB_WEB_URL"]? || "https://github.com"
+  public_dir = ENV["GOOD_RUNNER_PUBLIC_DIR"]? || "coordinator/public"
   webhook_secret = require_any_env(["GOOD_RUNNER_GITHUB_WEBHOOK_SECRET", "GITHUB_APP_WEBHOOK_SECRET"])
   kms_key_version = resolve_kms_key_version
   pilot_csv = first_env(["GOOD_RUNNER_PILOT_LOGINS"])
@@ -95,14 +124,23 @@ def main : Nil
   sched_cfg = SchedulerConfig.new(runner_version, linux_arm64_image, linux_x64_image)
   scheduler = Scheduler.new(store, github, sched_cfg)
 
-  coord_cfg = CoordinatorConfig.new(
-    base_url,
-    webhook_secret,
-    PilotAllowlist.from_csv(pilot_csv)
-  )
+  pilot = PilotAllowlist.from_csv(pilot_csv)
+  coord_cfg = CoordinatorConfig.new(base_url, webhook_secret, pilot)
   tick_auth = GoogleOidcTickVerifier.new(scheduler_audience, scheduler_email)
 
+  site_url = base_url.rstrip('/')
+  signin = Signin.new(WebConfig.new(site_url, client_id, client_secret, session_secret, github_url, github_api_url))
+  site = Site.new(WebStore.new(store), signin, Pages.new(asset_version(public_dir), site_url), github, pilot, SystemClock.new)
+
+  config.public_folder = public_dir
+  serve_static({"gzip" => true, "dir_index" => false})
+  static_headers do |env, _, _|
+    env.response.headers["Cache-Control"] = "public, max-age=3600"
+    env.response.headers["X-Content-Type-Options"] = "nosniff"
+  end
+
   mount api_routes(store, scheduler, coord_cfg, tick_auth)
+  mount web_routes(site)
   run
 end
 

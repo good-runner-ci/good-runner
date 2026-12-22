@@ -1,0 +1,38 @@
+<% if runs.empty? && running.empty? -%>
+<div class="head"><div><h1>No jobs yet</h1><p class="lede">Every job your machines run is listed here, with a link to it on GitHub.</p></div><% if donor.list.empty? %><a class="btn" href="/find">Find a repo</a><% elsif donor.machines.empty? %><a class="btn" href="/machines/add">Add a machine</a><% end %></div>
+<figure class="ph wide"><img src="/img/desk.webp" alt="A computer switched off under a desk"></figure>
+<% else -%>
+<div class="head"><div><h1><%= given < 0.1 ? "Less than an hour" : tenths(given) + " hours" %> given in the last day</h1><p class="lede"><% unless running.empty? %><%= plural(running.size, "job") %> running now, <% end %><%= plural(finished, "job") %> finished. A result from a donated machine is not release evidence, so projects should rerun anything they ship.</p></div></div>
+<div class="lanes">
+<% donor.machines.each do |m| -%>
+<% mine = recent.select { |r| r.machine_id == m.id } -%>
+<% jobs = donor.jobs(m) -%>
+<% next if mine.empty? && jobs.empty? && !m.offline?(now) -%>
+  <div class="lane"><a class="typed" href="<%= m.path %>"><%= m.name %></a><div class="bar"><% if m.frozen? && (at = m.frozen_at) %><i class="gone froze" style="left:<%= percent((at - start).total_hours / 0.24) %>"></i><% elsif m.offline?(now) && (at = m.seen_at) %><i class="gone" style="left:<%= percent((at - start).total_hours / 0.24) %>"></i><% end %><%= render "_bars.eiy" %><% unless jobs.empty? %><i class="live" style="width:<%= percent(jobs.max_by { |j| j.minutes(now) }.minutes(now) / 14.4 + 0.3) %>"></i><% end %></div><span><%= m.hours_given >= 0.05 ? tenths(m.hours_given) + " h" : (m.offline?(now) ? "offline" : "0 h") %></span></div>
+<% end -%>
+<% gone.each do |g| -%>
+<% mine = recent.select { |r| r.machine_id == g.machine_id } -%>
+  <div class="lane"><%= t(g.machine_name) %><div class="bar"><%= render "_bars.eiy" %></div><span>revoked</span></div>
+<% end -%>
+  <div class="ticks"><span></span><div><% [24, 18, 12, 6].each do |back| %><span><%= moment(now - Span.seconds(back.to_i64 * 3600), "clock") %></span><% end %><span>now</span></div><span></span></div></div>
+<p class="keys soft"><span><i class="key pass"></i>Passed</span><span><i class="key fail"></i>Failed</span><span><i class="key none"></i>Didn’t finish</span><span><i class="key live"></i>Running now</span></p>
+<% if s = selected -%>
+<% o = outcome(s.end_reason, s.conclusion, s.frozen?) -%>
+<section class="sel" id="sel" aria-live="polite"><div><h2><%= t(s.repo) %></h2><p><%= s.job %> on <%= t(s.machine_name) %>, ended <%= moment(s.ended_at, "inline") %>, <%= plural(s.minutes, "minute") %></p></div><p class="res <%= o.kind %>"><%= icon(o.kind) %><%= o.words %></p><div class="row"><% if s.ran? %><%= run_link(s.repo, s.run_id) %><% end %><a href="/repos/<%= s.repo %>">About this repo</a><%= asks("report", "Report it", "link") %><%= asks("block", "Block this repo", "link red") %><a href="/activity<%= all ? "?all=1" : "" %>">Close</a></div></section>
+<%= report_question(frame, "report", s.repo) %>
+<%= block_question(frame, "block", s.repo) %>
+<% else -%>
+<p class="soft hint">Choose a job to open it on GitHub, report it or block its repo.</p>
+<% end -%>
+<table class="runs log"><thead><tr><th>Ended</th><th>Result</th><th>Job</th><th>Machine</th><th>Minutes</th><th><span class="vh">Details</span></th></tr></thead><tbody>
+<% running.each do |j| -%>
+  <tr class="now"><td>Now</td><td><mark>Running</mark></td><td><b class="typed"><%= repo_name(j.repo) %></b><span><%= j.job %></span></td><td><%= t(j.machine_name) %></td><td><%= j.minutes(now) %></td><td><%= run_link(j.repo, j.run_id) %></td></tr>
+<% end -%>
+<% shown.each do |r| -%>
+  <tr<%= raw(r.lease_id == chosen ? " class=\"on\"" : "") %>><td><%= moment(r.ended_at, r.ended_at > start ? "clock" : "recent") %></td><td><%= result_mark(outcome(r.end_reason, r.conclusion, r.frozen?)) %></td><td><b class="typed"><%= repo_name(r.repo) %></b><span><%= r.job %></span></td><td><%= t(r.machine_name) %></td><td><%= r.minutes %></td><td><a href="/activity?run=<%= r.lease_id %><%= all ? "&all=1" : "" %>#sel" aria-label="Details of <%= r.job %>">Details</a></td></tr>
+<% end -%>
+</tbody></table>
+<% if runs.size > shown.size -%>
+<a class="btn plain more" href="/activity?all=1">Show <%= plural(runs.size - shown.size, "earlier job") %></a>
+<% end -%>
+<% end -%>

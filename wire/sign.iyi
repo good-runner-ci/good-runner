@@ -78,6 +78,19 @@ pub def key_fingerprint(public_key : String) : String
   SHA256.hexdigest(public_key)
 end
 
+# The fingerprint as a person compares it, on the machine's screen and on the
+# page that asks whether the two match: groups of four.
+pub def fingerprint_groups(fingerprint : String) : Array(String)
+  groups = [] of String
+  at = 0
+  while at < fingerprint.bytesize
+    size = fingerprint.bytesize - at < 4 ? fingerprint.bytesize - at : 4
+    groups << fingerprint[at, size]
+    at = at + 4
+  end
+  groups
+end
+
 pub def body_hash(body : String) : String
   SHA256.hexdigest(body)
 end

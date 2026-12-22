@@ -1,0 +1,8 @@
+<div class="labels"><form class="field" method="get" action="<%= k.path %>" data-pick><label for="platform">Run on</label><select id="platform" name="on" data-f="label"><% LABEL_PLATFORMS.each do |p| %><option value="<%= p %>"<%= raw(p == platform ? " selected" : "") %>><%= os_name(p) %></option><% end %></select><noscript><button class="btn plain">Show</button></noscript></form>
+<label class="field">Use this for runs-on<textarea id="label" readonly rows="1" spellcheck="false"><%= label %></textarea></label><button type="button" class="btn<%= k.used? ? " plain" : "" %>" data-copy="<%= label %>" data-said="Label copied" data-f="copy">Copy</button></div>
+<div class="yaml typed" tabindex="0" aria-label="Workflow example">jobs:
+  test:
+    runs-on: <mark class="next">good-runner/<wbr><%= platform %>/<wbr>${{ github.run_id }}</mark>
+    steps:
+      - uses: actions/checkout@v5</div>
+<p class="soft">The run id has to be there. It ties the runner to one run, so a donated machine can’t be handed a different one.</p>

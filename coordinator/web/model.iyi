@@ -1,0 +1,441 @@
+# What the donor's pages say about a list of repos and a set of machines:
+# which machine would take what next, why a repo is waiting, what state a
+# machine is in. Pure; `data` loads these from Postgres.
+module coordinator/web/model
+
+import std/html::{HTML}
+import std/time::{Span, Time}
+import wire/lease::{ISOLATION_HOST, ISOLATION_VM}
+import wire/sync::{Offer}
+
+pub ALL_HOURS = 16777215
+# 19:00 to 07:00.
+pub NIGHT_HOURS = 16253055
+# An idle agent is held on a sync for 20 s, so two minutes is several missed.
+pub OFFLINE_AFTER_SECONDS = 120_i64
+
+pub def os_name(platform : String) : String
+  case platform
+  when "linux-arm64"   then "Linux arm64"
+  when "linux-x64"     then "Linux x64"
+  when "macos-arm64"   then "macOS arm64"
+  when "macos-x64"     then "macOS x64"
+  when "windows-x64"   then "Windows x64"
+  when "windows-arm64" then "Windows arm64"
+  else                      platform
+  end
+end
+
+pub def driver_name(driver : String) : String
+  case driver
+  when "applecontainer" then "Apple container"
+  when "firecracker"    then "Firecracker"
+  when "hyperv"         then "Hyper-V"
+  when "vz"             then "Virtualization.framework"
+  when "wincontainer"   then "Windows container"
+  else                       driver
+  end
+end
+
+pub def plural(n : Int32, one : String, many : String = "") : String
+  word = n == 1 ? one : (many.empty? ? one + "s" : many)
+  "#{n} #{word}"
+end
+
+pub def sentence_list(items : Array(String)) : String
+  return items.join("") if items.size < 2
+  items[0, items.size - 1].join(", ") + " and " + items[items.size - 1]
+end
+
+# A name as it is printed everywhere: escaped, in the typewriter face.
+pub def typed(text : String) : String
+  "<span class=\"typed\">" + HTML.escape(text) + "</span>"
+end
+
+pub struct RunningJob
+  getter lease_id : String
+  getter machine_id : String
+  getter machine_name : String
+  getter repo_id : Int64
+  getter repo : String
+  getter job : String
+  getter run_id : Int64
+  getter started_at : Time?
+
+  def initialize(@lease_id : String, @machine_id : String, @machine_name : String, @repo_id : Int64, @repo : String, @job : String, @run_id : Int64, @started_at : Time?)
+  end
+
+  pub def minutes(now : Time) : Int32
+    if at = started_at
+      m = (now - at).total_minutes.to_i
+      m > 0 ? m : 0
+    else
+      0
+    end
+  end
+end
+
+pub class RepoView
+  getter id : Int64
+  getter name : String
+  getter about : String
+  getter is_private : Bool
+  getter state : String
+  getter public_help : Bool
+  getter rank : Int32
+  getter asked : Bool
+  getter blocked : Bool
+  getter invited : Bool
+  getter invited_by : String
+  getter mine : Bool
+  getter donors : Int32
+  getter oldest : Time?
+  getter minutes : Int32
+  getter queue : Hash(String, Int32)
+
+  def initialize(
+    @id : Int64,
+    @name : String,
+    @about : String,
+    @is_private : Bool,
+    @state : String,
+    @public_help : Bool,
+    @rank : Int32 = 0,
+    @asked : Bool = false,
+    @blocked : Bool = false,
+    @invited : Bool = false,
+    @invited_by : String = "",
+    @mine : Bool = false,
+    @donors : Int32 = 0,
+    @oldest : Time? = nil,
+    @minutes : Int32 = 0,
+    @queue : Hash(String, Int32) = {} of String => Int32,
+  )
+  end
+
+  # Any donor who picks the repo may run its jobs.
+  pub def open? : Bool
+    public_help && !is_private
+  end
+
+  pub def listed? : Bool
+    rank > 0
+  end
+
+  pub def waiting : Int32
+    total = 0
+    queue.each { |_, n| total = total + n }
+    total
+  end
+
+  pub def path : String
+    "/repos/" + name
+  end
+
+  pub def approver : String
+    invited_by.empty? ? "a maintainer" : typed(invited_by)
+  end
+
+  pub def queue_words : String
+    queue.map { |platform, n| "#{n} #{os_name(platform)}" }.join(", ")
+  end
+end
+
+pub class MachineView
+  getter id : String
+  getter name : String
+  getter fingerprint : String
+  getter state : String
+  getter paused : Bool
+  getter no_shows : Int32
+  getter os : String
+  getter arch : String
+  getter cpus : Int32
+  getter memory_mb : Int32
+  getter slots : Int32
+  getter use_cpus : Int32
+  getter use_memory_mb : Int32
+  getter use_disk_mb : Int32
+  getter hours_mask : Int32
+  getter time_zone : String
+  getter hour_now : Int32
+  getter offers : Array(Offer)
+  getter bare_metal_at : Time?
+  getter apple_notice : Int32
+  getter synced : Bool
+  getter seen_at : Time?
+  getter frozen_at : Time?
+  getter hours_given : Float64
+  property running : Array(RunningJob) = [] of RunningJob
+  property approved : Array(Int64) = [] of Int64
+  property refused : Array(Int64) = [] of Int64
+  property macos_repos : Array(Int64) = [] of Int64
+
+  def initialize(
+    @id : String,
+    @name : String,
+    @fingerprint : String,
+    @state : String,
+    @paused : Bool,
+    @no_shows : Int32,
+    @os : String,
+    @arch : String,
+    @cpus : Int32,
+    @memory_mb : Int32,
+    @slots : Int32,
+    @use_cpus : Int32,
+    @use_memory_mb : Int32,
+    @use_disk_mb : Int32,
+    @hours_mask : Int32,
+    @time_zone : String,
+    @hour_now : Int32,
+    @offers : Array(Offer),
+    @bare_metal_at : Time?,
+    @apple_notice : Int32,
+    @synced : Bool,
+    @seen_at : Time?,
+    @frozen_at : Time?,
+    @hours_given : Float64,
+  )
+  end
+
+  pub def path : String
+    "/machines/" + id
+  end
+
+  pub def platform : String
+    "#{os}-#{arch}"
+  end
+
+  pub def specs : String
+    "#{os_name(platform)}, #{plural(cpus, "CPU")}, #{memory_gb} GB"
+  end
+
+  pub def memory_gb : Int32
+    gb = (memory_mb + 512) // 1024
+    gb > 0 ? gb : 1
+  end
+
+  pub def frozen? : Bool
+    state == "frozen"
+  end
+
+  pub def draining? : Bool
+    state == "draining"
+  end
+
+  # A pause the scheduler made, after three offers in a row came to nothing.
+  pub def no_show_pause? : Bool
+    paused && no_shows >= 3
+  end
+
+  pub def bare_metal? : Bool
+    !bare_metal_at.nil?
+  end
+
+  pub def offline?(now : Time) : Bool
+    return false unless synced
+    if at = seen_at
+      (now - at).total_seconds_i64 > OFFLINE_AFTER_SECONDS
+    else
+      true
+    end
+  end
+
+  pub def hour_on?(hour : Int32) : Bool
+    (hours_mask >> hour) & 1 == 1
+  end
+
+  pub def hours_on : Int32
+    count = 0
+    (0..23).each { |h| count = count + 1 if hour_on?(h) }
+    count
+  end
+
+  pub def vm_driver : String
+    offers.each { |o| return o.driver if o.isolation == ISOLATION_VM }
+    ""
+  end
+
+  pub def offers_host? : Bool
+    offers.any? { |o| o.isolation == ISOLATION_HOST }
+  end
+
+  # The systems it may run jobs for now: what it offers, less what its donor
+  # hasn't accepted the warning for.
+  pub def platforms : Array(String)
+    found = [] of String
+    offers.each do |o|
+      name = "#{o.os}-#{o.arch}"
+      next if found.includes?(name)
+      next if o.isolation == ISOLATION_HOST && !bare_metal?
+      next if o.os == "macos" && (apple_notice <= 0 || macos_repos.empty?)
+      found << name
+    end
+    found
+  end
+
+  pub def takes?(repo_id : Int64, platform : String) : Bool
+    return false unless platforms.includes?(platform)
+    !platform.starts_with?("macos") || macos_repos.includes?(repo_id)
+  end
+end
+
+pub struct Next
+  getter repo : RepoView
+  getter platform : String
+
+  def initialize(@repo : RepoView, @platform : String)
+  end
+end
+
+pub struct MachineState
+  getter words : String
+  # stop, ask, run, idle or off: the class that colours it.
+  getter kind : String
+  # When it went quiet, for a machine that is offline.
+  getter since : Time?
+
+  def initialize(@words : String, @kind : String, @since : Time? = nil)
+  end
+end
+
+pub class Donor
+  # On the list, highest first.
+  getter list : Array(RepoView)
+  getter machines : Array(MachineView)
+  getter suspended : Bool
+  getter now : Time
+
+  def initialize(@list : Array(RepoView), @machines : Array(MachineView), @suspended : Bool, @now : Time)
+  end
+
+  pub def allowed?(repo : RepoView, machine : MachineView) : Bool
+    repo.open? || machine.approved.includes?(repo.id)
+  end
+
+  pub def jobs(machine : MachineView) : Array(RunningJob)
+    suspended || machine.frozen? ? ([] of RunningJob) : machine.running
+  end
+
+  # Switched on, reachable and not told to stop.
+  pub def up?(m : MachineView) : Bool
+    !suspended && m.synced && m.state == "active" && !m.paused && !m.offline?(now)
+  end
+
+  pub def taking?(m : MachineView) : Bool
+    up?(m) && !m.platforms.empty? && m.hour_on?(m.hour_now)
+  end
+
+  # Section 4.9: highest ranked repo first, only systems this machine offers.
+  pub def plan : Hash(String, Next)
+    left = {} of Int64 => Hash(String, Int32)
+    list.each do |r|
+      copy = {} of String => Int32
+      r.queue.each { |platform, n| copy[platform] = n }
+      left[r.id] = copy
+    end
+    found = {} of String => Next
+    machines.each do |m|
+      next unless taking?(m)
+      list.each do |r|
+        next unless r.state == "active" && allowed?(r, m)
+        waiting = left[r.id]
+        platform = m.platforms.find { |p| (waiting[p]? || 0) > 0 && m.takes?(r.id, p) }
+        if platform
+          waiting[platform] = waiting[platform] - 1
+          found[m.id] = Next.new(r, platform)
+          break
+        end
+      end
+    end
+    found
+  end
+
+  # Machines that could run this repo's waiting jobs, whatever is ahead of it.
+  pub def able(repo : RepoView, platform : String = "") : Array(MachineView)
+    machines.select do |m|
+      up?(m) && m.platforms.any? { |p| (platform.empty? ? (repo.queue[p]? || 0) > 0 : p == platform) && m.takes?(repo.id, p) }
+    end
+  end
+
+  # Why a repo on the list is or isn't being worked on, as markup.
+  pub def standing(repo : RepoView, coming : Hash(String, Next)) : String
+    return "On hold while your account is suspended" if suspended
+    return "Its maintainer has removed good-runner" if repo.state == "deleted"
+    return "Suspended after a report" if repo.state == "suspended"
+    return "No jobs waiting" if repo.waiting == 0
+    matching = machines.select { |m| repo.queue.any? { |p, n| n > 0 && m.takes?(repo.id, p) } }
+    if matching.empty?
+      return machines.empty? ? "Waiting for you to add a machine" : "None of your machines can run these jobs"
+    end
+    can = matching.select { |m| allowed?(repo, m) }
+    if can.empty?
+      open = matching.reject { |m| m.refused.includes?(repo.id) }
+      return "Its maintainer turned down #{sentence_list(matching.map { |m| typed(m.name) })}" if open.empty?
+      names = open.select { |m| m.state == "active" }.map { |m| typed(m.name) }
+      return "Waiting for #{repo.approver} to approve #{names.empty? ? "your machines" : sentence_list(names)}"
+    end
+    ready = can.select { |m| taking?(m) }
+    return "Waiting for one of your machines to come back" if ready.empty?
+    first = ready.select { |m| (n = coming[m.id]?) ? n.repo.id == repo.id : false }.map { |m| typed(m.name) }
+    return "Next on #{sentence_list(first)}" unless first.empty?
+    ahead = [] of String
+    list.each do |r|
+      break if r.id == repo.id
+      blocks = ready.any? do |m|
+        allowed?(r, m) && repo.queue.any? { |p, n| n > 0 && m.takes?(repo.id, p) && (r.queue[p]? || 0) > 0 && m.takes?(r.id, p) }
+      end
+      ahead << typed(r.name) if blocks
+    end
+    return "Waiting behind #{ahead[0]} and #{ahead.size - 1} more" if ahead.size > 2
+    ahead.empty? ? "Waiting for a free machine" : "Waiting behind #{sentence_list(ahead)}"
+  end
+
+  pub def state_of(m : MachineView) : MachineState
+    busy = jobs(m).size
+    return MachineState.new("Stopped while your account is suspended", "stop") if suspended
+    return MachineState.new("Frozen: its key was copied", "stop") if m.frozen?
+    return MachineState.new("Added, not started yet", "off") unless m.synced
+    return MachineState.new("Offline", "off", m.seen_at) if m.offline?(now)
+    return MachineState.new("Paused after three no-shows", "ask") if m.no_show_pause?
+    return MachineState.new("Paused by you", "off") if m.paused
+    if m.draining?
+      return MachineState.new(busy > 0 ? "Draining, #{plural(busy, "job")} to finish" : "Drained, taking no new jobs", "off")
+    end
+    return MachineState.new("Running #{plural(busy, "job")}", "run") if busy > 0
+    if m.platforms.empty?
+      return MachineState.new(m.bare_metal? ? "Can’t take jobs yet: bare metal isn’t on at the machine" : "Can’t take jobs yet: no VM support", "off")
+    end
+    return MachineState.new("Outside its hours", "off") unless m.hour_on?(m.hour_now)
+    MachineState.new("Ready, no job waiting", "idle")
+  end
+end
+
+pub struct Outcome
+  # pass, fail, stop or none: the class that marks it.
+  getter kind : String
+  getter words : String
+
+  def initialize(@kind : String, @words : String)
+  end
+end
+
+pub def outcome(end_reason : String, conclusion : String?, frozen : Bool = false) : Outcome
+  case end_reason
+  when "completed"
+    case conclusion
+    when "success"   then Outcome.new("pass", "Passed")
+    when "failure"   then Outcome.new("fail", "Failed")
+    when "cancelled" then Outcome.new("stop", "Cancelled")
+    when nil         then Outcome.new("none", "Finished")
+    else                  Outcome.new("fail", "Failed")
+    end
+  when "stopped"
+    Outcome.new("stop", frozen ? "Stopped when the key was frozen" : "Stopped")
+  when "machine_lost"    then Outcome.new("none", "The machine went away")
+  when "driver_error"    then Outcome.new("none", "The sandbox failed")
+  when "refused_version" then Outcome.new("none", "GitHub refused the runner")
+  else                        Outcome.new("none", "No job arrived")
+  end
+end

@@ -34,7 +34,9 @@ RUN apt-get update -qq \
 WORKDIR /app
 COPY --from=build /out/coordinator /app/coordinator
 COPY db/migrations /app/db/migrations
+COPY coordinator/public /app/public
 
+ENV GOOD_RUNNER_PUBLIC_DIR=/app/public
 ENV PORT=8080
 EXPOSE 8080
 

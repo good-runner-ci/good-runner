@@ -1,0 +1,20 @@
+/* The colour rule. The product pages take their colours from this file.
+
+   Forest green is good: a donated machine working, a job passed, a step done. It is also the donor side's header.
+   Amber is a warning: something needs a look and the reader can put it right. Never decoration, never a highlight.
+   Red is a stop: frozen, suspended, revoked, or a danger that can't be undone, such as bare metal.
+   Pink is the maintainer side's header and artwork. It carries no other meaning.
+   Ink is text and ordinary buttons. It is close to black so that a button never reads as "working".
+
+   Solid forest with white text means it is happening now. Pale green with ink text means good, or next.
+   Leaf, the green between them, is a job that passed on the activity chart, and green type on ink.
+   No state is told by colour alone: each one also has words, a mark or a pattern.
+
+   Contrast: white on forest 6.5, forest on pale 5.3, ink on pink 10.4, ink on amber 9.1, red on white 8.4. */
+:root {
+  --forest: #1d6b38; --leaf: #a9d1b3; --pale: #dcecdf; --amber: #f5b83d; --red: #9b1420; --pink: #f6c3ca;
+  --ink: #14241c; --soft: #4a5f54; --line: #c3d0c8; --tint: #eff4f0; --white: #ffffff;
+}
+/* side: the header. on-side: text on it. paper: what the side's photographs are printed on. */
+body.donor { --side: var(--forest); --on-side: var(--white); --paper: var(--pale); }
+body.maint { --side: var(--pink); --on-side: var(--ink); --paper: var(--pink); }

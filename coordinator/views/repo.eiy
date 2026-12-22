@@ -1,0 +1,43 @@
+<a class="back" href="<%= r.listed? ? "/repos" : "/find" %>"><%= r.listed? ? "Back to my repos" : "Back to find repos" %></a>
+<div class="head"><div><h1><%= t_repo(r.name) %></h1><p class="lede"><% unless r.about.empty? %><%= r.about.rstrip('.') %>. <% end %><% if r.is_private %>Private repo.<% else %><a href="<%= GITHUB_URL %>/<%= r.name %>">See it on GitHub</a><% end %></p></div><div class="acts"><%= repo_action(frame, r) %></div></div>
+<% if r.invited -%>
+<p class="note"><%= raw(r.approver) %> invited you by name. If you accept, they still approve each of your machines before it gets a job.</p>
+<% end -%>
+<% if r.state != "active" -%>
+<p class="note caution"><%= r.state == "suspended" ? "This repo is suspended after a report, so none of its jobs run on donated machines." : "Its maintainer has removed good-runner, so it sends no jobs." %></p>
+<% end -%>
+<div class="cols"><section><h2>What it needs</h2>
+<% if r.waiting > 0 -%>
+  <table class="need"><tbody>
+<% r.queue.each do |platform, n| -%>
+<% who = donor.able(r, platform) -%>
+    <tr><th><%= plural(n, "job") %></th><td><%= os_name(platform) %></td><td><% if !who.empty? %><%= names(who.map { |m| m.name }) %> can run <%= n == 1 ? "it" : "these" %><% elsif !donor.machines.empty? %>None of your machines can run <%= n == 1 ? "it" : "these" %> now<% elsif platform == "macos-arm64" %>Needs a Mac<% elsif platform == "linux-arm64" %>Needs an Apple silicon Mac<% else %>No donated machine offers this yet<% end %></td></tr>
+<% end -%>
+  </tbody></table><p><% if oldest = r.oldest %>The oldest has waited <%= lasted(oldest, now) %>. <% end %><% if r.minutes > 0 %>A job here usually takes <%= plural(r.minutes, "minute") %>.<% end %></p>
+<% else -%>
+  <p>No jobs are waiting.<% if r.minutes > 0 %> A job here usually takes <%= plural(r.minutes, "minute") %>.<% end %></p>
+<% end -%>
+</section><section><h2>Who helps</h2><p><%= r.donors == 0 ? "No donors yet" : plural(r.donors, "donor") %>. <%= r.open? ? "The maintainer has turned on public help, so any donor can add this repo." : "The maintainer approves each machine by name." %></p>
+  <p><%= r.open? ? "A job is stopped after 60 minutes on a machine the maintainer hasn’t approved, and after 360 on one they have." : "Approved machines may run a job for up to 360 minutes." %></p></section></div>
+<% if r.listed? -%>
+<section class="sec"><h2>What your machines did for it</h2>
+<% if running.empty? && runs.empty? -%>
+<p>Nothing yet.</p>
+<% else -%>
+<ul class="plain-list">
+<% running.each do |j| -%>
+  <li><mark class="typed"><%= j.machine_name %></mark> is running <%= j.job %>. <%= run_link(j.repo, j.run_id) %></li>
+<% end -%>
+<% runs.each do |x| -%>
+  <li><span class="typed"><%= moment(x.ended_at, "recent") %></span> <%= x.machine_name %> <%= x.ran? ? "ran" : "was offered" %> <%= x.job %>. <%= outcome(x.end_reason, x.conclusion, x.frozen?).words %>. <% if x.ran? %><%= run_link(x.repo, x.run_id) %><% end %></li>
+<% end -%>
+</ul>
+<% end -%>
+</section>
+<% end -%>
+<% unless frame.me.suspended? || r.mine || r.blocked -%>
+<section class="sec last"><h2><%= r.listed? || r.asked ? "Leave or block" : "Block" %></h2><div class="row"><% if r.listed? || r.asked %><%= asks("leave", "Stop helping", "btn plain") %><% end %><%= asks("block", "Block this repo", "btn stop") %><%= asks("report", "Report it", "link") %></div></section>
+<%= question(frame, "leave", "Stop helping #{r.name}?", "<p>Your machines take no more of its jobs. Any job already running finishes.</p>", r.path + "/leave", "Stop helping") %>
+<%= block_question(frame, "block", r.name) %>
+<%= report_question(frame, "report", r.name) %>
+<% end -%>

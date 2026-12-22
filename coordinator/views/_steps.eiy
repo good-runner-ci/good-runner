@@ -1,0 +1,26 @@
+<ol class="steps">
+  <li class="<%= step == 0 ? "now" : "done" %>"><span class="n"><%= step > 0 ? icon("pass") : 1 %></span><div><h2>Pick a repo</h2>
+<% if step == 0 -%>
+    <p>Your machines only ever take jobs from repos you pick.</p><a class="btn" href="/find">Find a repo</a>
+<% else -%>
+    <p><%= t(list[0].name) %> is number 1 on your list. <a href="/find">Add another</a></p>
+<% end -%>
+  </div></li>
+  <li class="<%= step == 1 ? "now" : (step > 1 ? "done" : "") %>"><span class="n"><%= step > 1 ? icon("pass") : 2 %></span><div><h2>Add a machine</h2>
+<% if step > 1 -%>
+    <p><%= t(machines[0].name) %> is on your account. It runs one job at a time, all day, until you change that.</p>
+<% else -%>
+    <p>Build good-runner on it and type in the code it shows.</p>
+<% if step == 1 -%>
+    <a class="btn" href="/machines/add">Add a machine</a>
+<% end -%>
+<% end -%>
+  </div></li>
+  <li class="<%= step == 2 ? "now" : (step > 2 ? "done" : "") %>"><span class="n"><%= step > 2 ? icon("pass") : 3 %></span><div>
+<% if step > 2 && (first = machines[0].running[0]?) -%>
+    <h2>The first job is running</h2><p><%= first.job %> for <%= t(first.repo) %>. <%= run_link(first.repo, first.run_id) %></p>
+<% else -%>
+    <h2>Watch the first job arrive</h2><p>It starts by itself. Nothing else is needed from you.</p>
+<% end -%>
+  </div></li>
+</ol>

@@ -1,0 +1,30 @@
+<div class="head"><div><h1><%= waiting.empty? ? "Nobody is waiting for an answer" : "#{plural(waiting.size, "machine")} waiting for your answer" %></h1><p class="lede"><%= waiting.empty? ? "Requests appear here when a donor asks to help one of your repos." : "You approve a machine, not a person. The same donor asks again for each one." %></p></div></div>
+<% repos.each do |g| -%>
+<section class="group"><h2>To help <a href="/setup/<%= g.repo %>"><%= t_repo(g.repo) %></a></h2>
+<% if g.is_private -%>
+<p class="note caution">This repo is private. good-runner uses iyi’s own TLS, which has not been independently audited. Signing keys do not belong on donated hardware.</p>
+<% end -%>
+<ul class="asks">
+<% waiting.select { |a| a.repo_id == g.repo_id }.each do |a| -%>
+<% id = "ok-#{a.repo_id}-#{a.machine_id}" -%>
+<% trust = a.is_private ? "I trust #{a.login} with this repo’s code and secrets, and no signing keys reach these jobs." : "I trust #{a.login} with this repo’s code and secrets." -%>
+<% body = "<p>#{typed(a.login)} will be able to read the code of #{typed(a.repo)} and every secret its jobs are given.#{a.bare_metal ? " This machine has no VM, so one job can read what another left behind." : ""}#{a.is_private ? " iyi’s TLS has not been independently audited." : ""} There are no guarantees.</p><p>Fingerprint #{short_fingerprint(a.fingerprint)}</p>" -%>
+  <li><div><h3><%= t(a.login) %></h3><p><a href="<%= GITHUB_URL %>/<%= a.login %>">GitHub profile</a><% if joined = a.github_created_at %>, joined <%= joined.year %><% end %><br><%= record_words(a) %></p><p class="can">This person can read your code and secrets.</p></div>
+    <div><h3><%= t(a.machine_name) %></h3><p><%= os_name(a.platform) %>, <%= plural(a.cpus, "CPU") %>, <%= (a.memory_mb + 512) // 1024 %> GB<br><% if a.bare_metal %><strong class="red">Bare metal, no VM.</strong> What one job leaves behind, the next one can read.<% else %>Each job gets its own VM<% end %></p><p>Fingerprint <%= short_fingerprint(a.fingerprint) %><br>Asked: <%= moment(a.asked_at, "recent") %></p></div>
+    <div class="go"><%= asks(id, "Approve #{a.machine_name}", a.bare_metal ? "btn plain" : "btn") %><form method="post" action="/donors/refuse"><%= frame.token %><input type="hidden" name="repo" value="<%= a.repo %>"><input type="hidden" name="machine" value="<%= a.machine_id %>"><button class="btn plain">Refuse</button></form></div>
+    <%= question(frame, id, "Approve #{a.machine_name}?", body, "/donors/approve", "Approve", need: trust, fields: {"repo" => a.repo, "machine" => a.machine_id}) %></li>
+<% end -%>
+</ul></section>
+<% end -%>
+<section class="group"><h2>Machines you approved</h2>
+<% if approved.empty? -%>
+<p>None yet.</p>
+<% else -%>
+<table class="runs given"><thead><tr><th>Machine</th><th>For</th><th>Approved</th><th></th></tr></thead><tbody>
+<% approved.each do |a| -%>
+<% id = "no-#{a.repo_id}-#{a.machine_id}" -%>
+  <tr><td><b class="typed"><%= a.machine_name %></b><span><%= a.login %>, <%= os_name(a.platform) %>, <%= a.bare_metal ? "bare metal" : "VM" %></span></td><td><%= t_repo(a.repo) %><span>Fingerprint <%= fingerprint_groups(a.fingerprint)[0, 4].join(" ") %></span></td><td><% if a.machine_state == "frozen" %><strong class="red">Frozen: its key was copied</strong><span>It gets no jobs. Change any secret it could have read.</span><% else %><% if at = a.decided_at %><%= moment(at, "day") %><% end %><span>by <%= a.decided_by %></span><% end %></td><td><%= asks(id, "Revoke", "btn stop") %><%= question(frame, id, "Revoke #{a.machine_name}?", "<p>It gets no more jobs from #{typed(a.repo)}. #{typed(a.login)} may still have anything it already read, so change the secrets it saw.</p>", "/donors/revoke", "Revoke", danger: true, fields: {"repo" => a.repo, "machine" => a.machine_id}) %></td></tr>
+<% end -%>
+</tbody></table>
+<% end -%>
+</section>

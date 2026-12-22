@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<title><%= frame.title %>, good-runner</title>
+<%= render "_head.eiy" %></head>
+<body class="<%= frame.side %>"<% if frame.refresh > 0 %> data-refresh="<%= frame.refresh %>"<% end %>>
+<header class="band"><div class="in">
+  <a class="mark" href="<%= frame.side == "donor" ? "/repos" : "/setup" %>">good-runner</a>
+  <nav class="switch" aria-label="Side"><a href="/repos"<%= raw(frame.side == "donor" ? " aria-current=\"true\"" : "") %>>Donor</a><a href="/setup"<%= raw(frame.side == "maint" ? " aria-current=\"true\"" : "") %>>Maintainer</a></nav>
+  <nav class="nav" aria-label="Pages">
+<% if frame.side == "donor" -%>
+    <a href="/repos"<%= frame.current("repos") %>>My repos</a>
+    <a href="/find"<%= frame.current("find") %>>Find repos</a>
+    <a href="/machines"<%= frame.current("machines") %>>Machines</a>
+    <a href="/activity"<%= frame.current("activity") %>>Activity</a>
+<% else -%>
+    <a href="/setup"<%= frame.current("setup") %>>Your repos</a>
+    <a href="/donors"<%= frame.current("donors") %>>Requests<% if frame.pending > 0 %> (<%= frame.pending %>)<% end %></a>
+<% end -%>
+  </nav>
+  <div class="who"><%= t(me.login) %><form method="post" action="/signout"><%= frame.token %><button class="link">Sign out</button></form></div>
+</div></header>
+<% if me.suspended? -%>
+<section class="halt" role="alert"><div class="in"><div><h2>Your account is suspended</h2>
+  <p><% if at = me.suspended_at %>It was suspended on <%= moment(at, "day") %>. <% end %><%= me.suspended_reason %> Your machines take no new jobs and the jobs they were running have been stopped. Your ranked list is kept.</p></div>
+  <%= asks("write", "Write to good-runner’s maintainer", "btn") %></div></section>
+<% end -%>
+<main class="in"><%= content %></main>
+<footer class="foot"><div class="in"><span>Signed in as <%= t(me.login) %></span><form method="post" action="/signout"><%= frame.token %><button class="link">Sign out</button></form><%= asks("write", "Report abuse", "link") %><a href="<%= SOURCE_URL %>">Source on GitHub</a></div></footer>
+<%= question(frame, "write", "Write to the maintainer of good-runner", "<p>Abuse reports and suspensions are read by a person.</p><label class=\"field\">Message<input type=\"text\" name=\"message\" autocomplete=\"off\" maxlength=\"2000\" required></label>", "/write", "Send") %>
+<div id="toast" role="status"<% unless frame.said.empty? %> class="on"<% end %>><%= frame.said %></div>
+</body>
+</html>

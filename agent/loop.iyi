@@ -208,6 +208,7 @@ pub class RunnerAgent
   @egress : GuestEgress?
   @active : Hash(String, ActiveLease)
   @wake_ch : Channel(Bool)
+  @max_slots : Int32
 
   def initialize(
     @store : StateStore,
@@ -219,6 +220,7 @@ pub class RunnerAgent
     @last_observed_ip = ""
     @pending_update = nil
     @draining = @cfg.draining
+    @max_slots = @cfg.max_slots
     @wake_ch = Channel(Bool).new(32)
   end
 
@@ -228,7 +230,7 @@ pub class RunnerAgent
 
   def slots_free : Int32
     return 0 if @draining
-    rem = @cfg.max_slots - @active.size
+    rem = @max_slots - @active.size
     rem > 0 ? rem : 0
   end
 
@@ -294,6 +296,9 @@ pub class RunnerAgent
       egress_ready = egress.update_observed_ip(resp.observed_ip)
     end
     @pending_update = resp.update
+    if slots = resp.slots
+      @max_slots = slots if slots > 0
+    end
 
     stopped_count = 0
     resp.stop.each do |stop_id|
@@ -405,7 +410,7 @@ pub class RunnerAgent
   private def start_lease(g : IyiGroup, lease : Lease) : Bool
     return false if @active.has_key?(lease.id)
 
-    if @draining || @active.size >= @cfg.max_slots
+    if @draining || @active.size >= @max_slots
       _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
       signal_wake
       return false

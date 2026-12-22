@@ -14,6 +14,7 @@ import agent/state::{StateError, StateStore}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import sandbox/applecontainer::{AppleContainerDriver}
 import sandbox/egress::{HostEgress}
+import wire/sign::{fingerprint_groups}
 
 DEFAULT_COORDINATOR_URL = "https://goodrunner.dev"
 
@@ -103,7 +104,7 @@ private def cmd_enrol(args : Array(String)) : Int32
   res = enrol(store, cfg) do |prompt|
     puts "Open: #{prompt.verify_url}"
     puts "User code: #{prompt.user_code}"
-    puts "Key fingerprint: #{fp}"
+    puts "Key fingerprint: #{fingerprint_groups(fp).join(" ")}"
   end
 
   case res
