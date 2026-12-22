@@ -172,7 +172,7 @@ if [ "$mode" != "hosted" ] && [ "$has_engine" = "1" ] && [ "$path_miss" != "1" ]
   echo "Starting gr-engine in an isolated guest..."
   observed_ip="${GOOD_RUNNER_OBSERVED_IP:-}"
   if [ -z "$observed_ip" ]; then
-    observed_ip="203.0.113.1"
+    observed_ip="93.184.216.34"
     echo "No observed public IP supplied; this run does not exercise router-hairpin refusal."
   fi
   GOOD_RUNNER_GUEST_IMAGE="$guest_image" GOOD_RUNNER_PATH_LEASE="$guest_lease" GOOD_RUNNER_OBSERVED_IP="$observed_ip" GOOD_RUNNER_TEST_HOST="${host_ip:-}" GOOD_RUNNER_TEST_LAN="${lan_ip:-}" \
