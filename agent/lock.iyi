@@ -26,7 +26,7 @@ pub def host_lock_path : String
 end
 
 pub def acquire_agent_lock(path : String) : FileIO | AgentLockError
-  lock = File.open?(path, "a", perm: 0o600)
+  lock = File.open?(path, "a+", perm: 0o600)
   return AgentLockError.new("cannot open agent lock: #{lock.message}") if lock.is_a?(Error)
   unless lock.try_flock_exclusive
     lock.close
