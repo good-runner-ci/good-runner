@@ -1,11 +1,18 @@
 # good-runner mock
 
-Open `index.html`. It is one file and loads nothing from the network. The **Mock guide** button lists every screen and state from slice S2 of `docs/spec.md`, each with fresh sample data.
+Open `index.html`. It is one file and loads nothing from the network. Everything is reached through the product's own controls. "Sign in with GitHub" offers four sample accounts:
+
+- `mara-quill` is new. Start here for the first-time donor path (pick a repo, accept the notice, add a machine, first job) and, under Maintainer, the first-time maintainer path.
+- `hollis-tan` has six machines, one frozen, one paused after no-shows, one offline and one without VM support. The Maintainer side has a repo in each state: running, broken label, private, not set up, suspended.
+- `petra-lund` has every machine offline.
+- `t-varga` is suspended.
+
+The bare-metal warning is on `hall-laptop`, and the Apple licence warning is on `shelf-mini`. The code to type on "Add a machine" is shown on that page.
 
 To change it, edit the files in `src/` and rebuild with `node docs/mocks/src/build.mjs`.
 
-- `src/data.js`: sample repos, machines, runs and donors. All invented except the `iyilang` and `jwaldrip` repos.
+- `src/data.js`: sample accounts, repos, machines, runs and donors. All invented except the `iyilang` and `jwaldrip` repos. The install commands are placeholders.
 - `src/app.js`: the screens and what the buttons do, including the ranking rule from section 4.9.
-- `src/style.css`: donor pages print on canary, maintainer pages on pink. White marks a place to decide or type. Red marks a stop.
-- `src/img/`: generated photographs, screened to one ink with `src/halftone.mjs`.
+- `src/style.css`: work happens on white. The header is yellow for donors and pink for maintainers. A yellow highlight means a donated machine is working now. Red marks a stop.
+- `src/img/`: generated photographs, screened to one ink with `src/halftone.mjs`. They show places and causes, never a donor's own machine.
 - `src/fonts/`: Encode Sans and Courier Prime, SIL Open Font License 1.1, licence texts alongside.

@@ -31,9 +31,8 @@ ${text("style.css")}</style>
 </head>
 <body class="donor">
 <div id="app"></div>
-<button type="button" class="guide-open" data-act="guide">Mock guide</button>
 <dialog id="ask"></dialog>
-<dialog id="guide"></dialog>
+<div id="toast" role="status"></div>
 <script>
 const IMG = ${JSON.stringify(img)};
 ${text("data.js")}
