@@ -1,0 +1,82 @@
+# Verification of release metadata and its associated bytes.
+module agent/update
+
+import std/base64::{Base64, Base64Error}
+import std/curve25519::{Ed25519PublicKey, CurveError}
+import std/digest::{SHA256}
+import wire/sync::{UpdateInfo}
+
+pub struct ReleaseError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+impl Error for ReleaseError
+  def message : String
+    @message
+  end
+end
+
+# Domain separation prevents a signed image manifest from being used as an update.
+pub def update_signed_bytes(update : UpdateInfo) : String
+  "good-runner-update-v1\n#{update.version}\n#{update.url}\n#{update.sha256}"
+end
+
+pub def verify_release_signature(public_key : String, payload : String, encoded_signature : String) : Nil | ReleaseError
+  signature = Base64.decode?(encoded_signature)
+  if signature.is_a?(Base64Error)
+    return ReleaseError.new("invalid release signature encoding")
+  end
+  key = Ed25519PublicKey.from_bytes(public_key)
+  if key.is_a?(CurveError)
+    return ReleaseError.new("invalid release public key")
+  end
+  if !key.verify(payload, signature)
+    return ReleaseError.new("release signature verification failed")
+  end
+  nil
+end
+
+# Numeric three-component versions have an unambiguous ordering. Prereleases and
+# noncanonical components are refused rather than accidentally treated as newer.
+private def version_parts(version : String) : Array(Int32)?
+  parts = version.split('.')
+  return nil unless parts.size == 3
+  numbers = [] of Int32
+  parts.each do |part|
+    return nil if part.empty? || (part.bytesize > 1 && part.byte_at(0) == 48_u8)
+    value = 0
+    i = 0
+    while i < part.bytesize
+      b = part.byte_at(i)
+      return nil if b < 48_u8 || b > 57_u8
+      digit = (b - 48_u8).to_i32
+      return nil if value > 214748364 || (value == 214748364 && digit > 7)
+      value = value * 10 + digit
+      i = i + 1
+    end
+    numbers << value
+  end
+  numbers
+end
+
+pub def verify_update(public_key : String, current_version : String, update : UpdateInfo, artifact : String) : Nil | ReleaseError
+  current = version_parts(current_version)
+  proposed = version_parts(update.version)
+  return ReleaseError.new("invalid update version") if current.nil? || proposed.nil?
+  newer = false
+  i = 0
+  while i < 3
+    if proposed[i] != current[i]
+      newer = proposed[i] > current[i]
+      break
+    end
+    i = i + 1
+  end
+  return ReleaseError.new("update is not newer") unless newer
+  return ReleaseError.new("update URL must use HTTPS") unless update.url.starts_with?("https://")
+  return ReleaseError.new("update digest does not match") unless SHA256.hexdigest(artifact) == update.sha256
+  verify_release_signature(public_key, update_signed_bytes(update), update.signature)
+end
