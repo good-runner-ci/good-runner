@@ -38,7 +38,7 @@ def resolve_database_url : String
   db_name = first_env(["DB_NAME"])
   db_user = first_env(["DB_USER"])
   db_pass = first_env(["DB_PASSWORD"])
-  if !conn.empty? && !db_name.empty? && !db_user.empty?
+  if !conn.empty? && !db_name.empty? && !db_user.empty? && !db_pass.empty?
     enc_user = URI.encode_www_form(db_user)
     enc_pass = URI.encode_www_form(db_pass)
     enc_db = URI.encode_path_segment(db_name)
