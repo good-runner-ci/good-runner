@@ -411,11 +411,12 @@ pub def run_job(
           action_ref_str = st.reference.ref
           local_action = st.reference.repository_type.downcase == "self"
           key = local_action ? st.reference.path : action_key(st.reference)
+          cache_key = "#{key}:#{st.reference.path}"
           if !local_action && !resolve_err_msg.empty?
             step_lines << resolve_err_msg
             step_failed = true
           else
-            prep = local_action ? nil : prepared_actions[key]?
+            prep = local_action ? nil : prepared_actions[cache_key]?
             if prep.nil?
               action_dir = ""
               if local_action
@@ -444,7 +445,7 @@ pub def run_job(
                   step_failed = true
                 else
                   prep = PreparedAction.new(action_dir, manifest)
-                  prepared_actions[key] = prep unless local_action
+                  prepared_actions[cache_key] = prep unless local_action
                 end
               end
             end
@@ -1275,7 +1276,8 @@ private def run_composite_action(
         else
           local = ref.repository_type == "self"
           key = local ? ref.path : action_key(ref)
-          prep = local ? nil : prepared_actions[key]?
+          cache_key = "#{key}:#{ref.path}"
+          prep = local ? nil : prepared_actions[cache_key]?
           if prep.nil?
             nested_dir = ""
             if local
@@ -1309,7 +1311,7 @@ private def run_composite_action(
                 step_failed = true
               else
                 prep = PreparedAction.new(nested_dir, nested_manifest)
-                prepared_actions[key] = prep unless local
+                prepared_actions[cache_key] = prep unless local
               end
             end
           end

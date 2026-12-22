@@ -17,6 +17,7 @@ runs:
       uses: ./.github/actions/composite-inner
       with:
         value: ${{ steps.node.outputs.result }}
+    - uses: actions/checkout@v4.2.2
     - shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
