@@ -1,0 +1,59 @@
+module engine/message_test
+
+import engine/expr::{ExprValue}
+import engine/message::{AgentJobRequestMessage, RunnerJobRequestRef, StepSourceType}
+
+test "parses RunnerJobRequestRef and AgentJobRequestMessage" do
+  ref_json = %({"id":"1","runner_request_id":"req-99","should_acknowledge":true,"run_service_url":"https://run.actions.githubusercontent.com/","billing_owner_id":"owner-1"})
+  ref = RunnerJobRequestRef.from_json_text(ref_json)
+  assert ref.is_a?(RunnerJobRequestRef)
+  if ref.is_a?(RunnerJobRequestRef)
+    assert ref.runner_request_id == "req-99"
+    assert ref.should_acknowledge
+    assert ref.run_service_url == "https://run.actions.githubusercontent.com/"
+  end
+
+  msg_json = %({
+    "messageType":"RunnerJobRequest",
+    "plan":{"planId":"plan-1"},
+    "timeline":{"id":"tl-1"},
+    "jobId":"job-1",
+    "jobDisplayName":"canary",
+    "jobName":"canary",
+    "requestId":77,
+    "billingOwnerId":"owner-1",
+    "jobContainer":null,
+    "jobServiceContainers":null,
+    "resources":{"endpoints":[{"name":"SystemVssConnection","url":"https://run.actions.githubusercontent.com/","authorization":{"parameters":{"AccessToken":"tok_abc"}},"data":{"ResultsServiceUrl":"https://results.actions.githubusercontent.com/"}}]},
+    "variables":{"system.github.launch_endpoint":{"value":"https://launch.actions.githubusercontent.com/","isSecret":false},"MY_SECRET":{"value":"s3cr3t","isSecret":true}},
+    "mask":[{"type":"regex","value":"tok_[a-z]+"}],
+    "contextData":{"github":{"t":2,"d":[{"k":"sha","v":{"t":0,"s":"deadbeef"}}]}},
+    "steps":[
+      {"id":"s1","name":"checkout","displayName":"Checkout","condition":"success()","reference":{"type":"repository","name":"actions/checkout","ref":"v4","repositoryType":"github"},"inputs":{"type":2,"map":[{"Key":"token","Value":{"type":3,"expr":"github.token"}}]}},
+      {"id":"s2","name":"run","displayName":"Run","reference":{"type":"script"},"inputs":{"type":2,"map":[{"Key":"script","Value":"echo hi"}]}}
+    ]
+  })
+
+  msg = AgentJobRequestMessage.from_json_text(msg_json)
+  assert msg.is_a?(AgentJobRequestMessage)
+  if msg.is_a?(AgentJobRequestMessage)
+    assert !msg.has_job_container
+    assert !msg.has_service_containers
+    assert msg.plan_id == "plan-1"
+    assert msg.job_id == "job-1"
+    if sc = msg.system_connection
+      assert sc.access_token == "tok_abc"
+    else
+      assert false
+    end
+    assert msg.variables["MY_SECRET"].is_secret
+    if sha = msg.context_data["github"].get("sha")
+      assert sha.to_str == "deadbeef"
+    else
+      assert false
+    end
+    assert msg.steps.size == 2
+    assert msg.steps[0].reference.type == StepSourceType::Repository
+    assert msg.steps[1].reference.type == StepSourceType::Script
+  end
+end

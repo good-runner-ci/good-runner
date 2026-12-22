@@ -1,0 +1,1035 @@
+# GitHub Actions expression parser and evaluator (DTExpressions2).
+module engine/expr
+
+import std/float
+import std/json::{Any, JSON}
+import std/text
+import std/traits
+
+pub enum JobStatus
+  Succeeded
+  Failed
+  Cancelled
+end
+
+pub struct ExprError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for ExprError
+  def message : String
+    @message
+  end
+end
+
+pub enum ValueKind
+  Null
+  Bool
+  Number
+  String
+  Array
+  Object
+end
+
+pub class ExprValue
+  getter kind : ValueKind
+  getter bool_val : Bool
+  getter num_val : Float64
+  getter str_val : String
+  getter arr_val : Array(ExprValue)
+  getter obj_val : Hash(String, ExprValue)
+  getter obj_order : Array(String)
+  getter case_sensitive : Bool
+  getter filtered : Bool
+
+  def initialize(
+    @kind : ValueKind,
+    @bool_val : Bool = false,
+    @num_val : Float64 = 0.0,
+    @str_val : String = "",
+    @arr_val : Array(ExprValue) = [] of ExprValue,
+    @obj_val : Hash(String, ExprValue) = {} of String => ExprValue,
+    @obj_order : Array(String) = [] of String,
+    @case_sensitive : Bool = false,
+    @filtered : Bool = false,
+  )
+  end
+
+  pub def self.null : ExprValue
+    ExprValue.new(ValueKind::Null)
+  end
+
+  pub def self.bool(v : Bool) : ExprValue
+    ExprValue.new(ValueKind::Bool, bool_val: v)
+  end
+
+  pub def self.number(v : Float64) : ExprValue
+    ExprValue.new(ValueKind::Number, num_val: v)
+  end
+
+  pub def self.string(v : String) : ExprValue
+    ExprValue.new(ValueKind::String, str_val: v)
+  end
+
+  pub def self.array(v : Array(ExprValue), filtered : Bool = false) : ExprValue
+    ExprValue.new(ValueKind::Array, arr_val: v, filtered: filtered)
+  end
+
+  pub def self.object(case_sensitive : Bool = false) : ExprValue
+    ExprValue.new(ValueKind::Object, case_sensitive: case_sensitive)
+  end
+
+  pub def set(key : String, val : ExprValue) : Nil
+    return unless @kind == ValueKind::Object
+    lookup = @case_sensitive ? key : key.downcase
+    if !@obj_val.has_key?(lookup)
+      @obj_order << key
+    end
+    @obj_val[lookup] = val
+  end
+
+  pub def get(key : String) : ExprValue?
+    return nil unless @kind == ValueKind::Object
+    lookup = @case_sensitive ? key : key.downcase
+    @obj_val[lookup]?
+  end
+
+  pub def self.from_json_any(val : Any) : ExprValue
+    raw = val.raw
+    if raw.nil?
+      return ExprValue.null
+    elsif raw.is_a?(Bool)
+      return ExprValue.bool(raw)
+    elsif raw.is_a?(Int64)
+      return ExprValue.number(raw.to_f)
+    elsif raw.is_a?(Float64)
+      return ExprValue.number(raw)
+    elsif raw.is_a?(String)
+      return ExprValue.string(raw)
+    elsif raw.is_a?(Array)
+      arr = [] of ExprValue
+      raw.each { |item| arr << ExprValue.from_json_any(item) }
+      return ExprValue.array(arr)
+    elsif raw.is_a?(Hash)
+      obj = ExprValue.object(false)
+      raw.each { |k, v| obj.set(k, ExprValue.from_json_any(v)) }
+      return obj
+    end
+    ExprValue.null
+  end
+
+  pub def to_bool : Bool
+    case @kind
+    in .null?   then false
+    in .bool?   then @bool_val
+    in .number? then @num_val != 0.0 && !nan?(@num_val)
+    in .string? then !@str_val.empty?
+    in .array?  then true
+    in .object? then true
+    end
+  end
+
+  pub def to_number : Float64
+    case @kind
+    in .null?   then 0.0
+    in .bool?   then @bool_val ? 1.0 : 0.0
+    in .number? then @num_val
+    in .string? then parse_expr_number(@str_val)
+    in .array?  then nan_f64
+    in .object? then nan_f64
+    end
+  end
+
+  pub def to_str : String
+    case @kind
+    in .null?   then ""
+    in .bool?   then @bool_val ? "true" : "false"
+    in .number? then format_number(@num_val)
+    in .string? then @str_val
+    in .array?  then "Array"
+    in .object? then "Object"
+    end
+  end
+
+  pub def equals?(other : ExprValue) : Bool
+    if @kind == other.kind
+      case @kind
+      in .null?   then return true
+      in .bool?   then return @bool_val == other.bool_val
+      in .number? then return !nan?(@num_val) && !nan?(other.num_val) && @num_val == other.num_val
+      in .string? then return @str_val.downcase == other.str_val.downcase
+      in .array?
+        return false if @arr_val.size != other.arr_val.size
+        i = 0
+        while i < @arr_val.size
+          return false unless @arr_val[i].equals?(other.arr_val[i])
+          i = i + 1
+        end
+        return true
+      in .object?
+        return self.object_id == other.object_id
+      end
+    end
+    # GitHub Actions abstract equality compares numbers when types differ,
+    # except objects/arrays which never coerce to match primitives.
+    if @kind == ValueKind::Array || @kind == ValueKind::Object || other.kind == ValueKind::Array || other.kind == ValueKind::Object
+      return false
+    end
+    a = to_number
+    b = other.to_number
+    return false if nan?(a) || nan?(b)
+    a == b
+  end
+
+  pub def compare(other : ExprValue) : Int32?
+    if @kind == ValueKind::String && other.kind == ValueKind::String
+      al = @str_val.downcase
+      bl = other.str_val.downcase
+      return -1 if al < bl
+      return 1 if al > bl
+      return 0
+    end
+    if @kind == ValueKind::Array || @kind == ValueKind::Object || other.kind == ValueKind::Array || other.kind == ValueKind::Object
+      return nil
+    end
+    a = to_number
+    b = other.to_number
+    return nil if nan?(a) || nan?(b)
+    return -1 if a < b
+    return 1 if a > b
+    0
+  end
+
+  pub def to_json_pretty(indent_level : Int32 = 0) : String
+    case @kind
+    in .null? then "null"
+    in .bool? then @bool_val ? "true" : "false"
+    in .number?
+      return "null" if nan?(@num_val) || inf?(@num_val)
+      format_number(@num_val)
+    in .string? then JSON.to_json(@str_val)
+    in .array?
+      return "[]" if @arr_val.empty?
+      pad = spaces((indent_level + 1) * 2)
+      close_pad = spaces(indent_level * 2)
+      String.build do |b|
+        b << "[\n"
+        i = 0
+        while i < @arr_val.size
+          b << pad << @arr_val[i].to_json_pretty(indent_level + 1)
+          b << "," if i + 1 < @arr_val.size
+          b << "\n"
+          i = i + 1
+        end
+        b << close_pad << "]"
+      end
+    in .object?
+      return "{}" if @obj_order.empty?
+      pad = spaces((indent_level + 1) * 2)
+      close_pad = spaces(indent_level * 2)
+      String.build do |b|
+        b << "{\n"
+        i = 0
+        while i < @obj_order.size
+          key = @obj_order[i]
+          lookup = @case_sensitive ? key : key.downcase
+          val = @obj_val[lookup]? || ExprValue.null
+          b << pad << JSON.to_json(key) << ": " << val.to_json_pretty(indent_level + 1)
+          b << "," if i + 1 < @obj_order.size
+          b << "\n"
+          i = i + 1
+        end
+        b << close_pad << "}"
+      end
+    end
+  end
+end
+
+pub class EvalContext
+  getter values : Hash(String, ExprValue)
+  getter status : JobStatus
+  getter allowed_contexts : Array(String)?
+
+  def initialize(
+    @status : JobStatus = JobStatus::Succeeded,
+    @allowed_contexts : Array(String)? = nil,
+  )
+    @values = {} of String => ExprValue
+  end
+
+  pub def set_context(name : String, val : ExprValue) : Nil
+    @values[name.downcase] = val
+  end
+
+  pub def get_context(name : String) : ExprValue
+    @values[name.downcase]? || ExprValue.null
+  end
+end
+
+enum TokKind
+  Eof
+  LParen
+  RParen
+  LBracket
+  RBracket
+  Dot
+  Comma
+  Star
+  Not
+  And
+  Or
+  Eq
+  Ne
+  Lt
+  Le
+  Gt
+  Ge
+  Ident
+  String
+  Number
+  Bool
+  Null
+end
+
+struct Token
+  getter kind : TokKind
+  getter text : String
+  getter num : Float64
+  getter bool_val : Bool
+
+  def initialize(@kind : TokKind, @text : String = "", @num : Float64 = 0.0, @bool_val : Bool = false)
+  end
+end
+
+pub enum NodeKind
+  Literal
+  Context
+  Index
+  Wildcard
+  Call
+  Not
+  Binary
+end
+
+pub class ExprNode
+  getter kind : NodeKind
+  getter op : String
+  getter lit : ExprValue
+  getter children : Array(ExprNode)
+
+  def initialize(
+    @kind : NodeKind,
+    @op : String = "",
+    @lit : ExprValue = ExprValue.null,
+    @children : Array(ExprNode) = [] of ExprNode,
+  )
+  end
+end
+
+pub struct ExprParser
+  pub def self.parse(source : String, allowed_contexts : Array(String)? = nil) : ExprNode | ExprError
+    tokens = tokenize(source)!
+    parser = ParserState.new(tokens, allowed_contexts)
+    node = parser.parse_or!
+    if parser.current.kind != TokKind::Eof
+      return ExprError.new("unexpected token #{parser.current.text.inspect} in expression")
+    end
+    node
+  end
+
+  pub def self.eval(source : String, ctx : EvalContext) : ExprValue | ExprError
+    tree = parse(source, ctx.allowed_contexts)!
+    eval_node(tree, ctx)
+  end
+
+  pub def self.eval_bool(source : String, ctx : EvalContext) : Bool | ExprError
+    val = eval(source, ctx)!
+    val.to_bool
+  end
+
+  pub def self.eval_node(node : ExprNode, ctx : EvalContext) : ExprValue | ExprError
+    case node.kind
+    in .literal?
+      node.lit
+    in .context?
+      ctx.get_context(node.op)
+    in .not?
+      v = eval_node(node.children[0], ctx)!
+      ExprValue.bool(!v.to_bool)
+    in .binary?
+      eval_binary(node.op, node.children[0], node.children[1], ctx)
+    in .index?
+      target = eval_node(node.children[0], ctx)!
+      key = eval_node(node.children[1], ctx)!
+      eval_index(target, key)
+    in .wildcard?
+      target = eval_node(node.children[0], ctx)!
+      eval_wildcard(target)
+    in .call?
+      eval_call(node.op, node.children, ctx)
+    end
+  end
+
+  private def self.eval_binary(op : String, left_node : ExprNode, right_node : ExprNode, ctx : EvalContext) : ExprValue | ExprError
+    if op == "&&"
+      lv = eval_node(left_node, ctx)!
+      return lv unless lv.to_bool
+      return eval_node(right_node, ctx)
+    elsif op == "||"
+      lv = eval_node(left_node, ctx)!
+      return lv if lv.to_bool
+      return eval_node(right_node, ctx)
+    end
+
+    lv = eval_node(left_node, ctx)!
+    rv = eval_node(right_node, ctx)!
+    case op
+    when "==" then ExprValue.bool(lv.equals?(rv))
+    when "!=" then ExprValue.bool(!lv.equals?(rv))
+    when "<"
+      cmp = lv.compare(rv)
+      ExprValue.bool(!cmp.nil? && cmp < 0)
+    when "<="
+      cmp = lv.compare(rv)
+      ExprValue.bool(!cmp.nil? && cmp <= 0)
+    when ">"
+      cmp = lv.compare(rv)
+      ExprValue.bool(!cmp.nil? && cmp > 0)
+    when ">="
+      cmp = lv.compare(rv)
+      ExprValue.bool(!cmp.nil? && cmp >= 0)
+    else
+      ExprError.new("unsupported binary operator #{op}")
+    end
+  end
+
+  private def self.eval_index(target : ExprValue, key : ExprValue) : ExprValue
+    case target.kind
+    in .object?
+      return target.get(key.to_str) || ExprValue.null
+    in .array?
+      if key.kind == ValueKind::String && key.str_val == "*"
+        return eval_wildcard(target)
+      end
+      if target.filtered && key.kind == ValueKind::String
+        projected = [] of ExprValue
+        target.arr_val.each do |elem|
+          if elem.kind == ValueKind::Object
+            if val = elem.get(key.str_val)
+              projected << val
+            end
+          end
+        end
+        return ExprValue.array(projected, filtered: true)
+      end
+      num = key.to_number
+      return ExprValue.null if nan?(num) || inf?(num)
+      idx = num.to_i64
+      return ExprValue.null if idx < 0_i64 || idx >= target.arr_val.size.to_i64
+      return target.arr_val[idx.to_i32]
+    in .null?, .bool?, .number?, .string?
+      ExprValue.null
+    end
+  end
+
+  private def self.eval_wildcard(target : ExprValue) : ExprValue
+    items = [] of ExprValue
+    case target.kind
+    in .array?
+      if target.filtered
+        target.arr_val.each do |elem|
+          case elem.kind
+          in .array?
+            elem.arr_val.each { |sub| items << sub }
+          in .object?
+            elem.obj_order.each do |k|
+              lookup = elem.case_sensitive ? k : k.downcase
+              if v = elem.obj_val[lookup]?
+                items << v
+              end
+            end
+          in .null?, .bool?, .number?, .string?
+            nil
+          end
+        end
+      else
+        target.arr_val.each do |elem|
+          items << elem
+        end
+      end
+    in .object?
+      target.obj_order.each do |k|
+        lookup = target.case_sensitive ? k : k.downcase
+        if v = target.obj_val[lookup]?
+          items << v
+        end
+      end
+    in .null?, .bool?, .number?, .string?
+      nil
+    end
+    ExprValue.array(items, filtered: true)
+  end
+
+  private def self.eval_call(name : String, arg_nodes : Array(ExprNode), ctx : EvalContext) : ExprValue | ExprError
+    if name.downcase == "case"
+      if arg_nodes.size < 3 || arg_nodes.size % 2 == 0
+        return ExprError.new("case() requires an odd number of arguments (>= 3)")
+      end
+      i = 0
+      while i < arg_nodes.size - 1
+        pred = eval_node(arg_nodes[i], ctx)!
+        unless pred.kind == ValueKind::Bool
+          return ExprError.new("case() predicate must evaluate to a boolean value")
+        end
+        if pred.bool_val
+          return eval_node(arg_nodes[i + 1], ctx)
+        end
+        i = i + 2
+      end
+      return eval_node(arg_nodes[arg_nodes.size - 1], ctx)
+    end
+
+    args = [] of ExprValue
+    arg_nodes.each do |an|
+      args << eval_node(an, ctx)!
+    end
+
+    case name.downcase
+    when "contains"
+      return ExprError.new("contains() requires 2 arguments") unless args.size == 2
+      hay = args[0]
+      needle = args[1]
+      if hay.kind == ValueKind::Array
+        found = false
+        hay.arr_val.each do |item|
+          if item.equals?(needle)
+            found = true
+            break
+          end
+        end
+        return ExprValue.bool(found)
+      end
+      ExprValue.bool(hay.to_str.downcase.includes?(needle.to_str.downcase))
+    when "startswith"
+      return ExprError.new("startsWith() requires 2 arguments") unless args.size == 2
+      ExprValue.bool(args[0].to_str.downcase.starts_with?(args[1].to_str.downcase))
+    when "endswith"
+      return ExprError.new("endsWith() requires 2 arguments") unless args.size == 2
+      ExprValue.bool(args[0].to_str.downcase.ends_with?(args[1].to_str.downcase))
+    when "format"
+      return ExprError.new("format() requires at least 1 argument") if args.empty?
+      fmt_str = args[0].to_str
+      format_string(fmt_str, args[1, args.size - 1])
+    when "join"
+      return ExprError.new("join() requires 1 or 2 arguments") if args.empty? || args.size > 2
+      sep = args.size == 2 ? args[1].to_str : ","
+      target = args[0]
+      if target.kind == ValueKind::Array
+        parts = target.arr_val.map { |v| v.to_str }
+        return ExprValue.string(parts.join(sep))
+      elsif target.kind == ValueKind::Object
+        return ExprValue.string("")
+      else
+        return ExprValue.string(target.to_str)
+      end
+    when "tojson"
+      return ExprError.new("toJSON() requires 1 argument") unless args.size == 1
+      ExprValue.string(args[0].to_json_pretty(0))
+    when "fromjson"
+      return ExprError.new("fromJSON() requires 1 argument") unless args.size == 1
+      parsed = JSON.parse?(args[0].to_str)
+      if parsed.nil?
+        return ExprError.new("fromJSON(): invalid JSON input")
+      end
+      ExprValue.from_json_any(parsed)
+    when "case"
+      ExprError.new("case() handled lazily")
+    when "success"
+      return ExprError.new("success() takes no arguments") unless args.empty?
+      ExprValue.bool(ctx.status == JobStatus::Succeeded)
+    when "failure"
+      return ExprError.new("failure() takes no arguments") unless args.empty?
+      ExprValue.bool(ctx.status == JobStatus::Failed)
+    when "always"
+      return ExprError.new("always() takes no arguments") unless args.empty?
+      ExprValue.bool(true)
+    when "cancelled"
+      return ExprError.new("cancelled() takes no arguments") unless args.empty?
+      ExprValue.bool(ctx.status == JobStatus::Cancelled)
+    else
+      ExprError.new("unsupported expression function '#{name}'")
+    end
+  end
+end
+
+private class ParserState
+  @tokens : Array(Token)
+  @pos : Int32
+  @allowed : Array(String)?
+
+  def initialize(@tokens : Array(Token), @allowed : Array(String)?)
+    @pos = 0
+  end
+
+  def current : Token
+    @tokens[@pos]
+  end
+
+  def advance : Token
+    tok = @tokens[@pos]
+    @pos = @pos + 1 if @pos + 1 < @tokens.size
+    tok
+  end
+
+  def parse_or : ExprNode | ExprError
+    left = parse_and!
+    while current.kind == TokKind::Or
+      advance
+      right = parse_and!
+      left = ExprNode.new(NodeKind::Binary, op: "||", children: [left, right])
+    end
+    left
+  end
+
+  def parse_and : ExprNode | ExprError
+    left = parse_eq!
+    while current.kind == TokKind::And
+      advance
+      right = parse_eq!
+      left = ExprNode.new(NodeKind::Binary, op: "&&", children: [left, right])
+    end
+    left
+  end
+
+  def parse_eq : ExprNode | ExprError
+    left = parse_rel!
+    while current.kind == TokKind::Eq || current.kind == TokKind::Ne
+      op = advance.text
+      right = parse_rel!
+      left = ExprNode.new(NodeKind::Binary, op: op, children: [left, right])
+    end
+    left
+  end
+
+  def parse_rel : ExprNode | ExprError
+    left = parse_unary!
+    while current.kind == TokKind::Lt || current.kind == TokKind::Le || current.kind == TokKind::Gt || current.kind == TokKind::Ge
+      op = advance.text
+      right = parse_unary!
+      left = ExprNode.new(NodeKind::Binary, op: op, children: [left, right])
+    end
+    left
+  end
+
+  def parse_unary : ExprNode | ExprError
+    if current.kind == TokKind::Not
+      advance
+      inner = parse_unary!
+      return ExprNode.new(NodeKind::Not, op: "!", children: [inner])
+    end
+    parse_postfix
+  end
+
+  def parse_postfix : ExprNode | ExprError
+    expr = parse_primary!
+    while true
+      if current.kind == TokKind::Dot
+        advance
+        if current.kind == TokKind::Star
+          advance
+          expr = ExprNode.new(NodeKind::Wildcard, children: [expr])
+        elsif current.kind == TokKind::Ident
+          key = advance.text
+          expr = ExprNode.new(NodeKind::Index, children: [expr, ExprNode.new(NodeKind::Literal, lit: ExprValue.string(key))])
+        else
+          return ExprError.new("expected property name or '*' after '.'")
+        end
+      elsif current.kind == TokKind::LBracket
+        advance
+        if current.kind == TokKind::Star
+          advance
+          if current.kind != TokKind::RBracket
+            return ExprError.new("expected ']' after '*'")
+          end
+          advance
+          expr = ExprNode.new(NodeKind::Wildcard, children: [expr])
+        else
+          idx_node = parse_or!
+          if current.kind != TokKind::RBracket
+            return ExprError.new("expected ']'")
+          end
+          advance
+          expr = ExprNode.new(NodeKind::Index, children: [expr, idx_node])
+        end
+      else
+        break
+      end
+    end
+    expr
+  end
+
+  def parse_primary : ExprNode | ExprError
+    tok = current
+    case tok.kind
+    in .l_paren?
+      advance
+      inner = parse_or!
+      if current.kind != TokKind::RParen
+        return ExprError.new("expected ')'")
+      end
+      advance
+      return inner
+    in .null?
+      advance
+      return ExprNode.new(NodeKind::Literal, lit: ExprValue.null)
+    in .bool?
+      advance
+      return ExprNode.new(NodeKind::Literal, lit: ExprValue.bool(tok.bool_val))
+    in .number?
+      advance
+      return ExprNode.new(NodeKind::Literal, lit: ExprValue.number(tok.num))
+    in .string?
+      advance
+      return ExprNode.new(NodeKind::Literal, lit: ExprValue.string(tok.text))
+    in .ident?
+      name = advance.text
+      if current.kind == TokKind::LParen
+        advance
+        args = [] of ExprNode
+        if current.kind != TokKind::RParen
+          while true
+            args << parse_or!
+            break unless current.kind == TokKind::Comma
+            advance
+          end
+        end
+        if current.kind != TokKind::RParen
+          return ExprError.new("expected ')' after arguments to #{name}()")
+        end
+        advance
+        if !known_function?(name)
+          return ExprError.new("unsupported expression function '#{name}'")
+        end
+        return ExprNode.new(NodeKind::Call, op: name, children: args)
+      end
+      if allowed = @allowed
+        low = name.downcase
+        matched = false
+        allowed.each do |c|
+          if c.downcase == low
+            matched = true
+            break
+          end
+        end
+        if !matched
+          return ExprError.new("Unrecognized named-value: '#{name}'")
+        end
+      end
+      return ExprNode.new(NodeKind::Context, op: name)
+    in .eof?, .r_paren?, .l_bracket?, .r_bracket?, .dot?, .comma?, .star?, .not?, .and?, .or?, .eq?, .ne?, .lt?, .le?, .gt?, .ge?
+      return ExprError.new("unexpected token #{tok.text.inspect}")
+    end
+  end
+end
+
+private def known_function?(name : String) : Bool
+  case name.downcase
+  when "contains", "startswith", "endswith", "format", "join", "tojson", "fromjson", "case", "success", "failure", "always", "cancelled"
+    true
+  else
+    false
+  end
+end
+
+private def tokenize(source : String) : Array(Token) | ExprError
+  tokens = [] of Token
+  n = source.bytesize
+  i = 0
+  while i < n
+    b = source.byte_at(i)
+    if b == 32_u8 || b == 9_u8 || b == 10_u8 || b == 13_u8
+      i = i + 1
+      next
+    end
+    case b
+    when 40_u8 # '('
+      tokens << Token.new(TokKind::LParen, "(")
+      i = i + 1
+    when 41_u8 # ')'
+      tokens << Token.new(TokKind::RParen, ")")
+      i = i + 1
+    when 91_u8 # '['
+      tokens << Token.new(TokKind::LBracket, "[")
+      i = i + 1
+    when 93_u8 # ']'
+      tokens << Token.new(TokKind::RBracket, "]")
+      i = i + 1
+    when 46_u8 # '.'
+      tokens << Token.new(TokKind::Dot, ".")
+      i = i + 1
+    when 44_u8 # ','
+      tokens << Token.new(TokKind::Comma, ",")
+      i = i + 1
+    when 42_u8 # '*'
+      tokens << Token.new(TokKind::Star, "*")
+      i = i + 1
+    when 33_u8 # '!'
+      if i + 1 < n && source.byte_at(i + 1) == 61_u8
+        tokens << Token.new(TokKind::Ne, "!=")
+        i = i + 2
+      else
+        tokens << Token.new(TokKind::Not, "!")
+        i = i + 1
+      end
+    when 61_u8 # '='
+      if i + 1 < n && source.byte_at(i + 1) == 61_u8
+        tokens << Token.new(TokKind::Eq, "==")
+        i = i + 2
+      else
+        return ExprError.new("unexpected '=' in expression; use '=='")
+      end
+    when 38_u8 # '&'
+      if i + 1 < n && source.byte_at(i + 1) == 38_u8
+        tokens << Token.new(TokKind::And, "&&")
+        i = i + 2
+      else
+        return ExprError.new("unexpected '&' in expression; use '&&'")
+      end
+    when 124_u8 # '|'
+      if i + 1 < n && source.byte_at(i + 1) == 124_u8
+        tokens << Token.new(TokKind::Or, "||")
+        i = i + 2
+      else
+        return ExprError.new("unexpected '|' in expression; use '||'")
+      end
+    when 60_u8 # '<'
+      if i + 1 < n && source.byte_at(i + 1) == 61_u8
+        tokens << Token.new(TokKind::Le, "<=")
+        i = i + 2
+      else
+        tokens << Token.new(TokKind::Lt, "<")
+        i = i + 1
+      end
+    when 62_u8 # '>'
+      if i + 1 < n && source.byte_at(i + 1) == 61_u8
+        tokens << Token.new(TokKind::Ge, ">=")
+        i = i + 2
+      else
+        tokens << Token.new(TokKind::Gt, ">")
+        i = i + 1
+      end
+    when 39_u8 # '\''
+      i = i + 1
+      closed = false
+      text = String.build do |buf|
+        while i < n
+          ch = source.byte_at(i)
+          if ch == 39_u8
+            if i + 1 < n && source.byte_at(i + 1) == 39_u8
+              buf << '\''
+              i = i + 2
+            else
+              i = i + 1
+              closed = true
+              break
+            end
+          else
+            buf.write_byte(ch)
+            i = i + 1
+          end
+        end
+      end
+      return ExprError.new("unterminated string literal") unless closed
+      tokens << Token.new(TokKind::String, text)
+    else
+      if b == 45_u8 || (b >= 48_u8 && b <= 57_u8)
+        start = i
+        i = i + 1 if b == 45_u8
+        if i + 1 < n && source.byte_at(i) == 48_u8 && (source.byte_at(i + 1) == 120_u8 || source.byte_at(i + 1) == 88_u8)
+          i = i + 2
+          while i < n && hex_digit?(source.byte_at(i))
+            i = i + 1
+          end
+        else
+          while i < n && digit?(source.byte_at(i))
+            i = i + 1
+          end
+          if i < n && source.byte_at(i) == 46_u8
+            i = i + 1
+            while i < n && digit?(source.byte_at(i))
+              i = i + 1
+            end
+          end
+          if i < n && (source.byte_at(i) == 101_u8 || source.byte_at(i) == 69_u8)
+            i = i + 1
+            if i < n && (source.byte_at(i) == 43_u8 || source.byte_at(i) == 45_u8)
+              i = i + 1
+            end
+            while i < n && digit?(source.byte_at(i))
+              i = i + 1
+            end
+          end
+        end
+        raw_num = source[start, i - start]
+        num = parse_expr_number(raw_num)
+        return ExprError.new("invalid number literal #{raw_num.inspect}") if nan?(num)
+        tokens << Token.new(TokKind::Number, raw_num, num: num)
+      elsif ident_start?(b)
+        start = i
+        i = i + 1
+        while i < n && ident_cont?(source.byte_at(i))
+          i = i + 1
+        end
+        word = source[start, i - start]
+        low = word.downcase
+        if low == "true"
+          tokens << Token.new(TokKind::Bool, word, bool_val: true)
+        elsif low == "false"
+          tokens << Token.new(TokKind::Bool, word, bool_val: false)
+        elsif low == "null"
+          tokens << Token.new(TokKind::Null, word)
+        else
+          tokens << Token.new(TokKind::Ident, word)
+        end
+      else
+        return ExprError.new("unexpected character in expression at byte #{i}")
+      end
+    end
+  end
+  tokens << Token.new(TokKind::Eof, "")
+  tokens
+end
+
+private def format_string(fmt : String, args : Array(ExprValue)) : ExprValue | ExprError
+  n = fmt.bytesize
+  i = 0
+  formatted = String.build do |buf|
+    while i < n
+      b = fmt.byte_at(i)
+      if b == 123_u8 # '{'
+        if i + 1 < n && fmt.byte_at(i + 1) == 123_u8
+          buf << '{'
+          i = i + 2
+        else
+          close = fmt.byte_index("}", i + 1)
+          return ExprError.new("format(): unclosed placeholder") if close.nil?
+          spec = fmt[i + 1, close - (i + 1)]
+          idx = spec.to_i?
+          return ExprError.new("format(): invalid placeholder '#{spec}'") if idx.nil? || idx < 0 || idx >= args.size
+          buf << args[idx].to_str
+          i = close + 1
+        end
+      elsif b == 125_u8 # '}'
+        if i + 1 < n && fmt.byte_at(i + 1) == 125_u8
+          buf << '}'
+          i = i + 2
+        else
+          return ExprError.new("format(): unmatched '}'")
+        end
+      else
+        buf.write_byte(b)
+        i = i + 1
+      end
+    end
+  end
+  ExprValue.string(formatted)
+end
+
+private def parse_expr_number(raw : String) : Float64
+  s = raw.strip
+  return 0.0 if s.empty?
+  low = s.downcase
+  if low == "nan"
+    return nan_f64
+  elsif low == "infinity"
+    return 1.0 / 0.0
+  elsif low == "-infinity"
+    return -1.0 / 0.0
+  end
+  if low.starts_with?("0x") || low.starts_with?("-0x")
+    neg = low.starts_with?("-")
+    hex = neg ? low[3, low.bytesize - 3] : low[2, low.bytesize - 2]
+    return nan_f64 if hex.empty?
+    acc = 0.0
+    k = 0
+    while k < hex.bytesize
+      d = hex_val(hex.byte_at(k))
+      return nan_f64 if d < 0
+      acc = acc * 16.0 + d.to_f
+      k = k + 1
+    end
+    return neg ? -acc : acc
+  end
+  parsed = JSON.parse?(s)
+  return nan_f64 if parsed.nil?
+  if iv = parsed.as_i64?
+    return iv.to_f
+  elsif fv = parsed.as_f?
+    return fv
+  end
+  nan_f64
+end
+
+private def format_number(v : Float64) : String
+  return "NaN" if nan?(v)
+  return "Infinity" if v > 0.0 && inf?(v)
+  return "-Infinity" if v < 0.0 && inf?(v)
+  return "0" if v == 0.0
+  if v >= -9007199254740992.0 && v <= 9007199254740992.0
+    iv = v.to_i64
+    return iv.to_s if iv.to_f == v
+  end
+  v.to_s
+end
+
+private def nan_f64 : Float64
+  0.0 / 0.0
+end
+
+private def nan?(v : Float64) : Bool
+  v != v
+end
+
+private def inf?(v : Float64) : Bool
+  v == 1.0 / 0.0 || v == -1.0 / 0.0
+end
+
+private def digit?(b : UInt8) : Bool
+  b >= 48_u8 && b <= 57_u8
+end
+
+private def hex_digit?(b : UInt8) : Bool
+  hex_val(b) >= 0
+end
+
+private def hex_val(b : UInt8) : Int32
+  return (b - 48_u8).to_i32 if b >= 48_u8 && b <= 57_u8
+  return (b - 87_u8).to_i32 if b >= 97_u8 && b <= 102_u8
+  return (b - 55_u8).to_i32 if b >= 65_u8 && b <= 70_u8
+  -1
+end
+
+private def ident_start?(b : UInt8) : Bool
+  (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8) || b == 95_u8
+end
+
+private def ident_cont?(b : UInt8) : Bool
+  ident_start?(b) || digit?(b) || b == 45_u8
+end
+
+private def spaces(n : Int32) : String
+  String.build do |b|
+    i = 0
+    while i < n
+      b << ' '
+      i = i + 1
+    end
+  end
+end

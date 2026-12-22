@@ -1,0 +1,23 @@
+module engine/mask_test
+
+import engine/mask::{Masker}
+
+test "masks single-line, multi-line, and regex secrets across outputs" do
+  m = Masker.new
+  m.add_secret("topsecret")
+  m.add_secret("line_one_secret\nline_two_secret\r\n")
+  m.add_secret("")
+  m.add_regex("ghs_[A-Za-z0-9]+")
+
+  assert m.mask("token=topsecret ok") == "token=*** ok"
+  assert m.mask("first=line_one_secret second=line_two_secret") == "first=*** second=***"
+  assert m.mask("auth=ghs_abc123XYZ done") == "auth=*** done"
+  assert m.mask("clean text") == "clean text"
+end
+
+test "masks longer enclosing secret before shorter prefix" do
+  m = Masker.new
+  m.add_secret("abc")
+  m.add_secret("abcdef")
+  assert m.mask("val=abcdef!") == "val=***!"
+end

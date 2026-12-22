@@ -1,0 +1,47 @@
+module engine/template_test
+
+import std/json::{JSON}
+import engine/expr::{EvalContext, ExprValue, JobStatus}
+import engine/template::{TemplateToken, interpolate_string}
+
+test "evaluates TemplateToken literals, expressions, insert directives, and mappings" do
+  ctx = EvalContext.new(JobStatus::Succeeded)
+  gh = ExprValue.object(false)
+  gh.set("token", ExprValue.string("ghs_123"))
+  ctx.set_context("github", gh)
+
+  raw = %({"type":2,"map":[{"Key":"token","Value":{"type":3,"expr":"github.token"}},{"Key":{"type":4,"directive":"insert"},"Value":{"type":3,"expr":"fromJSON('{\\"persist-credentials\\":true}')"}},{"Key":"fetch-depth","Value":1}]})
+  tok = TemplateToken.from_any(JSON.parse(raw))
+  assert tok.is_a?(TemplateToken)
+  if tok.is_a?(TemplateToken)
+    evaluated = tok.eval(ctx)
+    assert evaluated.is_a?(ExprValue)
+    if evaluated.is_a?(ExprValue)
+      if tok_v = evaluated.get("token")
+        assert tok_v.to_str == "ghs_123"
+      else
+        assert false
+      end
+      if pc_v = evaluated.get("persist-credentials")
+        assert pc_v.to_str == "true"
+      else
+        assert false
+      end
+      if fd_v = evaluated.get("fetch-depth")
+        assert fd_v.to_str == "1"
+      else
+        assert false
+      end
+    end
+  end
+end
+
+test "interpolates ${{ expr }} inside raw YAML strings" do
+  ctx = EvalContext.new(JobStatus::Succeeded)
+  inputs = ExprValue.object(false)
+  inputs.set("path", ExprValue.string("src/'main'"))
+  ctx.set_context("inputs", inputs)
+
+  out_str = interpolate_string("path=${{ inputs.path }} status=${{ success() }}", ctx)
+  assert out_str == "path=src/'main' status=true"
+end

@@ -1,0 +1,210 @@
+# Runner workspace layout and file commands (GITHUB_ENV, GITHUB_PATH, GITHUB_OUTPUT, GITHUB_STATE, GITHUB_STEP_SUMMARY).
+module engine/files
+
+import std/dir::{Dir}
+import std/file::{File, IOError}
+import std/path::{Path}
+
+pub STEP_SUMMARY_LIMIT = 1048576
+
+pub struct FileCommandError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for FileCommandError
+  def message : String
+    @message
+  end
+end
+
+pub struct WorkspaceLayout
+  getter root_work : String
+  getter repo_work : String
+  getter temp_dir : String
+  getter actions_dir : String
+  getter tools_dir : String
+  getter file_commands_dir : String
+
+  def initialize(
+    @root_work : String,
+    @repo_work : String,
+    @temp_dir : String,
+    @actions_dir : String,
+    @tools_dir : String,
+    @file_commands_dir : String,
+  )
+  end
+
+  pub def self.prepare(work_dir : String, tools_dir : String, repo_full_name : String) : WorkspaceLayout
+    repo_name = repo_leaf(repo_full_name)
+    repo_work = Path[work_dir, repo_name, repo_name].to_s
+    temp_dir = Path[work_dir, "_temp"].to_s
+    actions_dir = Path[work_dir, "_actions"].to_s
+    fc_dir = Path[work_dir, "_temp", "_runner_file_commands"].to_s
+
+    [work_dir, repo_work, temp_dir, actions_dir, tools_dir, fc_dir].each do |dir|
+      Dir.mkdir_p(dir)
+    end
+
+    WorkspaceLayout.new(work_dir, repo_work, temp_dir, actions_dir, tools_dir, fc_dir)
+  end
+end
+
+pub struct StepCommandFiles
+  getter env_path : String
+  getter path_path : String
+  getter output_path : String
+  getter state_path : String
+  getter summary_path : String
+
+  def initialize(
+    @env_path : String,
+    @path_path : String,
+    @output_path : String,
+    @state_path : String,
+    @summary_path : String,
+  )
+  end
+
+  pub def self.create(dir : String, suffix : String) : StepCommandFiles | IOError
+    Dir.mkdir_p(dir)
+    env_p = Path[dir, "set_env_#{suffix}"].to_s
+    path_p = Path[dir, "add_path_#{suffix}"].to_s
+    out_p = Path[dir, "set_output_#{suffix}"].to_s
+    state_p = Path[dir, "save_state_#{suffix}"].to_s
+    sum_p = Path[dir, "step_summary_#{suffix}"].to_s
+
+    [env_p, path_p, out_p, state_p, sum_p].each do |p|
+      File.write?(p, "")!
+    end
+    StepCommandFiles.new(env_p, path_p, out_p, state_p, sum_p)
+  end
+end
+
+pub struct EnvPair
+  getter key : String
+  getter value : String
+
+  def initialize(@key : String, @value : String)
+  end
+end
+
+# Parses GITHUB_ENV / GITHUB_OUTPUT / GITHUB_STATE key-value and heredoc files.
+pub def parse_kv_file(path : String) : Array(EnvPair) | FileCommandError | IOError
+  return [] of EnvPair unless File.exists?(path)
+  content = File.read?(path)!
+  return [] of EnvPair if content.empty?
+
+  # Normalize CRLF so heredoc delimiters and line contents agree on any host.
+  lines = split_lines(content)
+  pairs = [] of EnvPair
+  i = 0
+  while i < lines.size
+    line = lines[i]
+    if line.empty?
+      i = i + 1
+      next
+    end
+
+    heredoc_idx = line.byte_index("<<", 0)
+    eq_idx = line.byte_index("=", 0)
+
+    if !heredoc_idx.nil? && (eq_idx.nil? || heredoc_idx < eq_idx)
+      key = line[0, heredoc_idx]
+      delim = line[heredoc_idx + 2, line.bytesize - (heredoc_idx + 2)]
+      if key.empty?
+        return FileCommandError.new("invalid key in file command line: #{line.inspect}")
+      end
+      if delim.empty?
+        return FileCommandError.new("missing heredoc delimiter for #{key.inspect}")
+      end
+
+      body_lines = [] of String
+      i = i + 1
+      found_close = false
+      while i < lines.size
+        if lines[i] == delim
+          found_close = true
+          i = i + 1
+          break
+        end
+        body_lines << lines[i]
+        i = i + 1
+      end
+      unless found_close
+        return FileCommandError.new("missing closing delimiter #{delim.inspect} for #{key.inspect}")
+      end
+      pairs << EnvPair.new(key, body_lines.join("\n"))
+    elsif !eq_idx.nil?
+      key = line[0, eq_idx]
+      val = line[eq_idx + 1, line.bytesize - (eq_idx + 1)]
+      if key.empty?
+        return FileCommandError.new("empty key in file command line: #{line.inspect}")
+      end
+      pairs << EnvPair.new(key, val)
+      i = i + 1
+    else
+      return FileCommandError.new("invalid file command format: #{line.inspect}")
+    end
+  end
+  pairs
+end
+
+pub def blocked_env_key?(key : String) : Bool
+  key.downcase == "node_options"
+end
+
+pub def read_path_file(path : String) : Array(String) | IOError
+  return [] of String unless File.exists?(path)
+  content = File.read?(path)!
+  lines = split_lines(content)
+  result = [] of String
+  lines.each do |line|
+    result << line unless line.empty?
+  end
+  result
+end
+
+pub def read_step_summary(path : String) : String | FileCommandError | IOError
+  return "" unless File.exists?(path)
+  content = File.read?(path)!
+  if content.bytesize > STEP_SUMMARY_LIMIT
+    return FileCommandError.new("step summary exceeds #{STEP_SUMMARY_LIMIT} bytes")
+  end
+  content
+end
+
+private def repo_leaf(full_name : String) : String
+  trimmed = full_name.strip
+  return "repo" if trimmed.empty?
+  parts = trimmed.split('/')
+  parts[parts.size - 1]
+end
+
+private def split_lines(text : String) : Array(String)
+  lines = [] of String
+  n = text.bytesize
+  start = 0
+  i = 0
+  while i < n
+    b = text.byte_at(i)
+    if b == 10_u8 # '\n'
+      end_idx = (i > start && text.byte_at(i - 1) == 13_u8) ? i - 1 : i
+      lines << text[start, end_idx - start]
+      start = i + 1
+    end
+    i = i + 1
+  end
+  if start < n
+    end_idx = (n > start && text.byte_at(n - 1) == 13_u8) ? n - 1 : n
+    lines << text[start, end_idx - start]
+  end
+  lines
+end

@@ -1,0 +1,84 @@
+module engine/expr_test
+
+import engine/expr::{EvalContext, ExprError, ExprParser, ExprValue, JobStatus}
+
+test "ExpressionParserL0 vectors: recognized vs unrecognized named values and case()" do
+  # Ported from runner/src/Test/L0/Sdk/ExpressionParserL0.cs
+  err1 = ExprParser.parse("github.event.repository.private", ["inputs"])
+  assert err1.is_a?(ExprError)
+  if err1.is_a?(ExprError)
+    assert err1.message.includes?("Unrecognized named-value")
+  end
+
+  ok1 = ExprParser.parse("inputs.foo", ["inputs"])
+  assert !ok1.is_a?(ExprError)
+
+  ok_case = ExprParser.parse("case(github.event_name, 'push', 'Push Event')", ["github"])
+  assert !ok_case.is_a?(ExprError)
+
+  err2 = ExprParser.parse("github.ref", ["inputs"])
+  assert err2.is_a?(ExprError)
+  if err2.is_a?(ExprError)
+    assert err2.message.includes?("Unrecognized named-value")
+  end
+end
+
+test "evaluates operators, truthiness, case-insensitive lookup, and wildcards" do
+  ctx = EvalContext.new(JobStatus::Succeeded)
+  gh = ExprValue.object(false)
+  gh.set("token", ExprValue.string("ghs_tok"))
+  gh.set("event_name", ExprValue.string("workflow_dispatch"))
+  ctx.set_context("github", gh)
+
+  env = ExprValue.object(true)
+  env.set("FOO", ExprValue.string("bar"))
+  ctx.set_context("env", env)
+
+  matrix = ExprValue.object(false)
+  items = ExprValue.array([
+    begin
+      o = ExprValue.object(false)
+      o.set("os", ExprValue.string("ubuntu"))
+      o
+    end,
+    begin
+      o = ExprValue.object(false)
+      o.set("os", ExprValue.string("macos"))
+      o
+    end,
+  ])
+  matrix.set("targets", items)
+  ctx.set_context("matrix", matrix)
+
+  assert ExprParser.eval("GITHUB.TOKEN", ctx).as(ExprValue).to_str == "ghs_tok"
+  assert ExprParser.eval("env.FOO", ctx).as(ExprValue).to_str == "bar"
+  assert ExprParser.eval("env.foo", ctx).as(ExprValue).kind.null?
+
+  assert ExprParser.eval_bool("'Hello' == 'hello'", ctx) == true
+  assert ExprParser.eval_bool("'' || 'fallback'", ctx) == true
+  assert ExprParser.eval("'' || 'fallback'", ctx).as(ExprValue).to_str == "fallback"
+  assert ExprParser.eval("1 && 'yes'", ctx).as(ExprValue).to_str == "yes"
+  assert ExprParser.eval_bool("contains(matrix.targets.*.os, 'MACOS')", ctx) == true
+  assert ExprParser.eval_bool("startsWith(github.event_name, 'WORKFLOW_')", ctx) == true
+  assert ExprParser.eval_bool("endsWith(github.event_name, '_DISPATCH')", ctx) == true
+  assert ExprParser.eval("join(matrix.targets.*.os, ', ')", ctx).as(ExprValue).to_str == "ubuntu, macos"
+  assert ExprParser.eval("format('{0}-{{x}}-{1}', 'a', 42)", ctx).as(ExprValue).to_str == "a-{x}-42"
+  assert ExprParser.eval("case(github.event_name == 'push', 'is_push', 'other')", ctx).as(ExprValue).to_str == "other"
+
+  parsed = ExprParser.eval("fromJSON('{\"a\":[1,true]}').a[1]", ctx)
+  assert parsed.as(ExprValue).bool_val == true
+end
+
+test "evaluates status functions and rejects unsupported functions by name" do
+  assert ExprParser.eval_bool("success()", EvalContext.new(JobStatus::Succeeded)) == true
+  assert ExprParser.eval_bool("failure()", EvalContext.new(JobStatus::Succeeded)) == false
+  assert ExprParser.eval_bool("failure()", EvalContext.new(JobStatus::Failed)) == true
+  assert ExprParser.eval_bool("cancelled()", EvalContext.new(JobStatus::Cancelled)) == true
+  assert ExprParser.eval_bool("always()", EvalContext.new(JobStatus::Cancelled)) == true
+
+  hf = ExprParser.eval("hashFiles('**/package-lock.json')", EvalContext.new(JobStatus::Succeeded))
+  assert hf.is_a?(ExprError)
+  if hf.is_a?(ExprError)
+    assert hf.message.includes?("hashFiles")
+  end
+end

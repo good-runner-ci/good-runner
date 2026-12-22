@@ -1,0 +1,278 @@
+# gr-engine binary entrypoint: run (--work DIR --tools DIR, JIT config on stdin) and guest (S3).
+module cmd/gr_engine/main
+
+import std/env::{ENV}
+import std/file::{File}
+import std/http::{HTTP}
+import std/tls::{TlsConfig, TlsVersion}
+import engine/broker::{BrokerClient, BrokerError, BrokerErrorKind, TaskAgentMessage, TaskAgentSession}
+import engine/jit::{JitConfig, JitError}
+import engine/message::{RunnerJobRequestRef}
+import engine/oauth::{OAuthError, TokenClient}
+import engine/runservice::{RunServiceClient, RunServiceError}
+import engine/steps::{ENGINE_REVISION, StepsError, run_job}
+
+EXIT_OK              = 0
+EXIT_NO_JOB          = 2
+EXIT_PROTOCOL_ERROR  = 3
+EXIT_VERSION_REFUSED = 4
+
+DEFAULT_RUNNER_VERSION = "2.339.0"
+
+def main : Int32
+  args = Program.args
+  if args.empty?
+    print_err("usage: gr-engine run --work DIR --tools DIR")
+    return EXIT_PROTOCOL_ERROR
+  end
+
+  sub = args[0]
+  if sub == "guest"
+    print_err("gr-engine guest mode is not implemented in E1 (scheduled for S3)")
+    return EXIT_PROTOCOL_ERROR
+  elsif sub != "run"
+    print_err("unknown subcommand #{sub.inspect}; expected 'run'")
+    return EXIT_PROTOCOL_ERROR
+  end
+
+  work_dir = ""
+  tools_dir = ""
+  jit_arg = ""
+
+  i = 1
+  while i < args.size
+    arg = args[i]
+    if arg == "--work" && i + 1 < args.size
+      work_dir = args[i + 1]
+      i = i + 2
+    elsif arg == "--tools" && i + 1 < args.size
+      tools_dir = args[i + 1]
+      i = i + 2
+    elsif arg == "--jitconfig" && i + 1 < args.size
+      jit_arg = args[i + 1]
+      i = i + 2
+    else
+      print_err("unknown or incomplete argument #{arg.inspect}")
+      return EXIT_PROTOCOL_ERROR
+    end
+  end
+
+  if work_dir.empty? || tools_dir.empty?
+    print_err("both --work DIR and --tools DIR are required")
+    return EXIT_PROTOCOL_ERROR
+  end
+
+  tls_cfg = TlsConfig.new
+  tls_cfg.min_version = TlsVersion::TLS12
+  tls_cfg.alpn = ["http/1.1"]
+  HTTP.tls_config = tls_cfg
+
+  raw_jit = jit_arg
+  if raw_jit.empty?
+    raw_jit = ENV["ACTIONS_RUNNER_INPUT_JITCONFIG"]? || ""
+  end
+  if raw_jit.empty?
+    raw_jit = read_stdin_all
+  end
+
+  cfg = JitConfig.parse(raw_jit)
+  if cfg.is_a?(JitError)
+    print_err("invalid JIT config: #{cfg.message}")
+    return EXIT_PROTOCOL_ERROR
+  end
+
+  unless cfg.runner.use_v2_flow && !cfg.runner.server_url_v2.empty?
+    print_err("only Broker V2 JIT runners (useV2Flow + serverUrlV2) are supported in E1")
+    return EXIT_PROTOCOL_ERROR
+  end
+
+  oauth = TokenClient.from_jit(cfg.credentials, cfg.rsa_params, cfg.runner.server_url_v2)
+  if oauth.is_a?(OAuthError)
+    print_err("OAuth initialization failed: #{oauth.message}")
+    return EXIT_PROTOCOL_ERROR
+  end
+
+  runner_version = ENV["GOOD_RUNNER_VERSION"]? || DEFAULT_RUNNER_VERSION
+  broker = BrokerClient.new(cfg.runner.server_url_v2, oauth)
+  os_desc = "Linux"
+  runner_os = "Linux"
+  runner_arch = "ARM64"
+
+  sess_res = broker.create_session(
+    "#{cfg.runner.agent_name} (#{ENGINE_REVISION})",
+    cfg.runner.agent_id,
+    cfg.runner.agent_name,
+    runner_version,
+    os_desc
+  )
+  case sess_res
+  in BrokerError
+    print_err("broker create_session failed: #{sess_res.message}")
+    return sess_res.kind == BrokerErrorKind::VersionRefused ? EXIT_VERSION_REFUSED : EXIT_PROTOCOL_ERROR
+  in Error
+    print_err("broker create_session failed: #{sess_res.message}")
+    return EXIT_PROTOCOL_ERROR
+  in TaskAgentSession
+    nil
+  end
+
+  session_id = sess_res.session_id
+  poll_status = "Online"
+  max_empty_polls = 12
+  empty_polls = 0
+
+  while true
+    msg_res = broker.get_message(
+      session_id,
+      poll_status,
+      runner_version,
+      runner_os,
+      runner_arch,
+      cfg.runner.disable_update
+    )
+    case msg_res
+    in BrokerError
+      broker.delete_session(session_id)
+      print_err("broker get_message failed: #{msg_res.message}")
+      return EXIT_VERSION_REFUSED if msg_res.kind == BrokerErrorKind::VersionRefused
+      return EXIT_NO_JOB if msg_res.kind == BrokerErrorKind::NotFound
+      return EXIT_PROTOCOL_ERROR
+    in Error
+      broker.delete_session(session_id)
+      print_err("broker get_message error: #{msg_res.message}")
+      return EXIT_PROTOCOL_ERROR
+    in Nil
+      empty_polls = empty_polls + 1
+      if empty_polls >= max_empty_polls
+        broker.delete_session(session_id)
+        return EXIT_NO_JOB
+      end
+      next
+    in TaskAgentMessage
+      msg = msg_res
+      if msg.message_type == "RunnerJobRequest"
+        req_ref = RunnerJobRequestRef.from_json_text(msg.body)
+        if req_ref.is_a?(Error)
+          broker.delete_session(session_id)
+          print_err("invalid RunnerJobRequest body: #{req_ref.message}")
+          return EXIT_PROTOCOL_ERROR
+        end
+
+        if req_ref.should_acknowledge
+          ack_res = broker.acknowledge(
+            session_id,
+            req_ref.runner_request_id,
+            "Busy",
+            runner_version,
+            runner_os,
+            runner_arch
+          )
+          if ack_res.is_a?(BrokerError)
+            broker.delete_session(session_id)
+            if ack_res.kind == BrokerErrorKind::JobNotFound
+              return EXIT_NO_JOB
+            end
+            print_err("acknowledge failed: #{ack_res.message}")
+            return EXIT_PROTOCOL_ERROR
+          elsif ack_res.is_a?(Error)
+            broker.delete_session(session_id)
+            print_err("acknowledge failed: #{ack_res.message}")
+            return EXIT_PROTOCOL_ERROR
+          end
+        end
+
+        tok_res = oauth.token
+        if tok_res.is_a?(Error)
+          broker.delete_session(session_id)
+          print_err("OAuth token failed before acquirejob: #{tok_res.message}")
+          return EXIT_PROTOCOL_ERROR
+        end
+
+        if req_ref.run_service_url.empty?
+          broker.delete_session(session_id)
+          print_err("RunnerJobRequest missing run_service_url (legacy V1 unsupported in E1)")
+          return EXIT_PROTOCOL_ERROR
+        end
+
+        job_msg = RunServiceClient.acquire_job(
+          req_ref.run_service_url,
+          tok_res,
+          req_ref.runner_request_id,
+          runner_os,
+          req_ref.billing_owner_id
+        )
+        if job_msg.is_a?(RunServiceError)
+          broker.delete_session(session_id)
+          if job_msg.status == 404 || job_msg.status == 409 || job_msg.status == 422
+            return EXIT_NO_JOB
+          end
+          print_err("acquirejob failed: #{job_msg.message}")
+          return EXIT_PROTOCOL_ERROR
+        elsif job_msg.is_a?(Error)
+          broker.delete_session(session_id)
+          print_err("acquirejob decode failed: #{job_msg.message}")
+          return EXIT_PROTOCOL_ERROR
+        end
+
+        cancel_ch = Channel(Bool).new(1)
+        stop_poll_ch = Channel(Bool).new(1)
+        job_id = job_msg.job_id
+
+        group do |g|
+          # Cancellation listener while job runs.
+          g.spawn(unit: :same) do
+            loop do
+              stop_now = false
+              select
+              when stop_poll_ch.receive
+                stop_now = true
+              when timeout(100)
+                nil
+              end
+              break if stop_now
+              c_res = broker.get_message(session_id, "Busy", runner_version, runner_os, runner_arch, cfg.runner.disable_update)
+              if c_res.is_a?(TaskAgentMessage)
+                if c_res.message_type == "JobCancellation"
+                  _ = cancel_ch.send(true)
+                  break
+                end
+              elsif c_res.is_a?(BrokerError)
+                break
+              end
+            end
+            0
+          end
+
+          run_res = run_job(job_msg, work_dir, tools_dir, cfg.runner.agent_name, cancel_ch)
+          _ = stop_poll_ch.send(true)
+          _ = stop_poll_ch.close
+
+          broker.delete_session(session_id)
+          if run_res.is_a?(StepsError)
+            print_err("job execution failed: #{run_res.message}")
+            return EXIT_PROTOCOL_ERROR
+          end
+          return EXIT_OK
+        end
+      end
+    end
+  end
+
+  EXIT_NO_JOB
+end
+
+private def print_err(msg : String) : Nil
+  f = File.open?("/dev/stderr", "w")
+  if f.is_a?(Std::File::FileIO)
+    _ = f.write?("#{msg}\n")
+    _ = f.close?
+  else
+    puts msg
+  end
+end
+
+private def read_stdin_all : String
+  STDIN.read_all
+end
+
+exit main

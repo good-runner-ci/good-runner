@@ -1,0 +1,257 @@
+# GitHub Actions Broker V2 client (/session, /message, /acknowledge).
+module engine/broker
+
+import std/http::{HTTP, HTTPError, Response}
+import std/json::{Any, JSON}
+import std/socket::{SocketError}
+import std/uri::{URI}
+import engine/oauth::{OAuthError, TokenClient}
+
+pub enum BrokerErrorKind
+  VersionRefused
+  SessionExpired
+  JobNotFound
+  NotFound
+  Unauthorized
+  HttpFailure
+  ProtocolError
+end
+
+pub struct BrokerError
+  getter kind : BrokerErrorKind
+  getter message : String
+
+  def initialize(@kind : BrokerErrorKind, @message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for BrokerError
+  def message : String
+    @message
+  end
+end
+
+pub struct TaskAgentSession
+  getter session_id : String
+
+  def initialize(@session_id : String)
+  end
+end
+
+pub struct TaskAgentMessage
+  getter message_id : Int64
+  getter message_type : String
+  getter body : String
+
+  def initialize(@message_id : Int64, @message_type : String, @body : String)
+  end
+end
+
+pub class BrokerClient
+  @base_url : String
+  @oauth : TokenClient
+
+  def initialize(base_url : String, @oauth : TokenClient)
+    @base_url = trim_trailing_slash(base_url)
+  end
+
+  pub def create_session(
+    owner_name : String,
+    agent_id : Int64,
+    agent_name : String,
+    runner_version : String,
+    os_description : String,
+  ) : TaskAgentSession | BrokerError | OAuthError | Cancelled | SocketError | HTTPError
+    payload = JSON.build do |b|
+      b.object do
+        b.field("ownerName", owner_name)
+        b.field("brokerSession", true)
+        b.field("agent") do
+          b.object do
+            b.field("id", agent_id)
+            b.field("name", agent_name)
+            b.field("version", runner_version)
+            b.field("osDescription", os_description)
+          end
+        end
+      end
+    end
+
+    resp = authed_request("POST", "#{@base_url}/session", payload)!
+    if resp.status < 200 || resp.status >= 300
+      return classify_broker_error(resp.status, resp.body, "create broker session")
+    end
+
+    parsed = JSON.parse?(resp.body)
+    obj = parsed ? parsed.as_h? : nil
+    if obj.nil?
+      return BrokerError.new(BrokerErrorKind::ProtocolError, "invalid JSON from POST /session")
+    end
+    sid = str_ci(obj, "sessionId", "")
+    if sid.empty?
+      return BrokerError.new(BrokerErrorKind::ProtocolError, "missing sessionId in POST /session response")
+    end
+    TaskAgentSession.new(sid)
+  end
+
+  pub def get_message(
+    session_id : String,
+    status : String,
+    runner_version : String,
+    os : String,
+    arch : String,
+    disable_update : Bool,
+  ) : TaskAgentMessage? | BrokerError | OAuthError | Cancelled | SocketError | HTTPError
+    q = "sessionId=#{URI.encode_www_form(session_id)}" \
+        "&status=#{URI.encode_www_form(status)}" \
+        "&runnerVersion=#{URI.encode_www_form(runner_version)}" \
+        "&os=#{URI.encode_www_form(os)}" \
+        "&architecture=#{URI.encode_www_form(arch)}" \
+        "&disableUpdate=#{disable_update ? "true" : "false"}"
+    url = "#{@base_url}/message?#{q}"
+
+    resp = authed_request("GET", url, "")!
+    if resp.status == 204
+      return nil
+    end
+    if resp.status >= 200 && resp.status < 300
+      trimmed = resp.body.strip
+      return nil if trimmed.empty? || trimmed == "null"
+      parsed = JSON.parse?(trimmed)
+      obj = parsed ? parsed.as_h? : nil
+      if obj.nil?
+        return BrokerError.new(BrokerErrorKind::ProtocolError, "invalid JSON from GET /message")
+      end
+      msg_id = int_ci(obj, "messageId", 0_i64)
+      msg_type = str_ci(obj, "messageType", "")
+      body = str_ci(obj, "body", "")
+      if msg_type.empty?
+        return BrokerError.new(BrokerErrorKind::ProtocolError, "missing messageType in GET /message")
+      end
+      return TaskAgentMessage.new(msg_id, msg_type, body)
+    end
+
+    classify_broker_error(resp.status, resp.body, "get broker message")
+  end
+
+  pub def acknowledge(
+    session_id : String,
+    runner_request_id : String,
+    status : String,
+    runner_version : String,
+    os : String,
+    arch : String,
+  ) : Nil | BrokerError | OAuthError | Cancelled | SocketError | HTTPError
+    q = "sessionId=#{URI.encode_www_form(session_id)}" \
+        "&status=#{URI.encode_www_form(status)}" \
+        "&runnerVersion=#{URI.encode_www_form(runner_version)}" \
+        "&os=#{URI.encode_www_form(os)}" \
+        "&architecture=#{URI.encode_www_form(arch)}"
+    url = "#{@base_url}/acknowledge?#{q}"
+    payload = JSON.build do |b|
+      b.object do
+        b.field("runnerRequestId", runner_request_id)
+      end
+    end
+
+    resp = authed_request("POST", url, payload)!
+    return nil if resp.status >= 200 && resp.status < 300
+    classify_broker_error(resp.status, resp.body, "acknowledge runner request")
+  end
+
+  pub def delete_session(session_id : String) : Nil
+    return if session_id.empty?
+    tok = @oauth.token
+    return unless tok.is_a?(String)
+    url = "#{@base_url}/session?sessionId=#{URI.encode_www_form(session_id)}"
+    headers = {
+      "Authorization" => "Bearer #{tok}",
+      "Accept"        => "application/json",
+      "User-Agent"    => "good-runner/0.1.0",
+    }
+    _ = HTTP.request("DELETE", url, headers: headers, timeout_ms: 5000)
+    nil
+  end
+
+  private def authed_request(method : String, url : String, body : String) : Response | OAuthError | Cancelled | SocketError | HTTPError
+    tok = @oauth.token!
+    headers = build_headers(tok, !body.empty?)
+    resp = HTTP.request(method, url, headers: headers, body: body, timeout_ms: 65000)!
+    if resp.status == 401
+      tok2 = @oauth.token(force_refresh: true)!
+      headers2 = build_headers(tok2, !body.empty?)
+      resp = HTTP.request(method, url, headers: headers2, body: body, timeout_ms: 65000)!
+    end
+    resp
+  end
+
+  private def build_headers(tok : String, has_body : Bool) : Hash(String, String)
+    headers = {
+      "Authorization" => "Bearer #{tok}",
+      "Accept"        => "application/json",
+      "User-Agent"    => "good-runner/0.1.0",
+    }
+    headers["Content-Type"] = "application/json" if has_body
+    headers
+  end
+end
+
+private def classify_broker_error(status : Int32, body : String, op : String) : BrokerError
+  kind_str = ""
+  msg = ""
+  if parsed = JSON.parse?(body)
+    if obj = parsed.as_h?
+      kind_str = str_ci(obj, "errorKind", "")
+      kind_str = str_ci(obj, "typeName", "") if kind_str.empty?
+      msg = str_ci(obj, "message", "")
+    end
+  end
+  detail = msg.empty? ? "#{op} failed with HTTP #{status}" : msg
+  low = kind_str.downcase
+  if low.includes?("runnerversiontooold") || low.includes?("version")
+    return BrokerError.new(BrokerErrorKind::VersionRefused, detail)
+  elsif low.includes?("runnersessioninvalid") || low.includes?("sessionexpired")
+    return BrokerError.new(BrokerErrorKind::SessionExpired, detail)
+  elsif low.includes?("acknowledgejobnotfound")
+    return BrokerError.new(BrokerErrorKind::JobNotFound, detail)
+  elsif low.includes?("runnernotfound") || low.includes?("deprovisioned") || status == 404
+    return BrokerError.new(BrokerErrorKind::NotFound, detail)
+  elsif status == 401 || status == 403
+    return BrokerError.new(BrokerErrorKind::Unauthorized, detail)
+  end
+  BrokerError.new(BrokerErrorKind::HttpFailure, detail)
+end
+
+private def trim_trailing_slash(url : String) : String
+  end_pos = url.bytesize
+  while end_pos > 0 && url.byte_at(end_pos - 1) == 47_u8
+    end_pos = end_pos - 1
+  end
+  url[0, end_pos]
+end
+
+private def str_ci(obj : Hash(String, Any), key : String, default : String) : String
+  if v = obj[key]?
+    return v.as_s? || default
+  end
+  low = key.downcase
+  obj.each do |k, v|
+    return v.as_s? || default if k.downcase == low
+  end
+  default
+end
+
+private def int_ci(obj : Hash(String, Any), key : String, default : Int64) : Int64
+  if v = obj[key]?
+    return v.as_i64? || default
+  end
+  low = key.downcase
+  obj.each do |k, v|
+    return v.as_i64? || default if k.downcase == low
+  end
+  default
+end

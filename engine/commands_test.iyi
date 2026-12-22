@@ -1,0 +1,65 @@
+module engine/commands_test
+
+import engine/commands::{CommandProcessor, try_parse_v1, try_parse_v2}
+import engine/mask::{Masker}
+
+test "ActionCommandL0 vectors: V1 ##[cmd] and V2 ::cmd:: escaping" do
+  c1 = try_parse_v1("##[do-something k1=%3B=%0D=%0A=%5D;]%3B-%0D-%0A-%5D")
+  assert !c1.nil?
+  if c1
+    assert c1.command == "do-something"
+    assert c1.properties["k1"] == ";=\r=\n=]"
+    assert c1.data == ";-\r-\n-]"
+  end
+
+  c1_prefix = try_parse_v1(">>>   ##[do-something k1=v1;]msg")
+  assert !c1_prefix.nil?
+  if c1_prefix
+    assert c1_prefix.properties["k1"] == "v1"
+    assert c1_prefix.data == "msg"
+  end
+
+  c2 = try_parse_v2("::do-something k1=;=%2C=%0D=%0A=]=%3A,::;-%0D-%0A-]-:-,")
+  assert !c2.nil?
+  if c2
+    assert c2.command == "do-something"
+    assert c2.properties["k1"] == ";=,=\r=\n=]=:"
+    assert c2.data == ";-\r-\n-]-:-,"
+  end
+
+  c2_double = try_parse_v2("::do-something k1=;=%252C=%250D=%250A=]=%253A,::;-%250D-%250A-]-:-,")
+  assert !c2_double.nil?
+  if c2_double
+    assert c2_double.properties["k1"] == ";=%2C=%0D=%0A=]=%3A"
+    assert c2_double.data == ";-%0D-%0A-]-:-,"
+  end
+
+  assert !try_parse_v2("   ::do-something k1=v1,::msg").nil?
+  assert try_parse_v2("   >>>   ::do-something k1=v1,::msg").nil?
+end
+
+test "CommandProcessor handles add-mask, stop-commands, annotations, and blocks unsecure set-env" do
+  masker = Masker.new
+  cp = CommandProcessor.new(masker, false)
+
+  assert cp.process_line("::add-mask::secret_token_99").nil?
+  assert cp.process_line("printing secret_token_99 here") == "printing *** here"
+
+  assert cp.process_line("::warning file=app.iyi,line=12,title=Warn::bad secret_token_99") == "##[warning]bad ***"
+  assert cp.annotations.size == 1
+  assert cp.annotations[0].level == "warning"
+  assert cp.annotations[0].message == "bad ***"
+  assert cp.annotations[0].file == "app.iyi"
+  assert cp.annotations[0].line == 12_i64
+
+  assert cp.process_line("::stop-commands::end-tok").nil?
+  assert cp.process_line("::warning::ignored while stopped") == "::warning::ignored while stopped"
+  assert cp.annotations.size == 1
+  assert cp.process_line("::end-tok::").nil?
+  assert cp.process_line("::notice::after stop") == "##[notice]after stop"
+  assert cp.annotations.size == 2
+
+  cp.process_line("::set-env name=FOO::bar")
+  assert cp.errors.size == 1
+  assert cp.errors[0].includes?("set-env")
+end

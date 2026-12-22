@@ -1,0 +1,1058 @@
+# Job execution orchestrator for E1 (actions/checkout + run steps + secret masking).
+module engine/steps
+
+import std/base64::{Base64}
+import std/dir::{Dir}
+import std/file::{File, IOError}
+import std/file_utils::{FileUtils}
+import std/json::{JSON}
+import std/path::{Path}
+import std/time::{Time}
+import std/uuid::{UUID}
+import engine/commands::{AnnotationRecord, CommandProcessor}
+import engine/expr::{EvalContext, ExprError, ExprParser, ExprValue, JobStatus}
+import engine/files::{StepCommandFiles, WorkspaceLayout, blocked_env_key?, parse_kv_file, read_path_file, read_step_summary}
+import engine/launch::{ActionDownloadInfo, ActionManifest, LaunchClient, LaunchError}
+import engine/mask::{Masker}
+import engine/message::{AgentJobRequestMessage, JobStep, StepReference, StepSourceType, VariableValue}
+import engine/node::{NodeError, NodeResult, format_input_env_key, run_node_script}
+import engine/results::{CONCLUSION_CANCELLED, CONCLUSION_FAILURE, CONCLUSION_SKIPPED, CONCLUSION_SUCCESS, CONCLUSION_UNKNOWN, ResultsClient, STATUS_COMPLETED, STATUS_IN_PROGRESS, STATUS_PENDING, StepUpdateItem}
+import engine/runservice::{RunServiceClient, StepResultPayload}
+import engine/shell::{ShellError, ShellResult, run_script}
+import engine/template::{TemplateToken, interpolate_string}
+
+pub ENGINE_REVISION = "good-runner-e1/0.1.0"
+
+pub struct StepsError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for StepsError
+  def message : String
+    @message
+  end
+end
+
+struct PreparedAction
+  getter action_dir : String
+  getter manifest : ActionManifest
+
+  def initialize(@action_dir : String, @manifest : ActionManifest)
+  end
+end
+
+class PostEntry
+  getter display_name : String
+  getter action_name : String
+  getter ref : String
+  getter action_dir : String
+  getter manifest : ActionManifest
+  getter inputs : Hash(String, String)
+  getter states : Hash(String, String)
+  getter env_snapshot : Hash(String, String)
+
+  def initialize(
+    @display_name : String,
+    @action_name : String,
+    @ref : String,
+    @action_dir : String,
+    @manifest : ActionManifest,
+    @inputs : Hash(String, String),
+    @states : Hash(String, String),
+    @env_snapshot : Hash(String, String),
+  )
+  end
+end
+
+pub def run_job(
+  msg : AgentJobRequestMessage,
+  work_dir : String,
+  tools_dir : String,
+  runner_name : String,
+  cancel_ch : Channel(Bool),
+) : String | StepsError
+  sys = msg.system_connection
+  if sys.nil?
+    return StepsError.new("AgentJobRequestMessage missing SystemVssConnection endpoint")
+  end
+
+  job_token = sys.access_token
+  vss_url = sys.url
+  results_url = sys.data["ResultsServiceUrl"]? || msg.var("system.github.results_endpoint") || ""
+  launch_url = msg.var("system.github.launch_endpoint") || ""
+  feed_url = sys.data["FeedStreamUrl"]? || ""
+
+  masker = Masker.new
+  masker.add_secret(job_token) unless job_token.empty?
+  msg.variables.each do |_, v|
+    masker.add_secret(v.value) if v.is_secret
+  end
+  msg.mask_hints.each do |hint|
+    if hint.type.downcase == "regex"
+      masker.add_regex(hint.value)
+    else
+      masker.add_secret(hint.value)
+    end
+  end
+  if gh_tok = msg.var("system.github.token")
+    unless gh_tok.empty?
+      masker.add_secret(gh_tok)
+      masker.add_secret(Base64.encode("x-access-token:#{gh_tok}"))
+    end
+  end
+
+  # Renew job lock once before starting steps (per spec & RunnerProtocol).
+  first_renew = RunServiceClient.renew_job(vss_url, job_token, msg.plan_id, msg.job_id)
+  if first_renew.is_a?(Error)
+    return StepsError.new("initial renewjob failed: #{first_renew.message}")
+  end
+
+  results = results_url.empty? ? nil : ResultsClient.new(results_url, job_token, masker)
+  if rc = results
+    rc.connect_feed(feed_url) unless feed_url.empty?
+  end
+
+  repo_full = extract_github_str(msg, "repository")
+  ws = WorkspaceLayout.prepare(work_dir, tools_dir, repo_full)
+  if msg.workspace_clean.downcase == "all"
+    FileUtils.rm_rf(ws.repo_work)
+    Dir.mkdir_p(ws.repo_work)
+  end
+
+  event_path = write_event_json(ws.temp_dir, msg)
+
+  eval_ctx = EvalContext.new(JobStatus::Succeeded)
+  msg.context_data.each do |k, v|
+    eval_ctx.set_context(k, v)
+  end
+  gh_ctx = eval_ctx.get_context("github")
+  unless gh_ctx.kind.object?
+    gh_ctx = ExprValue.object(false)
+    eval_ctx.set_context("github", gh_ctx)
+  end
+  if gh_tok = msg.var("system.github.token")
+    unless gh_tok.empty?
+      gh_ctx.set("token", ExprValue.string(gh_tok))
+      secrets_ctx = eval_ctx.get_context("secrets")
+      unless secrets_ctx.kind.object?
+        secrets_ctx = ExprValue.object(false)
+        eval_ctx.set_context("secrets", secrets_ctx)
+      end
+      if secrets_ctx.get("GITHUB_TOKEN").nil?
+        secrets_ctx.set("GITHUB_TOKEN", ExprValue.string(gh_tok))
+      end
+    end
+  end
+  if gh_job = msg.var("system.github.job")
+    gh_ctx.set("job", ExprValue.string(gh_job)) unless gh_job.empty?
+  end
+  if tok_v = gh_ctx.get("token")
+    tok_s = tok_v.to_str
+    unless tok_s.empty?
+      masker.add_secret(tok_s)
+      masker.add_secret(Base64.encode("x-access-token:#{tok_s}"))
+    end
+  end
+
+  runner_ctx = ExprValue.object(false)
+  runner_ctx.set("os", ExprValue.string("Linux"))
+  runner_ctx.set("arch", ExprValue.string("ARM64"))
+  runner_ctx.set("name", ExprValue.string(runner_name))
+  runner_ctx.set("temp", ExprValue.string(ws.temp_dir))
+  runner_ctx.set("tool_cache", ExprValue.string(ws.tools_dir))
+  runner_ctx.set("workspace", ExprValue.string(ws.repo_work))
+  runner_ctx.set("environment", ExprValue.string(msg.var("system.runnerEnvironment") || "self-hosted"))
+  runner_ctx.set("debug", ExprValue.string(msg.var_bool?("ACTIONS_STEP_DEBUG") ? "1" : ""))
+  eval_ctx.set_context("runner", runner_ctx)
+
+  job_ctx = ExprValue.object(false)
+  job_ctx.set("status", ExprValue.string("success"))
+  eval_ctx.set_context("job", job_ctx)
+
+  steps_ctx = ExprValue.object(false)
+  eval_ctx.set_context("steps", steps_ctx)
+
+  job_env = {} of String => String
+  env_ctx = ExprValue.object(true)
+  msg.environment_variables.each do |tok|
+    evaluated = tok.eval_string_map(eval_ctx, case_sensitive: true)
+    if evaluated.is_a?(Hash)
+      evaluated.each do |k, v|
+        job_env[k] = v
+        env_ctx.set(k, ExprValue.string(v))
+      end
+    end
+  end
+  eval_ctx.set_context("env", env_ctx)
+
+  default_shell = ""
+  default_workdir = ""
+  msg.defaults.each do |tok|
+    val = tok.eval(eval_ctx)
+    if val.is_a?(ExprValue) && val.kind.object?
+      if run_obj = val.get("run")
+        if run_obj.kind.object?
+          if sh = run_obj.get("shell")
+            default_shell = sh.to_str unless sh.kind.null?
+          end
+          if wd = run_obj.get("working-directory")
+            default_workdir = wd.to_str unless wd.kind.null?
+          end
+        end
+      end
+    end
+  end
+
+  stop_renew_ch = Channel(Bool).new(1)
+  step_results = [] of StepResultPayload
+  job_annotations = [] of AnnotationRecord
+  job_log_lines = [] of String
+  job_status = JobStatus::Succeeded
+
+  group do |g|
+    # 60s lock renewal heartbeat.
+    g.spawn(unit: :same) do
+      loop do
+        done = false
+        select
+        when stop_renew_ch.receive
+          done = true
+        when timeout(60000)
+          _ = RunServiceClient.renew_job(vss_url, job_token, msg.plan_id, msg.job_id)
+        end
+        break if done
+      end
+      0
+    end
+
+    # Fail loudly if job-level container features are requested in E1.
+    if msg.has_job_container
+      err_line = "unsupported workflow feature 'job container' in E1"
+      job_log_lines << err_line
+      job_annotations << AnnotationRecord.new("failure", err_line)
+      job_status = JobStatus::Failed
+    elsif msg.has_service_containers
+      err_line = "unsupported workflow feature 'service containers' in E1"
+      job_log_lines << err_line
+      job_annotations << AnnotationRecord.new("failure", err_line)
+      job_status = JobStatus::Failed
+    else
+      # Pre-resolve remote repository actions via LaunchService.
+      repo_refs = [] of StepReference
+      seen_refs = {} of String => Bool
+      msg.steps.each do |st|
+        if st.reference.type == StepSourceType::Repository && st.reference.repository_type.downcase != "self"
+          key = action_key(st.reference)
+          unless seen_refs.has_key?(key)
+            seen_refs[key] = true
+            repo_refs << st.reference
+          end
+        end
+      end
+
+      download_map = {} of String => ActionDownloadInfo
+      resolve_err_msg = ""
+      if !repo_refs.empty?
+        if launch_url.empty?
+          resolve_err_msg = "missing system.github.launch_endpoint for resolving repository actions"
+        else
+          resolved = LaunchClient.resolve_actions(launch_url, job_token, msg.plan_id, msg.job_id, repo_refs)
+          if resolved.is_a?(Error)
+            resolve_err_msg = "failed to resolve actions: #{resolved.message}"
+          else
+            download_map = resolved
+          end
+        end
+      end
+
+      if rc = results
+        pending_items = [] of StepUpdateItem
+        idx = 1
+        msg.steps.each do |st|
+          dname = resolve_step_display_name(st, eval_ctx)
+          pending_items << StepUpdateItem.new(st.id, idx, dname, STATUS_PENDING)
+          idx = idx + 1
+        end
+        _ = rc.update_steps(msg.plan_id, msg.job_id, pending_items) unless pending_items.empty?
+      end
+
+      prepend_paths = [] of String
+      prepared_actions = {} of String => PreparedAction
+      post_queue = [] of PostEntry
+      step_num = 1
+
+      msg.steps.each do |st|
+        dname = resolve_step_display_name(st, eval_ctx)
+        started_at = Time.utc.to_rfc3339(3)
+        step_lines = [] of String
+        step_annotations = [] of AnnotationRecord
+        step_outputs = {} of String => String
+        step_states = {} of String => String
+
+        if rc = results
+          _ = rc.update_steps(msg.plan_id, msg.job_id, [
+            StepUpdateItem.new(st.id, step_num, dname, STATUS_IN_PROGRESS, started_at: started_at),
+          ])
+        end
+
+        eval_ctx = rebuild_eval_status(eval_ctx, job_status)
+        cond_eval = ExprParser.eval_bool(st.condition.empty? ? "success()" : st.condition, eval_ctx)
+        should_run = st.enabled && (cond_eval.is_a?(Bool) ? cond_eval : false)
+
+        if cond_eval.is_a?(Error)
+          should_run = false
+          step_lines << "condition evaluation failed for #{dname}: #{cond_eval.message}"
+          step_annotations << AnnotationRecord.new("failure", "condition evaluation failed: #{cond_eval.message}")
+          job_status = JobStatus::Failed
+          completed_at = Time.utc.to_rfc3339(3)
+          record_step_completion(results, msg, st.id, step_num, dname, "repository", "", "", "completed", "failed", CONCLUSION_FAILURE, started_at, completed_at, step_lines, step_annotations, step_results, job_log_lines, masker)
+          step_num = step_num + 1
+          next
+        end
+
+        unless should_run
+          completed_at = Time.utc.to_rfc3339(3)
+          record_step_completion(results, msg, st.id, step_num, dname, "", "", "", "completed", "skipped", CONCLUSION_SKIPPED, started_at, completed_at, step_lines, step_annotations, step_results, job_log_lines, masker)
+          update_steps_context(steps_ctx, st.context_name, "skipped", "skipped", step_outputs)
+          step_num = step_num + 1
+          next
+        end
+
+        step_files = StepCommandFiles.create(ws.file_commands_dir, "#{step_num}_#{st.id}")
+        if step_files.is_a?(IOError)
+          step_lines << "failed to create step command files: #{step_files.message}"
+          completed_at = Time.utc.to_rfc3339(3)
+          job_status = JobStatus::Failed
+          record_step_completion(results, msg, st.id, step_num, dname, "", "", "", "completed", "failed", CONCLUSION_FAILURE, started_at, completed_at, step_lines, step_annotations, step_results, job_log_lines, masker)
+          step_num = step_num + 1
+          next
+        end
+
+        step_env = build_step_env(
+          msg,
+          ws,
+          event_path,
+          runner_name,
+          job_env,
+          prepend_paths,
+          step_files,
+          include_runtime_token: st.reference.type == StepSourceType::Repository
+        )
+        if et = st.environment
+          step_env_map = et.eval_string_map(eval_ctx, case_sensitive: true)
+          if step_env_map.is_a?(Hash)
+            step_env_map.each { |k, v| step_env[k] = v }
+          end
+        end
+
+        timeout_ms = eval_timeout_ms(st.timeout_in_minutes, eval_ctx)
+        continue_on_error = eval_bool_token(st.continue_on_error, eval_ctx)
+        allow_unsecure = (step_env["ACTIONS_ALLOW_UNSECURE_COMMANDS"]? || "").downcase == "true"
+        cp = CommandProcessor.new(masker, allow_unsecure)
+
+        step_failed = false
+        step_cancelled = false
+        step_type_str = "script"
+        action_name_str = ""
+        action_ref_str = ""
+        queued_post = nil.as(PostEntry?)
+
+        if st.is_background_control
+          step_lines << "unsupported step type 'BackgroundStepControl' for step #{dname}"
+          step_failed = true
+        elsif st.reference.type == StepSourceType::ContainerRegistry
+          step_type_str = "docker"
+          action_name_str = st.reference.image
+          step_lines << "unsupported docker action 'docker://#{st.reference.image}' in step #{dname} (E4)"
+          step_failed = true
+        elsif st.reference.type == StepSourceType::Unknown
+          step_lines << "unsupported step reference '#{st.reference.raw_type}' in step #{dname}"
+          step_failed = true
+        elsif st.reference.type == StepSourceType::Repository
+          step_type_str = "repository"
+          action_name_str = st.reference.name
+          action_ref_str = st.reference.ref
+          if st.reference.repository_type.downcase == "self"
+            step_lines << "unsupported local repository action '#{st.reference.path}' in step #{dname} (E2)"
+            step_failed = true
+          elsif !resolve_err_msg.empty?
+            step_lines << resolve_err_msg
+            step_failed = true
+          else
+            key = action_key(st.reference)
+            prep = prepared_actions[key]?
+            if prep.nil?
+              dl_info = download_map[key]?
+              if dl_info.nil?
+                step_lines << "action #{key} missing from LaunchService resolution response"
+                step_failed = true
+              else
+                dest = Path[ws.actions_dir, sanitize_path(st.reference.name), sanitize_path(st.reference.ref)].to_s
+                gh_tok = extract_github_str(msg, "token")
+                extracted = LaunchClient.download_and_extract(dl_info, gh_tok, dest, st.reference.path)
+                if extracted.is_a?(Error)
+                  step_lines << "failed to download action #{key}: #{extracted.message}"
+                  step_failed = true
+                else
+                  manifest = ActionManifest.load_from_dir(extracted)
+                  if manifest.is_a?(Error)
+                    step_lines << "unsupported or invalid action #{key}: #{manifest.message}"
+                    step_failed = true
+                  else
+                    prep = PreparedAction.new(extracted, manifest)
+                    prepared_actions[key] = prep
+                  end
+                end
+              end
+            end
+
+            if prep && !step_failed
+              inputs_map = eval_action_inputs(st.inputs, prep.manifest, eval_ctx)
+              inputs_map.each do |ik, iv|
+                step_env[format_input_env_key(ik)] = iv
+              end
+              step_env["GITHUB_ACTION"] = st.context_name.empty? ? st.id : st.context_name
+              step_env["GITHUB_ACTION_PATH"] = prep.action_dir
+              step_env["GITHUB_ACTION_REF"] = st.reference.ref
+              step_env["GITHUB_ACTION_REPOSITORY"] = st.reference.name
+
+              # Run pre step if present and pre-if holds.
+              if !prep.manifest.pre.empty?
+                pre_cond = interpolate_string(prep.manifest.pre_if, eval_ctx)
+                run_pre = true
+                if pre_cond.is_a?(String)
+                  pc_eval = ExprParser.eval_bool(pre_cond, eval_ctx)
+                  run_pre = pc_eval.is_a?(Bool) ? pc_eval : true
+                end
+                if run_pre
+                  pre_res = run_node_script(prep.action_dir, prep.manifest.pre, ws.repo_work, step_env, cp, timeout_ms, cancel_ch)
+                  case pre_res
+                  in NodeResult
+                    pre_res.lines.each { |l| step_lines << l }
+                    step_cancelled = true if pre_res.cancelled
+                    step_failed = true if pre_res.exit_code != 0 || pre_res.timed_out
+                  in Error
+                    step_lines << "pre step failed for #{key}: #{pre_res.message}"
+                    step_failed = true
+                  end
+                end
+              end
+
+              # Run main step unless pre failed/cancelled.
+              unless step_failed || step_cancelled
+                main_res = run_node_script(prep.action_dir, prep.manifest.main, ws.repo_work, step_env, cp, timeout_ms, cancel_ch)
+                case main_res
+                in NodeResult
+                  main_res.lines.each { |l| step_lines << l }
+                  step_cancelled = true if main_res.cancelled
+                  step_failed = true if main_res.exit_code != 0 || main_res.timed_out
+                in Error
+                  step_lines << "action #{key} failed: #{main_res.message}"
+                  step_failed = true
+                end
+              end
+
+              # Queue post step even if main failed (post-if decides later).
+              unless prep.manifest.post.empty?
+                pe_new = PostEntry.new(
+                  "Post #{dname}",
+                  st.reference.name,
+                  st.reference.ref,
+                  prep.action_dir,
+                  prep.manifest,
+                  inputs_map,
+                  step_states,
+                  step_env
+                )
+                post_queue << pe_new
+                queued_post = pe_new
+              end
+            end
+          end
+        else
+          # Script (run:) step.
+          script_text = ""
+          shell_name = default_shell
+          workdir = default_workdir.empty? ? ws.repo_work : resolve_workdir(ws.repo_work, default_workdir)
+
+          if inp_tok = st.inputs
+            inp_map = inp_tok.eval_string_map(eval_ctx, case_sensitive: false)
+            if inp_map.is_a?(Hash)
+              script_text = inp_map["script"]? || ""
+              if sh = inp_map["shell"]?
+                shell_name = sh unless sh.empty?
+              end
+              if wd = inp_map["workingdirectory"]?
+                workdir = resolve_workdir(ws.repo_work, wd) unless wd.empty?
+              end
+            end
+          end
+
+          Dir.mkdir_p(workdir) unless Dir.exists?(workdir)
+          sh_res = run_script(script_text, shell_name, workdir, ws.temp_dir, st.id, step_env, cp, timeout_ms, cancel_ch)
+          case sh_res
+          in ShellResult
+            sh_res.lines.each { |l| step_lines << l }
+            step_cancelled = true if sh_res.cancelled
+            step_failed = true if sh_res.exit_code != 0 || sh_res.timed_out
+          in Error
+            step_lines << "run step failed (#{dname}): #{sh_res.message}"
+            step_failed = true
+          end
+        end
+
+        # Apply file commands + stdout workflow command updates.
+        apply_step_command_results(
+          step_files,
+          cp,
+          job_env,
+          env_ctx,
+          prepend_paths,
+          step_outputs,
+          step_states,
+          step_lines,
+          step_annotations,
+          masker
+        )
+        unless cp.errors.empty?
+          cp.errors.each { |ce| step_lines << ce }
+          step_failed = true
+        end
+        if last_post = queued_post
+          step_states.each { |sk, sv| last_post.states[sk] = sv }
+        end
+
+        if rc = results
+          rc.send_feed_lines(st.id, step_lines, 1_i64)
+          sum_text = read_step_summary(step_files.summary_path)
+          if sum_text.is_a?(String) && !sum_text.empty?
+            _ = rc.upload_step_summary(msg.plan_id, msg.job_id, st.id, sum_text)
+          end
+        end
+
+        outcome = if step_cancelled
+                    "canceled"
+                  elsif step_failed
+                    "failed"
+                  else
+                    "succeeded"
+                  end
+        conclusion = if step_cancelled
+                       "canceled"
+                     elsif step_failed && !continue_on_error
+                       "failed"
+                     else
+                       "succeeded"
+                     end
+        twirp_conc = case conclusion
+                     when "succeeded" then CONCLUSION_SUCCESS
+                     when "canceled"  then CONCLUSION_CANCELLED
+                     else                  CONCLUSION_FAILURE
+                     end
+
+        if step_cancelled
+          job_status = JobStatus::Cancelled
+        elsif conclusion == "failed"
+          job_status = JobStatus::Failed
+        end
+
+        update_steps_context(steps_ctx, st.context_name, outcome == "succeeded" ? "success" : (outcome == "canceled" ? "cancelled" : "failure"), conclusion == "succeeded" ? "success" : (conclusion == "canceled" ? "cancelled" : "failure"), step_outputs)
+
+        completed_at = Time.utc.to_rfc3339(3)
+        record_step_completion(
+          results,
+          msg,
+          st.id,
+          step_num,
+          dname,
+          step_type_str,
+          action_name_str,
+          action_ref_str,
+          "completed",
+          conclusion,
+          twirp_conc,
+          started_at,
+          completed_at,
+          step_lines,
+          step_annotations,
+          step_results,
+          job_log_lines,
+          masker
+        )
+        step_num = step_num + 1
+      end
+
+      # Execute post steps in reverse order.
+      p_idx = post_queue.size - 1
+      while p_idx >= 0
+        pe = post_queue[p_idx]
+        p_idx = p_idx - 1
+        post_id = UUID.v4.to_s
+        started_at = Time.utc.to_rfc3339(3)
+        post_lines = [] of String
+        post_anns = [] of AnnotationRecord
+
+        eval_ctx = rebuild_eval_status(eval_ctx, job_status)
+        post_cond = interpolate_string(pe.manifest.post_if, eval_ctx)
+        should_post = true
+        if post_cond.is_a?(String)
+          pc_eval = ExprParser.eval_bool(post_cond, eval_ctx)
+          should_post = pc_eval.is_a?(Bool) ? pc_eval : true
+        end
+        unless should_post
+          completed_at = Time.utc.to_rfc3339(3)
+          record_step_completion(results, msg, post_id, step_num, pe.display_name, "repository", pe.action_name, pe.ref, "completed", "skipped", CONCLUSION_SKIPPED, started_at, completed_at, post_lines, post_anns, step_results, job_log_lines, masker)
+          step_num = step_num + 1
+          next
+        end
+
+        if rc = results
+          _ = rc.update_steps(msg.plan_id, msg.job_id, [
+            StepUpdateItem.new(post_id, step_num, pe.display_name, STATUS_IN_PROGRESS, started_at: started_at),
+          ])
+        end
+
+        step_files = StepCommandFiles.create(ws.file_commands_dir, "#{step_num}_#{post_id}")
+        if step_files.is_a?(IOError)
+          completed_at = Time.utc.to_rfc3339(3)
+          record_step_completion(results, msg, post_id, step_num, pe.display_name, "repository", pe.action_name, pe.ref, "completed", "failed", CONCLUSION_FAILURE, started_at, completed_at, ["failed to create post step files"], post_anns, step_results, job_log_lines, masker)
+          step_num = step_num + 1
+          next
+        end
+
+        post_env = {} of String => String
+        pe.env_snapshot.each { |k, v| post_env[k] = v }
+        post_env["GITHUB_ENV"] = step_files.env_path
+        post_env["GITHUB_PATH"] = step_files.path_path
+        post_env["GITHUB_OUTPUT"] = step_files.output_path
+        post_env["GITHUB_STATE"] = step_files.state_path
+        post_env["GITHUB_STEP_SUMMARY"] = step_files.summary_path
+        pe.states.each { |sk, sv| post_env["STATE_#{sk}"] = sv }
+
+        cp = CommandProcessor.new(masker, false)
+        post_failed = false
+        post_res = run_node_script(pe.action_dir, pe.manifest.post, ws.repo_work, post_env, cp, 0_i64, nil)
+        case post_res
+        in NodeResult
+          post_res.lines.each { |l| post_lines << l }
+          post_failed = true if post_res.exit_code != 0
+        in Error
+          post_lines << "post step failed: #{post_res.message}"
+          post_failed = true
+        end
+
+        cp.annotations.each { |a| post_anns << a }
+        if rc = results
+          rc.send_feed_lines(post_id, post_lines, 1_i64)
+        end
+
+        completed_at = Time.utc.to_rfc3339(3)
+        conc = post_failed ? "failed" : "succeeded"
+        twirp_c = post_failed ? CONCLUSION_FAILURE : CONCLUSION_SUCCESS
+        record_step_completion(results, msg, post_id, step_num, pe.display_name, "repository", pe.action_name, pe.ref, "completed", conc, twirp_c, started_at, completed_at, post_lines, post_anns, step_results, job_log_lines, masker)
+        step_num = step_num + 1
+      end
+    end
+
+    _ = stop_renew_ch.send(true)
+    _ = stop_renew_ch.close
+  end
+
+  if rc = results
+    lines_to_upload = job_log_lines.empty? ? ["Job completed."] : job_log_lines
+    _ = rc.upload_job_logs(msg.plan_id, msg.job_id, lines_to_upload)
+    rc.close_feed
+  end
+
+  final_conclusion = case job_status
+                     in .succeeded? then "succeeded"
+                     in .failed?    then "failed"
+                     in .cancelled? then "canceled"
+                     end
+  outputs = {} of String => VariableValue
+  comp = RunServiceClient.complete_job(
+    vss_url,
+    job_token,
+    msg.plan_id,
+    msg.job_id,
+    final_conclusion,
+    outputs,
+    step_results,
+    job_annotations,
+    msg.billing_owner_id
+  )
+  if comp.is_a?(Error)
+    return StepsError.new("completejob failed: #{comp.message}")
+  end
+  final_conclusion
+end
+
+private def record_step_completion(
+  results : ResultsClient?,
+  msg : AgentJobRequestMessage,
+  step_id : String,
+  step_num : Int32,
+  dname : String,
+  step_type : String,
+  action_name : String,
+  ref : String,
+  status_str : String,
+  conclusion_str : String,
+  twirp_conclusion : Int32,
+  started_at : String,
+  completed_at : String,
+  lines : Array(String),
+  annotations : Array(AnnotationRecord),
+  step_results : Array(StepResultPayload),
+  job_log_lines : Array(String),
+  masker : Masker,
+) : Nil
+  masked_lines = lines.map { |l| masker.mask(l) }
+  masked_lines.each { |l| job_log_lines << l }
+
+  if rc = results
+    unless masked_lines.empty?
+      _ = rc.upload_step_logs(msg.plan_id, msg.job_id, step_id, masked_lines)
+    end
+    _ = rc.update_steps(msg.plan_id, msg.job_id, [
+      StepUpdateItem.new(step_id, step_num, dname, STATUS_COMPLETED, started_at: started_at, completed_at: completed_at, conclusion: twirp_conclusion),
+    ])
+  end
+
+  step_results << StepResultPayload.new(
+    step_id,
+    step_num,
+    masker.mask(dname),
+    action_name,
+    ref,
+    step_type,
+    status_str,
+    conclusion_str,
+    started_at,
+    completed_at,
+    masked_lines.size.to_i64,
+    annotations
+  )
+end
+
+private def build_step_env(
+  msg : AgentJobRequestMessage,
+  ws : WorkspaceLayout,
+  event_path : String,
+  runner_name : String,
+  job_env : Hash(String, String),
+  prepend_paths : Array(String),
+  files : StepCommandFiles,
+  include_runtime_token : Bool,
+) : Hash(String, String)
+  env = {} of String => String
+  base_path = ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  if prepend_paths.empty?
+    env["PATH"] = base_path
+  else
+    rev = [] of String
+    i = prepend_paths.size - 1
+    while i >= 0
+      rev << prepend_paths[i]
+      i = i - 1
+    end
+    env["PATH"] = "#{rev.join(":")}:#{base_path}"
+  end
+
+  ["HOME", "LANG", "LC_ALL", "TERM", "USER", "SSL_CERT_FILE", "SSL_CERT_DIR"].each do |k|
+    if v = ENV[k]?
+      env[k] = v
+    end
+  end
+
+  env["CI"] = "true"
+  env["GITHUB_ACTIONS"] = "true"
+  env["GOOD_RUNNER_ENGINE_REV"] = ENGINE_REVISION
+
+  env["RUNNER_OS"] = "Linux"
+  env["RUNNER_ARCH"] = "ARM64"
+  env["RUNNER_NAME"] = runner_name
+  env["RUNNER_TEMP"] = ws.temp_dir
+  env["RUNNER_TOOL_CACHE"] = ws.tools_dir
+  env["RUNNER_WORKSPACE"] = ws.root_work
+  env["RUNNER_ENVIRONMENT"] = msg.var("system.runnerEnvironment") || "self-hosted"
+
+  env["GITHUB_WORKSPACE"] = ws.repo_work
+  env["GITHUB_EVENT_PATH"] = event_path unless event_path.empty?
+  env["GITHUB_ENV"] = files.env_path
+  env["GITHUB_PATH"] = files.path_path
+  env["GITHUB_OUTPUT"] = files.output_path
+  env["GITHUB_STATE"] = files.state_path
+  env["GITHUB_STEP_SUMMARY"] = files.summary_path
+
+  # Map github context keys to standard GITHUB_* variables.
+  map_github_env(msg, env, "actor", "GITHUB_ACTOR")
+  map_github_env(msg, env, "actor_id", "GITHUB_ACTOR_ID")
+  map_github_env(msg, env, "api_url", "GITHUB_API_URL")
+  map_github_env(msg, env, "base_ref", "GITHUB_BASE_REF")
+  map_github_env(msg, env, "event_name", "GITHUB_EVENT_NAME")
+  map_github_env(msg, env, "graphql_url", "GITHUB_GRAPHQL_URL")
+  map_github_env(msg, env, "head_ref", "GITHUB_HEAD_REF")
+  map_github_env(msg, env, "job", "GITHUB_JOB")
+  map_github_env(msg, env, "ref", "GITHUB_REF")
+  map_github_env(msg, env, "ref_name", "GITHUB_REF_NAME")
+  map_github_env(msg, env, "ref_protected", "GITHUB_REF_PROTECTED")
+  map_github_env(msg, env, "ref_type", "GITHUB_REF_TYPE")
+  map_github_env(msg, env, "repository", "GITHUB_REPOSITORY")
+  map_github_env(msg, env, "repository_id", "GITHUB_REPOSITORY_ID")
+  map_github_env(msg, env, "repository_owner", "GITHUB_REPOSITORY_OWNER")
+  map_github_env(msg, env, "repository_owner_id", "GITHUB_REPOSITORY_OWNER_ID")
+  map_github_env(msg, env, "retention_days", "GITHUB_RETENTION_DAYS")
+  map_github_env(msg, env, "run_attempt", "GITHUB_RUN_ATTEMPT")
+  map_github_env(msg, env, "run_id", "GITHUB_RUN_ID")
+  map_github_env(msg, env, "run_number", "GITHUB_RUN_NUMBER")
+  map_github_env(msg, env, "server_url", "GITHUB_SERVER_URL")
+  map_github_env(msg, env, "sha", "GITHUB_SHA")
+  map_github_env(msg, env, "triggering_actor", "GITHUB_TRIGGERING_ACTOR")
+  map_github_env(msg, env, "workflow", "GITHUB_WORKFLOW")
+  map_github_env(msg, env, "workflow_ref", "GITHUB_WORKFLOW_REF")
+  map_github_env(msg, env, "workflow_sha", "GITHUB_WORKFLOW_SHA")
+  env["GITHUB_SERVER_URL"] = "https://github.com" unless env.has_key?("GITHUB_SERVER_URL")
+  env["GITHUB_API_URL"] = "https://api.github.com" unless env.has_key?("GITHUB_API_URL")
+  env["GITHUB_GRAPHQL_URL"] = "https://api.github.com/graphql" unless env.has_key?("GITHUB_GRAPHQL_URL")
+
+  if sys = msg.system_connection
+    if gen_id = sys.data["GenerateIdTokenUrl"]?
+      unless gen_id.empty?
+        env["ACTIONS_ID_TOKEN_REQUEST_URL"] = gen_id
+        env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = sys.access_token
+      end
+    end
+    if include_runtime_token
+      env["ACTIONS_RUNTIME_URL"] = sys.data["PipelinesServiceUrl"]? || sys.url
+      env["ACTIONS_RUNTIME_TOKEN"] = sys.access_token
+      if cache_url = sys.data["CacheServerUrl"]?
+        env["ACTIONS_CACHE_URL"] = cache_url unless cache_url.empty?
+      end
+      if res_url = sys.data["ResultsServiceUrl"]?
+        env["ACTIONS_RESULTS_URL"] = res_url unless res_url.empty?
+      end
+      if msg.var_bool?("actions_uses_cache_service_v2")
+        env["ACTIONS_CACHE_SERVICE_V2"] = "True"
+      end
+    end
+  end
+
+  job_env.each { |k, v| env[k] = v }
+  env
+end
+
+private def apply_step_command_results(
+  files : StepCommandFiles,
+  cp : CommandProcessor,
+  job_env : Hash(String, String),
+  env_ctx : ExprValue,
+  prepend_paths : Array(String),
+  step_outputs : Hash(String, String),
+  step_states : Hash(String, String),
+  step_lines : Array(String),
+  step_annotations : Array(AnnotationRecord),
+  masker : Masker,
+) : Nil
+  cp.annotations.each { |a| step_annotations << a }
+  cp.outputs.each { |k, v| step_outputs[k] = v }
+  cp.states.each { |k, v| step_states[k] = v }
+  cp.env_updates.each do |k, v|
+    if blocked_env_key?(k)
+      step_lines << "Can't store #{k} using env command"
+    else
+      job_env[k] = v
+      env_ctx.set(k, ExprValue.string(v))
+    end
+  end
+  cp.path_updates.each do |p|
+    prepend_paths.delete(p)
+    prepend_paths << p
+  end
+
+  case pairs = parse_kv_file(files.env_path)
+  in Array
+    pairs.each do |pair|
+      if blocked_env_key?(pair.key)
+        step_lines << "Can't store #{pair.key} output parameter using '$GITHUB_ENV' command."
+        step_annotations << AnnotationRecord.new("failure", "Can't store #{pair.key} output parameter using '$GITHUB_ENV' command.")
+      else
+        job_env[pair.key] = pair.value
+        env_ctx.set(pair.key, ExprValue.string(pair.value))
+      end
+    end
+  in Error
+    step_lines << "failed to parse GITHUB_ENV: #{pairs.message}"
+  end
+
+  case path_lines = read_path_file(files.path_path)
+  in Array
+    path_lines.each do |p|
+      prepend_paths.delete(p)
+      prepend_paths << p
+    end
+  in Error
+    step_lines << "failed to parse GITHUB_PATH: #{path_lines.message}"
+  end
+
+  case out_pairs = parse_kv_file(files.output_path)
+  in Array
+    out_pairs.each { |pair| step_outputs[pair.key] = pair.value }
+  in Error
+    step_lines << "failed to parse GITHUB_OUTPUT: #{out_pairs.message}"
+  end
+
+  case state_pairs = parse_kv_file(files.state_path)
+  in Array
+    state_pairs.each { |pair| step_states[pair.key] = pair.value }
+  in Error
+    step_lines << "failed to parse GITHUB_STATE: #{state_pairs.message}"
+  end
+
+  _ = masker
+end
+
+private def eval_action_inputs(
+  inputs_tok : TemplateToken?,
+  manifest : ActionManifest,
+  eval_ctx : EvalContext,
+) : Hash(String, String)
+  result = {} of String => String
+  manifest.inputs.each do |inp_def|
+    if def_val = inp_def.default_val
+      interp = interpolate_string(def_val, eval_ctx)
+      result[inp_def.name] = interp.is_a?(String) ? interp : def_val
+    end
+  end
+  if tok = inputs_tok
+    evaluated = tok.eval_string_map(eval_ctx, case_sensitive: false)
+    if evaluated.is_a?(Hash)
+      evaluated.each do |k, v|
+        matched_name = k
+        manifest.inputs.each do |inp_def|
+          if inp_def.name.downcase == k.downcase
+            matched_name = inp_def.name
+            break
+          end
+        end
+        result[matched_name] = v
+      end
+    end
+  end
+  result
+end
+
+private def resolve_step_display_name(st : JobStep, ctx : EvalContext) : String
+  if dt = st.display_name_token
+    res = dt.eval_string(ctx)
+    return res if res.is_a?(String) && !res.empty?
+  end
+  return st.display_name unless st.display_name.empty?
+  return st.name unless st.name.empty?
+  st.reference.name.empty? ? "Run" : st.reference.name
+end
+
+private def eval_timeout_ms(tok : TemplateToken?, ctx : EvalContext) : Int64
+  return 0_i64 if tok.nil?
+  val = tok.eval(ctx)
+  return 0_i64 unless val.is_a?(ExprValue)
+  mins = val.to_number
+  return 0_i64 if mins != mins || mins <= 0.0
+  (mins * 60000.0).to_i64
+end
+
+private def eval_bool_token(tok : TemplateToken?, ctx : EvalContext) : Bool
+  return false if tok.nil?
+  val = tok.eval(ctx)
+  return false unless val.is_a?(ExprValue)
+  val.to_bool
+end
+
+private def rebuild_eval_status(old_ctx : EvalContext, status : JobStatus) : EvalContext
+  next_ctx = EvalContext.new(status)
+  old_ctx.values.each do |k, v|
+    next_ctx.set_context(k, v)
+  end
+  if job_obj = next_ctx.get_context("job")
+    if job_obj.kind.object?
+      s_str = case status
+              in .succeeded? then "success"
+              in .failed?    then "failure"
+              in .cancelled? then "cancelled"
+              end
+      job_obj.set("status", ExprValue.string(s_str))
+    end
+  end
+  next_ctx
+end
+
+private def update_steps_context(steps_ctx : ExprValue, context_name : String, outcome : String, conclusion : String, outputs : Hash(String, String)) : Nil
+  return if context_name.empty?
+  step_obj = ExprValue.object(false)
+  step_obj.set("outcome", ExprValue.string(outcome))
+  step_obj.set("conclusion", ExprValue.string(conclusion))
+  out_obj = ExprValue.object(false)
+  outputs.each { |k, v| out_obj.set(k, ExprValue.string(v)) }
+  step_obj.set("outputs", out_obj)
+  steps_ctx.set(context_name, step_obj)
+end
+
+private def write_event_json(temp_dir : String, msg : AgentJobRequestMessage) : String
+  wf_dir = Path[temp_dir, "_github_workflow"].to_s
+  Dir.mkdir_p(wf_dir)
+  ev_path = Path[wf_dir, "event.json"].to_s
+  content = "{}"
+  if gh = msg.context_data["github"]?
+    if ev = gh.get("event")
+      content = ev.to_json_pretty(0)
+    end
+  end
+  _ = File.write?(ev_path, content)
+  ev_path
+end
+
+private def extract_github_str(msg : AgentJobRequestMessage, key : String) : String
+  if gh = msg.context_data["github"]?
+    if v = gh.get(key)
+      return v.to_str
+    end
+  end
+  ""
+end
+
+private def map_github_env(msg : AgentJobRequestMessage, env : Hash(String, String), ctx_key : String, env_key : String) : Nil
+  val = extract_github_str(msg, ctx_key)
+  env[env_key] = val unless val.empty?
+end
+
+private def action_key(ref : StepReference) : String
+  ref.ref.empty? ? ref.name : "#{ref.name}@#{ref.ref}"
+end
+
+private def sanitize_path(text : String) : String
+  String.build do |buf|
+    i = 0
+    while i < text.bytesize
+      b = text.byte_at(i)
+      if b == 47_u8 || b == 92_u8 || b == 58_u8 || b == 32_u8
+        buf << '_'
+      else
+        buf.write_byte(b)
+      end
+      i = i + 1
+    end
+  end
+end
+
+private def resolve_workdir(base : String, rel : String) : String
+  return base if rel.empty?
+  p = Path[rel]
+  p.absolute? ? rel : Path[base, rel].to_s
+end

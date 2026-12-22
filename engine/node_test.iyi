@@ -1,0 +1,9 @@
+module engine/node_test
+
+import engine/node::{format_input_env_key}
+
+test "formats action INPUT_ environment variable names per runner convention" do
+  assert format_input_env_key("token") == "INPUT_TOKEN"
+  assert format_input_env_key("fetch-depth") == "INPUT_FETCH-DEPTH"
+  assert format_input_env_key("persist credentials") == "INPUT_PERSIST_CREDENTIALS"
+end

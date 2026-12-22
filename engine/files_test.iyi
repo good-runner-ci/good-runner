@@ -1,0 +1,51 @@
+module engine/files_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import engine/files::{FileCommandError, StepCommandFiles, WorkspaceLayout, blocked_env_key?, parse_kv_file, read_path_file}
+
+test "SetEnvFileCommandL0 vectors: simple, special chars, heredoc, blocklist" do
+  tmp = Path["/tmp", "gr_files_test_1"].to_s
+  Dir.mkdir_p(tmp)
+  fc = StepCommandFiles.create(tmp, "s1").or_panic
+
+  File.write?(fc.env_path, "MY_ENV==abc\nMY_ENV_2=def=ghi\nMY_ENV_3=jkl=\n\nMY_ENV_4<<=EOF\nhello\none\n=EOF\nMY_ENV_5<<EOF\nhello\n\nthree\nEOF\n").or_panic
+  pairs = parse_kv_file(fc.env_path)
+  assert pairs.is_a?(Array)
+  if pairs.is_a?(Array)
+    assert pairs.size == 5
+    assert pairs[0].key == "MY_ENV" && pairs[0].value == "=abc"
+    assert pairs[1].key == "MY_ENV_2" && pairs[1].value == "def=ghi"
+    assert pairs[2].key == "MY_ENV_3" && pairs[2].value == "jkl="
+    assert pairs[3].key == "MY_ENV_4" && pairs[3].value == "hello\none"
+    assert pairs[4].key == "MY_ENV_5" && pairs[4].value == "hello\n\nthree"
+  end
+
+  assert blocked_env_key?("NODE_OPTIONS")
+  assert blocked_env_key?("node_options")
+  assert !blocked_env_key?("MY_ENV")
+
+  File.write?(fc.env_path, "BAD<<EOF\nunclosed\n").or_panic
+  assert parse_kv_file(fc.env_path).is_a?(FileCommandError)
+
+  File.write?(fc.path_path, "/opt/a\n\n/opt/b\n").or_panic
+  paths = read_path_file(fc.path_path).or_panic
+  assert paths == ["/opt/a", "/opt/b"]
+
+  FileUtils.rm_rf(tmp)
+end
+
+test "WorkspaceLayout prepares repo, temp, actions, and tools dirs" do
+  tmp = Path["/tmp", "gr_ws_test_1"].to_s
+  tools = Path[tmp, "tools"].to_s
+  ws = WorkspaceLayout.prepare(tmp, tools, "jwaldrip/good-runner")
+  assert ws.repo_work == Path[tmp, "good-runner", "good-runner"].to_s
+  assert Dir.exists?(ws.repo_work)
+  assert Dir.exists?(ws.temp_dir)
+  assert Dir.exists?(ws.actions_dir)
+  assert Dir.exists?(ws.file_commands_dir)
+  assert Dir.exists?(ws.tools_dir)
+  FileUtils.rm_rf(tmp)
+end

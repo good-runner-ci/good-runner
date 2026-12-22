@@ -1,0 +1,177 @@
+# Node.js action handler for pre, main, and post entrypoints.
+module engine/node
+
+import std/file::{File}
+import std/path::{Path}
+import std/env::{ENV}
+import std/process::{Process, ProcessError, ProcessStatus, Redirect}
+import engine/commands::{CommandProcessor}
+
+pub struct NodeError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for NodeError
+  def message : String
+    @message
+  end
+end
+
+pub struct NodeResult
+  getter exit_code : Int32
+  getter timed_out : Bool
+  getter cancelled : Bool
+  getter lines : Array(String)
+
+  def initialize(@exit_code : Int32, @timed_out : Bool, @cancelled : Bool, @lines : Array(String))
+  end
+end
+
+pub def format_input_env_key(name : String) : String
+  upper = name.upcase
+  mapped = String.build do |buf|
+    i = 0
+    while i < upper.bytesize
+      b = upper.byte_at(i)
+      buf.write_byte(b == 32_u8 ? 95_u8 : b)
+      i = i + 1
+    end
+  end
+  "INPUT_#{mapped}"
+end
+
+pub def run_node_script(
+  action_dir : String,
+  entry_rel : String,
+  working_dir : String,
+  env : Hash(String, String),
+  commands : CommandProcessor,
+  timeout_ms : Int64 = 0_i64,
+  cancel_ch : Channel(Bool)? = nil,
+) : NodeResult | NodeError | ProcessError
+  node_bin = find_node_binary!
+  target = Path[action_dir, entry_rel].to_s
+  unless File.exists?(target)
+    return NodeError.new("action entrypoint not found: #{target}")
+  end
+
+  child = Process.spawn(
+    node_bin,
+    args: [target],
+    input: Redirect::Null,
+    output: Redirect::Pipe,
+    error: Redirect::Pipe,
+    chdir: working_dir,
+    env: env
+  )!
+
+  lines = [] of String
+  timed_out = false
+  was_cancelled = false
+  done_ch = Channel(Bool).new(1)
+
+  group do |g|
+    g.spawn(unit: :same) do
+      loop do
+        case line = child.stdout.read_line
+        in String
+          if processed = commands.process_line(line)
+            lines << processed
+          end
+        in Nil
+          break
+        in Cancelled
+          break
+        end
+      end
+      0
+    end
+
+    g.spawn(unit: :same) do
+      loop do
+        case line = child.stderr.read_line
+        in String
+          if processed = commands.process_line(line)
+            lines << processed
+          end
+        in Nil
+          break
+        in Cancelled
+          break
+        end
+      end
+      0
+    end
+
+    if timeout_ms > 0_i64 || !cancel_ch.nil?
+      g.spawn(unit: :same) do
+        if timeout_ms > 0_i64 && !cancel_ch.nil?
+          cch = cancel_ch
+          select
+          when done_ch.receive
+            nil
+          when cch.receive
+            was_cancelled = true
+            child.terminate
+          when timeout(timeout_ms.to_i32)
+            timed_out = true
+            child.terminate
+          end
+        elsif timeout_ms > 0_i64
+          select
+          when done_ch.receive
+            nil
+          when timeout(timeout_ms.to_i32)
+            timed_out = true
+            child.terminate
+          end
+        elsif cch = cancel_ch
+          select
+          when done_ch.receive
+            nil
+          when cch.receive
+            was_cancelled = true
+            child.terminate
+          end
+        end
+        0
+      end
+    end
+
+    status = child.wait
+    _ = done_ch.send(true)
+    _ = done_ch.close
+
+    code = case status
+           in Cancelled
+             was_cancelled = true
+             1
+           in ProcessStatus
+             status.exit_code
+           end
+
+    return NodeResult.new(code, timed_out, was_cancelled, lines)
+  end
+
+  NodeResult.new(1, timed_out, was_cancelled, lines)
+end
+
+private def find_node_binary : String | NodeError
+  if explicit = ENV["GOOD_RUNNER_NODE"]?
+    return explicit if !explicit.empty? && File.exists?(explicit)
+  end
+  path_env = ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  path_env.split(':').each do |dir|
+    next if dir.empty?
+    cand = Path[dir, "node"].to_s
+    return cand if File.exists?(cand)
+  end
+  NodeError.new("node binary not found on PATH (set GOOD_RUNNER_NODE or install node 24)")
+end

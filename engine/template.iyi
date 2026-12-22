@@ -1,0 +1,291 @@
+# TemplateToken parsing, evaluation, and raw ${{ ... }} string interpolation.
+module engine/template
+
+import std/json::{Any, JSON}
+import engine/expr::{EvalContext, ExprError, ExprParser, ExprValue}
+
+pub enum TokenType
+  Literal
+  Sequence
+  Mapping
+  Expr
+  Insert
+  Bool
+  Number
+  Null
+end
+
+pub struct TemplateError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for TemplateError
+  def message : String
+    @message
+  end
+end
+
+pub struct MapEntry
+  getter key : TemplateToken
+  getter value : TemplateToken
+
+  def initialize(@key : TemplateToken, @value : TemplateToken)
+  end
+end
+
+pub class TemplateToken
+  getter type : TokenType
+  getter lit : String
+  getter expr : String
+  getter directive : String
+  getter bool_val : Bool
+  getter num_val : Float64
+  getter seq : Array(TemplateToken)
+  getter map : Array(MapEntry)
+
+  def initialize(
+    @type : TokenType,
+    @lit : String = "",
+    @expr : String = "",
+    @directive : String = "",
+    @bool_val : Bool = false,
+    @num_val : Float64 = 0.0,
+    @seq : Array(TemplateToken) = [] of TemplateToken,
+    @map : Array(MapEntry) = [] of MapEntry,
+  )
+  end
+
+  pub def self.from_any(val : Any) : TemplateToken | TemplateError
+    raw = val.raw
+    if raw.nil?
+      return TemplateToken.new(TokenType::Null)
+    elsif raw.is_a?(Bool)
+      return TemplateToken.new(TokenType::Bool, bool_val: raw)
+    elsif raw.is_a?(Int64)
+      return TemplateToken.new(TokenType::Number, num_val: raw.to_f)
+    elsif raw.is_a?(Float64)
+      return TemplateToken.new(TokenType::Number, num_val: raw)
+    elsif raw.is_a?(String)
+      return TemplateToken.new(TokenType::Literal, lit: raw)
+    elsif raw.is_a?(Hash)
+      type_val = raw["type"]? || raw["Type"]?
+      type_num = type_val ? type_val.as_i64? : nil
+      if type_num.nil?
+        return TemplateToken.new(TokenType::Literal, lit: JSON.to_json(val))
+      end
+      case type_num
+      when 0_i64
+        lit = str_or_empty(raw["lit"]? || raw["Lit"]?)
+        return TemplateToken.new(TokenType::Literal, lit: lit)
+      when 1_i64
+        arr = [] of TemplateToken
+        seq_any = raw["seq"]? || raw["Seq"]?
+        if seq_any
+          if seq_arr = seq_any.as_a?
+            seq_arr.each do |item|
+              arr << from_any(item)!
+            end
+          end
+        end
+        return TemplateToken.new(TokenType::Sequence, seq: arr)
+      when 2_i64
+        entries = [] of MapEntry
+        map_any = raw["map"]? || raw["Map"]?
+        if map_any
+          if map_arr = map_any.as_a?
+            map_arr.each do |entry_any|
+              if entry_obj = entry_any.as_h?
+                k_any = entry_obj["key"]? || entry_obj["Key"]?
+                v_any = entry_obj["value"]? || entry_obj["Value"]?
+                if !k_any.nil? && !v_any.nil?
+                  k_tok = from_any(k_any)!
+                  v_tok = from_any(v_any)!
+                  entries << MapEntry.new(k_tok, v_tok)
+                end
+              end
+            end
+          end
+        end
+        return TemplateToken.new(TokenType::Mapping, map: entries)
+      when 3_i64
+        expr = str_or_empty(raw["expr"]? || raw["Expr"]?)
+        return TemplateToken.new(TokenType::Expr, expr: expr)
+      when 4_i64
+        dir = str_or_empty(raw["directive"]? || raw["Directive"]?)
+        return TemplateToken.new(TokenType::Insert, directive: dir)
+      when 5_i64
+        b_any = raw["bool"]? || raw["Bool"]?
+        b = b_any ? (b_any.as_bool? || false) : false
+        return TemplateToken.new(TokenType::Bool, bool_val: b)
+      when 6_i64
+        n_any = raw["num"]? || raw["Num"]?
+        n = 0.0
+        if n_any
+          if iv = n_any.as_i64?
+            n = iv.to_f
+          elsif fv = n_any.as_f?
+            n = fv
+          end
+        end
+        return TemplateToken.new(TokenType::Number, num_val: n)
+      when 7_i64
+        return TemplateToken.new(TokenType::Null)
+      else
+        return TemplateError.new("unsupported TemplateToken type #{type_num}")
+      end
+    end
+    TemplateError.new("unexpected TemplateToken JSON value")
+  end
+
+  pub def eval(ctx : EvalContext) : ExprValue | TemplateError | ExprError
+    case @type
+    in .literal?
+      ExprValue.string(@lit)
+    in .bool?
+      ExprValue.bool(@bool_val)
+    in .number?
+      ExprValue.number(@num_val)
+    in .null?
+      ExprValue.null
+    in .expr?
+      ExprParser.eval(@expr, ctx)!
+    in .insert?
+      TemplateError.new("unexpected standalone insert directive")
+    in .sequence?
+      arr = [] of ExprValue
+      i = 0
+      while i < @seq.size
+        item = @seq[i]
+        if item.type == TokenType::Insert
+          if item.directive == "insert" && i + 1 < @seq.size
+            spread = @seq[i + 1].eval(ctx)!
+            if spread.kind.array?
+              spread.arr_val.each { |el| arr << el }
+            end
+            i = i + 2
+            next
+          end
+          return TemplateError.new("unsupported sequence directive #{item.directive.inspect}")
+        end
+        arr << item.eval(ctx)!
+        i = i + 1
+      end
+      ExprValue.array(arr)
+    in .mapping?
+      obj = ExprValue.object(false)
+      @map.each do |entry|
+        if entry.key.type == TokenType::Insert
+          unless entry.key.directive == "insert"
+            return TemplateError.new("unsupported mapping directive #{entry.key.directive.inspect}")
+          end
+          inserted = entry.value.eval(ctx)!
+          if inserted.kind.object?
+            inserted.obj_order.each do |ik|
+              lookup = inserted.case_sensitive ? ik : ik.downcase
+              if iv = inserted.obj_val[lookup]?
+                obj.set(ik, iv)
+              end
+            end
+          elsif !inserted.kind.null?
+            return TemplateError.new("insert directive expected an object")
+          end
+        else
+          key_val = entry.key.eval(ctx)!
+          val_val = entry.value.eval(ctx)!
+          obj.set(key_val.to_str, val_val)
+        end
+      end
+      obj
+    end
+  end
+
+  pub def eval_string(ctx : EvalContext) : String | TemplateError | ExprError
+    val = eval(ctx)!
+    val.to_str
+  end
+
+  pub def eval_string_map(ctx : EvalContext, case_sensitive : Bool = true) : Hash(String, String) | TemplateError | ExprError
+    val = eval(ctx)!
+    out_map = {} of String => String
+    return out_map if val.kind.null?
+    unless val.kind.object?
+      return TemplateError.new("expected mapping token, got #{val.kind}")
+    end
+    val.obj_order.each do |k|
+      lookup = val.case_sensitive ? k : k.downcase
+      if v = val.obj_val[lookup]?
+        out_map[case_sensitive ? k : k.downcase] = v.to_str
+      end
+    end
+    out_map
+  end
+end
+
+# Interpolates `${{ expr }}` occurrences inside raw YAML strings (e.g. action.yml).
+pub def interpolate_string(text : String, ctx : EvalContext) : String | ExprError
+  first = text.byte_index("${{", 0)
+  return text if first.nil?
+
+  String.build do |buf|
+    pos = 0
+    idx = first
+    while !idx.nil?
+      if idx > pos
+        buf << text[pos, idx - pos]
+      end
+      close = find_expr_close(text, idx + 3)
+      if close.nil?
+        return ExprError.new("unclosed '${{' expression in #{text.inspect}")
+      end
+      inner = text[idx + 3, close - (idx + 3)]
+      val = ExprParser.eval(inner, ctx)!
+      buf << val.to_str
+      pos = close + 2
+      idx = text.byte_index("${{", pos)
+    end
+    if pos < text.bytesize
+      buf << text[pos, text.bytesize - pos]
+    end
+  end
+end
+
+private def find_expr_close(text : String, start : Int32) : Int32?
+  i = start
+  n = text.bytesize
+  in_string = false
+  while i < n
+    b = text.byte_at(i)
+    if in_string
+      if b == 39_u8
+        if i + 1 < n && text.byte_at(i + 1) == 39_u8
+          i = i + 2
+          next
+        end
+        in_string = false
+      end
+      i = i + 1
+    else
+      if b == 39_u8
+        in_string = true
+        i = i + 1
+      elsif b == 125_u8 && i + 1 < n && text.byte_at(i + 1) == 125_u8
+        return i
+      else
+        i = i + 1
+      end
+    end
+  end
+  nil
+end
+
+private def str_or_empty(val : Any?) : String
+  return "" if val.nil?
+  val.as_s? || ""
+end

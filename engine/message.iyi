@@ -1,0 +1,607 @@
+# AgentJobRequestMessage and Broker/RunService message contracts.
+module engine/message
+
+import std/json::{Any, JSON}
+import engine/expr::{ExprValue}
+import engine/template::{TemplateError, TemplateToken}
+
+pub struct MessageError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for MessageError
+  def message : String
+    @message
+  end
+end
+
+pub struct RunnerJobRequestRef
+  getter id : String
+  getter runner_request_id : String
+  getter should_acknowledge : Bool
+  getter run_service_url : String
+  getter billing_owner_id : String
+
+  def initialize(
+    @id : String,
+    @runner_request_id : String,
+    @should_acknowledge : Bool,
+    @run_service_url : String,
+    @billing_owner_id : String,
+  )
+  end
+
+  pub def self.from_json_text(text : String) : RunnerJobRequestRef | MessageError
+    obj = parse_object(text, "RunnerJobRequestRef")!
+    id = str_ci(obj, "id", "")
+    req_id = str_ci(obj, "runner_request_id", "")
+    req_id = str_ci(obj, "runnerRequestId", "") if req_id.empty?
+    ack = bool_ci(obj, "should_acknowledge", true)
+    url = str_ci(obj, "run_service_url", "")
+    url = str_ci(obj, "runServiceUrl", "") if url.empty?
+    billing = str_ci(obj, "billing_owner_id", "")
+    billing = str_ci(obj, "billingOwnerId", "") if billing.empty?
+    if req_id.empty?
+      return MessageError.new("missing runner_request_id in RunnerJobRequestRef")
+    end
+    RunnerJobRequestRef.new(id, req_id, ack, url, billing)
+  end
+end
+
+pub struct VariableValue
+  getter value : String
+  getter is_secret : Bool
+
+  def initialize(@value : String, @is_secret : Bool = false)
+  end
+end
+
+pub struct MaskHint
+  getter type : String
+  getter value : String
+
+  def initialize(@type : String, @value : String)
+  end
+end
+
+pub struct ServiceEndpoint
+  getter name : String
+  getter url : String
+  getter access_token : String
+  getter data : Hash(String, String)
+
+  def initialize(
+    @name : String,
+    @url : String,
+    @access_token : String,
+    @data : Hash(String, String),
+  )
+  end
+end
+
+pub enum StepSourceType
+  Repository
+  ContainerRegistry
+  Script
+  Unknown
+end
+
+pub struct StepReference
+  getter type : StepSourceType
+  getter raw_type : String
+  getter name : String
+  getter ref : String
+  getter path : String
+  getter repository_type : String
+  getter image : String
+
+  def initialize(
+    @type : StepSourceType,
+    @raw_type : String,
+    @name : String = "",
+    @ref : String = "",
+    @path : String = "",
+    @repository_type : String = "",
+    @image : String = "",
+  )
+  end
+end
+
+pub struct JobStep
+  getter id : String
+  getter name : String
+  getter context_name : String
+  getter display_name : String
+  getter display_name_token : TemplateToken?
+  getter condition : String
+  getter continue_on_error : TemplateToken?
+  getter timeout_in_minutes : TemplateToken?
+  getter enabled : Bool
+  getter is_background_control : Bool
+  getter reference : StepReference
+  getter inputs : TemplateToken?
+  getter environment : TemplateToken?
+
+  def initialize(
+    @id : String,
+    @name : String,
+    @context_name : String,
+    @display_name : String,
+    @display_name_token : TemplateToken?,
+    @condition : String,
+    @continue_on_error : TemplateToken?,
+    @timeout_in_minutes : TemplateToken?,
+    @enabled : Bool,
+    @is_background_control : Bool,
+    @reference : StepReference,
+    @inputs : TemplateToken?,
+    @environment : TemplateToken?,
+  )
+  end
+end
+
+pub struct AgentJobRequestMessage
+  getter message_type : String
+  getter plan_id : String
+  getter timeline_id : String
+  getter job_id : String
+  getter job_display_name : String
+  getter job_name : String
+  getter request_id : Int64
+  getter billing_owner_id : String
+  getter workspace_clean : String
+  getter has_job_container : Bool
+  getter has_service_containers : Bool
+  getter endpoints : Array(ServiceEndpoint)
+  getter variables : Hash(String, VariableValue)
+  getter mask_hints : Array(MaskHint)
+  getter environment_variables : Array(TemplateToken)
+  getter defaults : Array(TemplateToken)
+  getter context_data : Hash(String, ExprValue)
+  getter steps : Array(JobStep)
+
+  def initialize(
+    @message_type : String,
+    @plan_id : String,
+    @timeline_id : String,
+    @job_id : String,
+    @job_display_name : String,
+    @job_name : String,
+    @request_id : Int64,
+    @billing_owner_id : String,
+    @workspace_clean : String,
+    @has_job_container : Bool,
+    @has_service_containers : Bool,
+    @endpoints : Array(ServiceEndpoint),
+    @variables : Hash(String, VariableValue),
+    @mask_hints : Array(MaskHint),
+    @environment_variables : Array(TemplateToken),
+    @defaults : Array(TemplateToken),
+    @context_data : Hash(String, ExprValue),
+    @steps : Array(JobStep),
+  )
+  end
+
+  pub def system_connection : ServiceEndpoint?
+    @endpoints.each do |ep|
+      return ep if ep.name.downcase == "systemvssconnection"
+    end
+    nil
+  end
+
+  pub def var(name : String) : String?
+    low = name.downcase
+    @variables.each do |k, v|
+      return v.value if k.downcase == low
+    end
+    nil
+  end
+
+  pub def var_bool?(name : String) : Bool
+    val = var(name)
+    return false if val.nil?
+    val.downcase == "true"
+  end
+
+  pub def self.from_json_text(text : String) : AgentJobRequestMessage | MessageError | TemplateError
+    root = parse_object(text, "AgentJobRequestMessage")!
+
+    message_type = str_ci(root, "messageType", "RunnerJobRequest")
+    plan_id = ""
+    if plan_obj = obj_ci(root, "plan")
+      plan_id = str_ci(plan_obj, "planId", "")
+    end
+    timeline_id = ""
+    if tl_obj = obj_ci(root, "timeline")
+      timeline_id = str_ci(tl_obj, "id", "")
+    end
+
+    job_id = str_ci(root, "jobId", "")
+    job_display_name = str_ci(root, "jobDisplayName", "")
+    job_name = str_ci(root, "jobName", "")
+    request_id = int_ci(root, "requestId", 0_i64)
+    billing_owner_id = str_ci(root, "billingOwnerId", "")
+
+    workspace_clean = ""
+    if ws_obj = obj_ci(root, "workspace")
+      workspace_clean = str_ci(ws_obj, "clean", "")
+    end
+
+    has_job_container = false
+    if jc = any_ci(root, "jobContainer")
+      has_job_container = !jc.raw.nil?
+    end
+    has_service_containers = false
+    if sc = any_ci(root, "jobServiceContainers")
+      if sc_map = sc.as_h?
+        if m = sc_map["map"]? || sc_map["Map"]?
+          if arr = m.as_a?
+            has_service_containers = !arr.empty?
+          end
+        elsif !sc_map.empty?
+          has_service_containers = true
+        end
+      elsif sc_arr = sc.as_a?
+        has_service_containers = !sc_arr.empty?
+      end
+    end
+
+    endpoints = parse_endpoints(root)
+    variables = parse_variables(root)
+    mask_hints = parse_mask_hints(root)
+    env_tokens = parse_token_array(root, "environmentVariables")!
+    defaults_tokens = parse_token_array(root, "defaults")!
+    context_data = parse_context_data(root)
+    steps = parse_steps(root)!
+
+    if job_id.empty? || plan_id.empty?
+      return MessageError.new("AgentJobRequestMessage missing planId or jobId")
+    end
+
+    AgentJobRequestMessage.new(
+      message_type,
+      plan_id,
+      timeline_id,
+      job_id,
+      job_display_name,
+      job_name,
+      request_id,
+      billing_owner_id,
+      workspace_clean,
+      has_job_container,
+      has_service_containers,
+      endpoints,
+      variables,
+      mask_hints,
+      env_tokens,
+      defaults_tokens,
+      context_data,
+      steps
+    )
+  end
+end
+
+pub def pipeline_context_to_expr(val : Any) : ExprValue
+  raw = val.raw
+  return ExprValue.null if raw.nil?
+  return ExprValue.bool(raw) if raw.is_a?(Bool)
+  return ExprValue.number(raw.to_f) if raw.is_a?(Int64)
+  return ExprValue.number(raw) if raw.is_a?(Float64)
+  return ExprValue.string(raw) if raw.is_a?(String)
+  if obj = val.as_h?
+    t_any = obj["t"]?
+    t_num = t_any ? t_any.as_i64? : nil
+    if t_num.nil?
+      out_obj = ExprValue.object(false)
+      obj.each { |k, v| out_obj.set(k, pipeline_context_to_expr(v)) }
+      return out_obj
+    end
+    case t_num
+    when 0_i64
+      return ExprValue.string(str_ci(obj, "s", ""))
+    when 1_i64
+      items = [] of ExprValue
+      if a_any = obj["a"]?
+        if a_arr = a_any.as_a?
+          a_arr.each { |item| items << pipeline_context_to_expr(item) }
+        end
+      end
+      return ExprValue.array(items)
+    when 2_i64
+      dict = ExprValue.object(false)
+      if d_any = obj["d"]?
+        if d_arr = d_any.as_a?
+          d_arr.each do |pair_any|
+            if pair = pair_any.as_h?
+              k = str_ci(pair, "k", "")
+              if v = pair["v"]?
+                dict.set(k, pipeline_context_to_expr(v))
+              else
+                dict.set(k, ExprValue.null)
+              end
+            end
+          end
+        end
+      end
+      return dict
+    when 3_i64
+      b_any = obj["b"]?
+      return ExprValue.bool(b_any ? (b_any.as_bool? || false) : false)
+    when 4_i64
+      n_any = obj["n"]?
+      n = 0.0
+      if n_any
+        if iv = n_any.as_i64?
+          n = iv.to_f
+        elsif fv = n_any.as_f?
+          n = fv
+        end
+      end
+      return ExprValue.number(n)
+    when 5_i64
+      # CaseSensitiveDictionary
+      dict = ExprValue.object(true)
+      if d_any = obj["d"]?
+        if d_arr = d_any.as_a?
+          d_arr.each do |pair_any|
+            if pair = pair_any.as_h?
+              k = str_ci(pair, "k", "")
+              if v = pair["v"]?
+                dict.set(k, pipeline_context_to_expr(v))
+              else
+                dict.set(k, ExprValue.null)
+              end
+            end
+          end
+        end
+      end
+      return dict
+    else
+      return ExprValue.null
+    end
+  end
+  ExprValue.null
+end
+
+private def parse_endpoints(root : Hash(String, Any)) : Array(ServiceEndpoint)
+  list = [] of ServiceEndpoint
+  res_obj = obj_ci(root, "resources")
+  return list if res_obj.nil?
+  eps_any = any_ci(res_obj, "endpoints")
+  return list if eps_any.nil?
+  eps_arr = eps_any.as_a?
+  return list if eps_arr.nil?
+
+  eps_arr.each do |ep_any|
+    ep = ep_any.as_h?
+    next if ep.nil?
+    name = str_ci(ep, "name", "")
+    url = str_ci(ep, "url", "")
+    token = ""
+    if auth = obj_ci(ep, "authorization")
+      if params = obj_ci(auth, "parameters")
+        token = str_ci(params, "AccessToken", "")
+      end
+    end
+    data = {} of String => String
+    if data_obj = obj_ci(ep, "data")
+      data_obj.each do |k, v|
+        if sv = v.as_s?
+          data[k] = sv
+        end
+      end
+    end
+    list << ServiceEndpoint.new(name, url, token, data)
+  end
+  list
+end
+
+private def parse_variables(root : Hash(String, Any)) : Hash(String, VariableValue)
+  vars = {} of String => VariableValue
+  vars_obj = obj_ci(root, "variables")
+  return vars if vars_obj.nil?
+  vars_obj.each do |k, v|
+    if vo = v.as_h?
+      val = str_ci(vo, "value", "")
+      secret = bool_ci(vo, "isSecret", false)
+      vars[k] = VariableValue.new(val, secret)
+    end
+  end
+  vars
+end
+
+private def parse_mask_hints(root : Hash(String, Any)) : Array(MaskHint)
+  hints = [] of MaskHint
+  arr_any = any_ci(root, "mask")
+  return hints if arr_any.nil?
+  arr = arr_any.as_a?
+  return hints if arr.nil?
+  arr.each do |item|
+    if obj = item.as_h?
+      t = str_ci(obj, "type", "regex")
+      v = str_ci(obj, "value", "")
+      hints << MaskHint.new(t, v) unless v.empty?
+    end
+  end
+  hints
+end
+
+private def parse_token_array(root : Hash(String, Any), field : String) : Array(TemplateToken) | TemplateError
+  tokens = [] of TemplateToken
+  arr_any = any_ci(root, field)
+  return tokens if arr_any.nil?
+  arr = arr_any.as_a?
+  return tokens if arr.nil?
+  arr.each do |item|
+    tokens << TemplateToken.from_any(item)!
+  end
+  tokens
+end
+
+private def parse_context_data(root : Hash(String, Any)) : Hash(String, ExprValue)
+  result = {} of String => ExprValue
+  ctx_obj = obj_ci(root, "contextData")
+  return result if ctx_obj.nil?
+  ctx_obj.each do |k, v|
+    result[k.downcase] = pipeline_context_to_expr(v)
+  end
+  result
+end
+
+private def parse_steps(root : Hash(String, Any)) : Array(JobStep) | TemplateError
+  steps = [] of JobStep
+  arr_any = any_ci(root, "steps")
+  return steps if arr_any.nil?
+  arr = arr_any.as_a?
+  return steps if arr.nil?
+
+  arr.each do |step_any|
+    obj = step_any.as_h?
+    next if obj.nil?
+
+    id = str_ci(obj, "id", "")
+    name = str_ci(obj, "name", "")
+    context_name = str_ci(obj, "contextName", "")
+    display_name = str_ci(obj, "displayName", "")
+    condition = str_ci(obj, "condition", "success()")
+    enabled = bool_ci(obj, "enabled", true)
+
+    step_type_any = any_ci(obj, "type")
+    is_bg = false
+    if step_type_any
+      if iv = step_type_any.as_i64?
+        is_bg = (iv == 5_i64)
+      elsif sv = step_type_any.as_s?
+        is_bg = (sv.downcase == "backgroundstepcontrol")
+      end
+    end
+
+    display_token = nil.as(TemplateToken?)
+    if dt = any_ci(obj, "displayNameToken")
+      display_token = TemplateToken.from_any(dt)!
+    end
+    continue_tok = nil.as(TemplateToken?)
+    if ct = any_ci(obj, "continueOnError")
+      continue_tok = TemplateToken.from_any(ct)!
+    end
+    timeout_tok = nil.as(TemplateToken?)
+    if tt = any_ci(obj, "timeoutInMinutes")
+      timeout_tok = TemplateToken.from_any(tt)!
+    end
+    inputs_tok = nil.as(TemplateToken?)
+    if it_any = any_ci(obj, "inputs")
+      inputs_tok = TemplateToken.from_any(it_any)!
+    end
+    env_tok = nil.as(TemplateToken?)
+    if et_any = any_ci(obj, "environment")
+      env_tok = TemplateToken.from_any(et_any)!
+    end
+
+    ref = parse_step_ref(obj_ci(obj, "reference"))
+
+    steps << JobStep.new(
+      id,
+      name,
+      context_name,
+      display_name,
+      display_token,
+      condition,
+      continue_tok,
+      timeout_tok,
+      enabled,
+      is_bg,
+      ref,
+      inputs_tok,
+      env_tok
+    )
+  end
+  steps
+end
+
+private def parse_step_ref(ref_obj : Hash(String, Any)?) : StepReference
+  if ref_obj.nil?
+    return StepReference.new(StepSourceType::Unknown, "")
+  end
+  raw_type = ""
+  if rt_any = any_ci(ref_obj, "type")
+    if sv = rt_any.as_s?
+      raw_type = sv
+    elsif iv = rt_any.as_i64?
+      raw_type = iv.to_s
+    end
+  end
+  low = raw_type.downcase
+  if low == "script" || low == "3"
+    return StepReference.new(StepSourceType::Script, raw_type)
+  elsif low == "repository" || low == "1"
+    return StepReference.new(
+      StepSourceType::Repository,
+      raw_type,
+      name: str_ci(ref_obj, "name", ""),
+      ref: str_ci(ref_obj, "ref", ""),
+      path: str_ci(ref_obj, "path", ""),
+      repository_type: str_ci(ref_obj, "repositoryType", "github")
+    )
+  elsif low == "containerregistry" || low == "2"
+    return StepReference.new(
+      StepSourceType::ContainerRegistry,
+      raw_type,
+      image: str_ci(ref_obj, "image", "")
+    )
+  end
+  StepReference.new(StepSourceType::Unknown, raw_type)
+end
+
+private def parse_object(text : String, label : String) : Hash(String, Any) | MessageError
+  parsed = JSON.parse?(text)
+  if parsed.nil?
+    return MessageError.new("invalid JSON in #{label}")
+  end
+  obj = parsed.as_h?
+  if obj.nil?
+    return MessageError.new("expected JSON object in #{label}")
+  end
+  obj
+end
+
+private def any_ci(obj : Hash(String, Any), key : String) : Any?
+  if v = obj[key]?
+    return v
+  end
+  low = key.downcase
+  obj.each do |k, v|
+    return v if k.downcase == low
+  end
+  nil
+end
+
+private def obj_ci(obj : Hash(String, Any), key : String) : Hash(String, Any)?
+  val = any_ci(obj, key)
+  return nil if val.nil?
+  val.as_h?
+end
+
+private def str_ci(obj : Hash(String, Any), key : String, default : String) : String
+  val = any_ci(obj, key)
+  return default if val.nil?
+  val.as_s? || default
+end
+
+private def int_ci(obj : Hash(String, Any), key : String, default : Int64) : Int64
+  val = any_ci(obj, key)
+  return default if val.nil?
+  val.as_i64? || default
+end
+
+private def bool_ci(obj : Hash(String, Any), key : String, default : Bool) : Bool
+  val = any_ci(obj, key)
+  return default if val.nil?
+  val.as_bool? || default
+end

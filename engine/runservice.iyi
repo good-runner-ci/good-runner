@@ -1,0 +1,234 @@
+# RunService HTTP client (acquirejob, renewjob, completejob).
+module engine/runservice
+
+import std/http::{HTTP, HTTPError}
+import std/json::{JSON}
+import std/socket::{SocketError}
+import engine/commands::{AnnotationRecord}
+import engine/message::{AgentJobRequestMessage, MessageError, VariableValue}
+import engine/template::{TemplateError}
+
+pub struct RunServiceError
+  getter status : Int32
+  getter message : String
+
+  def initialize(@status : Int32, @message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for RunServiceError
+  def message : String
+    @message
+  end
+end
+
+pub struct StepResultPayload
+  getter external_id : String
+  getter number : Int32
+  getter name : String
+  getter action_name : String
+  getter ref : String
+  getter type : String
+  getter status : String
+  getter conclusion : String
+  getter started_at : String
+  getter completed_at : String
+  getter completed_log_lines : Int64
+  getter annotations : Array(AnnotationRecord)
+
+  def initialize(
+    @external_id : String,
+    @number : Int32,
+    @name : String,
+    @action_name : String,
+    @ref : String,
+    @type : String,
+    @status : String,
+    @conclusion : String,
+    @started_at : String,
+    @completed_at : String,
+    @completed_log_lines : Int64,
+    @annotations : Array(AnnotationRecord) = [] of AnnotationRecord,
+  )
+  end
+end
+
+pub struct RunServiceClient
+  pub def self.acquire_job(
+    run_service_url : String,
+    oauth_token : String,
+    job_message_id : String,
+    runner_os : String,
+    billing_owner_id : String,
+  ) : AgentJobRequestMessage | RunServiceError | MessageError | TemplateError | Cancelled | SocketError | HTTPError
+    base = trim_trailing_slash(run_service_url)
+    payload = JSON.build do |b|
+      b.object do
+        b.field("jobMessageId", job_message_id)
+        b.field("runnerOS", runner_os) unless runner_os.empty?
+        b.field("billingOwnerId", billing_owner_id) unless billing_owner_id.empty?
+      end
+    end
+    headers = {
+      "Authorization" => "Bearer #{oauth_token}",
+      "Content-Type"  => "application/json",
+      "Accept"        => "application/json",
+      "User-Agent"    => "good-runner/0.1.0",
+    }
+    resp = HTTP.request("POST", "#{base}/acquirejob", headers: headers, body: payload, timeout_ms: 30000)!
+    if resp.status < 200 || resp.status >= 300
+      return RunServiceError.new(resp.status, "acquirejob failed with HTTP #{resp.status}: #{truncate(resp.body)}")
+    end
+    AgentJobRequestMessage.from_json_text(resp.body)
+  end
+
+  pub def self.renew_job(
+    vss_url : String,
+    job_token : String,
+    plan_id : String,
+    job_id : String,
+  ) : String | RunServiceError | Cancelled | SocketError | HTTPError
+    base = trim_trailing_slash(vss_url)
+    payload = JSON.build do |b|
+      b.object do
+        b.field("planId", plan_id)
+        b.field("jobId", job_id)
+      end
+    end
+    headers = {
+      "Authorization" => "Bearer #{job_token}",
+      "Content-Type"  => "application/json",
+      "Accept"        => "application/json",
+      "User-Agent"    => "good-runner/0.1.0",
+    }
+    resp = HTTP.request("POST", "#{base}/renewjob", headers: headers, body: payload, timeout_ms: 15000)!
+    if resp.status < 200 || resp.status >= 300
+      return RunServiceError.new(resp.status, "renewjob failed with HTTP #{resp.status}: #{truncate(resp.body)}")
+    end
+    parsed = JSON.parse?(resp.body)
+    obj = parsed ? parsed.as_h? : nil
+    if obj
+      if lu = obj["lockedUntil"]?
+        return lu.as_s? || ""
+      end
+    end
+    ""
+  end
+
+  pub def self.complete_job(
+    vss_url : String,
+    job_token : String,
+    plan_id : String,
+    job_id : String,
+    conclusion : String,
+    outputs : Hash(String, VariableValue),
+    step_results : Array(StepResultPayload),
+    job_annotations : Array(AnnotationRecord),
+    billing_owner_id : String,
+  ) : Nil | RunServiceError | Cancelled | SocketError | HTTPError
+    base = trim_trailing_slash(vss_url)
+    payload = JSON.build do |b|
+      b.object do
+        b.field("planId", plan_id)
+        b.field("jobId", job_id)
+        b.field("conclusion", conclusion)
+        unless outputs.empty?
+          b.field("outputs") do
+            b.object do
+              outputs.each do |k, v|
+                b.field(k) do
+                  b.object do
+                    b.field("value", v.value)
+                    b.field("isSecret", v.is_secret)
+                  end
+                end
+              end
+            end
+          end
+        end
+        b.field("stepResults") do
+          b.array do
+            step_results.each do |sr|
+              b.object do
+                b.field("external_id", sr.external_id) unless sr.external_id.empty?
+                b.field("number", sr.number)
+                b.field("name", sr.name)
+                b.field("action_name", sr.action_name) unless sr.action_name.empty?
+                b.field("ref", sr.ref) unless sr.ref.empty?
+                b.field("type", sr.type) unless sr.type.empty?
+                b.field("status", sr.status)
+                b.field("conclusion", sr.conclusion) unless sr.conclusion.empty?
+                b.field("started_at", sr.started_at) unless sr.started_at.empty?
+                b.field("completed_at", sr.completed_at) unless sr.completed_at.empty?
+                b.field("completed_log_lines", sr.completed_log_lines) if sr.completed_log_lines > 0_i64
+                unless sr.annotations.empty?
+                  b.field("annotations") do
+                    write_annotations(b, sr.annotations, sr.number.to_i64)
+                  end
+                end
+              end
+            end
+          end
+        end
+        unless job_annotations.empty?
+          b.field("annotations") do
+            write_annotations(b, job_annotations, 0_i64)
+          end
+        end
+        b.field("billingOwnerId", billing_owner_id) unless billing_owner_id.empty?
+      end
+    end
+
+    headers = {
+      "Authorization" => "Bearer #{job_token}",
+      "Content-Type"  => "application/json",
+      "Accept"        => "application/json",
+      "User-Agent"    => "good-runner/0.1.0",
+    }
+    resp = HTTP.request("POST", "#{base}/completejob", headers: headers, body: payload, timeout_ms: 30000)!
+    if resp.status < 200 || resp.status >= 300
+      return RunServiceError.new(resp.status, "completejob failed with HTTP #{resp.status}: #{truncate(resp.body)}")
+    end
+    nil
+  end
+end
+
+private def write_annotations(b : Std::Json::Builder, list : Array(AnnotationRecord), step_num : Int64) : Nil
+  b.array do
+    list.each do |ann|
+      b.object do
+        lvl = case ann.level.downcase
+              when "notice"           then 1
+              when "warning"          then 2
+              when "failure", "error" then 3
+              else                         0
+              end
+        b.field("level", lvl)
+        b.field("message", ann.message)
+        b.field("title", ann.title) unless ann.title.empty?
+        b.field("path", ann.file) unless ann.file.empty?
+        b.field("startLine", ann.line) if ann.line > 0_i64
+        b.field("endLine", ann.end_line) if ann.end_line > 0_i64
+        b.field("startColumn", ann.col) if ann.col > 0_i64
+        b.field("endColumn", ann.end_col) if ann.end_col > 0_i64
+        b.field("stepNumber", step_num) if step_num > 0_i64
+      end
+    end
+  end
+end
+
+private def trim_trailing_slash(url : String) : String
+  end_pos = url.bytesize
+  while end_pos > 0 && url.byte_at(end_pos - 1) == 47_u8
+    end_pos = end_pos - 1
+  end
+  url[0, end_pos]
+end
+
+private def truncate(s : String) : String
+  s.bytesize > 200 ? s[0, 200] : s
+end
