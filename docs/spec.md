@@ -1,0 +1,421 @@
+# good-runner: specification
+
+Build slice S1 first: one real GitHub job finishing green on a runner written in iyi. Only the scaffold (S0) and the clickable mock run before or beside it. Everything else waits for S1.
+
+Items marked **measured** were run on an Apple silicon Mac with the released iyi 0.22.0 and temporary Apple containers. Section 11 records the settled product decisions.
+
+---
+
+## 1. Goal
+
+A donor signs in, picks and ranks repos, and enrols a machine. A maintainer's workflow says `runs-on: good-runner/linux-arm64/${{ github.run_id }}`. That job runs on the donor's idle machine, inside a throwaway VM, on a runner written in iyi. GitHub shows it green with full logs. The donor's page shows which job ran, and the VM is gone.
+
+## 2. Corrections to the brief
+
+1. **We can't choose the job; GitHub does.**
+   - A just-in-time (JIT) runner takes any queued job in the repo whose label matches.
+   - "Highest-ranked repo with queued work" is only enforceable per repo, unless the label is tied to a run. `github` is available in `runs-on` (GitHub contexts reference), so every label carries `${{ github.run_id }}`.
+2. **Public repos have the same secret exposure as private ones.**
+   - A donor's machine can read the job's `GITHUB_TOKEN` and secrets. It can also poison caches that later release jobs restore.
+   - A maintainer who opts a repo into public help accepts that risk, stated plainly before they can turn it on. There are no guarantees (section 5).
+3. **Administration: write is far more than runner registration.**
+   - The same permission deletes repos, edits branch protection and manages collaborators (GitHub permissions reference).
+   - The App key is therefore the most dangerous secret in the system. It goes in Cloud KMS and never into the process.
+4. **Per-host firewalls (nftables, `pf`, Hyper-V ACLs) are unnecessary. Give the guest no network card.**
+   - The guest redirects TCP and DNS into a socket that the host agent dials, and one piece of iyi policy code decides what goes out.
+   - **Measured** in Apple `container` with `--network none`: HTTPS returned 200, `git ls-remote` worked, and a 28 MB download ran at 14.0 MB/s against 17.5 MB/s direct on the host. `192.168.1.1` and `169.254.169.254` were refused.
+   - The default kernel needs `iptables-legacy`; the nft form failed.
+5. **Only Node 24 is needed.** The official runner now runs every JavaScript action on it (`HandlerFactory.cs:58-59`, `NodeUtil.cs:7`).
+6. **The database blocker is gone.** `iyilang/pg`, `db`, `miyrate` and `sdogruyol/iyi-web` exist, and `iyilang/packs` already uses all four.
+7. **iyi can reach GitHub.** **Measured:** iyi's own TLS got HTTP responses from broker, run-service, results, launch, codeload, Azure blob and nodejs.org.
+8. **Linux arm64 has no iyi compiler release, but the target works.** **Measured:** an object cross-compiled on the Mac, linked `-static` in a Linux container, ran and reached GitHub.
+9. **Some donors are out of scope:**
+   - Intel Macs: `std/process` refuses that target.
+   - Windows Home: no Hyper-V.
+   - Linux without `/dev/kvm`: bare-metal opt-in only.
+
+---
+
+## 3. Components
+
+| Component | Where it runs | Job |
+|---|---|---|
+| `coordinator` | Cloud Run | Web pages, GitHub App, webhooks, scheduler, machine API |
+| `good-runner` (agent) | Donor machine | Enrols, syncs, starts and destroys sandboxes, enforces egress. Never parses workflow content |
+| `gr-engine` | Inside the sandbox | Speaks GitHub's runner protocol and runs steps. In a VM it also runs the guest network shim |
+
+The engine talks to GitHub itself. The coordinator never sees job content, logs or secrets.
+
+**One job:**
+1. A `workflow_job.queued` webhook creates a job row.
+2. An idle agent syncs. The scheduler picks a job and creates a lease.
+3. The coordinator mints an installation token limited to that one repo and `administration: write`. It calls `generate-jitconfig`, returns the result in the sync response and forgets it.
+4. The agent starts a sandbox, dials it, and passes the JIT config over the socket. It never goes in argv, env or on disk.
+5. The engine runs the job. The `workflow_job` webhooks are the record of what ran.
+6. The agent destroys the sandbox and reports the lease ended.
+
+---
+
+## 4. Shared contracts (settled; workers do not renegotiate)
+
+### 4.1 Repo layout
+One module: `github.com/jwaldrip/good-runner`.
+
+```
+PATH.md  iyi.mod  iyi.sum
+wire/           lease.iyi sync.iyi enrol.iyi guest.iyi sign.iyi label.iyi
+engine/         jit oauth broker runservice results launch message template expr
+                steps shell files commands mask node  (one .iyi each)
+guest/          shim.iyi (redirect, DNS stub, socket pool)
+sandbox/        driver.iyi egress.iyi host.iyi applecontainer.iyi firecracker.iyi hyperv.iyi
+agent/          loop.iyi enrol.iyi state.iyi image.iyi policy.iyi update.iyi
+coordinator/    github.iyi kms.iyi webhook.iyi schedule.iyi admission.iyi api.iyi
+                store.iyi web/ views/ public/
+cmd/            gr_engine/main.iyi  good_runner/main.iyi  coordinator/main.iyi
+db/migrations/  images/linux/  infra/  scripts/path.sh  docs/mocks/  site/
+```
+
+Import rules:
+- `wire` imports only std.
+- `engine` never imports `agent` or `coordinator`.
+- `agent` never imports `engine`.
+- Only `cmd/*` wires concrete drivers together.
+
+### 4.2 Label
+`good-runner/<os>-<arch>/<run_id>[/<slug>]`
+
+- `os`: `linux | macos | windows`. `arch`: `x64 | arm64`.
+- `run_id` is mandatory; any other form is ignored and shown to the maintainer as a setup error.
+- S1 must confirm GitHub accepts `/` in a JIT label. If not, `=` replaces it in `wire/label.iyi` only.
+
+### 4.3 Machine requests
+- Each machine holds an Ed25519 key. There is no bearer token to steal.
+- Header: `Authorization: GoodRunner m=<machine_id>,ts=<unix>,seq=<n>,sig=<base64>`
+- Signed bytes: `method \n path \n ts \n seq \n hex(sha256(body))`
+- The server requires `|now - ts| <= 300` and `seq` greater than the last one seen. The agent saves `seq` before sending and has one request in flight at a time.
+- An older `seq` means the key was copied. The machine freezes, and the donor and every approving maintainer are told.
+
+### 4.4 HTTP API (JSON, unknown keys ignored)
+
+| Call | Request | Response |
+|---|---|---|
+| `POST /v1/enrolments` | `{public_key, name, os, arch, cpus, memory_mb, agent_version}` | `{user_code, verify_url, poll_secret, expires_at}` |
+| `POST /v1/enrolments/poll` | `{poll_secret}` | `{state: pending\|approved\|denied, machine_id?}` |
+| `POST /v1/machine/sync` (signed) | `{proto:1, agent_version, offers:[{os,arch,isolation,driver}], slots_free, draining, leases:[{id,state,detail}]}` | `{retry_ms, observed_ip, start:[Lease], stop:[lease_id], update?:{version,url,sha256,signature}}` |
+| `POST /webhooks/github` | HMAC-verified, deduplicated by delivery GUID | 202 |
+| `POST /internal/tick` | OIDC from Cloud Scheduler | 204 |
+
+- The server may hold a sync up to 20 s when `slots_free > 0`.
+- If a sync omits a lease still in `offered`, its JIT config was lost. The server deletes that runner and requeues the job.
+
+```crystal
+pub struct Limits   # cpus, memory_mb, disk_mb, wall_seconds : Int32
+pub struct Lease    # id, repo, os, arch, isolation ("vm"|"host"), image (name@sha256),
+                    # jit_config, runner_version : String; ready_by : Int64; limits : Limits
+```
+
+- Lease states: `offered -> started -> running -> ended(reason)`.
+- Reasons: `completed | no_job | expired | stopped | machine_lost | driver_error | refused_version`.
+- `runner_version` comes from the coordinator, so a change to GitHub's version floor needs no agent release.
+- The runner's name on GitHub is `gr-<lease id>`, never donor information.
+
+### 4.5 Sandbox driver
+Type-checked and run on iyi 0.22.0 (**measured**).
+
+```crystal
+pub trait Sandbox
+  abstract def dial : IyiSocket | Cancelled | SocketError   # host always dials the guest
+  abstract def running? : Bool
+  abstract def destroy : Nil | SandboxError                 # idempotent; removes disk
+end
+pub trait Driver
+  abstract def name : String
+  abstract def probe : Array(String) | SandboxError         # e.g. ["linux-arm64"]
+  abstract def start(spec : Spec) : Sandbox | SandboxError
+  abstract def reap(live : Array(String)) : Int32 | SandboxError  # orphans after a crash
+end
+```
+
+A driver never mounts host paths and never attaches a network card.
+
+### 4.6 Host to guest protocol, `gr-guest/1`
+The host keeps 8 idle connections open to the guest. The guest claims one by writing a JSON line of at most 4 KiB:
+
+- `{"op":"hello","proto":1}`: once. The host replies with `{lease_id, jit_config, runner_version}`. The guest then streams `{"ev":"listening"|"job_started"|"job_finished"|"refused","detail":...}`.
+- `{"op":"tcp","ip":"...","port":443}`: the host replies `{"ok":true}` or `{"ok":false,"reason":...}`, then raw bytes.
+- `{"op":"dns"}`: length-prefixed DNS messages. The host resolves; AAAA returns no data.
+
+**Egress policy (`sandbox/egress.iyi`)**
+- Allow: globally routable IPv4 on TCP 80 and 443.
+- Deny: any subnet attached to a host interface, the donor's own `observed_ip` (router hairpin), and everything else.
+- Cap: 256 connections.
+- Not supported: UDP other than DNS.
+
+### 4.7 Engine command line
+- `gr-engine run --work DIR --tools DIR`, with the JIT config on stdin.
+- `gr-engine guest --listen unix:PATH|vsock:PORT`.
+- Exit codes: 0 a job finished (any conclusion), 2 no job arrived, 3 protocol error, 4 runner version refused.
+
+### 4.8 Data model (Postgres)
+
+| Table | Key fields |
+|---|---|
+| `accounts` | github_id unique, login, status |
+| `web_sessions` | token_hash, account_id, expires_at |
+| `installations`, `repos` | GitHub ids as keys; private, state, public_help_accepted_at, public_help_accepted_by, notice_version, max_public_jobs |
+| `machines` | account_id, public_key unique, last_seq, state (`active\|draining\|frozen\|revoked`), offers, bare_metal_accepted_at, apple_notice_version, last_seen_at |
+| `enrolments` | user_code, poll_secret_hash, public_key, facts, expires_at |
+| `commitments` | account_id, repo_id, rank; unique on (account, repo) and (account, rank) |
+| `approvals` | repo_id, **machine_id**, state, decided_by, decided_at |
+| `jobs` | GitHub job id, run_id, event, os, arch, status, runner_name, conclusion |
+| `leases` | machine_id, repo_id, hinted job, actual job, github_runner_id, state, ready_by, end_reason; one live lease per job |
+| `webhook_deliveries`, `audit` | GUID unique; actor, action, subject |
+
+- JIT configs, GitHub user tokens and job logs are never stored.
+- Maintainer role is checked live through the installation token on every change.
+
+### 4.9 Scheduler
+In one transaction, for machine M with a free slot:
+
+```
+job.status = queued AND no live lease AND (os, arch, isolation) in M.offers
+AND repo in M.owner's commitments AND repo active
+AND ( repo public AND public help accepted  OR  approval(repo, M) = approved )
+AND unapproved live leases for repo < max_public_jobs (default 20)
+ORDER BY commitment.rank, job.queued_at  LIMIT 1  FOR UPDATE SKIP LOCKED
+```
+
+- The GitHub call happens after commit. If it fails, the lease ends and that repo backs off.
+- A lease not acknowledged in 60 s, or with no job started 180 s after `started`, expires and its runner is deleted.
+- If GitHub gives the runner a different job from the same run, the webhook rebinds the lease.
+- Three no-shows in a row pause a machine.
+- Strict ranking can starve low-ranked repos. That is the donor's choice, and the page shows "waiting behind".
+- `/internal/tick` re-reads queued runs, so a missed webhook heals.
+
+---
+
+## 5. Trust boundaries and abuse cases
+
+**Who is trusted with what**
+- The donor owns the machine and can read anything in it.
+- The job is hostile to the donor.
+- The coordinator can't run code on a donor's host. It can only start jobs inside signed images, and updates are signed by a separate release key.
+
+**Public help (work an unapproved donor may receive).** Public repos only, and only after a maintainer turns it on. There is no per-job gate: every job in the repo that asks for a good-runner label may go to any donor who chose the repo. Before turning it on the maintainer accepts a versioned notice:
+- The machine's owner can read the code, the job's `GITHUB_TOKEN` and its secrets, and can fake results or poison caches.
+- good-runner sandboxes jobs as well as it can. There are no guarantees, for the project or for the donor.
+
+Without that acceptance, only donors the maintainer approves by name get the repo's jobs. Donors see the matching notice for their side before their first commitment.
+
+**Private repos.** Approved donors only. The setup and approval screens say that the donor can read code and secrets, that iyi's TLS has not been independently audited, and that signing keys do not belong on donated hardware.
+
+| Threat | Control | What remains |
+|---|---|---|
+| Donor steals code or secrets | Maintainer's explicit public-help acceptance, or per-machine approval, each with a plain warning | A donor can read everything the job sees. The UI says so |
+| Donor fakes a green result | UI and docs say donated results are not release evidence | Not detectable. Rerun on a trusted runner |
+| Job attacks the donor's host or LAN | VM per job, no network card, egress policy, destroyed after | Hypervisor escape |
+| Job abuses the donor's IP | Ports 80/443 only, connection cap, wall limit (60 min unapproved, 360 approved) | Web abuse is possible. The donor sees each run link and can block a repo |
+| Maintainer mines coins | Donors choose repos; per-repo cap; report and suspend | Needs a human to handle reports |
+| Donor hoards leases | 60 s and 180 s deadlines, pause after three | A stalled running job ends at GitHub's timeout |
+| Stolen machine key | Sequence check freezes both copies; approval is per key; one-click revoke | Jobs taken before the real machine next syncs |
+| Coordinator breach | App key in KMS; tokens cover one repo and are discarded | An attacker inside can call KMS until revoked. KMS use is alerted |
+| Private repo names leak | Never listed or searchable; joined only by an invite naming a GitHub login | None known |
+
+Jobs also see the donor's public IP address. The donor UI states this.
+
+---
+
+## 6. Sandbox drivers, in shipping order
+
+| # | Driver | Host | Jobs | Where it is proven |
+|---|---|---|---|---|
+| 1 | `applecontainer` | Apple silicon, macOS 26+ | Linux arm64 | Temporary Apple container on this Mac |
+| 2 | `firecracker` (jailer, vsock) | Linux with KVM | Linux x64 | GitHub-hosted Ubuntu x64 runner, which exposes `/dev/kvm`. Hosted arm64 does not |
+| 3 | `host` (bare metal, opt-in) | macOS, Windows, Linux | Native | GitHub-hosted macOS, Windows and Linux runners |
+| 4 | `hyperv` (HCS, hvsock) | Windows Pro+ | Linux x64 | Hosted Windows runner. Nested Hyper-V there is [INFERENCE]; spike it first |
+| 5 | `vz` macOS guest | Apple silicon | macOS | Needs a rented or donated Mac. Hosted arm64 Macs have no hypervisor |
+| 6 | Windows Sandbox | Windows 11 24H2 Pro+ | Windows x64 | Needs real hardware |
+
+No gVisor or QEMU fallback in this plan.
+
+**Linux image**
+- One Ubuntu 24.04 OCI image in GHCR for amd64 and arm64: git, build tools, Docker Engine, Node 24, `iptables-legacy`, `gr-engine`.
+- Firecracker uses the same content as ext4 plus a kernel built in CI.
+- Agents accept only digests listed in a manifest signed by the release key.
+
+---
+
+## 7. Engine: order of work
+
+**E1, first real job (`actions/checkout` plus `run`)**
+- JIT parsing, PS256/RS256 token exchange, broker session and poll, acknowledge, acquire, 60 s renewal.
+- The full expression grammar. `checkout`'s defaults use `${{ github.token }}`, so there is no shortcut.
+- `success/failure/always/cancelled`; template tokens; `GITHUB_*` and `RUNNER_*` environment.
+- `bash` and `sh`; env, path, output, state and summary files.
+- Workflow commands, including `add-mask`, plus masking on every output path.
+- Action download with `Authorization` dropped on cross-host redirects.
+- Node actions with pre/main/post; step updates, step and job logs, cancellation, `completejob`.
+
+**Then:**
+- **E2:** remaining functions, `hashFiles`, composite and local actions, annotations, live console, timeouts.
+- **E3:** cache, artifacts, OIDC, job outputs.
+- **E4:** job containers, services and Docker actions (Linux).
+- **E5:** macOS and Windows shells, zip, paths, process-tree kill.
+- **E6:** problem matchers, hooks, background steps.
+
+Port test vectors from the official runner's `src/Test/L0` (MIT). Unsupported features must fail the step by name, never pass silently.
+
+---
+
+## 8. Hosting
+
+- Follow `iyilang/infra`: Cloud Run, Cloud SQL Postgres 16 `db-f1-micro`, Artifact Registry, Secret Manager, Cloud Scheduler, Terraform, GitHub Actions with Workload Identity.
+- Two KMS keys: the imported GitHub App RSA key and an Ed25519 release key.
+- Cloud Run: 1 vCPU, 512 MiB, max 2 instances, scales to zero.
+- Cost from the prices in that repo: about $8 a month for the database plus storage, and up to about $65 a month per instance while any agent is connected.
+
+---
+
+## 9. Proof
+
+**Existing proof inventory (main at `cd4e8bf`):** none. The repo has a README and a licence, with no verify command, scripts or CI.
+
+`PATH.md` names two paths.
+
+**Path A, the engine:** `bash scripts/path.sh`
+1. Builds `gr-engine` for linux-arm64.
+2. Gets a JIT config for this repo through `gh` with a fresh nonce label.
+3. Dispatches `path.yml`, which has one checkout step and one `run` step.
+4. Runs the engine in a temporary Apple container.
+5. Requires all of: run conclusion `success`; job `runner_name` equal to ours; the nonce, checked-out commit and engine revision in the GitHub log.
+
+`PATH_MISS=1` skips starting the engine and must exit non-zero.
+
+**Path B, the user's path:** `bash scripts/path.sh --hosted`. Same canary, but no `gh` JIT call. The job must be picked up by an agent enrolled through the live site, and the donor page must show the run.
+
+---
+
+## 10. Slices
+
+CI in every slice: one project and one role per job, run through `jwaldrip/stoop@v0` with `stoop sh`. Fetch iyi dependencies before `iyi test`; a cold cache races (iyilang/iyi#246).
+
+### Phase 1: serial, prove the wire
+
+**S0 Scaffold.**
+- Owns: `iyi.mod`, `wire/`, `sandbox/driver.iyi`, `PATH.md`, `scripts/path.sh`, `.github/workflows/`.
+- Non-goals: engine logic.
+- Accept: `path.yml` is on main, and `path.sh` runs and fails because no runner picks up the job.
+
+**S1 Engine E1. Depends on S0. Build and prove this first.**
+- Owns: `engine/`, `cmd/gr_engine/`.
+- Non-goals: guest mode, agent, E2 onward.
+- Accept: `path.sh` exits 0 with the run URL shown; `PATH_MISS=1` exits non-zero; a second canary that prints a registered secret shows `***` in the GitHub log.
+
+**S2 Mock. Parallel with S1; no UI code until Jason has seen it.**
+- Owns: `docs/mocks/`.
+- Accept: self-contained, clickable, and inspected at phone and desktop widths. Screens:
+  1. Landing and sign-in.
+  2. Find repos: public search, private invitations.
+  3. My ranked repos: drag order, "waiting behind".
+  4. Add a machine: code and key fingerprint.
+  5. Machine detail: isolation, limits, pause, drain, revoke, frozen state.
+  6. Bare-metal opt-in warning.
+  7. Apple licence warning.
+  8. Activity with run links.
+  9. Maintainer setup: install the App, copy the label, turn on public help after accepting the risk notice.
+  10. Donor approvals, with "this person can read your code and secrets" and the unaudited-TLS warning for private repos.
+  11. Empty, offline and suspended states.
+
+### Phase 2: parallel after S1 is green
+
+**S3 Sandbox and guest.**
+- Owns: `guest/`, `sandbox/egress.iyi`, `sandbox/applecontainer.iyi`, `images/linux/`.
+- Accept: Path A passes with the engine in a no-network-card guest. From inside a job, the LAN, metadata, host and port 25 are refused. No container remains afterwards.
+
+**S4 Coordinator core.**
+- Owns: `coordinator/` except `web/`, `views/` and `admission.iyi`; `db/migrations/`; `cmd/coordinator/`.
+- Accept: a real webhook from this repo becomes a lease through a signed sync, and that JIT config passes Path A. An unapproved machine gets nothing from a private repo. A replayed `seq` freezes the machine. Limited to allowlisted pilot accounts.
+
+**S5 Agent.**
+- Owns: `agent/`, `cmd/good_runner/`.
+- Tests against a fake driver and a local coordinator stub built from `wire/`.
+- Accept: enrol, run a lease, stop a lease. After `kill -9` mid-job, the restart reaps the sandbox.
+
+**S6 Web pages. Depends on S2 and the S4 schema.**
+- Owns: `coordinator/web/`, `views/`, `public/`.
+- Accept: every mock screen works against a real database, loaded in a headless browser.
+
+**S7 Infrastructure. Depends on decisions 3 and 4.**
+- Owns: `infra/`, deploy workflow.
+- Accept: the live revision equals the merged commit, and a real webhook delivery is stored.
+
+**S8 Join. Depends on S3 to S7.**
+- Owns: `path.sh --hosted`.
+- Accept: **Path B green on the live site.** Nothing in phase 3 starts before this.
+
+### Phase 3: parallel after Path B
+
+| Slice | Owns | Accept |
+|---|---|---|
+| S9 Public help and abuse controls | `coordinator/admission.iyi` | Without acceptance an unapproved machine gets nothing; after it, a real job runs there; turning it off stops new leases; a reported repo can be suspended. Removes the pilot allowlist |
+| S10 Install and update | `agent/update.iyi`, `agent/policy.iyi`, `packaging/` | Clean install starts at boot on macOS and Linux; a tampered update is refused; schedule, pause and drain work |
+| S11 Engine E2, E3 | `engine/` | One canary workflow per feature, green on GitHub |
+| S12 Firecracker | `sandbox/firecracker.iyi`, `images/linux/` ext4 and kernel | A linux-x64 canary runs in a microVM on a hosted Ubuntu runner, with the same egress denials as S3 |
+| S13 Private repos | approval flow, live | Pilot private repo: refused before approval, runs after, refused after revoke |
+| S14 README, logo, Pages site | `README.md`, `site/` | Live site; a new reader can install from it |
+
+### Phase 4, in order
+1. Engine E5 with the `host` driver.
+2. Engine E4.
+3. `hyperv`.
+4. `vz` macOS guests.
+5. Windows Sandbox.
+6. Engine E6.
+
+### Review
+One independent review round each for:
+
+| Slice | Must be shown |
+|---|---|
+| S3 | No path from guest to LAN or host files |
+| S4 | KMS use, token scope, signature and replay handling, private-repo refusal |
+| S9 | No path to an unapproved lease without a current acceptance |
+| S10 | Unsigned and downgraded updates refused |
+
+Feature gaps found in review are separate work.
+
+---
+
+## 11. Settled decisions
+
+- The runner is written in iyi. GitHub's official runner is not wrapped.
+- Sandbox per job by default; bare metal only when the donor opts a machine in.
+- Public help is the maintainer's explicit, informed risk acceptance. No per-job gate and no guarantees.
+- Private repos are open to any maintainer, limited to donors approved by name, with a warning that iyi's TLS is unaudited.
+- One hosted service, in a new dedicated Google Cloud project with a $100 monthly budget alert.
+- Domain `goodrunner.dev`, bought once the price is confirmed. GitHub App `goodrunner-app`. Abuse reports go to the maintainer of good-runner.
+- Donated Macs may run macOS jobs for chosen repos after the donor accepts an Apple licence warning.
+- Approved dependencies: iyi-web, iyilang `db`, `pg`, `miyrate` (needs a licence file before shipping); Ubuntu 24.04, Node 24 and Docker Engine in the job image; Firecracker and a Linux kernel build; Cloud Run, Cloud SQL, KMS, Secret Manager, Scheduler, Terraform, GHCR; image generation for the logo and art.
+
+Purchases that need a real price are approved when reached: a rented Mac to test macOS guests, and code-signing certificates for public installers.
+
+---
+
+## 12. Biggest risks
+
+| Risk | Retired by |
+|---|---|
+| Flaw in iyi's unaudited TLS exposes tokens or private code | Warned in the UI; seek an independent review of `std/tls` |
+| GitHub refuses or changes the protocol for a non-official runner | S1, against real GitHub. Then a daily canary, and `runner_version` served centrally. GitHub requires runners to update within 63 days of a new release |
+| Engine differences make jobs pass or fail wrongly | Ported official test vectors; unsupported features fail by name; one canary per feature |
+| Secret leaks into logs | S1's masking canary |
+| Sandbox can reach the donor's LAN | Design already measured; S3 repeats the denials from inside a real job |
+| App key compromise | KMS from the first deploy; never a file in the service |
+| iyi defects under long-running load | S5 and S8 keep an agent enrolled continuously; fix upstream in iyi |
+| GitHub starts charging for self-hosted minutes on private repos | Announced, then postponed with no date. No design impact |
+
+**Come back to me if:**
+- GitHub rejects the iyi runner for reasons beyond a version string.
+- GitHub refuses run-scoped labels in any form.
+- Docker inside the guest can't use the redirect. I measured only processes running directly in the guest.
+- Firecracker's vsock can't support the host-dials-guest pool.
