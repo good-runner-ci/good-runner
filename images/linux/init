@@ -9,6 +9,11 @@ mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /dev/shm
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 ip link set lo up
+for device in /sys/bus/virtio/devices/virtio*; do
+  [ -e "$device/device" ] || continue
+  printf 'guest virtio device %s: ' "$(cat "$device/device")"
+  readlink "$device/driver" || true
+done
 mkdir -p /run/docker /tmp/work /tmp/tools
 /usr/bin/dockerd --host=unix:///var/run/docker.sock >/var/log/dockerd.log 2>&1 &
 exec /usr/local/bin/gr-engine guest --listen vsock:1024 --work /tmp/work --tools /tmp/tools
