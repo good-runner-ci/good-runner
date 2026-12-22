@@ -6,8 +6,10 @@ if [ "$(id -u)" -eq 0 ]; then echo 'Run as the donating user, not root.' >&2; ex
 : "${HOME:?HOME is required}"
 user=$(id -un)
 case "$user" in *[!a-zA-Z0-9_.-]*|'') echo 'Unsupported account name.' >&2; exit 1;; esac
-case "$HOME" in *'"'*|*'\'*|*'%'*|*'&'*|*'<'*|*'>'*|*'
+case "$HOME" in *'"'*|*'\'*|*'%'*|*'$'*|*'&'*|*'<'*|*'>'*|*'
 '*) echo 'Unsupported home directory characters.' >&2; exit 1;; esac
+case "${PATH:-}" in *'"'*|*'\'*|*'%'*|*'$'*|*'&'*|*'<'*|*'>'*|*'
+'*) echo 'Unsupported PATH characters.' >&2; exit 1;; esac
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 bin="$HOME/.local/share/good-runner/bin"
 state="$HOME/.local/state/good-runner/state.json"
@@ -36,6 +38,7 @@ Wants=network-online.target
 Type=simple
 User=$user
 Environment="HOME=$HOME"
+Environment="PATH=$PATH"
 ExecStart="$bin/good-runner" run --state "$state"
 Restart=always
 RestartSec=5
@@ -53,7 +56,7 @@ EOF
 <plist version="1.0"><dict>
 <key>Label</key><string>dev.goodrunner.agent</string>
 <key>UserName</key><string>$user</string>
-<key>EnvironmentVariables</key><dict><key>HOME</key><string>$HOME</string></dict>
+<key>EnvironmentVariables</key><dict><key>HOME</key><string>$HOME</string><key>PATH</key><string>$PATH</string></dict>
 <key>ProgramArguments</key><array><string>$bin/good-runner</string><string>run</string><string>--state</string><string>$state</string></array>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 </dict></plist>
