@@ -7,6 +7,10 @@ set -euo pipefail
 : "${GITHUB_HEAD_REF:?missing pull request branch}"
 : "${GH_TOKEN:?missing GitHub token}"
 
+if [ ! -c /dev/kvm ]; then
+  echo '/dev/kvm is unavailable on this runner' >&2
+  exit 1
+fi
 route=$(ip -4 route show default | head -n 1)
 host_if=$(printf '%s\n' "$route" | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')
 lan_ip=$(printf '%s\n' "$route" | awk '{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}')
@@ -14,8 +18,13 @@ host_ip=$(ip -4 -o addr show dev "$host_if" | awk '{split($4,a,"/"); print a[1];
 test -n "$host_ip" && test -n "$lan_ip"
 
  run_dir="$RUNNER_TEMP/gr-firecracker"
- mkdir -p "$run_dir"
- trap 'if [ -s "$run_dir/engine.log" ]; then cat "$run_dir/engine.log" >&2; fi' EXIT
+mkdir -p "$run_dir"
+run_id=''
+cleanup() {
+  if [ -s "$run_dir/engine.log" ]; then cat "$run_dir/engine.log" >&2; fi
+  if [ -n "$run_id" ]; then gh run cancel "$run_id" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true; fi
+}
+trap cleanup EXIT
  gunzip -c "$RUNNER_TEMP/firecracker-rootfs/guest.ext4.gz" > "$run_dir/root.ext4"
 install -m 0755 "$RUNNER_TEMP/firecracker-bin/firecracker" "$run_dir/firecracker"
 install -m 0755 "$RUNNER_TEMP/firecracker-bin/jailer" "$run_dir/jailer"
@@ -26,10 +35,15 @@ gid=$(id -g grfirecracker)
 if [ -z "${GR_FC_OBSERVED_IP:-}" ]; then
   echo 'No observed public IP supplied; router-hairpin refusal is not exercised.'
 fi
-before=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/path.yml/runs?per_page=1" --jq '.workflow_runs[0].id // 0')
-gh workflow run path.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_HEAD_REF" \
+run_url=$(gh workflow run path.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_HEAD_REF" \
   -f "label=$GR_FC_LABEL" -f "nonce=$GR_FC_LABEL" -f sandbox_checks=true \
-  -f "test_host=$host_ip" -f "test_lan=$lan_ip"
+  -f "test_host=$host_ip" -f "test_lan=$lan_ip")
+case "$run_url" in
+  "https://github.com/${GITHUB_REPOSITORY}/actions/runs/"*) run_id=${run_url##*/} ;;
+  *) echo 'Workflow dispatch did not return a run URL.' >&2; exit 1 ;;
+esac
+case "$run_id" in *[!0-9]*|'') echo 'Invalid workflow run ID.' >&2; exit 1 ;; esac
+echo "$run_url"
 
 printf '%s' "$GR_FC_JIT" | sudo env \
   GR_FC_ROOTFS="$run_dir/root.ext4" GR_FC_KERNEL="$RUNNER_TEMP/firecracker-kernel/vmlinux" \
@@ -45,9 +59,6 @@ for denial in host lan metadata port25; do
     exit 1
   fi
 done
-run_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/path.yml/runs?per_page=30" \
-  --jq ".workflow_runs | map(select(.id > $before and .head_branch == \"$GITHUB_HEAD_REF\")) | sort_by(.id) | first | .id // empty")
-test -n "$run_id"
 gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status
 log=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --log)
  grep -Fq "good-runner-canary nonce=$GR_FC_LABEL" <<< "$log"
@@ -57,3 +68,4 @@ if sudo find "$run_dir/jails" -mindepth 2 -maxdepth 2 -type d -name root -print 
   exit 1
 fi
 echo "Canary passed: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
+run_id=''
