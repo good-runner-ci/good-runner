@@ -7,6 +7,7 @@ import std/dir::{Dir}
 import std/file::{File, FileIO}
 import std/process::{Process, ProcessResult, ChildProcess, Redirect}
 import std/random::{Random}
+import std/time::{Time}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 
 {% if flag?(:linux) %}
@@ -49,30 +50,56 @@ pub def has_instance_id(cmdline : String, id : String) : Bool
   false
 end
 
+private def dial_diagnostic(message : String) : Nil
+  out = File.open?("/dev/stderr", "a")
+  if out.is_a?(FileIO)
+    _ = out.write?("Firecracker vsock: #{message}\n")
+    _ = out.close?
+  end
+end
+
+private def dial_failure(stage : String, failure : Cancelled | SocketError, diagnostic : Bool) : Nil
+  return unless diagnostic
+  if failure.is_a?(SocketError)
+    dial_diagnostic("#{stage}: #{failure.message}")
+  else
+    dial_diagnostic("#{stage}: cancelled")
+  end
+end
+
 # Read exactly the acknowledgement, leaving any guest bytes on the stream.
-pub def connect_guest(path : String) : IyiSocket | Cancelled | SocketError
+pub def connect_guest(path : String, diagnostic : Bool = false) : IyiSocket | Cancelled | SocketError
+  dial_diagnostic("connecting to host socket") if diagnostic
   sock = IyiSocket.connect_unix(path)
-  return sock unless sock.is_a?(IyiSocket)
+  unless sock.is_a?(IyiSocket)
+    dial_failure("host socket connect", sock, diagnostic)
+    return sock
+  end
   sock.read_timeout_ms = 5000
   sock.write_timeout_ms = 5000
   sent = sock.write("CONNECT 1024\n")
   if !sent.is_a?(Int32)
+    dial_failure("CONNECT write", sent, diagnostic)
     sock.close
     return sent
   end
   if sent != 13
+    dial_diagnostic("short CONNECT write: #{sent} of 13 bytes") if diagnostic
     sock.close
     return SocketError.new("short vsock CONNECT write", 5)
   end
+  dial_diagnostic("CONNECT 1024 sent; waiting for acknowledgement") if diagnostic
 
   line = String::Builder.new
   while line.bytesize < 32
     part = sock.read(1)
     if !part.is_a?(String)
+      dial_failure("acknowledgement read", part, diagnostic)
       sock.close
       return part
     end
     if part.empty?
+      dial_diagnostic("acknowledgement EOF after #{line.bytesize} bytes") if diagnostic
       sock.close
       return SocketError.new("vsock acknowledgement EOF", 5)
     end
@@ -87,32 +114,55 @@ pub def connect_guest(path : String) : IyiSocket | Cancelled | SocketError
           i = i + 1
         end
         if valid
+          dial_diagnostic("acknowledgement accepted") if diagnostic
           sock.read_timeout_ms = nil
           sock.write_timeout_ms = nil
           return sock
         end
       end
+      dial_diagnostic("invalid acknowledgement: #{ack.bytesize} bytes, OK prefix=#{ack.starts_with?("OK ")}") if diagnostic
       sock.close
       return SocketError.new("invalid vsock acknowledgement", 5)
     end
     line << part
   end
+  dial_diagnostic("acknowledgement exceeded 32 bytes") if diagnostic
   sock.close
   SocketError.new("vsock acknowledgement too long", 5)
 end
 
 pub class FirecrackerSandbox
   @destroyed : Bool
+  @last_dial_diagnostic : Int64
+  @dial_diagnostic_count : Int32
+  @dial_success_reported : Bool
 
   def initialize(@driver : FirecrackerDriver, @id : String, @child : ChildProcess, @socket : String, @console_output : Bool)
     @destroyed = false
+    @last_dial_diagnostic = 0_i64
+    @dial_diagnostic_count = 0
+    @dial_success_reported = false
   end
 end
 
 impl Sandbox for FirecrackerSandbox
   def dial : IyiSocket | Cancelled | SocketError
     return SocketError.new("sandbox destroyed", 2) if @destroyed
-    connect_guest(@socket)
+    diagnostic = false
+    if @console_output && @dial_diagnostic_count < 12
+      now = Time.utc.to_unix
+      if now - @last_dial_diagnostic >= 2
+        diagnostic = true
+        @last_dial_diagnostic = now
+        @dial_diagnostic_count = @dial_diagnostic_count + 1
+      end
+    end
+    result = connect_guest(@socket, diagnostic)
+    if @console_output && result.is_a?(IyiSocket) && !@dial_success_reported
+      @dial_success_reported = true
+      dial_diagnostic("first host-to-guest connection established")
+    end
+    result
   end
 
   def running? : Bool
@@ -123,7 +173,7 @@ impl Sandbox for FirecrackerSandbox
       identity = cmdline.is_a?(String) && has_instance_id(cmdline, @id)
       root = Process.run("readlink", ["/proc/#{@child.pid}/root"])
       root_text = root.is_a?(ProcessResult) && root.success? ? root.stdout.strip : "unavailable"
-      out = File.open?("/dev/stderr", "w")
+      out = File.open?("/dev/stderr", "a")
       if out.is_a?(FileIO)
         _ = out.write?("Firecracker liveness: pid=#{@child.pid} id_match=#{identity} root=#{root_text} expected=#{@driver.jail_dir(@id)}/root\n")
         _ = out.close?
