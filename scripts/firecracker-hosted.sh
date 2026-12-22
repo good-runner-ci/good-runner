@@ -49,7 +49,7 @@ printf '%s' "$GR_FC_JIT" | sudo env \
   GR_FC_ROOTFS="$run_dir/root.ext4" GR_FC_KERNEL="$RUNNER_TEMP/firecracker-kernel/vmlinux" \
   GR_FC_BINARY="$run_dir/firecracker" GR_FC_JAILER="$run_dir/jailer" \
   GR_FC_JAIL_BASE="$run_dir/jails" GR_FC_UID="$uid" GR_FC_GID="$gid" \
-  GR_FC_OBSERVED_IP="${GR_FC_OBSERVED_IP:-203.0.113.1}" \
+  GR_FC_OBSERVED_IP="${GR_FC_OBSERVED_IP:-93.184.216.34}" \
   GR_FC_TEST_HOST="$host_ip" GR_FC_TEST_LAN="$lan_ip" GR_FC_LEASE="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
   GR_FC_REPO="$GITHUB_REPOSITORY" "$run_dir/canary" 2> "$run_dir/engine.log"
 
