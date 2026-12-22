@@ -14,7 +14,7 @@ import engine/expr::{EvalContext, ExprError, ExprParser, ExprValue, JobStatus}
 import engine/files::{StepCommandFiles, WorkspaceLayout, blocked_env_key?, parse_kv_file, read_path_file, read_step_summary}
 import engine/launch::{ActionDownloadInfo, ActionManifest, LaunchClient, LaunchError}
 import engine/mask::{Masker}
-import engine/platform::{runner_os, runner_arch, path_separator}
+import engine/platform::{runner_os, runner_arch}
 import engine/message::{AgentJobRequestMessage, JobStep, StepReference, StepSourceType, VariableValue}
 import engine/node::{NodeError, NodeResult, format_input_env_key, run_node_script}
 import engine/results::{CONCLUSION_CANCELLED, CONCLUSION_FAILURE, CONCLUSION_SKIPPED, CONCLUSION_SUCCESS, CONCLUSION_UNKNOWN, ResultsClient, STATUS_COMPLETED, STATUS_IN_PROGRESS, STATUS_PENDING, StepUpdateItem}
@@ -770,7 +770,8 @@ private def build_step_env(
       rev << prepend_paths[i]
       i = i - 1
     end
-    env["PATH"] = "#{rev.join(path_separator)}#{path_separator}#{base_path}"
+    separator = {% if flag?(:win32) %} ";" {% else %} ":" {% end %}
+    env["PATH"] = "#{rev.join(separator)}#{separator}#{base_path}"
   end
 
   ["HOME", "LANG", "LC_ALL", "TERM", "USER", "SSL_CERT_FILE", "SSL_CERT_DIR", "SystemRoot", "SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"].each do |k|
