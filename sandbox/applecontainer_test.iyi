@@ -10,7 +10,7 @@ test "container_name sanitizes lease ids" do
 end
 
 test "build_run_args enforces no network card, no dns, no host mounts, and publish-socket" do
-  spec = Spec.new("l-42", "linux", "arm64", "vm", "ghcr.io/jwaldrip/good-runner-linux:latest", Limits.new(4, 4096, 20480, 3600))
+  spec = Spec.new("l-42", "linux", "arm64", "vm", "ghcr.io/goodrunner-dev/good-runner-linux:latest", Limits.new(4, 4096, 20480, 3600))
   args = AppleContainerDriver.build_run_args(spec, "gr-l-42-abc", "/tmp/gr-sb-test/guest.sock")
 
   net_idx = args.index("--network")

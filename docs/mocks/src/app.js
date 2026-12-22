@@ -22,7 +22,7 @@ const icon = {
 let S = null, back = "";
 function fresh(me) {
   S = {
-    me, suspended: false, order: ["iyilang/iyi", "brightwater/flood-gauge", "jwaldrip/good-runner", "kerbline/routes", "old-quarry/members"],
+    me, suspended: false, order: ["iyilang/iyi", "brightwater/flood-gauge", "goodrunner-dev/good-runner", "kerbline/routes", "old-quarry/members"],
     repos: copy(REPOS), machines: copy(MACHINES), runs: copy(RUNS), mine: copy(MINE), donors: copy(DONORS),
     invites: ["eastgate/intake"], asked: [], blocked: [], noticeAt: "3 Dec 2026", ok: { "old-quarry/members": {} },
     query: "", onlyMine: false, run: null, enrol: "code", enrolErr: "", sys: "linux", added: "", label: "linux-arm64", nextRun: 18274659000,
@@ -137,7 +137,7 @@ function frame(side, route, body) {
       <p>A maintainer reported a machine on this account on 20 Dec 2026. Your machines take no new jobs and the jobs they were running have been stopped. Your ranked list is kept.</p></div>
       <button type="button" class="btn" data-act="appeal">Write to good-runner's maintainer</button></div></section>` : ""}
     <main class="in">${body}</main>
-    <footer class="foot"><div class="in"><span>Signed in as ${T(S.me)}</span><button type="button" class="link" data-act="signout">Sign out</button><a href="#" data-act="appeal">Report abuse</a><a href="#" data-out="github.com/jwaldrip/good-runner">Source on GitHub</a></div></footer>`;
+    <footer class="foot"><div class="in"><span>Signed in as ${T(S.me)}</span><button type="button" class="link" data-act="signout">Sign out</button><a href="#" data-act="appeal">Report abuse</a><a href="#" data-out="github.com/goodrunner-dev/good-runner">Source on GitHub</a></div></footer>`;
 }
 const head = (h1, lede = "", extra = "") => `<div class="head"><div><h1 tabindex="-1">${h1}</h1>${lede ? `<p class="lede">${lede}</p>` : ""}</div>${extra}</div>`;
 const alerts = (a) => (a.length ? `<ul class="alerts">${a.map((x) => `<li class="${x.stop ? "stop" : x.warn ? "warn" : ""}"><p>${x.html}</p>${x.go}</li>`).join("")}</ul>` : "");
@@ -182,7 +182,7 @@ function landing() {
       <div><h2>For maintainers: donated machines for your repo</h2><p>Install the GitHub App, change one line in your workflow and choose who may help.</p>
       <h3>What you accept</h3><ul><li>The machine's owner can read the code, the job's ${T("GITHUB_TOKEN")} and its secrets.</li><li>They can fake results or poison caches.</li><li>good-runner sandboxes jobs as well as it can. There are no guarantees.</li></ul>
       <button type="button" class="btn" data-act="signin" data-v="#/setup">Set up a repo</button></div></div></section>
-  <footer class="foot"><div class="in"><a href="#" data-out="github.com/jwaldrip/good-runner">Source on GitHub, Apache-2.0</a><a href="#" data-act="appeal">Report abuse</a></div></footer>`;
+  <footer class="foot"><div class="in"><a href="#" data-out="github.com/goodrunner-dev/good-runner">Source on GitHub, Apache-2.0</a><a href="#" data-act="appeal">Report abuse</a></div></footer>`;
 }
 function signin() {
   return `<header class="band plainband"><div class="in"><a class="mark" href="#/">good-runner</a></div></header>

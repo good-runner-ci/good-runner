@@ -1,4 +1,4 @@
-module github.com/jwaldrip/good-runner
+module github.com/goodrunner-dev/good-runner
 
 require github.com/iyilang/db v0.6.0 as db
 require github.com/iyilang/miyrate v0.2.0 as miyrate

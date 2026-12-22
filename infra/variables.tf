@@ -16,7 +16,7 @@ variable "github_repository" {
   description = "GitHub repository (owner/name) permitted to authenticate via Workload Identity Federation."
   type        = string
   nullable    = false
-  default     = "jwaldrip/good-runner"
+  default     = "goodrunner-dev/good-runner"
 }
 
 variable "coordinator_image" {

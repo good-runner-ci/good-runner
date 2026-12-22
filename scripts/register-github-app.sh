@@ -5,7 +5,7 @@ export CLOUDSDK_CORE_DISABLE_FILE_LOGGING=1
 # `gcloud kms keys versions import` wraps the key with the cryptography library.
 export CLOUDSDK_PYTHON_SITEPACKAGES=1
 
-repo=jwaldrip/good-runner
+repo=goodrunner-dev/good-runner
 project=good-runner-prod
 region=us-central1
 base_url=https://coordinator-103146527801.us-central1.run.app
@@ -46,9 +46,11 @@ if [[ -n "$app_id$client_id$webhook_version$client_version$key_version" ]]; then
     echo 'Partial GitHub App credentials detected. Restore the missing credentials, or delete the existing App and its credential versions before starting again. Do not create a second App.' >&2
     exit 1
   fi
-  existing_id="$(gh api /apps/goodrunner-app --jq '.id')"
-  if [[ "$existing_id" != "$app_id" ]]; then
-    echo 'The existing GitHub App does not match GITHUB_APP_ID. Restore the matching App and credentials before continuing.' >&2
+  existing_app="$(gh api /apps/goodrunner-app)"
+  existing_id="$(printf '%s' "$existing_app" | jq -r '.id')"
+  existing_owner="$(printf '%s' "$existing_app" | jq -r '.owner.login')"
+  if [[ "$existing_id" != "$app_id" || "$existing_owner" != goodrunner-dev ]]; then
+    echo 'The existing GitHub App does not match GITHUB_APP_ID and owner goodrunner-dev. Restore the matching App and credentials before continuing.' >&2
     exit 1
   fi
   state="$(gcloud kms keys versions describe 1 --project="$project" --location="$region" --keyring=good-runner --key=github-app-rsa --format='value(state)')"
@@ -85,7 +87,7 @@ else
     echo 'App registration or conversion failed. The App may exist; check GitHub and restore credentials or delete it before retrying.' >&2
     exit 1
   fi
-  if ! printf '%s' "$app_json" | jq -e '.slug == "goodrunner-app" and (.id | type == "number" and . > 0) and ([.client_id, .client_secret, .webhook_secret, .pem] | all(type == "string" and length > 0))' >/dev/null; then
+  if ! printf '%s' "$app_json" | jq -e '.slug == "goodrunner-app" and .owner.login == "goodrunner-dev" and (.id | type == "number" and . > 0) and ([.client_id, .client_secret, .webhook_secret, .pem] | all(type == "string" and length > 0))' >/dev/null; then
     echo 'GitHub returned the wrong App or incomplete credentials. Delete the App or restore its credentials before retrying.' >&2
     exit 1
   fi

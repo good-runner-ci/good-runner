@@ -88,11 +88,11 @@ test "after kill -9 mid-job, restart reaps orphaned sandbox and preserves monoto
       stub.queue_start(
         Lease.new(
           "lease_kill9",
-          "jwaldrip/good-runner",
+          "goodrunner-dev/good-runner",
           "linux",
           "arm64",
           ISOLATION_VM,
-          "ghcr.io/jwaldrip/good-runner-linux@sha256:abc",
+          "ghcr.io/goodrunner-dev/good-runner-linux@sha256:abc",
           "jit_kill9",
           "2.339.0",
           Time.utc.to_unix + 120_i64,

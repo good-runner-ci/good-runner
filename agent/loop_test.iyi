@@ -106,11 +106,11 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
       now = Time.utc.to_unix
       lease1 = Lease.new(
         "lease_complete_1",
-        "jwaldrip/good-runner",
+        "goodrunner-dev/good-runner",
         "linux",
         "arm64",
         ISOLATION_VM,
-        "ghcr.io/jwaldrip/good-runner-linux@sha256:abc123",
+        "ghcr.io/goodrunner-dev/good-runner-linux@sha256:abc123",
         "secret_jit_blob_1",
         "2.339.0",
         now + 60_i64,
@@ -140,11 +140,11 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
         drv.behavior = FakeGuestBehavior::StayRunningUntilStopped
         lease2 = Lease.new(
           "lease_stop_2",
-          "jwaldrip/good-runner",
+          "goodrunner-dev/good-runner",
           "linux",
           "arm64",
           ISOLATION_VM,
-          "ghcr.io/jwaldrip/good-runner-linux@sha256:abc123",
+          "ghcr.io/goodrunner-dev/good-runner-linux@sha256:abc123",
           "secret_jit_blob_2",
           "2.339.0",
           Time.utc.to_unix + 60_i64,
