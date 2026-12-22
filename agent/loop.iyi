@@ -2,6 +2,9 @@
 module agent/loop
 
 import std/dns::{DnsError, ResolvConf}
+import std/file::{File}
+import std/path::{Path}
+import std/process::{Process}
 import std/http::{HTTPClient, HTTPError, Response}
 import std/json::{JSON}
 import std/socket::{IPv4Address, IPAddress, Resolver, SocketError}
@@ -14,7 +17,9 @@ import wire/sign::{SignError, sign_header}
 import wire/sync::{LeaseReport, Offer, SyncRequest, SyncResponse, UpdateInfo}
 import agent/drivers::{DriverPolicyError, DriverRegistry}
 import agent/guest::{GuestEgress, GuestSessionOutcomeKind, run_guest_session}
-import agent/image::{ImageError, validate_lease_image}
+import agent/image::{ImageError, validate_lease_image, validate_approved_image}
+import agent/policy::{policy_allows_jobs}
+import agent/update::{ReleaseError, release_public_key}
 import agent/state::{PersistedLease, StateError, StateStore, end_reason_wire}
 import agent/sysinfo::{AGENT_VERSION}
 
@@ -185,6 +190,9 @@ pub struct AgentConfig
   getter max_backoff_ms : Int32
   getter dial_retry_ms : Int32
   getter sync_timeout_ms : Int32
+  getter image_manifest : String?
+  getter image_signature : String?
+  getter image_public_key : String?
 
   def initialize(
     @max_slots : Int32 = 1,
@@ -193,6 +201,9 @@ pub struct AgentConfig
     @max_backoff_ms : Int32 = 30000,
     @dial_retry_ms : Int32 = 50,
     @sync_timeout_ms : Int32 = 35000,
+    @image_manifest : String? = nil,
+    @image_signature : String? = nil,
+    @image_public_key : String? = nil,
   )
   end
 end
@@ -229,9 +240,15 @@ pub class RunnerAgent
   end
 
   def slots_free : Int32
-    return 0 if @draining
+    return 0 unless accepting_jobs?
     rem = @max_slots - @active.size
     rem > 0 ? rem : 0
+  end
+
+  private def accepting_jobs? : Bool
+    return false if @draining
+    path = Path[Path[@store.path].parent, "policy"].to_s
+    policy_allows_jobs(path, Time.utc.to_unix)
   end
 
   # Reap orphaned sandboxes left on disk/hypervisor from an abrupt kill, and
@@ -274,12 +291,12 @@ pub class RunnerAgent
       end
     end
 
-    offers = @draining ? ([] of Offer) : @drivers.probe_offers
+    offers = accepting_jobs? ? @drivers.probe_offers : ([] of Offer)
     req = SyncRequest.new(
       AGENT_VERSION,
       offers,
       slots_free,
-      @draining,
+      !accepting_jobs?,
       leases_payload
     )
 
@@ -407,10 +424,30 @@ pub class RunnerAgent
     end
   end
 
+  private def approved_image?(lease : Lease) : Bool
+    return true if lease.isolation != "vm"
+    if manifest = @cfg.image_manifest
+      if signature = @cfg.image_signature
+        if key = @cfg.image_public_key
+          return validate_approved_image(key, manifest, signature, lease.image).nil?
+        end
+      end
+      return false
+    end
+    executable = Process.executable
+    return false if executable.nil?
+    directory = Path[executable].parent
+    manifest = File.read?(Path[directory, "images.manifest"].to_s)
+    signature = File.read?(Path[directory, "images.manifest.sig"].to_s)
+    key = release_public_key
+    return false unless manifest.is_a?(String) && signature.is_a?(String) && key.is_a?(String)
+    validate_approved_image(key, manifest, signature.strip, lease.image).nil?
+  end
+
   private def start_lease(g : IyiGroup, lease : Lease) : Bool
     return false if @active.has_key?(lease.id)
 
-    if @draining || @active.size >= @max_slots
+    if !accepting_jobs? || @active.size >= @max_slots
       _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
       signal_wake
       return false
@@ -423,7 +460,7 @@ pub class RunnerAgent
     end
 
     img_err = validate_lease_image(lease.isolation, lease.image)
-    if img_err.is_a?(ImageError)
+    if img_err.is_a?(ImageError) || !approved_image?(lease)
       _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
       signal_wake
       return false

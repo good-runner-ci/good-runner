@@ -1,0 +1,41 @@
+# Local policy is read for every sync and before every lease starts.
+module agent/policy
+
+import std/file::{File}
+
+# Missing policy means the default, available at every hour. A policy that
+# exists but is unreadable or malformed fails closed. Hours are UTC, with an
+# inclusive start and exclusive end; a range may cross midnight.
+pub def policy_allows_jobs(path : String, now : Int64) : Bool
+  return true unless File.exists?(path)
+  raw = File.read?(path)
+  return false unless raw.is_a?(String)
+  fields = raw.strip.split(' ')
+  return false if fields.empty?
+  return false if fields[0] == "pause" || fields[0] == "drain"
+  return false unless fields[0] == "run"
+  return true if fields.size == 1
+  return false unless fields.size == 3
+  start_hour = parse_hour(fields[1])
+  end_hour = parse_hour(fields[2])
+  return false if start_hour.nil? || end_hour.nil? || start_hour == end_hour
+  hour = ((now // 3600_i64) % 24_i64).to_i32
+  if start_hour < end_hour
+    hour >= start_hour && hour < end_hour
+  else
+    hour >= start_hour || hour < end_hour
+  end
+end
+
+private def parse_hour(value : String) : Int32?
+  return nil if value.empty? || value.bytesize > 2
+  result = 0
+  i = 0
+  while i < value.bytesize
+    b = value.byte_at(i)
+    return nil if b < 48_u8 || b > 57_u8
+    result = result * 10 + (b - 48_u8).to_i32
+    i = i + 1
+  end
+  result < 24 ? result : nil
+end

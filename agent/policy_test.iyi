@@ -1,0 +1,27 @@
+module agent/policy_test
+
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import agent/policy::{policy_allows_jobs}
+import agent/stub::{make_temp_dir}
+
+test "policy reloads pause, drain and UTC schedules without stopping work" do
+  tmp = make_temp_dir("policy")
+  defer FileUtils.rm_rf(tmp)
+  path = Path[tmp, "policy"].to_s
+  assert policy_allows_jobs(path, 36000_i64)
+  _ = File.write?(path, "pause\n")
+  assert !policy_allows_jobs(path, 36000_i64)
+  _ = File.write?(path, "drain\n")
+  assert !policy_allows_jobs(path, 36000_i64)
+  _ = File.write?(path, "run 9 17\n")
+  assert policy_allows_jobs(path, 36000_i64)
+  assert !policy_allows_jobs(path, 64800_i64)
+  _ = File.write?(path, "run 22 6\n")
+  assert policy_allows_jobs(path, 82800_i64)
+  assert policy_allows_jobs(path, 3600_i64)
+  assert !policy_allows_jobs(path, 43200_i64)
+  _ = File.write?(path, "run 9 broken\n")
+  assert !policy_allows_jobs(path, 36000_i64)
+end

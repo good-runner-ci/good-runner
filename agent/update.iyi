@@ -6,6 +6,15 @@ import std/curve25519::{Ed25519PublicKey, CurveError}
 import std/digest::{SHA256}
 import wire/sync::{UpdateInfo}
 
+# Public half of KMS release-ed25519 version 1. The private key stays in KMS.
+pub RELEASE_KEY_BASE64 = "bHKEQGGad41twtKOE494ZCBDSuP8z96jUi+iFfCo72A="
+
+pub def release_public_key : String | ReleaseError
+  key = Base64.decode?(RELEASE_KEY_BASE64)
+  return ReleaseError.new("invalid embedded release key") if key.is_a?(Base64Error)
+  key
+end
+
 pub struct ReleaseError
   getter message : String
 
