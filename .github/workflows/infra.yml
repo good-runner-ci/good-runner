@@ -139,6 +139,10 @@ jobs:
         with:
           terraform_version: '1.15.8'
           terraform_wrapper: false
+      - name: Provision image repository
+        run: |
+          terraform -chdir=infra init -input=false -no-color -backend-config="bucket=${{ vars.GCP_TFSTATE_BUCKET || 'good-runner-tfstate' }}"
+          terraform -chdir=infra apply -auto-approve -input=false -no-color -target=google_artifact_registry_repository.good_runner
       - name: Build and push coordinator image if Dockerfile exists
         id: image
         run: |
@@ -156,7 +160,6 @@ jobs:
         env:
           TF_VAR_coordinator_image: ${{ steps.image.outputs.coordinator_image }}
         run: |
-          terraform -chdir=infra init -input=false -no-color -backend-config="bucket=${{ vars.GCP_TFSTATE_BUCKET || 'good-runner-tfstate' }}"
           terraform -chdir=infra apply -auto-approve -input=false -no-color
       - name: Verify live coordinator revision
         if: ${{ steps.image.outputs.coordinator_image != '' }}
