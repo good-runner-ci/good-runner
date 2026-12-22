@@ -1,5 +1,5 @@
 locals {
-  coordinator_enabled = length(trimspace(var.coordinator_image)) > 0
+  coordinator_enabled = var.enable_coordinator && length(trimspace(var.coordinator_image)) > 0
 
   service_accounts = {
     coordinator = "Cloud Run runtime identity for good-runner coordinator"
