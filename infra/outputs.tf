@@ -47,3 +47,8 @@ output "planner_service_account" {
   description = "Read-only planner service account email for GitHub Actions pull requests."
   value       = google_service_account.accounts["planner"].email
 }
+
+output "dns_name_servers" {
+  description = "Cloud DNS nameservers to configure at the goodrunner.dev registrar."
+  value       = google_dns_managed_zone.goodrunner_dev.name_servers
+}

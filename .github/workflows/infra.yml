@@ -86,6 +86,7 @@ jobs:
       TF_VAR_public_base_url: ${{ vars.PUBLIC_BASE_URL || 'https://goodrunner.dev' }}
       TF_VAR_github_app_id: ${{ vars.GITHUB_APP_ID || '' }}
       TF_VAR_github_app_client_id: ${{ vars.GITHUB_APP_CLIENT_ID || '' }}
+      TF_VAR_custom_domain_enabled: ${{ vars.CUSTOM_DOMAIN_ENABLED || 'false' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,7 +102,7 @@ jobs:
           terraform_wrapper: false
       - name: Initialize and plan Terraform
         run: |
-          terraform -chdir=infra init -input=false -no-color
+          terraform -chdir=infra init -input=false -no-color -backend-config="bucket=${{ vars.GCP_TFSTATE_BUCKET || 'good-runner-tfstate' }}"
           terraform -chdir=infra plan -input=false -lock=false -no-color
 
   deploy:
@@ -125,6 +126,7 @@ jobs:
       TF_VAR_public_base_url: ${{ vars.PUBLIC_BASE_URL || 'https://goodrunner.dev' }}
       TF_VAR_github_app_id: ${{ vars.GITHUB_APP_ID || '' }}
       TF_VAR_github_app_client_id: ${{ vars.GITHUB_APP_CLIENT_ID || '' }}
+      TF_VAR_custom_domain_enabled: ${{ vars.CUSTOM_DOMAIN_ENABLED || 'false' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -156,7 +158,7 @@ jobs:
         env:
           TF_VAR_coordinator_image: ${{ steps.image.outputs.coordinator_image }}
         run: |
-          terraform -chdir=infra init -input=false -no-color
+          terraform -chdir=infra init -input=false -no-color -backend-config="bucket=${{ vars.GCP_TFSTATE_BUCKET || 'good-runner-tfstate' }}"
           terraform -chdir=infra apply -auto-approve -input=false -no-color
       - name: Verify live coordinator revision
         if: ${{ steps.image.outputs.coordinator_image != '' }}
