@@ -618,11 +618,11 @@ pub class GuestShim
 
   private def self.copy_one_way(src : IyiSocket, dst : IyiSocket) : Nil
     buf = Bytes.new(32768)
-    while true
+    while !src.closed? && !dst.closed?
       n = src.read(buf)
       case n
       in Int32
-        break if n == 0
+        break if n == 0 || dst.closed?
         w = dst.write(buf[0, n])
         break unless w.is_a?(Int32)
       in Cancelled
