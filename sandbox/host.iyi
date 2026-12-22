@@ -69,8 +69,16 @@ impl Driver for HostDriver
     unless spec.isolation == "host" && spec.os == host_os && spec.arch == host_arch
       return SandboxError.new("host driver requires the native OS and architecture with host isolation")
     end
-    if spec.lease_id.empty? || spec.lease_id.includes?("/") || spec.lease_id.includes?("\\") || spec.lease_id.includes?("..")
+    if spec.lease_id.empty?
       return SandboxError.new("invalid host lease id")
+    end
+    i = 0
+    while i < spec.lease_id.bytesize
+      ch = spec.lease_id.byte_at(i)
+      unless (ch >= 48_u8 && ch <= 57_u8) || (ch >= 65_u8 && ch <= 90_u8) || (ch >= 97_u8 && ch <= 122_u8) || ch == 45_u8 || ch == 95_u8
+        return SandboxError.new("invalid host lease id")
+      end
+      i = i + 1
     end
     Dir.mkdir_p(@root)
     dir = Path[@root, "#{spec.lease_id}-#{Random::Secure.hex(4)}"].to_s

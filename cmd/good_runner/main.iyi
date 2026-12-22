@@ -305,7 +305,7 @@ private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
   executable = Process.executable || ""
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
   engine_path = ENV["GOOD_RUNNER_ENGINE"]? || Path[Path[executable].parent, engine_name].to_s
-  root = {% if flag?(:win32) %} Path[ENV["TEMP"]? || ".", "gr-host"].to_s {% else %} "/tmp/gr-host" {% end %}
+  root = Path[Path[StateStore.default_path].parent, "host"].to_s
   registry.register_with_policy(HostDriver.new(engine_path, root), allow_bare_metal)
   registry
 end

@@ -66,5 +66,10 @@ pub def run_host_control(socket_path : String, work_dir : String, tools_dir : St
     detail = code == 0 ? "0" : (code == 2 ? "no_job" : "error:#{code}")
     _ = sock.write("#{GuestEvent.new(GuestEventKind::JobFinished, detail).to_json}\n")
   end
+  # Stay alive until the owner tears down the sandbox, so its process group
+  # remains available for terminating job descendants.
+  loop do
+    _ = sleep(60000)
+  end
   code
 end
