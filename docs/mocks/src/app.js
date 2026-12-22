@@ -140,7 +140,7 @@ function frame(side, route, body) {
     <footer class="foot"><div class="in"><span>Signed in as ${T(S.me)}</span><button type="button" class="link" data-act="signout">Sign out</button><a href="#" data-act="appeal">Report abuse</a><a href="#" data-out="github.com/jwaldrip/good-runner">Source on GitHub</a></div></footer>`;
 }
 const head = (h1, lede = "", extra = "") => `<div class="head"><div><h1 tabindex="-1">${h1}</h1>${lede ? `<p class="lede">${lede}</p>` : ""}</div>${extra}</div>`;
-const alerts = (a) => (a.length ? `<ul class="alerts">${a.map((x) => `<li class="${x.stop ? "stop" : ""}"><p>${x.html}</p>${x.go}</li>`).join("")}</ul>` : "");
+const alerts = (a) => (a.length ? `<ul class="alerts">${a.map((x) => `<li class="${x.stop ? "stop" : x.warn ? "warn" : ""}"><p>${x.html}</p>${x.go}</li>`).join("")}</ul>` : "");
 
 /* 1. Landing and sign-in ---------------------------------------------- */
 const DEMO = {
@@ -153,7 +153,7 @@ const demoHtml = () => {
   const [pic, about, alt] = DEMO[demo[0]];
   return `<div><ol class="rank">${demo.map((r, i) => `<li><span class="n">${i + 1}</span><div class="body"><h3>${r}</h3><p>${DEMO[r][1]}</p></div>
       <div class="move"><button type="button" data-act="demo" data-v="${i}|-1" data-f="du${r}" aria-label="Move ${r} up" ${i ? "" : "disabled"}>${icon.up}</button><button type="button" data-act="demo" data-v="${i}|1" data-f="dd${r}" aria-label="Move ${r} down" ${i < 2 ? "" : "disabled"}>${icon.down}</button></div></li>`).join("")}</ol>
-      <p class="demo-say" role="status">Your machine takes its next job from <mark class="typed">${demo[0]}</mark>. When that repo has nothing waiting, it moves on to ${T(demo[1])}.</p></div>
+      <p class="demo-say" role="status">Your machine takes its next job from <mark class="typed next">${demo[0]}</mark>. When that repo has nothing waiting, it moves on to ${T(demo[1])}.</p></div>
     <figure class="ph"><img src="${IMG[pic]}" alt="${alt}"><figcaption>${about}</figcaption></figure>`;
 };
 function landing() {
@@ -217,7 +217,7 @@ function needs() {
   const a = [];
   for (const [n, m] of Object.entries(S.machines)) {
     if (m.state === "frozen") a.push({ stop: 1, html: `${B(n)} is frozen because its key was copied.`, go: `<a class="btn stop solid" href="#/machines/${n}">See what to do</a>` });
-    else if (m.noshow) a.push({ html: `${B(n)} was offered three jobs and started none, so it is paused.`, go: `<a class="btn plain" href="#/machines/${n}">Check it</a>` });
+    else if (m.noshow) a.push({ warn: 1, html: `${B(n)} was offered three jobs and started none, so it is paused.`, go: `<a class="btn plain" href="#/machines/${n}">Check it</a>` });
   }
   for (const r of S.invites) a.push({ html: `${B(waitingOn(r))} invited you to help ${T(r)}, a private repo.`, go: `<a class="btn plain" href="#/repo/${r}">Read the invitation</a>` });
   return S.suspended ? [] : a.sort((x, y) => (y.stop || 0) - (x.stop || 0));
@@ -391,7 +391,7 @@ function bareMetal(n) {
 /* 7. Apple licence ---------------------------------------------------- */
 function appleNotice(n) {
   const m = S.machines[n]; if (!m || m.platform !== "macos-arm64") return missing();
-  return `<div class="notice warn"><a class="back" href="#/machines/${n}">Back to ${n}</a>
+  return `<div class="notice heed"><a class="back" href="#/machines/${n}">Back to ${n}</a>
     ${head("Apple's licence may not allow macOS jobs for other people", "This covers macOS jobs only. Linux jobs on this Mac are not affected. This is Apple licence warning version 1.")}
     <p>The macOS 26 licence, section 2I, says that unless Apple permits it you agree:</p>
     <blockquote class="quote">not to use the Apple Software, or any of its functionality, in connection with service bureau, time-sharing, terminal sharing or other similar types of services, whether such services are being provided within your own organization or to third parties.</blockquote>
@@ -402,7 +402,7 @@ function appleNotice(n) {
     <div class="sign"><h2>Which repos may send macOS jobs?</h2>
       <div class="picks">${S.order.map((r) => `<label class="tick"><input type="checkbox" class="macrepo" value="${r}" data-gate="go"><span>${T(r)}${S.repos[r].queue["macos-arm64"] ? `<br>${plural(S.repos[r].queue["macos-arm64"], "macOS job")} waiting now` : ""}</span></label>`).join("") || "<p>Pick a repo first. Your list is empty.</p>"}</div>
       <label class="tick"><input type="checkbox" data-gate="go" data-must><span>I have read Apple's licence and I accept responsibility for running macOS jobs on this Mac.</span></label>
-      <div class="row"><button type="button" class="btn stop solid" id="go" disabled data-act="macon" data-v="${n}">Turn on macOS jobs</button><a class="link" href="#/machines/${n}">Keep them off</a></div></div></div>`;
+      <div class="row"><button type="button" class="btn" id="go" disabled data-act="macon" data-v="${n}">Turn on macOS jobs</button><a class="link" href="#/machines/${n}">Keep them off</a></div></div></div>`;
 }
 
 /* 8. Activity --------------------------------------------------------- */
@@ -427,7 +427,7 @@ function activity() {
   const o = sel && OUTCOME(sel);
   return `${head(`${total < 0.1 ? "Less than an hour" : total.toFixed(1) + " hours"} given in the last day`, `${running.length ? plural(running.length, "job") + " running now, " : ""}${plural(done, "job")} finished. A result from a donated machine is not release evidence, so projects should rerun anything they ship.`)}
     <div class="lanes">${lanes}<div class="ticks"><span></span><div><span>14:30</span><span>20:30</span><span>02:30</span><span>08:30</span><span>now</span></div><span></span></div></div>
-    <p class="keys soft"><span><i class="key"></i>Passed</span><span><i class="key fail"></i>Failed</span><span><i class="key none"></i>Didn't finish</span><span><i class="key live"></i>Running now</span></p>
+    <p class="keys soft"><span><i class="key pass"></i>Passed</span><span><i class="key fail"></i>Failed</span><span><i class="key none"></i>Didn't finish</span><span><i class="key live"></i>Running now</span></p>
     ${sel ? `<section class="sel" id="sel" aria-live="polite"><div><h2>${T(sel.repo)}</h2><p>${sel.job} on ${T(sel.machine)}, ended ${sel.end}, ${plural(mins(sel), "minute")}</p></div><p class="res ${o[0]}">${icon[o[0]]}${o[1]}</p><div class="row">${sel.reason === "no_job" ? "" : runLink(sel)}<a href="#/repo/${sel.repo}">About this repo</a><button type="button" class="link" data-act="report" data-v="${sel.repo}">Report it</button>${S.blocked.includes(sel.repo) ? "<span>Blocked</span>" : `<button type="button" class="link red" data-act="block" data-v="${sel.repo}">Block this repo</button>`}<button type="button" class="link" data-act="run" data-v="${sel.id}" data-f="close">Close</button></div></section>` : `<p class="soft hint">Choose a job to open it on GitHub, report it or block its repo.</p>`}
     <table class="runs log"><thead><tr><th>Ended</th><th>Result</th><th>Job</th><th>Machine</th><th>Minutes</th><th><span class="vh">Details</span></th></tr></thead><tbody>
       ${running.map((j) => `<tr class="now"><td>Now</td><td><mark>Running</mark></td><td>${B(j.repo)}<span>${j.job}</span></td><td>${T(j.n)}</td><td>${j.mins}</td><td>${runLink(j)}</td></tr>`).join("")}
@@ -467,13 +467,13 @@ function setup(repo) {
     <li class="${d.installed ? "done" : "now"}">${n(1, d.installed)}<div><h2>${d.installed ? "The GitHub App is installed" : "Install the GitHub App"}</h2>
       ${d.installed ? `<details><summary>What the App can do</summary><p>${can}</p></details>` : `<p>${can}</p><button type="button" class="btn" data-act="install" data-v="${repo}">Install on GitHub</button>`}</div></li>
     <li class="${!d.installed ? "later" : now === 2 ? "now" : "done"}">${n(2, d.installed && used && !d.bad)}<div><h2>${used && !d.bad ? "A workflow asks for donated machines" : "Change one line in a workflow"}</h2>
-      ${!d.installed ? "<p>Tell GitHub which jobs may go to a donated machine.</p>" : `${d.bad ? `<p class="err">${T(d.bad.file)} line ${d.bad.line} has no run id, so good-runner ignores that job.</p><div class="diff typed"><p><span>Now</span>runs-on: ${d.bad.has}</p><p><span>Change to</span>runs-on: ${d.bad.has}/<mark>\${{ github.run_id }}</mark></p></div>` : ""}
+      ${!d.installed ? "<p>Tell GitHub which jobs may go to a donated machine.</p>" : `${d.bad ? `<p class="note caution">${T(d.bad.file)} line ${d.bad.line} has no run id, so good-runner ignores that job.</p><div class="diff typed"><p><span>Now</span>runs-on: ${d.bad.has}</p><p><span>Change to</span>runs-on: ${d.bad.has}/<mark class="next">\${{ github.run_id }}</mark></p></div>` : ""}
       <${used ? "details><summary>Get the label" + (d.bad ? " for another system" : "") + "</summary" : "div"}>
         <div class="labels"><label class="field">Run on<select data-act="label" data-f="label">${Object.entries(OS_NAMES).map(([k, v]) => `<option value="${k}" ${k === S.label ? "selected" : ""}>${v}</option>`).join("")}</select></label>
         <label class="field">Use this for runs-on<textarea id="label" readonly rows="1" spellcheck="false">${esc(label)}</textarea></label><button type="button" class="btn ${used ? "plain" : ""}" data-act="copylabel" data-v="${repo}" data-f="copy">Copy</button></div>
         <div class="yaml typed" tabindex="0" aria-label="Workflow example">jobs:
   test:
-    runs-on: <mark>${label.replaceAll("/", "/<wbr>")}</mark>
+    runs-on: <mark class="next">${label.replaceAll("/", "/<wbr>")}</mark>
     steps:
       - uses: actions/checkout@v5</div>
         <p class="soft">The run id has to be there. It ties the runner to one run, so a donated machine can't be handed a different one.</p>
@@ -481,7 +481,7 @@ function setup(repo) {
     <li class="${!d.installed || (now < 3 && !who) ? "later" : now === 3 ? "now" : "done"}">${n(3, d.installed && who)}<div><h2>${d.publicHelp ? "Any donor may help" : who ? "Only machines you approve may help" : d.private ? "Invite a donor and approve a machine" : "Choose who may help"}</h2>
       ${!d.installed ? "<p>Only machines you approve, or any donor who picks the repo.</p>" : d.private ? `
         <p>Public help isn't available for private repos. You invite donors by name, then approve each of their machines.</p>
-        <p class="note">A donor can read this repo's code and secrets. good-runner uses iyi's own TLS, which has not been independently audited. Signing keys do not belong on donated hardware.</p>
+        <p class="note caution">A donor can read this repo's code and secrets. good-runner uses iyi's own TLS, which has not been independently audited. Signing keys do not belong on donated hardware.</p>
         <div class="labels two"><label class="field">Invite a donor by GitHub login<input type="text" id="login" data-f="login" autocomplete="off" autocapitalize="off" spellcheck="false"></label><button type="button" class="btn" data-act="invite" data-v="${repo}">Send invitation</button></div>
         ${x.invited.length ? `<p>Invited, no answer yet: ${list(x.invited.map(T))}</p>` : ""}${okd ? `<p>You have approved ${plural(okd, "machine")}. <a href="#/donors">See ${okd > 1 ? "them" : "it"}</a></p>` : ""}`
       : d.publicHelp ? `<p>${T(d.publicHelp.by)} accepted public help notice version ${d.publicHelp.version} on ${d.publicHelp.at}. Every job that asks for a good-runner label may go to any donor who chose this repo.</p>
@@ -516,7 +516,7 @@ function donors() {
   const n = pendingCount(), all = Object.entries(S.donors), ok = all.filter(([, x]) => x.approved.length);
   const TLS = "This repo is private. good-runner uses iyi's own TLS, which has not been independently audited. Signing keys do not belong on donated hardware.";
   return `${head(n ? `${plural(n, "machine")} waiting for your answer` : "Nobody is waiting for an answer", n ? "You approve a machine, not a person. The same donor asks again for each one." : "Requests appear here when a donor asks to help one of your repos.")}
-    ${all.filter(([, x]) => x.pending.length).map(([r, x]) => `<section class="group"><h2>To help <a href="#/setup/${r}">${T(wbr(r))}</a></h2>${S.mine[r].private ? `<p class="note">${TLS}</p>` : ""}
+    ${all.filter(([, x]) => x.pending.length).map(([r, x]) => `<section class="group"><h2>To help <a href="#/setup/${r}">${T(wbr(r))}</a></h2>${S.mine[r].private ? `<p class="note caution">${TLS}</p>` : ""}
       <ul class="asks">${x.pending.map((p, i) => `<li><div><h3>${T(p.who)}</h3><p>${github(p.who, "GitHub profile")}, joined ${p.since}<br>${p.here}</p><p class="can">This person can read your code and secrets.</p></div>
         <div><h3>${T(p.machine)}</h3><p>${OS_NAMES[p.platform]}, ${p.hw}<br>${p.isolation === "vm" ? "Each job gets its own VM" : `<strong class="red">Bare metal, no VM.</strong> What one job leaves behind, the next one can read.`}</p><p>Fingerprint ${T(p.fp)}<br>Asked: ${p.asked}</p></div>
         <div class="go"><button type="button" class="btn ${p.isolation === "host" ? "plain" : ""}" data-act="approve" data-v="${r}|${i}">Approve ${p.machine}</button><button type="button" class="btn plain" data-act="refuse" data-v="${r}|${i}">Refuse</button></div></li>`).join("")}</ul></section>`).join("")}
