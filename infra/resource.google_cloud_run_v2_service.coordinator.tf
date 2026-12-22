@@ -86,7 +86,7 @@ resource "google_cloud_run_v2_service" "coordinator" {
 
       env {
         name  = "DB_USER"
-        value = google_sql_user.coordinator.name
+        value = "coordinator"
       }
 
       env {

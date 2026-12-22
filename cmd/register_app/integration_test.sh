@@ -55,7 +55,10 @@ case "$1 $2 $3" in
   'secrets versions access') printf 'fake-db-password-value' ;;
   'kms import-jobs create') exit 0 ;;
   'kms import-jobs describe') echo ACTIVE ;;
-  'sql users set-password') jq -e '."--password" == "fake-db-password-value"' >/dev/null ;;
+  'sql users list') printf '%s\n' '[]' ;;
+  'sql users create'|'sql users set-password')
+    printf 'sql-%s\n' "$3" >>"$FAKE_ACTIONS"
+    jq -e '."--password" == "fake-db-password-value"' >/dev/null ;;
   *) exit 1 ;;
 esac
 EOF
@@ -92,6 +95,7 @@ register_pid=
 grep -qx GITHUB_APP_ID "$tmp/actions"
 grep -qx GITHUB_APP_CLIENT_ID "$tmp/actions"
 grep -qx ENABLE_COORDINATOR "$tmp/actions"
+grep -qx sql-create "$tmp/actions"
 if grep -Eq 'fake-(client-secret|webhook-secret|private-key|db-password)-value' "$tmp/out" "$tmp/err"; then
   echo 'Secret appeared in output' >&2; exit 1
 fi
