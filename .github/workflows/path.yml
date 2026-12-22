@@ -9,7 +9,7 @@ on:
         required: false
         type: choice
         default: path
-        options: [path, local-action, live-console]
+        options: [path, local-action, live-console, timeout]
       label:
         description: JIT runner label (defaults to good-runner/linux-arm64/<run_id>)
         required: false
@@ -63,6 +63,13 @@ jobs:
   live-console-canary:
     if: ${{ inputs.feature == 'live-console' }}
     uses: ./.github/workflows/path-live-console.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  timeout-canary:
+    if: ${{ inputs.feature == 'timeout' }}
+    uses: ./.github/workflows/path-timeout.yml
     with:
       label: ${{ inputs.label }}
       nonce: ${{ inputs.nonce }}

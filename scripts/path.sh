@@ -12,8 +12,10 @@ elif [ "${1:-}" = "--local-action" ]; then
   mode="local-action"
 elif [ "${1:-}" = "--live-console" ]; then
   mode="live-console"
+elif [ "${1:-}" = "--timeout" ]; then
+  mode="timeout"
 elif [ "$#" -gt 0 ]; then
-  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action|--live-console]" >&2
+  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action|--live-console|--timeout]" >&2
   exit 2
 fi
 
@@ -146,7 +148,7 @@ if [ "$mode" = "engine" ] && [ "$path_miss" != "1" ]; then
     exit 1
   fi
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f sandbox_checks=true -f "test_host=${host_ip}" -f "test_lan=${lan_ip}"
-elif [ "$mode" = "local-action" ] || [ "$mode" = "live-console" ]; then
+elif [ "$mode" = "local-action" ] || [ "$mode" = "live-console" ] || [ "$mode" = "timeout" ]; then
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f "feature=${mode}"
 elif [ "$mode" != "hosted" ]; then
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}"
@@ -242,6 +244,12 @@ if [ "$mode" = "secret" ]; then
   fi
   if ! printf '%s' "$log_text" | grep -Fq "secret_check=***"; then
     echo "masked secret (secret_check=***) missing from GitHub log" >&2
+    exit 1
+  fi
+elif [ "$mode" = "timeout" ]; then
+  if ! printf '%s' "$log_text" | grep -Fq "timeout-canary nonce=${nonce}" ||
+     printf '%s' "$log_text" | grep -Fq "timeout-did-not-stop-step"; then
+    echo "timeout canary failed its log checks" >&2
     exit 1
   fi
 elif [ "$mode" = "live-console" ]; then
