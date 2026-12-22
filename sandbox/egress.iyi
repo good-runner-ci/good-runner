@@ -10,6 +10,7 @@ import std/netip::{IP, NetipError, Prefix, PrefixSet}
 import std/process::{Process, ProcessResult}
 import std/slice::{Bytes}
 import std/socket::{IPv4Address, IPAddress, IyiSocket, Resolver, SocketError}
+import std/time::{Time}
 import std/udp::{UdpSocket}
 import sandbox/driver::{Sandbox, SandboxError}
 import agent/guest::{GuestEgress, run_guest_session}
@@ -442,6 +443,25 @@ class RelayState
     end
   end
 
+  def try_claim_stream : Bool
+    res = @mu.get do |c|
+      if c.claimed_streams >= MAX_CONNECTIONS
+        false
+      else
+        c.claimed_streams = c.claimed_streams + 1
+        true
+      end
+    end
+    res.is_a?(Bool) ? res : false
+  end
+
+  def release_stream : Nil
+    _ = @mu.lock do |c|
+      c.claimed_streams = c.claimed_streams - 1 if c.claimed_streams > 0
+      nil
+    end
+  end
+
   def try_acquire_tcp : Bool
     max = @policy.max_connections
     res = @mu.get do |c|
@@ -506,6 +526,7 @@ class RelayCounters
   property finished : Bool
   property refused : Bool
   property active_tcp : Int32
+  property claimed_streams : Int32
   property tcp_allowed : Int32
   property tcp_denied : Int32
   getter event_lines : Array(String)
@@ -516,6 +537,7 @@ class RelayCounters
     @finished = false
     @refused = false
     @active_tcp = 0
+    @claimed_streams = 0
     @tcp_allowed = 0
     @tcp_denied = 0
     @event_lines = [] of String
@@ -537,6 +559,14 @@ pub class HostEgress
 end
 
 impl GuestEgress for HostEgress
+  def try_claim_stream : Bool
+    @state.try_claim_stream
+  end
+
+  def release_stream : Nil
+    @state.release_stream
+  end
+
   def update_observed_ip(ip : String) : Bool
     @ready = false
     policy = EgressPolicy.from_host(ip)
@@ -571,6 +601,14 @@ class RelayEgress
 end
 
 impl GuestEgress for RelayEgress
+  def try_claim_stream : Bool
+    @state.try_claim_stream
+  end
+
+  def release_stream : Nil
+    @state.release_stream
+  end
+
   def update_observed_ip(ip : String) : Bool
     !ip.empty?
   end
@@ -632,6 +670,10 @@ pub struct HostRelay
     defer state.release_tcp
 
     upstream = IyiSocket.connect(ip, port, timeout_ms: CONNECT_TIMEOUT)
+    if guest_sock.closed?
+      upstream.close if upstream.is_a?(IyiSocket)
+      return
+    end
     case upstream
     in Cancelled
       _ = guest_sock.write("#{TcpReply.new(false, "cancelled").to_json}\n")
@@ -672,6 +714,7 @@ pub struct HostRelay
       break if qlen <= 0 || qlen > MAX_DNS_PACKET
 
       q_res = read_exact(guest_sock, pending, qlen)
+      guest_sock.read_timeout_ms = nil
       break if q_res.nil?
       q_bytes, pending = q_res
 
@@ -691,6 +734,7 @@ pub struct HostRelay
     needed : Int32,
     state : RelayState,
   ) : Tuple(Bytes, Bytes)?
+    deadline = Time.monotonic_nanoseconds.to_i64 + DNS_TIMEOUT_MS.to_i64 * 1_000_000_i64
     buf = Bytes.new(needed)
     have = 0
     if pending.size > 0
@@ -703,7 +747,7 @@ pub struct HostRelay
       pending = rem
     end
     while have < needed
-      return nil if state.stopping?
+      return nil if state.stopping? || Time.monotonic_nanoseconds.to_i64 >= deadline
       got = sock.read(buf.to_unsafe + have, needed - have)
       case got
       in Int32
@@ -724,6 +768,7 @@ pub struct HostRelay
     pending : Bytes,
     needed : Int32,
   ) : Tuple(Bytes, Bytes)?
+    deadline = Time.monotonic_nanoseconds.to_i64 + DNS_TIMEOUT_MS.to_i64 * 1_000_000_i64
     buf = Bytes.new(needed)
     have = 0
     if pending.size > 0
@@ -736,6 +781,9 @@ pub struct HostRelay
       pending = rem
     end
     while have < needed
+      remaining = deadline - Time.monotonic_nanoseconds.to_i64
+      return nil if remaining <= 0_i64
+      sock.read_timeout_ms = ((remaining + 999_999_i64) / 1_000_000_i64).to_i32
       got = sock.read(buf.to_unsafe + have, needed - have)
       case got
       in Int32
@@ -751,12 +799,22 @@ pub struct HostRelay
   end
 
   private def self.pipe_bidirectional(a : IyiSocket, b : IyiSocket) : Nil
+    done = false
     group do |g|
+      g.spawn(unit: :same) do
+        while !done && !a.closed?
+          slept = sleep(100)
+          break if slept.is_a?(Cancelled)
+        end
+        b.close if a.closed? && !b.closed?
+        0
+      end
       g.spawn(unit: :same) do
         copy_one_way(a, b)
         0
       end
       copy_one_way(b, a)
+      done = true
     end
   end
 

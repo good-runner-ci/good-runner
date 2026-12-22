@@ -64,7 +64,8 @@ impl Sandbox for AppleContainerSandbox
       low = msg.downcase
       if res.success? || low.includes?("not found") || low.includes?("does not exist") || low.includes?("no such")
         @destroyed = true
-        FileUtils.rm_rf(@host_sock_dir)
+        File.delete(@host_sock_path) if File.exists?(@host_sock_path)
+        _ = Dir.delete?(@host_sock_dir)
         return nil
       end
       SandboxError.new("container delete failed: #{msg}")
@@ -193,15 +194,28 @@ pub struct AppleContainerDriver
       next if live.includes?(lease_id)
 
       sock_dir = nil.as(String?)
+      prefix = "#{container_name(lease_id)}-"
+      suffix = cid.starts_with?(prefix) ? cid[prefix.bytesize, cid.bytesize - prefix.bytesize] : ""
+      valid_id = suffix.bytesize == 6
+      i = 0
+      while i < suffix.bytesize
+        ch = suffix.byte_at(i)
+        valid_id = false unless (ch >= 48_u8 && ch <= 57_u8) || (ch >= 97_u8 && ch <= 102_u8)
+        i = i + 1
+      end
       ps_val = cfg["publishedSockets"]?
       ps_arr = ps_val ? ps_val.as_a? : nil
-      if ps_arr && !ps_arr.empty?
-        first = ps_arr[0].as_h?
-        if first
-          hp_val = first["hostPath"]?
+      if valid_id && ps_arr
+        expected_dir = "/tmp/gr-sb-#{cid}"
+        ps_arr.each do |entry|
+          obj = entry.as_h?
+          next if obj.nil?
+          hp_val = obj["hostPath"]?
+          cp_val = obj["containerPath"]?
           hp = hp_val ? hp_val.as_s? : nil
-          if hp && hp.starts_with?("/tmp/gr-sb-")
-            sock_dir = Path.new(hp).dirname
+          cp = cp_val ? cp_val.as_s? : nil
+          if hp == "#{expected_dir}/guest.sock" && cp == GUEST_SOCKET_PATH
+            sock_dir = expected_dir
           end
         end
       end
@@ -281,12 +295,15 @@ impl Driver for AppleContainerDriver
       reaped = 0
       targets.each do |t|
         del = Process.run("container", ["delete", "--force", t.container_id])
+        unless del.is_a?(ProcessResult) && del.success?
+          return SandboxError.new("container delete failed for #{t.container_id}")
+        end
         if dir = t.host_sock_dir
-          FileUtils.rm_rf(dir)
+          sock = "#{dir}/guest.sock"
+          File.delete(sock) if File.exists?(sock)
+          _ = Dir.delete?(dir)
         end
-        if del.is_a?(ProcessResult) && del.success?
-          reaped = reaped + 1
-        end
+        reaped = reaped + 1
       end
       reaped
     in Cancelled

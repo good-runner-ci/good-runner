@@ -10,6 +10,8 @@ import wire/lease::{EndReason, Lease}
 
 pub trait GuestEgress
   abstract def update_observed_ip(ip : String) : Bool
+  abstract def try_claim_stream : Bool
+  abstract def release_stream : Nil
   abstract def handle_tcp(sock : IyiSocket, ip : String, port : Int32) : Nil
   abstract def handle_dns(sock : IyiSocket) : Nil
 end
@@ -48,6 +50,15 @@ pub def run_guest_session(
   open_sockets = {} of Int32 => IyiSocket
   next_sock_id = 0
   done_ch = Channel(Bool).new(1)
+  last_liveness_check = 0_i64
+  sandbox_alive = true
+  claimed_streams = 0
+  release_stream = -> do
+    claimed_streams = claimed_streams - 1
+    if eg = egress
+      eg.release_stream
+    end
+  end
 
   finish_session = -> do
     shutdown = true
@@ -117,7 +128,12 @@ pub def run_guest_session(
     while worker_i < pool_size
       g.spawn(unit: :same) do
         while !shutdown
-          unless sandbox.running?
+          now = Time.utc.to_unix
+          if now > last_liveness_check
+            last_liveness_check = now
+            sandbox_alive = sandbox.running?
+          end
+          unless sandbox_alive
             if outcome.nil?
               outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "sandbox stopped")
               finish_session.call
@@ -158,7 +174,29 @@ pub def run_guest_session(
             if req.is_a?(GuestError)
               open_sockets.delete(sid)
               sock.close unless sock.closed?
+              slept = sleep(dial_delay)
+              break if slept.is_a?(Cancelled) || shutdown
               next
+            end
+
+            if req.op != GuestOp::Hello
+              eg = egress
+              if eg.nil?
+                if req.op == GuestOp::Tcp
+                  _ = sock.write(TcpReply.new(false, "egress policy disabled").to_json + "\n")
+                end
+                open_sockets.delete(sid)
+                sock.close unless sock.closed?
+                next
+              end
+              if claimed_streams >= 128 || !eg.try_claim_stream
+                open_sockets.delete(sid)
+                sock.close unless sock.closed?
+                slept = sleep(dial_delay)
+                break if slept.is_a?(Cancelled) || shutdown
+                next
+              end
+              claimed_streams = claimed_streams + 1
             end
 
             case req.op
@@ -176,9 +214,9 @@ pub def run_guest_session(
                 end
               end)
             in GuestOp::Tcp
-              spawn_tcp(g, egress, sock, req.ip || "", req.port || 0, sid, open_sockets)
+              spawn_tcp(g, egress, sock, req.ip || "", req.port || 0, sid, open_sockets, release_stream)
             in GuestOp::Dns
-              spawn_dns(g, egress, sock, sid, open_sockets)
+              spawn_dns(g, egress, sock, sid, open_sockets, release_stream)
             end
           end
         end
@@ -243,8 +281,9 @@ private def read_hello_session(sock : IyiSocket, lease : Lease, on_event : Proc(
   GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "guest closed hello stream")
 end
 
-private def spawn_tcp(g : IyiGroup, egress : GuestEgress?, sock : IyiSocket, ip : String, port : Int32, sid : Int32, open_sockets : Hash(Int32, IyiSocket)) : Nil
+private def spawn_tcp(g : IyiGroup, egress : GuestEgress?, sock : IyiSocket, ip : String, port : Int32, sid : Int32, open_sockets : Hash(Int32, IyiSocket), release : Proc(Nil)) : Nil
   g.spawn(unit: :same) do
+    defer release.call
     if eg = egress
       eg.handle_tcp(sock, ip, port)
     else
@@ -256,8 +295,9 @@ private def spawn_tcp(g : IyiGroup, egress : GuestEgress?, sock : IyiSocket, ip 
   end
 end
 
-private def spawn_dns(g : IyiGroup, egress : GuestEgress?, sock : IyiSocket, sid : Int32, open_sockets : Hash(Int32, IyiSocket)) : Nil
+private def spawn_dns(g : IyiGroup, egress : GuestEgress?, sock : IyiSocket, sid : Int32, open_sockets : Hash(Int32, IyiSocket), release : Proc(Nil)) : Nil
   g.spawn(unit: :same) do
+    defer release.call
     if eg = egress
       eg.handle_dns(sock)
     end

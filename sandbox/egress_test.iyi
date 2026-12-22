@@ -98,6 +98,17 @@ test "discover_host_subnets detects host loopback subnet" do
   assert !policy.check_tcp("93.184.216.34", 443).nil?
 end
 
+test "host stream permits bound total concurrent claims and can be reused" do
+  egress = HostEgress.new
+  MAX_CONNECTIONS.times do
+    assert egress.try_claim_stream
+  end
+  assert !egress.try_claim_stream
+  egress.release_stream
+  assert egress.try_claim_stream
+  assert !egress.try_claim_stream
+end
+
 test "egress refuses missing or invalid observed host address" do
   egress = HostEgress.new
   assert !egress.update_observed_ip("")

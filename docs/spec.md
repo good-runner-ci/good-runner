@@ -238,10 +238,13 @@ Jobs also see the donor's public IP address. The donor UI states this.
 
 No gVisor or QEMU fallback in this plan.
 
+The Apple container driver applies CPU and memory limits and the agent applies the wall limit. The installed `container run` interface exposes no per-container writable-disk quota or host stdout/stderr log cap. The lease's `disk_mb` is therefore not enforced by this driver, and guest output can consume donor storage. Those limits remain open until the driver has a supported enforcement mechanism.
+
 **Linux image**
 - One Ubuntu 24.04 OCI image in GHCR for amd64 and arm64: git, build tools, Docker Engine, Node 24, `iptables-legacy`, `gr-engine`.
 - Firecracker uses the same content as ext4 plus a kernel built in CI.
 - Agents accept only digests listed in a manifest signed by the release key.
+- Open until S10: the agent does not yet verify image digests against a release-signed manifest. Digest pinning alone does not establish release approval.
 
 ---
 

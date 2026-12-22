@@ -160,6 +160,17 @@ private def cmd_run(args : Array(String)) : Int32
     end
   end
 
+  lock = File.open?("/tmp/good-runner-agent.lock", "a", perm: 0o600)
+  if lock.is_a?(Error)
+    print_err("cannot open agent lock: #{lock.message}")
+    return 1
+  end
+  defer lock.close
+  unless lock.try_flock_exclusive
+    print_err("another good-runner agent or reaper is active")
+    return 1
+  end
+
   store = StateStore.load(state_path)
   if store.is_a?(StateError)
     print_err("state error: #{store.message}")
@@ -216,6 +227,17 @@ private def cmd_reap(args : Array(String)) : Int32
       print_err("unknown or incomplete flag #{arg.inspect}")
       return 2
     end
+  end
+
+  lock = File.open?("/tmp/good-runner-agent.lock", "a", perm: 0o600)
+  if lock.is_a?(Error)
+    print_err("cannot open agent lock: #{lock.message}")
+    return 1
+  end
+  defer lock.close
+  unless lock.try_flock_exclusive
+    print_err("another good-runner agent or reaper is active")
+    return 1
   end
 
   store = StateStore.load(state_path)

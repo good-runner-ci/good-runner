@@ -61,10 +61,10 @@ test "parse_reap_targets only reaps dead good-runner leases and ignores unrelate
       "status": {"state": "running"}
     },
     {
-      "id": "gr-dead-2-bbb",
+      "id": "gr-dead-2-bbbbbb",
       "configuration": {
         "labels": {"good-runner.lease": "dead-2"},
-        "publishedSockets": [{"hostPath": "/tmp/gr-sb-gr-dead-2-bbb/guest.sock", "containerPath": "/run/gr-guest.sock"}]
+        "publishedSockets": [{"hostPath": "/tmp/gr-sb-gr-dead-2-bbbbbb/guest.sock", "containerPath": "/run/gr-guest.sock"}]
       },
       "status": {"state": "running"}
     }
@@ -76,9 +76,22 @@ test "parse_reap_targets only reaps dead good-runner leases and ignores unrelate
 
   targets = AppleContainerDriver.parse_reap_targets(sample_json, ["live-1"]).or_panic
   assert targets.size == 1
-  assert targets[0].container_id == "gr-dead-2-bbb"
+  assert targets[0].container_id == "gr-dead-2-bbbbbb"
   assert targets[0].lease_id == "dead-2"
-  assert targets[0].host_sock_dir == "/tmp/gr-sb-gr-dead-2-bbb"
+  assert targets[0].host_sock_dir == "/tmp/gr-sb-gr-dead-2-bbbbbb"
+end
+
+test "reaper never removes directories named by an untrusted socket path" do
+  sample = %([
+    {"id":"gr-dead-abcdef","configuration":{"labels":{"good-runner.lease":"dead"},"publishedSockets":[{"hostPath":"/tmp/gr-sb-other/guest.sock","containerPath":"/run/gr-guest.sock"}]}},
+    {"id":"gr-dead-123456","configuration":{"labels":{"good-runner.lease":"dead"},"publishedSockets":[{"hostPath":"/tmp/gr-sb-gr-dead-123456/other.sock","containerPath":"/run/gr-guest.sock"}]}},
+    {"id":"gr-dead-../../other","configuration":{"labels":{"good-runner.lease":"dead"},"publishedSockets":[{"hostPath":"/tmp/gr-sb-gr-dead-../../other/guest.sock","containerPath":"/run/gr-guest.sock"}]}}
+  ])
+  targets = AppleContainerDriver.parse_reap_targets(sample, [] of String).or_panic
+  assert targets.size == 3
+  targets.each do |target|
+    assert target.host_sock_dir.nil?
+  end
 end
 
 test "driver rejects unsupported platforms and probes host" do

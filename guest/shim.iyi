@@ -135,6 +135,9 @@ pub class GuestShim
 
       _ = Process.run("update-alternatives", ["--set", "iptables", "/usr/sbin/iptables-legacy"])
       run_net_cmd("iptables-legacy", ["-t", "nat", "-F", "OUTPUT"])!
+      if dns_port != 53
+        run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!
+      end
       run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-j", "RETURN"])!
       run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!
       run_net_cmd("iptables-legacy", ["-t", "nat", "-A", "OUTPUT", "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port.to_s])!
