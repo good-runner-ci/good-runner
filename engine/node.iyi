@@ -6,6 +6,7 @@ import std/path::{Path}
 import std/env::{ENV}
 import std/process::{Process, ProcessError, ProcessStatus, Redirect}
 import engine/commands::{CommandProcessor}
+import engine/platform::{path_separator}
 
 pub struct NodeError
   getter message : String
@@ -119,10 +120,10 @@ pub def run_node_script(
             nil
           when cch.receive
             was_cancelled = true
-            child.terminate
+            child.kill
           when timeout(timeout_ms.to_i32)
             timed_out = true
-            child.terminate
+            child.kill
           end
         elsif timeout_ms > 0_i64
           select
@@ -130,7 +131,7 @@ pub def run_node_script(
             nil
           when timeout(timeout_ms.to_i32)
             timed_out = true
-            child.terminate
+            child.kill
           end
         elsif cch = cancel_ch
           select
@@ -138,7 +139,7 @@ pub def run_node_script(
             nil
           when cch.receive
             was_cancelled = true
-            child.terminate
+            child.kill
           end
         end
         0
@@ -168,9 +169,10 @@ private def find_node_binary : String | NodeError
     return explicit if !explicit.empty? && File.exists?(explicit)
   end
   path_env = ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  path_env.split(':').each do |dir|
+  path_env.split(path_separator).each do |dir|
     next if dir.empty?
-    cand = Path[dir, "node"].to_s
+    node_name = {% if flag?(:win32) %} "node.exe" {% else %} "node" {% end %}
+    cand = Path[dir, node_name].to_s
     return cand if File.exists?(cand)
   end
   NodeError.new("node binary not found on PATH (set GOOD_RUNNER_NODE or install node 24)")
