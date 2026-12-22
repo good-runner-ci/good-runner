@@ -108,7 +108,14 @@ for secret in db-password session-secret; do
   fi
 done
 # The flags file is read from stdin so the password never appears in argv or Terraform state.
-gcloud secrets versions access latest --secret=db-password --project="$project" | jq -Rs '{"--password":.}' | gcloud sql users set-password coordinator --project="$project" --instance=good-runner-pg --flags-file=/dev/stdin --quiet >/dev/null
+users="$(gcloud sql users list --project="$project" --instance=good-runner-pg --format=json)"
+sql_user="$(printf '%s' "$users" | jq -er '[.[] | select(.name == "coordinator")] | if length == 0 then "absent" elif length == 1 and (.[0].type == null or .[0].type == "BUILT_IN") then "present" else "unexpected" end')"
+case "$sql_user" in
+  absent) sql_action=create ;;
+  present) sql_action=set-password ;;
+  *) echo 'The coordinator SQL user has an unexpected type or duplicate records.' >&2; exit 1 ;;
+esac
+gcloud secrets versions access latest --secret=db-password --project="$project" | jq -Rs '{"--password":.}' | gcloud sql users "$sql_action" coordinator --project="$project" --instance=good-runner-pg --flags-file=/dev/stdin --quiet >/dev/null
 gh variable set PUBLIC_BASE_URL --repo "$repo" --body "$base_url"
 arm64="$(variable LINUX_ARM64_IMAGE)"
 x64="$(variable LINUX_X64_IMAGE)"

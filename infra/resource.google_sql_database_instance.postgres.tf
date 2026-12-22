@@ -31,9 +31,3 @@ resource "google_sql_database" "good_runner" {
   name     = "good_runner"
 }
 
-resource "google_sql_user" "coordinator" {
-  project  = var.project_id
-  instance = google_sql_database_instance.postgres.name
-  name     = "coordinator"
-  type     = "BUILT_IN"
-}

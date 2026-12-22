@@ -17,21 +17,26 @@ case "$1 $2" in
   'variable list')
     if [[ "${FAKE_PARTIAL:-}" == 1 ]]; then
       printf '%s\n' '[{"name":"GITHUB_APP_ID","value":"123"}]'
+    elif [[ "${FAKE_EXISTING:-}" == 1 ]]; then
+      printf '%s\n' '[{"name":"GITHUB_APP_ID","value":"123"},{"name":"GITHUB_APP_CLIENT_ID","value":"client-id"},{"name":"LINUX_ARM64_IMAGE","value":"arm-image"},{"name":"LINUX_X64_IMAGE","value":"x64-image"}]'
     else
       printf '%s\n' '[{"name":"LINUX_ARM64_IMAGE","value":"arm-image"},{"name":"LINUX_X64_IMAGE","value":"x64-image"}]'
     fi ;;
   'variable set') printf '%s\n' "$3" >>"$FAKE_ACTIONS" ;;
-  'api /apps/goodrunner-app') echo 'HTTP 404' >&2; exit 1 ;;
+  'api /apps/goodrunner-app')
+    if [[ "${FAKE_EXISTING:-}" == 1 ]]; then echo 123; else echo 'HTTP 404' >&2; exit 1; fi ;;
   *) exit 1 ;;
 esac
 EOF
 cat >"$tmp/bin/gcloud" <<'EOF'
 #!/usr/bin/env bash
 case "$1 $2 $3" in
-  'secrets versions list') exit 0 ;;
+  'secrets versions list') [[ "${FAKE_EXISTING:-}" != 1 ]] || echo 1 ;;
   'kms keys versions')
     if [[ "$4" == describe ]]; then
       echo ENABLED
+    elif [[ "$4" == list && "${FAKE_EXISTING:-}" == 1 ]]; then
+      echo 1
     elif [[ "$4" == import ]]; then
       for arg in "$@"; do
         case "$arg" in
@@ -55,7 +60,15 @@ case "$1 $2 $3" in
   'secrets versions access') printf 'fake-db-password-value' ;;
   'kms import-jobs create') exit 0 ;;
   'kms import-jobs describe') echo ACTIVE ;;
-  'sql users set-password') jq -e '."--password" == "fake-db-password-value"' >/dev/null ;;
+  'sql users list')
+    if [[ "${FAKE_EXISTING:-}" == 1 ]]; then
+      printf '%s\n' '[{"name":"coordinator","type":"BUILT_IN"}]'
+    else
+      printf '%s\n' '[]'
+    fi ;;
+  'sql users create'|'sql users set-password')
+    printf 'sql-%s\n' "$3" >>"$FAKE_ACTIONS"
+    jq -e '."--password" == "fake-db-password-value"' >/dev/null ;;
   *) exit 1 ;;
 esac
 EOF
@@ -92,6 +105,7 @@ register_pid=
 grep -qx GITHUB_APP_ID "$tmp/actions"
 grep -qx GITHUB_APP_CLIENT_ID "$tmp/actions"
 grep -qx ENABLE_COORDINATOR "$tmp/actions"
+grep -qx sql-create "$tmp/actions"
 if grep -Eq 'fake-(client-secret|webhook-secret|private-key|db-password)-value' "$tmp/out" "$tmp/err"; then
   echo 'Secret appeared in output' >&2; exit 1
 fi
@@ -102,4 +116,6 @@ if FAKE_PARTIAL=1 "$root/scripts/register-github-app.sh" >"$tmp/partial.out" 2>"
   echo 'Partial App credentials were accepted' >&2; exit 1
 fi
 grep -q 'Partial GitHub App credentials detected' "$tmp/partial.err"
+FAKE_EXISTING=1 "$root/scripts/register-github-app.sh" >"$tmp/retry.out" 2>"$tmp/retry.err"
+grep -qx sql-set-password "$tmp/actions"
 echo 'Registration integration test passed'
