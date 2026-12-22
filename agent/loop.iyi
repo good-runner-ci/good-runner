@@ -1,0 +1,461 @@
+# Signed sync loop, lease lifecycle management, and startup crash recovery/reaping.
+module agent/loop
+
+import std/http::{HTTP, HTTPError, Response}
+import std/json::{JSON}
+import std/socket::{SocketError}
+import std/time::{Time}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import wire/guest::{GuestEvent, GuestEventKind}
+import wire/lease::{EndReason, Lease, LeaseState}
+import wire/sign::{SignError, sign_header}
+import wire/sync::{LeaseReport, Offer, SyncRequest, SyncResponse, UpdateInfo}
+import agent/drivers::{DriverPolicyError, DriverRegistry}
+import agent/guest::{GuestEgress, GuestSessionOutcomeKind, run_guest_session}
+import agent/image::{ImageError, validate_lease_image}
+import agent/state::{PersistedLease, StateError, StateStore, end_reason_wire}
+import agent/sysinfo::{AGENT_VERSION}
+
+pub enum AgentErrorKind
+  NotEnrolled
+  Frozen
+  Unauthorized
+  HttpFailure
+  ProtocolError
+  StateFailure
+  Cancelled
+end
+
+pub struct AgentError
+  getter kind : AgentErrorKind
+  getter message : String
+
+  def initialize(@kind : AgentErrorKind, @message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for AgentError
+  def message : String
+    @message
+  end
+end
+
+pub struct StartupRecovery
+  getter reaped_sandboxes : Int32
+  getter recovered_leases : Int32
+
+  def initialize(@reaped_sandboxes : Int32, @recovered_leases : Int32)
+  end
+end
+
+pub struct SyncStepResult
+  getter retry_ms : Int32
+  getter observed_ip : String
+  getter started_count : Int32
+  getter stopped_count : Int32
+
+  def initialize(
+    @retry_ms : Int32,
+    @observed_ip : String,
+    @started_count : Int32,
+    @stopped_count : Int32,
+  )
+  end
+end
+
+pub class CoordinatorClient
+  pub def self.sync(store : StateStore, req : SyncRequest, timeout_ms : Int32 = 35000) : SyncResponse | AgentError
+    unless store.enrolled?
+      return AgentError.new(AgentErrorKind::NotEnrolled, "machine is not enrolled")
+    end
+
+    seed = store.seed_bytes
+    if seed.is_a?(StateError)
+      return AgentError.new(AgentErrorKind::StateFailure, seed.message)
+    end
+
+    body = req.to_json
+    seq = store.reserve_seq
+    if seq.is_a?(StateError)
+      return AgentError.new(AgentErrorKind::StateFailure, seq.message)
+    end
+
+    ts = Time.utc.to_unix
+    auth = sign_header(store.machine_id, seed, "POST", "/v1/machine/sync", ts, seq, body)
+    if auth.is_a?(SignError)
+      return AgentError.new(AgentErrorKind::StateFailure, auth.message)
+    end
+
+    url = "#{trim_slash(store.coordinator_url)}/v1/machine/sync"
+    headers = {
+      "Authorization" => auth,
+      "Content-Type"  => "application/json",
+      "Accept"        => "application/json",
+      "User-Agent"    => "good-runner/#{AGENT_VERSION}",
+    }
+
+    resp = HTTP.request("POST", url, headers: headers, body: body, timeout_ms: timeout_ms)
+    case resp
+    in Cancelled
+      return AgentError.new(AgentErrorKind::Cancelled, "sync request cancelled")
+    in SocketError
+      return AgentError.new(AgentErrorKind::HttpFailure, "sync request socket error: #{resp.message}")
+    in HTTPError
+      return AgentError.new(AgentErrorKind::HttpFailure, "sync request HTTP error: #{resp.message}")
+    in Response
+      if resp.status == 403
+        return AgentError.new(AgentErrorKind::Frozen, "machine is frozen or revoked: #{resp.body}")
+      elsif resp.status == 401
+        return AgentError.new(AgentErrorKind::Unauthorized, "machine signature rejected: #{resp.body}")
+      elsif resp.status < 200 || resp.status >= 300
+        return AgentError.new(AgentErrorKind::HttpFailure, "POST /v1/machine/sync failed with HTTP #{resp.status}: #{resp.body}")
+      end
+
+      parsed = JSON.parse?(resp.body)
+      if parsed.nil? || parsed.as_h?.nil?
+        return AgentError.new(AgentErrorKind::ProtocolError, "invalid JSON from POST /v1/machine/sync")
+      end
+      SyncResponse.from_json(resp.body)
+    end
+  end
+end
+
+pub class ActiveLease
+  getter lease : Lease
+  getter driver_name : String
+  getter sandbox : Sandbox
+  property state : LeaseState
+  property detail : String?
+  getter stop_ch : Channel(Bool)
+
+  def initialize(
+    @lease : Lease,
+    @driver_name : String,
+    @sandbox : Sandbox,
+    @state : LeaseState,
+    @detail : String?,
+    @stop_ch : Channel(Bool),
+  )
+  end
+end
+
+pub struct AgentConfig
+  getter max_slots : Int32
+  getter draining : Bool
+  getter default_retry_ms : Int32
+  getter max_backoff_ms : Int32
+  getter dial_retry_ms : Int32
+  getter sync_timeout_ms : Int32
+
+  def initialize(
+    @max_slots : Int32 = 1,
+    @draining : Bool = false,
+    @default_retry_ms : Int32 = 1000,
+    @max_backoff_ms : Int32 = 30000,
+    @dial_retry_ms : Int32 = 50,
+    @sync_timeout_ms : Int32 = 35000,
+  )
+  end
+end
+
+pub class RunnerAgent
+  getter store : StateStore
+  getter drivers : DriverRegistry
+  getter cfg : AgentConfig
+  getter last_observed_ip : String
+  getter pending_update : UpdateInfo?
+  property draining : Bool
+
+  @egress : GuestEgress?
+  @active : Hash(String, ActiveLease)
+  @wake_ch : Channel(Bool)
+
+  def initialize(
+    @store : StateStore,
+    @drivers : DriverRegistry,
+    @cfg : AgentConfig = AgentConfig.new,
+    @egress : GuestEgress? = nil,
+  )
+    @active = {} of String => ActiveLease
+    @last_observed_ip = ""
+    @pending_update = nil
+    @draining = @cfg.draining
+    @wake_ch = Channel(Bool).new(32)
+  end
+
+  def active_lease_ids : Array(String)
+    @active.keys
+  end
+
+  def slots_free : Int32
+    return 0 if @draining
+    rem = @cfg.max_slots - @active.size
+    rem > 0 ? rem : 0
+  end
+
+  # Reap orphaned sandboxes left on disk/hypervisor from an abrupt kill, and
+  # recover any persisted active leases into pending MachineLost reports.
+  def startup_recover : StartupRecovery | AgentError
+    live = active_lease_ids
+    reaped = @drivers.reap_all(live)
+    recovered = @store.recover_crashed_leases
+    if recovered.is_a?(StateError)
+      return AgentError.new(AgentErrorKind::StateFailure, recovered.message)
+    end
+    StartupRecovery.new(reaped, recovered.size)
+  end
+
+  def sync_once(g : IyiGroup) : SyncStepResult | AgentError
+    leases_payload = [] of LeaseReport
+    seen = {} of String => Bool
+
+    @active.each do |id, al|
+      seen[id] = true
+      leases_payload << LeaseReport.new(id, al.state, al.detail)
+    end
+
+    pending_ids = [] of String
+    @store.state.pending_reports.each do |rep|
+      pending_ids << rep.id
+      unless seen.has_key?(rep.id)
+        seen[rep.id] = true
+        leases_payload << rep
+      end
+    end
+
+    offers = @draining ? ([] of Offer) : @drivers.probe_offers
+    req = SyncRequest.new(
+      AGENT_VERSION,
+      offers,
+      slots_free,
+      @draining,
+      leases_payload
+    )
+
+    resp = CoordinatorClient.sync(@store, req, @cfg.sync_timeout_ms)!
+
+    acked = @store.clear_acked_reports(pending_ids)
+    if acked.is_a?(StateError)
+      return AgentError.new(AgentErrorKind::StateFailure, acked.message)
+    end
+
+    @last_observed_ip = resp.observed_ip
+    @pending_update = resp.update
+
+    stopped_count = 0
+    resp.stop.each do |stop_id|
+      if stop_lease(stop_id, EndReason::Stopped, "stopped")
+        stopped_count = stopped_count + 1
+      end
+    end
+
+    started_count = 0
+    resp.start.each do |lease|
+      if start_lease(g, lease)
+        started_count = started_count + 1
+      end
+    end
+
+    SyncStepResult.new(resp.retry_ms, resp.observed_ip, started_count, stopped_count)
+  end
+
+  def run(stop_ch : Channel(Bool)) : Nil | AgentError
+    unless @store.enrolled?
+      return AgentError.new(AgentErrorKind::NotEnrolled, "machine is not enrolled")
+    end
+
+    _ = startup_recover!
+    backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
+
+    group do |g|
+      loop do
+        if stop_requested?(stop_ch)
+          shutdown_active_leases
+          break
+        end
+
+        step = sync_once(g)
+        wait_ms = @cfg.default_retry_ms
+        case step
+        in AgentError
+          if step.kind == AgentErrorKind::Frozen || step.kind == AgentErrorKind::NotEnrolled || step.kind == AgentErrorKind::Unauthorized
+            shutdown_active_leases
+            return step
+          elsif step.kind == AgentErrorKind::Cancelled
+            shutdown_active_leases
+            break
+          end
+          wait_ms = backoff_ms
+          next_b = backoff_ms * 2
+          backoff_ms = next_b > @cfg.max_backoff_ms ? @cfg.max_backoff_ms : next_b
+        in SyncStepResult
+          backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
+          wait_ms = step.retry_ms > 0 ? step.retry_ms : @cfg.default_retry_ms
+          # If a lease just started or stopped during this step, yield briefly so
+          # guest/stop state updates can wake us right away, or wait up to wait_ms.
+          wait_ms = 10 if wait_ms < 10
+        end
+
+        # Drain any pending wake before sleeping unless a new state change arrived.
+        should_stop = false
+        select
+        when stop_ch.receive
+          should_stop = true
+        when @wake_ch.receive
+          nil
+        when timeout(wait_ms)
+          nil
+        end
+
+        if should_stop
+          shutdown_active_leases
+          break
+        end
+      end
+      0
+    end
+
+    nil
+  end
+
+  def stop_lease(lease_id : String, reason : EndReason, detail : String? = nil) : Bool
+    al = @active[lease_id]?
+    return false if al.nil?
+
+    @active.delete(lease_id)
+    if !al.stop_ch.closed? && al.stop_ch.send_ready?
+      _ = al.stop_ch.send(true)
+    end
+    _ = al.sandbox.destroy
+    _ = @store.remove_active_lease(lease_id)
+    _ = @store.enqueue_report(LeaseReport.new(lease_id, LeaseState::Ended, end_reason_wire(reason)))
+    signal_wake
+    true
+  end
+
+  def shutdown_active_leases : Nil
+    ids = @active.keys
+    ids.each do |id|
+      _ = stop_lease(id, EndReason::Stopped, "agent shutdown")
+    end
+  end
+
+  private def start_lease(g : IyiGroup, lease : Lease) : Bool
+    return false if @active.has_key?(lease.id)
+
+    if @draining || @active.size >= @cfg.max_slots
+      _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
+      signal_wake
+      return false
+    end
+
+    if lease.ready_by > 0_i64 && Time.utc.to_unix > lease.ready_by
+      _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::Expired)))
+      signal_wake
+      return false
+    end
+
+    img_err = validate_lease_image(lease.isolation, lease.image)
+    if img_err.is_a?(ImageError)
+      _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
+      signal_wake
+      return false
+    end
+
+    drv = @drivers.select_driver(lease)
+    if drv.is_a?(DriverPolicyError)
+      _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
+      signal_wake
+      return false
+    end
+
+    # Persist Offered before calling driver.start so crash mid-start leaves a trace.
+    _ = @store.upsert_active_lease(
+      PersistedLease.new(lease.id, drv.name, lease.os, lease.arch, lease.isolation, LeaseState::Offered, lease.ready_by)
+    )
+
+    spec = Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, lease.limits)
+    sb = drv.start(spec)
+    if sb.is_a?(SandboxError)
+      _ = @store.remove_active_lease(lease.id)
+      _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
+      signal_wake
+      return false
+    end
+
+    lease_stop_ch = Channel(Bool).new(1)
+    al = ActiveLease.new(lease, drv.name, sb, LeaseState::Started, nil, lease_stop_ch)
+    @active[lease.id] = al
+    _ = @store.upsert_active_lease(
+      PersistedLease.new(lease.id, drv.name, lease.os, lease.arch, lease.isolation, LeaseState::Started, lease.ready_by)
+    )
+
+    g.spawn(unit: :same) do
+      outcome = run_guest_session(lease, sb, lease_stop_ch, @egress, @cfg.dial_retry_ms) do |ev|
+        case ev.ev
+        when GuestEventKind::Listening
+          if cur = @active[lease.id]?
+            cur.detail = ev.detail
+          end
+        when GuestEventKind::JobStarted
+          if cur = @active[lease.id]?
+            cur.state = LeaseState::Running
+            cur.detail = ev.detail
+            _ = @store.upsert_active_lease(
+              PersistedLease.new(lease.id, drv.name, lease.os, lease.arch, lease.isolation, LeaseState::Running, lease.ready_by)
+            )
+            signal_wake
+          end
+        else
+          nil
+        end
+      end
+
+      _ = sb.destroy
+      if @active.has_key?(lease.id)
+        @active.delete(lease.id)
+        _ = @store.remove_active_lease(lease.id)
+        reason = case outcome.kind
+                 in GuestSessionOutcomeKind::Completed      then EndReason::Completed
+                 in GuestSessionOutcomeKind::NoJob          then EndReason::NoJob
+                 in GuestSessionOutcomeKind::Stopped        then EndReason::Stopped
+                 in GuestSessionOutcomeKind::Expired        then EndReason::Expired
+                 in GuestSessionOutcomeKind::RefusedVersion then EndReason::RefusedVersion
+                 in GuestSessionOutcomeKind::DriverError    then EndReason::DriverError
+                 end
+        _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(reason)))
+        signal_wake
+      end
+      0
+    end
+
+    true
+  end
+
+  private def signal_wake : Nil
+    if !@wake_ch.closed? && @wake_ch.send_ready?
+      _ = @wake_ch.send(true)
+    end
+  end
+
+  private def stop_requested?(stop_ch : Channel(Bool)) : Bool
+    return true if stop_ch.closed?
+    if stop_ch.receive_ready?
+      _ = stop_ch.receive
+      return true
+    end
+    false
+  end
+end
+
+private def trim_slash(url : String) : String
+  end_pos = url.bytesize
+  while end_pos > 0 && url.byte_at(end_pos - 1) == 47_u8
+    end_pos = end_pos - 1
+  end
+  url[0, end_pos]
+end

@@ -1,0 +1,485 @@
+# Persistent agent state: Ed25519 keypair, machine identity, monotonic seq, and active lease records.
+module agent/state
+
+import std/base64::{Base64, Base64Error}
+import std/curve25519::{Ed25519}
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File, IOError}
+import std/json::{Any, JSON}
+import std/path::{Path}
+import std/process::{Process}
+import std/random::{Random}
+import wire/lease::{EndReason, LeaseState}
+import wire/sign::{SignError, encode_public_key, key_fingerprint}
+import wire/sync::{LeaseReport}
+
+pub STATE_VERSION = 1
+
+pub struct StateError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for StateError
+  def message : String
+    @message
+  end
+end
+
+pub struct PersistedLease
+  getter id : String
+  getter driver : String
+  getter os : String
+  getter arch : String
+  getter isolation : String
+  property state : LeaseState
+  getter ready_by : Int64
+
+  def initialize(
+    @id : String,
+    @driver : String,
+    @os : String,
+    @arch : String,
+    @isolation : String,
+    @state : LeaseState,
+    @ready_by : Int64,
+  )
+  end
+
+  def to_json(json : Std::Json::Builder) : Nil
+    json.object do
+      json.field("id", @id)
+      json.field("driver", @driver)
+      json.field("os", @os)
+      json.field("arch", @arch)
+      json.field("isolation", @isolation)
+      json.field("state", lease_state_wire(@state))
+      json.field("ready_by", @ready_by)
+    end
+  end
+end
+
+pub class AgentState
+  property version : Int32
+  property coordinator_url : String
+  property machine_id : String
+  property machine_name : String
+  property seed_b64 : String
+  property seq : Int64
+  property active_leases : Array(PersistedLease)
+  property pending_reports : Array(LeaseReport)
+
+  def initialize(
+    @version : Int32 = STATE_VERSION,
+    @coordinator_url : String = "",
+    @machine_id : String = "",
+    @machine_name : String = "",
+    @seed_b64 : String = "",
+    @seq : Int64 = 0_i64,
+    @active_leases : Array(PersistedLease) = [] of PersistedLease,
+    @pending_reports : Array(LeaseReport) = [] of LeaseReport,
+  )
+  end
+
+  def to_json_text : String
+    JSON.build do |b|
+      b.object do
+        b.field("version", @version)
+        b.field("coordinator_url", @coordinator_url)
+        b.field("machine_id", @machine_id)
+        b.field("machine_name", @machine_name)
+        b.field("seed_b64", @seed_b64)
+        b.field("seq", @seq)
+        b.field("active_leases") do
+          b.array do
+            @active_leases.each do |l|
+              l.to_json(b)
+            end
+          end
+        end
+        b.field("pending_reports") do
+          b.array do
+            @pending_reports.each do |r|
+              b.object do
+                b.field("id", r.id)
+                b.field("state", lease_state_wire(r.state))
+                if d = r.detail
+                  b.field("detail", d)
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  pub def self.from_json_text(text : String) : AgentState | StateError
+    parsed = JSON.parse?(text)
+    if parsed.nil?
+      return StateError.new("state file contains invalid JSON")
+    end
+    obj = parsed.as_h?
+    if obj.nil?
+      return StateError.new("state file root must be a JSON object")
+    end
+
+    version = int_field(obj, "version", STATE_VERSION.to_i64).to_i32
+    coordinator_url = str_field(obj, "coordinator_url", "")
+    machine_id = str_field(obj, "machine_id", "")
+    machine_name = str_field(obj, "machine_name", "")
+    seed_b64 = str_field(obj, "seed_b64", "")
+    seq = int_field(obj, "seq", 0_i64)
+    if seq < 0_i64
+      return StateError.new("state seq must be non-negative")
+    end
+
+    active_leases = [] of PersistedLease
+    if al_any = obj["active_leases"]?
+      if al_arr = al_any.as_a?
+        al_arr.each do |item|
+          if item_obj = item.as_h?
+            lid = str_field(item_obj, "id", "")
+            drv = str_field(item_obj, "driver", "")
+            los = str_field(item_obj, "os", "")
+            larch = str_field(item_obj, "arch", "")
+            liso = str_field(item_obj, "isolation", "")
+            lst = parse_lease_state(str_field(item_obj, "state", "offered"))
+            lready = int_field(item_obj, "ready_by", 0_i64)
+            next if lid.empty?
+            active_leases << PersistedLease.new(lid, drv, los, larch, liso, lst, lready)
+          end
+        end
+      end
+    end
+
+    pending_reports = [] of LeaseReport
+    if pr_any = obj["pending_reports"]?
+      if pr_arr = pr_any.as_a?
+        pr_arr.each do |item|
+          if item_obj = item.as_h?
+            rid = str_field(item_obj, "id", "")
+            rst = parse_lease_state(str_field(item_obj, "state", "ended"))
+            rdetail = nil.as(String?)
+            if dv = item_obj["detail"]?
+              rdetail = dv.as_s?
+            end
+            next if rid.empty?
+            pending_reports << LeaseReport.new(rid, rst, rdetail)
+          end
+        end
+      end
+    end
+
+    AgentState.new(version, coordinator_url, machine_id, machine_name, seed_b64, seq, active_leases, pending_reports)
+  end
+end
+
+pub class StateStore
+  getter path : String
+  getter state : AgentState
+
+  def initialize(@path : String, @state : AgentState)
+  end
+
+  pub def self.default_path : String
+    {% if flag?(:win32) %}
+      base = ENV["LOCALAPPDATA"]? || ENV["USERPROFILE"]? || "."
+      Path[base, "good-runner", "state.json"].to_s
+    {% else %}
+      if xdg = ENV["XDG_STATE_HOME"]?
+        return Path[xdg, "good-runner", "state.json"].to_s unless xdg.empty?
+      end
+      home = ENV["HOME"]? || "."
+      Path[[home, ".local", "state", "good-runner", "state.json"]].to_s
+    {% end %}
+  end
+
+  pub def self.load(path : String) : StateStore | StateError
+    unless File.exists?(path)
+      return StateError.new("state file not found at #{path}; run 'good-runner enrol' first")
+    end
+    raw = File.read?(path)
+    if raw.is_a?(IOError)
+      return StateError.new("failed to read state file #{path}: #{raw.message}")
+    end
+    parsed = AgentState.from_json_text(raw)!
+    store = StateStore.new(path, parsed)
+    _ = store.seed_bytes!
+    store
+  end
+
+  pub def self.load_or_init(
+    path : String,
+    coordinator_url : String = "",
+    machine_name : String = "",
+  ) : StateStore | StateError
+    if File.exists?(path)
+      store = load(path)!
+      changed = false
+      if !coordinator_url.empty? && store.state.coordinator_url != coordinator_url
+        store.state.coordinator_url = coordinator_url
+        changed = true
+      end
+      if !machine_name.empty? && store.state.machine_name != machine_name
+        store.state.machine_name = machine_name
+        changed = true
+      end
+      if changed
+        store.save!
+      end
+      return store
+    end
+
+    seed_b64 = generate_ed25519_seed_b64
+    state = AgentState.new(
+      version: STATE_VERSION,
+      coordinator_url: coordinator_url,
+      machine_id: "",
+      machine_name: machine_name,
+      seed_b64: seed_b64,
+      seq: 0_i64
+    )
+    store = StateStore.new(path, state)
+    store.save!
+    store
+  end
+
+  def enrolled? : Bool
+    !@state.machine_id.empty? && !@state.coordinator_url.empty? && !@state.seed_b64.empty?
+  end
+
+  def machine_id : String
+    @state.machine_id
+  end
+
+  def coordinator_url : String
+    @state.coordinator_url
+  end
+
+  def machine_name : String
+    @state.machine_name
+  end
+
+  def seq : Int64
+    @state.seq
+  end
+
+  def seed_bytes : String | StateError
+    if @state.seed_b64.empty?
+      return StateError.new("state missing Ed25519 seed")
+    end
+    decoded = Base64.decode?(@state.seed_b64)
+    if decoded.is_a?(Base64Error)
+      return StateError.new("invalid base64 seed in state: #{decoded.message}")
+    end
+    if decoded.bytesize != 32
+      return StateError.new("Ed25519 seed in state must be 32 bytes, got #{decoded.bytesize}")
+    end
+    decoded
+  end
+
+  def public_key_bytes : String | StateError
+    seed = seed_bytes!
+    Ed25519.public_key(seed)
+  end
+
+  def public_key_base64 : String | StateError
+    pub_key = public_key_bytes!
+    res = encode_public_key(pub_key)
+    if res.is_a?(SignError)
+      return StateError.new(res.message)
+    end
+    res
+  end
+
+  def fingerprint : String | StateError
+    pub_key = public_key_bytes!
+    key_fingerprint(pub_key)
+  end
+
+  def save : Nil | StateError
+    dir = File.dirname(@path)
+    if !dir.empty? && dir != "."
+      Dir.mkdir_p(dir)
+    end
+    tmp = "#{@path}.tmp.#{Process.pid}"
+    payload = @state.to_json_text
+    wrote = File.write?(tmp, payload)
+    if wrote.is_a?(IOError)
+      return StateError.new("failed to write temp state #{tmp}: #{wrote.message}")
+    end
+    File.chmod(tmp, 0o600)
+    File.rename(tmp, @path)
+    nil
+  end
+
+  # Atomically increments and persists seq BEFORE signing/sending a request.
+  def reserve_seq : Int64 | StateError
+    @state.seq = @state.seq + 1_i64
+    save!
+    @state.seq
+  end
+
+  def set_enrolled(machine_id : String, coordinator_url : String, machine_name : String) : Nil | StateError
+    @state.machine_id = machine_id
+    @state.coordinator_url = coordinator_url unless coordinator_url.empty?
+    @state.machine_name = machine_name unless machine_name.empty?
+    save!
+  end
+
+  def upsert_active_lease(lease : PersistedLease) : Nil | StateError
+    replaced = false
+    i = 0
+    while i < @state.active_leases.size
+      if @state.active_leases[i].id == lease.id
+        @state.active_leases[i] = lease
+        replaced = true
+        break
+      end
+      i = i + 1
+    end
+    @state.active_leases << lease unless replaced
+    save!
+  end
+
+  def remove_active_lease(lease_id : String) : Nil | StateError
+    kept = [] of PersistedLease
+    changed = false
+    @state.active_leases.each do |l|
+      if l.id == lease_id
+        changed = true
+      else
+        kept << l
+      end
+    end
+    return nil unless changed
+    @state.active_leases = kept
+    save!
+  end
+
+  def enqueue_report(report : LeaseReport) : Nil | StateError
+    replaced = false
+    i = 0
+    while i < @state.pending_reports.size
+      if @state.pending_reports[i].id == report.id
+        @state.pending_reports[i] = report
+        replaced = true
+        break
+      end
+      i = i + 1
+    end
+    @state.pending_reports << report unless replaced
+    save!
+  end
+
+  def clear_acked_reports(acked_ids : Array(String)) : Nil | StateError
+    return nil if acked_ids.empty? || @state.pending_reports.empty?
+    ack_set = {} of String => Bool
+    acked_ids.each { |id| ack_set[id] = true }
+    kept = [] of LeaseReport
+    changed = false
+    @state.pending_reports.each do |r|
+      if ack_set.has_key?(r.id)
+        changed = true
+      else
+        kept << r
+      end
+    end
+    return nil unless changed
+    @state.pending_reports = kept
+    save!
+  end
+
+  # On startup after an abrupt termination (e.g. kill -9), convert started/running
+  # leases into pending ended(machine_lost) reports and drop offered leases (their
+  # JIT config was lost, so omitting them tells the coordinator to requeue).
+  def recover_crashed_leases : Array(LeaseReport) | StateError
+    return [] of LeaseReport if @state.active_leases.empty?
+    recovered = [] of LeaseReport
+    @state.active_leases.each do |l|
+      case l.state
+      when LeaseState::Started, LeaseState::Running
+        rep = LeaseReport.new(l.id, LeaseState::Ended, end_reason_wire(EndReason::MachineLost))
+        recovered << rep
+        replaced = false
+        i = 0
+        while i < @state.pending_reports.size
+          if @state.pending_reports[i].id == rep.id
+            @state.pending_reports[i] = rep
+            replaced = true
+            break
+          end
+          i = i + 1
+        end
+        @state.pending_reports << rep unless replaced
+      else
+        nil
+      end
+    end
+    @state.active_leases = [] of PersistedLease
+    save!
+    recovered
+  end
+end
+
+pub def generate_ed25519_seed_b64 : String
+  buf = Array(UInt8).new(32, 0_u8)
+  Random::Secure.new.random_bytes(buf)
+  raw = String.build do |b|
+    buf.each { |byte| b.write_byte(byte) }
+  end
+  Base64.encode(raw)
+end
+
+pub def lease_state_wire(state : LeaseState) : String
+  case state
+  in LeaseState::Offered then "offered"
+  in LeaseState::Started then "started"
+  in LeaseState::Running then "running"
+  in LeaseState::Ended   then "ended"
+  end
+end
+
+pub def end_reason_wire(reason : EndReason) : String
+  case reason
+  in EndReason::Completed      then "completed"
+  in EndReason::NoJob          then "no_job"
+  in EndReason::Expired        then "expired"
+  in EndReason::Stopped        then "stopped"
+  in EndReason::MachineLost    then "machine_lost"
+  in EndReason::DriverError    then "driver_error"
+  in EndReason::RefusedVersion then "refused_version"
+  end
+end
+
+private def parse_lease_state(text : String) : LeaseState
+  case text.downcase
+  when "offered" then LeaseState::Offered
+  when "started" then LeaseState::Started
+  when "running" then LeaseState::Running
+  when "ended"   then LeaseState::Ended
+  else                LeaseState::Offered
+  end
+end
+
+private def str_field(obj : Hash(String, Any), key : String, default : String) : String
+  if v = obj[key]?
+    return v.as_s? || default
+  end
+  default
+end
+
+private def int_field(obj : Hash(String, Any), key : String, default : Int64) : Int64
+  if v = obj[key]?
+    return v.as_i64? || default
+  end
+  default
+end

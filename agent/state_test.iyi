@@ -1,0 +1,116 @@
+module agent/state_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import wire/lease::{LeaseState}
+import wire/sync::{LeaseReport}
+import agent/state::{PersistedLease, StateError, StateStore}
+import agent/stub::{make_temp_dir}
+
+test "loads or initializes keypair, persists seq before send, and never writes jit_config" do
+  tmp = make_temp_dir("state_seq")
+  state_path = Path[tmp, "nested", "state.json"].to_s
+
+  store = StateStore.load_or_init(state_path, "http://127.0.0.1:9999", "test-box")
+  assert store.is_a?(StateStore)
+  if store.is_a?(StateStore)
+    assert !store.enrolled?
+    assert store.seq == 0_i64
+    fp1 = store.fingerprint
+    assert fp1.is_a?(String)
+    if fp1.is_a?(String)
+      assert fp1.bytesize == 64
+    end
+
+    s1 = store.reserve_seq
+    assert s1 == 1_i64
+    s2 = store.reserve_seq
+    assert s2 == 2_i64
+
+    _ = store.set_enrolled("mach_abc", "http://127.0.0.1:9999", "test-box")
+    assert store.enrolled?
+
+    # Reload from disk and verify seq + key identity persisted without temp files left behind.
+    reloaded = StateStore.load(state_path)
+    assert reloaded.is_a?(StateStore)
+    if reloaded.is_a?(StateStore)
+      assert reloaded.enrolled?
+      assert reloaded.machine_id == "mach_abc"
+      assert reloaded.seq == 2_i64
+      assert reloaded.fingerprint == fp1
+      s3 = reloaded.reserve_seq
+      assert s3 == 3_i64
+    end
+
+    raw = File.read?(state_path)
+    assert raw.is_a?(String)
+    if raw.is_a?(String)
+      assert !raw.includes?("jit_config")
+    end
+
+    parent = File.dirname(state_path)
+    Dir.children(parent).each do |entry|
+      assert !entry.includes?(".tmp.")
+    end
+  end
+
+  FileUtils.rm_rf(tmp)
+end
+
+test "recover_crashed_leases turns started/running into machine_lost and drops offered" do
+  tmp = make_temp_dir("state_recover")
+  state_path = Path[tmp, "state.json"].to_s
+
+  store = StateStore.load_or_init(state_path, "http://127.0.0.1:9999", "box")
+  assert store.is_a?(StateStore)
+  if store.is_a?(StateStore)
+    _ = store.set_enrolled("mach_1", "http://127.0.0.1:9999", "box")
+    _ = store.upsert_active_lease(PersistedLease.new("l_offered", "fake", "linux", "arm64", "vm", LeaseState::Offered, 9999_i64))
+    _ = store.upsert_active_lease(PersistedLease.new("l_started", "fake", "linux", "arm64", "vm", LeaseState::Started, 9999_i64))
+    _ = store.upsert_active_lease(PersistedLease.new("l_running", "fake", "linux", "arm64", "vm", LeaseState::Running, 9999_i64))
+
+    reloaded = StateStore.load(state_path)
+    assert reloaded.is_a?(StateStore)
+    if reloaded.is_a?(StateStore)
+      recovered = reloaded.recover_crashed_leases
+      assert recovered.is_a?(Array(LeaseReport))
+      if recovered.is_a?(Array(LeaseReport))
+        assert recovered.size == 2
+        assert reloaded.state.active_leases.empty?
+        assert reloaded.state.pending_reports.size == 2
+
+        has_started = false
+        has_running = false
+        reloaded.state.pending_reports.each do |r|
+          assert r.state == LeaseState::Ended
+          assert r.detail == "machine_lost"
+          has_started = true if r.id == "l_started"
+          has_running = true if r.id == "l_running"
+          assert r.id != "l_offered"
+        end
+        assert has_started && has_running
+
+        _ = reloaded.clear_acked_reports(["l_started"])
+        assert reloaded.state.pending_reports.size == 1
+        assert reloaded.state.pending_reports[0].id == "l_running"
+      end
+    end
+  end
+
+  FileUtils.rm_rf(tmp)
+end
+
+test "rejects corrupt state files cleanly" do
+  tmp = make_temp_dir("state_corrupt")
+  bad_json = Path[tmp, "bad.json"].to_s
+  _ = File.write?(bad_json, "{not valid json")
+  assert StateStore.load(bad_json).is_a?(StateError)
+
+  bad_seed = Path[tmp, "bad_seed.json"].to_s
+  _ = File.write?(bad_seed, %({"version":1,"coordinator_url":"http://x","machine_id":"m1","machine_name":"n","seed_b64":"c2hvcnQ=","seq":0,"active_leases":[],"pending_reports":[]}))
+  assert StateStore.load(bad_seed).is_a?(StateError)
+
+  FileUtils.rm_rf(tmp)
+end
