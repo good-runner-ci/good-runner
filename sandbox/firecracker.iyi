@@ -272,6 +272,10 @@ impl Driver for FirecrackerDriver
       return SandboxError.new("rootfs exceeds disk limit") if File.size(spec.image) > size
       id = "gr-#{Random::Secure.hex(16)}"
       root = "#{jail_dir(id)}/root"
+      socket = "#{root}/vsock.sock"
+      if socket.bytesize > 107
+        return SandboxError.new("Firecracker vsock socket path exceeds 107 bytes")
+      end
       parent = "#{@jail_base}/#{@firecracker_path.split('/').last}"
       failed = command("mkdir", ["-p", record_dir, parent])
       return failed if failed
@@ -336,7 +340,6 @@ impl Driver for FirecrackerDriver
       if !child.is_a?(ChildProcess)
         return cleanup_after_failure(id, SandboxError.new("cannot start jailer: #{child.message}"))
       end
-      socket = "#{root}/vsock.sock"
       n = 0
       while !File.exists?(socket) && n < 200
         _ = sleep(50)

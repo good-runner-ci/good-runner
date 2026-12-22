@@ -6,7 +6,35 @@ import std/dir::{Dir}
 import std/file_utils::{FileUtils}
 import std/random::{Random}
 import sandbox/firecracker::{connect_guest, has_instance_id, FirecrackerDriver}
-import sandbox/driver::{Driver, SandboxError}
+import sandbox/driver::{Driver, SandboxError, Spec}
+import wire/lease::{Limits}
+
+test "oversized vsock path is rejected before creating jail state" do
+  {% if flag?(:linux) && flag?(:x86_64) %}
+    dir = "/tmp/gr-long-path-#{Random::Secure.hex(8)}"
+    Dir.mkdir_p(dir)
+    image = "#{dir}/image"
+    kernel = "#{dir}/kernel"
+    File.write(image, "")
+    File.write(kernel, "")
+    component = String::Builder.new
+    i = 0
+    while i < 300
+      component << "a"
+      i = i + 1
+    end
+    base = "#{dir}/#{component.to_s}"
+    driver = FirecrackerDriver.new(kernel, "/firecracker", "/jailer", base, 1000, 1000)
+    spec = Spec.new("lease", "linux", "x64", "vm", image, Limits.new(1, 128, 1, 60))
+    result = driver.start(spec)
+    assert result.is_a?(SandboxError)
+    if result.is_a?(SandboxError)
+      assert result.message.includes?("exceeds 107 bytes")
+    end
+    assert !Dir.exists?(base)
+    FileUtils.rm_rf(dir)
+  {% end %}
+end
 
 test "probe invokes fake Firecracker and jailer" do
   {% if flag?(:linux) && flag?(:x86_64) %}
