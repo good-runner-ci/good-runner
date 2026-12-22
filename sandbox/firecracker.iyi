@@ -3,6 +3,18 @@ module sandbox/firecracker
 
 import std/socket::{IyiSocket, SocketError}
 
+# Match argument boundaries rather than substrings. The jailer forwards this
+# instance id to Firecracker when it execs the jailed binary.
+pub def has_instance_id(cmdline : String, id : String) : Bool
+  args = cmdline.split('\0')
+  i = 0
+  while i + 1 < args.size
+    return true if args[i] == "--id" && args[i + 1] == id
+    i = i + 1
+  end
+  false
+end
+
 # Read exactly the acknowledgement, leaving any guest bytes on the stream.
 pub def connect_guest(path : String) : IyiSocket | Cancelled | SocketError
   sock = IyiSocket.connect_unix(path)

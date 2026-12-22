@@ -2,7 +2,13 @@ module sandbox/firecracker_test
 
 import std/socket::{IyiSocket, SocketError}
 import std/process::{Process}
-import sandbox/firecracker::{connect_guest}
+import sandbox/firecracker::{connect_guest, has_instance_id}
+
+test "instance matching requires a complete id argument" do
+  assert has_instance_id("/usr/bin/jailer\0--id\0gr-abc\0--uid\01000\0", "gr-abc")
+  assert !has_instance_id("/usr/bin/jailer\0--id\0gr-abcdef\0", "gr-abc")
+  assert !has_instance_id("/usr/bin/jailer\0--other\0gr-abc\0", "gr-abc")
+end
 
 test "vsock handshake keeps guest bytes after acknowledgement" do
   path = "/tmp/gr-fc-test-#{Process.pid}.sock"
