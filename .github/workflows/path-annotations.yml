@@ -1,0 +1,36 @@
+name: Canary Annotations
+
+on:
+  workflow_call:
+    inputs:
+      label:
+        required: true
+        type: string
+      nonce:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      label:
+        description: JIT runner label
+        required: true
+        type: string
+      nonce:
+        description: Fresh nonce echoed to the job log
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ${{ inputs.label }}
+    steps:
+      - name: Emit annotation
+        env:
+          NONCE: ${{ inputs.nonce }}
+        run: |
+          echo "::warning file=README.md,line=1,title=Canary::annotation-$NONCE"
+          echo "annotation-canary nonce=$NONCE"
+          echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"

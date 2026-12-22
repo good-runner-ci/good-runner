@@ -14,8 +14,10 @@ elif [ "${1:-}" = "--live-console" ]; then
   mode="live-console"
 elif [ "${1:-}" = "--timeout" ]; then
   mode="timeout"
+elif [ "${1:-}" = "--annotations" ]; then
+  mode="annotations"
 elif [ "$#" -gt 0 ]; then
-  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action|--live-console|--timeout]" >&2
+  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action|--live-console|--timeout|--annotations]" >&2
   exit 2
 fi
 
@@ -148,7 +150,7 @@ if [ "$mode" = "engine" ] && [ "$path_miss" != "1" ]; then
     exit 1
   fi
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f sandbox_checks=true -f "test_host=${host_ip}" -f "test_lan=${lan_ip}"
-elif [ "$mode" = "local-action" ] || [ "$mode" = "live-console" ] || [ "$mode" = "timeout" ]; then
+elif [ "$mode" = "local-action" ] || [ "$mode" = "live-console" ] || [ "$mode" = "timeout" ] || [ "$mode" = "annotations" ]; then
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f "feature=${mode}"
 elif [ "$mode" != "hosted" ]; then
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}"
@@ -244,6 +246,18 @@ if [ "$mode" = "secret" ]; then
   fi
   if ! printf '%s' "$log_text" | grep -Fq "secret_check=***"; then
     echo "masked secret (secret_check=***) missing from GitHub log" >&2
+    exit 1
+  fi
+elif [ "$mode" = "annotations" ]; then
+  if ! printf '%s' "$log_text" | grep -Fq "annotation-canary nonce=${nonce}"; then
+    echo "annotation canary nonce missing from GitHub log" >&2
+    exit 1
+  fi
+  job_id="$(printf '%s' "$jobs_json" | jq -r '[.jobs[] | select(.runner_name != null and .runner_name != "")][0].id')"
+  annotations="$(gh api "repos/${repo}/check-runs/${job_id}/annotations")"
+  if ! printf '%s' "$annotations" | jq -e --arg message "annotation-${nonce}" \
+    'any(.[]; .annotation_level == "warning" and .message == $message and .path == "README.md" and .start_line == 1)' >/dev/null; then
+    echo "expected warning annotation missing from GitHub check run" >&2
     exit 1
   fi
 elif [ "$mode" = "timeout" ]; then
