@@ -81,7 +81,6 @@ jobs:
     env:
       TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID || 'good-runner-prod' }}
       TF_VAR_region: ${{ vars.GCP_REGION || 'us-central1' }}
-      TF_VAR_billing_account: ${{ vars.GCP_BILLING_ACCOUNT || '' }}
       TF_VAR_coordinator_image: ${{ vars.COORDINATOR_IMAGE || '' }}
       TF_VAR_public_base_url: ${{ vars.PUBLIC_BASE_URL || 'https://goodrunner.dev' }}
       TF_VAR_github_app_id: ${{ vars.GITHUB_APP_ID || '' }}
@@ -121,7 +120,6 @@ jobs:
       GCP_REGION: ${{ vars.GCP_REGION || 'us-central1' }}
       TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID || 'good-runner-prod' }}
       TF_VAR_region: ${{ vars.GCP_REGION || 'us-central1' }}
-      TF_VAR_billing_account: ${{ vars.GCP_BILLING_ACCOUNT || '' }}
       TF_VAR_coordinator_image: ${{ vars.COORDINATOR_IMAGE || '' }}
       TF_VAR_public_base_url: ${{ vars.PUBLIC_BASE_URL || 'https://goodrunner.dev' }}
       TF_VAR_github_app_id: ${{ vars.GITHUB_APP_ID || '' }}

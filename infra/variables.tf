@@ -12,13 +12,6 @@ variable "region" {
   default     = "us-central1"
 }
 
-variable "billing_account" {
-  description = "Billing account ID (XXXXXX-XXXXXX-XXXXXX) for the $100/month budget alert. Leave empty to skip budget creation."
-  type        = string
-  nullable    = false
-  default     = ""
-}
-
 variable "github_repository" {
   description = "GitHub repository (owner/name) permitted to authenticate via Workload Identity Federation."
   type        = string
@@ -59,13 +52,6 @@ variable "db_deletion_protection" {
   type        = bool
   nullable    = false
   default     = false
-}
-
-variable "monthly_budget_usd" {
-  description = "Monthly budget alert threshold in USD."
-  type        = number
-  nullable    = false
-  default     = 100
 }
 
 variable "custom_domain_enabled" {
