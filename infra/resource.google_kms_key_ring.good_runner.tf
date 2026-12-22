@@ -41,9 +41,3 @@ resource "google_kms_crypto_key_iam_member" "coordinator_release_viewer" {
   role          = "roles/cloudkms.publicKeyViewer"
   member        = "serviceAccount:${google_service_account.accounts["coordinator"].email}"
 }
-
-resource "google_kms_crypto_key_iam_member" "deployer_release_signer" {
-  crypto_key_id = google_kms_crypto_key.release_ed25519.id
-  role          = "roles/cloudkms.signerVerifier"
-  member        = "serviceAccount:${google_service_account.accounts["deployer"].email}"
-}

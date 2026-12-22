@@ -67,3 +67,10 @@ variable "monthly_budget_usd" {
   nullable    = false
   default     = 100
 }
+
+variable "custom_domain_enabled" {
+  description = "Enable Cloud Run domain mapping and DNS records for goodrunner.dev after registrar NS delegation and domain verification."
+  type        = bool
+  nullable    = false
+  default     = false
+}
