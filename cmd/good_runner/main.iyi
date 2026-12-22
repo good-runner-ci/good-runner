@@ -4,6 +4,8 @@ module cmd/good_runner/main
 import std/env::{ENV}
 import std/file::{File}
 import std/http::{HTTP}
+import std/path::{Path}
+import std/process::{Process}
 import std/signal::{Signal}
 import std/tls::{TlsConfig, TlsVersion}
 import agent/drivers::{DriverRegistry}
@@ -14,6 +16,7 @@ import agent/state::{StateError, StateStore}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import sandbox/applecontainer::{AppleContainerDriver}
 import sandbox/egress::{HostEgress}
+import sandbox/host::{HostDriver}
 import wire/sign::{fingerprint_groups}
 
 DEFAULT_COORDINATOR_URL = "https://goodrunner.dev"
@@ -296,9 +299,14 @@ private def cmd_status(args : Array(String)) : Int32
 end
 
 # Only cmd/* wires concrete sandbox drivers together (section 4.1).
-private def build_drivers(_allow_bare_metal : Bool) : DriverRegistry
+private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
   registry = DriverRegistry.new
   registry.register_with_policy(AppleContainerDriver.new)
+  executable = Process.executable || ""
+  engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
+  engine_path = ENV["GOOD_RUNNER_ENGINE"]? || Path[Path[executable].parent, engine_name].to_s
+  root = Path[Path[StateStore.default_path].parent, "host"].to_s
+  registry.register_with_policy(HostDriver.new(engine_path, root), allow_bare_metal)
   registry
 end
 

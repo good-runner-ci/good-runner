@@ -1,0 +1,75 @@
+# Control-only guest protocol for an explicitly opted-in native host.
+@[Unsafe("creates a process group so host job descendants can be stopped together")]
+module engine/host_control
+
+import std/dir::{Dir}
+import std/json::{JSON}
+import std/process::{ChildProcess, Process, ProcessStatus, Redirect}
+import std/socket::{IyiSocket}
+import guest/shim::{GuestShim}
+import wire/guest::{GuestEvent, GuestEventKind, GuestRequest, HelloReply}
+
+{% unless flag?(:win32) %}
+  lib LibHostProcessGroup
+    fun setpgid(pid : Int32, group : Int32) : Int32
+  end
+{% end %}
+
+pub def run_host_control(socket_path : String, work_dir : String, tools_dir : String) : Int32
+  {% unless flag?(:win32) %}
+    return 3 unless LibHostProcessGroup.setpgid(0, 0) == 0
+  {% end %}
+  listener = IyiSocket.listen_unix(socket_path)
+  defer listener.close
+  accepted = listener.accept
+  unless accepted.is_a?(IyiSocket)
+    return 3
+  end
+  sock = accepted
+  defer sock.close
+  sent = sock.write("#{GuestRequest.hello.to_json}\n")
+  return 3 unless sent.is_a?(Int32)
+  line = GuestShim.read_line_limited(sock, 1048576)
+  return 3 if line.nil? || line.empty?
+  parsed = JSON.parse?(line)
+  return 3 if parsed.nil? || parsed.as_h?.nil?
+  obj = parsed.as_h?
+  return 3 if obj.nil? || obj["lease_id"]?.nil? || obj["jit_config"]?.nil? || obj["runner_version"]?.nil?
+  reply = HelloReply.from_json(line)
+  _ = sock.write("#{GuestEvent.new(GuestEventKind::Listening, reply.lease_id).to_json}\n")
+  Dir.mkdir_p(work_dir)
+  Dir.mkdir_p(tools_dir)
+  exe = Process.executable
+  return 3 if exe.nil?
+  child = Process.spawn(exe, args: ["run", "--work", work_dir, "--tools", tools_dir], input: Redirect::Pipe, output: Redirect::Inherit, error: Redirect::Pipe, env: {"GOOD_RUNNER_VERSION" => reply.runner_version, "GOOD_RUNNER_EVENT_STREAM" => "1"})
+  unless child.is_a?(ChildProcess)
+    _ = sock.write("#{GuestEvent.new(GuestEventKind::JobFinished, "spawn_error").to_json}\n")
+    return 3
+  end
+  _ = child.stdin.write(reply.jit_config)
+  _ = child.stdin.close
+  loop do
+    part = child.stderr.read_line
+    break unless part.is_a?(String)
+    if part.starts_with?("@@GR_EVENT:job_started:")
+      job_id = part[23, part.bytesize - 23]
+      _ = sock.write("#{GuestEvent.new(GuestEventKind::JobStarted, job_id).to_json}\n")
+    else
+      STDERR.puts part
+    end
+  end
+  status = child.wait
+  code = status.is_a?(ProcessStatus) ? status.exit_code : 3
+  if code == 4
+    _ = sock.write("#{GuestEvent.new(GuestEventKind::Refused, "runner_version").to_json}\n")
+  else
+    detail = code == 0 ? "0" : (code == 2 ? "no_job" : "error:#{code}")
+    _ = sock.write("#{GuestEvent.new(GuestEventKind::JobFinished, detail).to_json}\n")
+  end
+  # Stay alive until the owner tears down the sandbox, so its process group
+  # remains available for terminating job descendants.
+  loop do
+    _ = sleep(60000)
+  end
+  code
+end

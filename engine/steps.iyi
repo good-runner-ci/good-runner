@@ -770,10 +770,11 @@ private def build_step_env(
       rev << prepend_paths[i]
       i = i - 1
     end
-    env["PATH"] = "#{rev.join(":")}:#{base_path}"
+    separator = {% if flag?(:win32) %} ";" {% else %} ":" {% end %}
+    env["PATH"] = "#{rev.join(separator)}#{separator}#{base_path}"
   end
 
-  ["HOME", "LANG", "LC_ALL", "TERM", "USER", "SSL_CERT_FILE", "SSL_CERT_DIR"].each do |k|
+  ["HOME", "LANG", "LC_ALL", "TERM", "USER", "SSL_CERT_FILE", "SSL_CERT_DIR", "SystemRoot", "SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"].each do |k|
     if v = ENV[k]?
       env[k] = v
     end

@@ -34,10 +34,10 @@ test "runs bash script, masks secrets, processes file commands, and rejects unsu
   out_pairs = parse_kv_file(fc.output_path).or_panic
   assert out_pairs.size == 1 && out_pairs[0].key == "res" && out_pairs[0].value == "ok"
 
-  bad = run_script("Write-Host hi", "pwsh", tmp, tmp, "s2", env, cp)
+  bad = run_script("echo hi", "not-a-shell", tmp, tmp, "s2", env, cp)
   assert bad.is_a?(ShellError)
   if bad.is_a?(ShellError)
-    assert bad.message.includes?("pwsh")
+    assert bad.message.includes?("not-a-shell")
   end
 
   FileUtils.rm_rf(tmp)
