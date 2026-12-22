@@ -26,6 +26,7 @@ on:
 permissions:
   contents: read
   id-token: write
+  packages: write
 
 jobs:
   engine:
@@ -95,4 +96,17 @@ jobs:
         with:
           scope: image-${{ matrix.arch }}
       - name: Build guest image
+        shell: bash
         run: chmod +x .build/gr-engine && docker build --build-arg TARGETARCH=${{ matrix.arch }} -f images/linux/Dockerfile -t good-runner-guest:${{ matrix.arch }} .
+      - name: Publish guest image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ghcr.io/jwaldrip/good-runner-job
+        run: |
+          set -eu
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag good-runner-guest:${{ matrix.arch }} "$IMAGE:${{ github.sha }}-${{ matrix.arch }}"
+          docker push "$IMAGE:${{ github.sha }}-${{ matrix.arch }}"
+          docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:${{ github.sha }}-${{ matrix.arch }}"
