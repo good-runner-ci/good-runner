@@ -4,6 +4,7 @@ import std/dir::{Dir}
 import std/file::{File}
 import std/path::{Path}
 import std/digest::{SHA256}
+import std/text
 
 pub struct HashFilesError
   getter message : String
@@ -34,6 +35,20 @@ private def next_character(text : String, at : Int32) : Int32
     next_at += 1
   end
   next_at
+end
+
+private def character_value(text : String, at : Int32) : Int32
+  first = text.byte_at(at).to_i32
+  return first if first < 128
+  finish = next_character(text, at)
+  mask = finish - at == 2 ? 31 : (finish - at == 3 ? 15 : 7)
+  value = first & mask
+  pos = at + 1
+  while pos < finish
+    value = (value << 6) | (text.byte_at(pos).to_i32 & 63)
+    pos += 1
+  end
+  value
 end
 
 # Match a single path segment. Globstar is handled by match_segments.
@@ -68,18 +83,21 @@ private def match_segment(name : String, pattern : String, ni : Int32 = 0, pi : 
     matched = false
     start = j
     while j < pattern.bytesize && pattern.byte_at(j) != 93_u8
-      first = pattern.byte_at(j)
-      if j + 2 < pattern.bytesize && pattern.byte_at(j + 1) == 45_u8 && pattern.byte_at(j + 2) != 93_u8
-        matched = true if name.byte_at(ni) >= first && name.byte_at(ni) <= pattern.byte_at(j + 2)
-        j += 3
+      first = character_value(pattern, j)
+      after_first = next_character(pattern, j)
+      if after_first + 1 < pattern.bytesize && pattern.byte_at(after_first) == 45_u8 && pattern.byte_at(after_first + 1) != 93_u8
+        last_at = after_first + 1
+        last = character_value(pattern, last_at)
+        matched = true if character_value(name, ni) >= first && character_value(name, ni) <= last
+        j = next_character(pattern, last_at)
       else
-        matched = true if name.byte_at(ni) == first
-        j += 1
+        matched = true if character_value(name, ni) == first
+        j = after_first
       end
     end
     if j < pattern.bytesize && j > start
       return false if matched == negate
-      return match_segment(name, pattern, ni + 1, j + 1)
+      return match_segment(name, pattern, next_character(name, ni), j + 1)
     end
   end
   if c == 92_u8 && pi + 1 < pattern.bytesize
@@ -123,7 +141,8 @@ private def parse_patterns(workspace : String, inputs : Array(String)) : Array(H
         index += 1
       end
       directory_only = text.ends_with?("/")
-      path = text.starts_with?("/") ? text : Path[workspace, text].to_s
+      escaped_workspace = workspace.gsub("[", "[[]").gsub("*", "[*]").gsub("?", "[?]")
+      path = text.starts_with?("/") ? text : Path[escaped_workspace, text].to_s
       path = Path[path].normalize.to_s
       segments = path.split('/').reject { |s| s.empty? }
       root_parts = [] of String

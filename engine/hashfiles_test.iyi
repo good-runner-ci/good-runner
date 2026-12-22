@@ -17,13 +17,16 @@ test "hashFiles hashes file contents and excludes ordered patterns" do
   assert hash_files(root, ["**/*.txt", "!nested/**"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
   assert hash_files(root, ["nested"]) == "05e3bc756e005c1bc5e4daf8a3da95d435af52476b0a0e6d52e719a2b1e3434a"
   assert hash_files(root, ["none"]) == ""
+  File.write?("/tmp/gr_hashfiles_outside", "alpha").or_panic
   assert hash_files(root, ["/tmp/gr_hashfiles_outside"]) == ""
+  File.delete("/tmp/gr_hashfiles_outside")
   assert hash_files(root, ["../outside"]).is_a?(Error)
   assert hash_files(root, ["**/*.txt", "!**/*.txt", "nested/beta.txt"]) == "05e3bc756e005c1bc5e4daf8a3da95d435af52476b0a0e6d52e719a2b1e3434a"
   assert hash_files(root, ["a?ph[ab].txt"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
   File.write?(Path[root, ".hidden"].to_s, "alpha").or_panic
   File.write?(Path[root, "ü"].to_s, "alpha").or_panic
   assert hash_files(root, ["?"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+  assert hash_files(root, ["[à-ÿ]"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
   assert hash_files(root, [".hidd?n"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
   assert hash_files(root, ["*", "!*.txt", "!nested", "!ü"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
   File.symlink(Path[root, "nested"].to_s, Path[root, "alias"].to_s)
