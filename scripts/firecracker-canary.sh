@@ -7,6 +7,13 @@ if [ "$#" -ne 1 ]; then
 fi
 repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
 run_id=$1
+run=$(gh run view "$run_id" --repo "$repo" --json status,conclusion,jobs)
+if ! jq -e '.status == "completed" and .conclusion == "success"' <<< "$run" >/dev/null; then
+  echo 'The artifact workflow must finish successfully before requesting JIT configuration.' >&2
+  exit 1
+fi
+config_job=$(jq -er '.jobs[] | select(.name == "Check Firecracker canary configuration" and .conclusion == "success") | .databaseId' <<< "$run")
+previous_attempt=$(gh api "repos/$repo/actions/runs/$run_id" --jq .run_attempt)
 nonce="$(date +%s)-$$-$RANDOM"
 label="good-runner/linux-x64/$nonce"
 runner_name="gr-fc-$nonce"
@@ -28,8 +35,7 @@ unset jit_json
 printf '%s' "$jit" | gh secret set GR_FC_JIT --repo "$repo"
 unset jit
 printf '%s' "$label" | gh secret set GR_FC_LABEL --repo "$repo"
-previous_attempt=$(gh api "repos/$repo/actions/runs/$run_id" --jq .run_attempt)
-gh run rerun "$run_id" --repo "$repo"
+gh run rerun "$run_id" --repo "$repo" --job "$config_job"
 gh run watch "$run_id" --repo "$repo" --exit-status
 attempt=$(gh api "repos/$repo/actions/runs/$run_id" --jq .run_attempt)
 if [ "$attempt" -le "$previous_attempt" ]; then
