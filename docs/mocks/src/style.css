@@ -367,7 +367,12 @@ dialog p, dialog .field, dialog .tick, dialog .row { margin-top: 14px; }
   .pair > div:last-child { background: var(--pink); }
 }
 @media (max-width: 385px) {
-  .hero .mark { font-size: 18px; }
+  .mark { font-size: 18px; }
+  header.top { gap: 0 10px; }
+  .nav { gap: 0 8px; }
+  .nav a { font-size: 15px; }
+  .who { gap: 9px; font-size: 13px; }
+  .hero .who { font-size: 16px; }
   .hero .btn { padding: 8px 10px; }
   .hero header.top { gap: 0 10px; }
 }
