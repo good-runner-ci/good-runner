@@ -46,9 +46,9 @@ def main : Int32
       end
       b.field("default_events") do
         b.array do
+          # GitHub always sends installation and installation_repositories and
+          # rejects a manifest that lists them.
           b.string("workflow_job")
-          b.string("installation")
-          b.string("installation_repositories")
           b.string("repository")
         end
       end

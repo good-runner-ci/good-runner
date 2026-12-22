@@ -95,7 +95,7 @@ url="$(sed -n 's/^Open \(http:[^ ]*\) in your browser\.$/\1/p' "$tmp/err")"
 [[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: attacker.invalid' "$url")" == 400 ]]
 page="$(curl -fsS "$url")"
 manifest="$(printf '%s' "$page" | sed 's/.*name="manifest" value="\([^"]*\)".*/\1/; s/\&quot;/"/g; s/\&lt;/</g; s/\&gt;/>/g; s/\&amp;/\&/g')"
-printf '%s' "$manifest" | jq -e '.name == "goodrunner-app" and .public == true and .default_permissions.administration == "write" and .default_permissions.actions == "read" and .default_permissions.metadata == "read" and (.default_events | sort) == (["workflow_job","installation","installation_repositories","repository"] | sort)' >/dev/null
+printf '%s' "$manifest" | jq -e '.name == "goodrunner-app" and .public == true and .default_permissions.administration == "write" and .default_permissions.actions == "read" and .default_permissions.metadata == "read" and (.default_events | sort) == ["repository","workflow_job"]' >/dev/null
 callback="$(printf '%s' "$manifest" | jq -r .redirect_url)"
 state="$(printf '%s' "$page" | sed 's/.*state=\([a-f0-9]*\).*/\1/')"
 [[ "$(curl -s -o /dev/null -w '%{http_code}' "$callback?code=abc123&state=wrong")" == 400 ]]
