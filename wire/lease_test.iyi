@@ -1,0 +1,37 @@
+module wire/lease_test
+
+import std/json::{JSON}
+import wire/lease::{EndReason, ISOLATION_HOST, ISOLATION_VM, Lease, LeaseState, Limits}
+
+test "round-trips lease and limits and ignores unknown keys" do
+  limits = Limits.new(4, 8192, 20480, 3600)
+  lease = Lease.new(
+    "lease_1",
+    "jwaldrip/good-runner",
+    "linux",
+    "arm64",
+    ISOLATION_VM,
+    "ghcr.io/jwaldrip/good-runner-linux@sha256:abc",
+    "jit_blob",
+    "2.321.0",
+    1700000060_i64,
+    limits
+  )
+
+  raw = lease.to_json
+  parsed = Lease.from_json(raw)
+  assert parsed.id == "lease_1"
+  assert parsed.isolation == "vm"
+  assert parsed.ready_by == 1700000060_i64
+  assert parsed.limits.cpus == 4
+  assert parsed.limits.wall_seconds == 3600
+  assert ISOLATION_HOST == "host"
+
+  with_extra = %({"id":"l2","repo":"a/b","os":"linux","arch":"arm64","isolation":"host","image":"img@sha256:1","jit_config":"cfg","runner_version":"2.321.0","ready_by":99,"limits":{"cpus":2,"memory_mb":4096,"disk_mb":10240,"wall_seconds":600,"extra_limit":true},"future_field":"ignored"})
+  parsed_extra = Lease.from_json(with_extra)
+  assert parsed_extra.id == "l2"
+  assert parsed_extra.limits.memory_mb == 4096
+
+  assert JSON.to_json(EndReason::RefusedVersion) == %("refused_version")
+  assert JSON.to_json(LeaseState::Running) == %("running")
+end

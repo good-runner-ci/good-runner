@@ -1,0 +1,86 @@
+module wire/sign_test
+
+import std/curve25519::{Ed25519}
+import wire/sign::{AuthHeader, SignError, SignFailureKind, body_hash, decode_public_key, encode_public_key, key_fingerprint, parse_header, sign_header, signed_bytes, verify_request}
+
+SEED = "0123456789abcdef0123456789abcdef"
+
+test "canonical signed bytes and round-trip sign/verify" do
+  pub_key = Ed25519.public_key(SEED)
+  encoded = encode_public_key(pub_key)
+  assert encoded.is_a?(String)
+  if encoded.is_a?(String)
+    decoded = decode_public_key(encoded)
+    assert decoded == pub_key
+    assert key_fingerprint(pub_key).bytesize == 64
+  end
+
+  body = %({"proto":1})
+  assert signed_bytes("POST", "/v1/machine/sync", 1700000000_i64, 5_i64, body) ==
+         "POST\n/v1/machine/sync\n1700000000\n5\n#{body_hash(body)}"
+
+  header_val = sign_header("m_123", SEED, "POST", "/v1/machine/sync", 1700000000_i64, 5_i64, body)
+  assert header_val.is_a?(String)
+  if header_val.is_a?(String)
+    assert header_val.starts_with?("GoodRunner m=m_123,ts=1700000000,seq=5,sig=")
+    parsed = parse_header(header_val)
+    assert parsed.is_a?(AuthHeader)
+    if parsed.is_a?(AuthHeader)
+      assert verify_request(pub_key, parsed, "POST", "/v1/machine/sync", body, 1700000300_i64, 4_i64).nil?
+    end
+  end
+end
+
+test "rejects replay, clock skew, and tampered requests" do
+  pub_key = Ed25519.public_key(SEED)
+  body = %({"slots_free":1})
+  header_val = sign_header("m_123", SEED, "POST", "/v1/machine/sync", 1700000000_i64, 5_i64, body)
+  assert header_val.is_a?(String)
+  if header_val.is_a?(String)
+    parsed = parse_header(header_val)
+    assert parsed.is_a?(AuthHeader)
+    if parsed.is_a?(AuthHeader)
+      skew = verify_request(pub_key, parsed, "POST", "/v1/machine/sync", body, 1700000301_i64, 4_i64)
+      assert skew.is_a?(SignError)
+      if skew.is_a?(SignError)
+        assert skew.kind == SignFailureKind::ClockSkew
+      end
+
+      replay = verify_request(pub_key, parsed, "POST", "/v1/machine/sync", body, 1700000010_i64, 5_i64)
+      assert replay.is_a?(SignError)
+      if replay.is_a?(SignError)
+        assert replay.kind == SignFailureKind::Replay
+      end
+
+      tampered = verify_request(pub_key, parsed, "POST", "/v1/machine/sync", %({"slots_free":2}), 1700000010_i64, 4_i64)
+      assert tampered.is_a?(SignError)
+      if tampered.is_a?(SignError)
+        assert tampered.kind == SignFailureKind::InvalidSignature
+      end
+
+      # Unauthenticated spoofed seq must report InvalidSignature, not Replay.
+      spoof = AuthHeader.new("m_123", 1700000000_i64, 1_i64, String.new(Array(UInt8).new(64, 0_u8)))
+      spoof_err = verify_request(pub_key, spoof, "POST", "/v1/machine/sync", body, 1700000010_i64, 5_i64)
+      assert spoof_err.is_a?(SignError)
+      if spoof_err.is_a?(SignError)
+        assert spoof_err.kind == SignFailureKind::InvalidSignature
+      end
+    end
+  end
+end
+
+test "rejects malformed headers" do
+  bad = [
+    "",
+    "Bearer abc",
+    "GoodRunner m=m1,ts=1,seq=1",
+    "GoodRunner m=m1,ts=1,seq=0,sig=AAAA",
+    "GoodRunner m=m1,ts=bad,seq=1,sig=AAAA",
+    "GoodRunner m=m1,ts=1,seq=1,sig=not_valid_base64!",
+    "GoodRunner m=m1,m=m2,ts=1,seq=1,sig=AAAA",
+    "GoodRunner m=m1,ts=1,seq=1,sig=AAAA,extra=1",
+  ]
+  bad.each do |raw|
+    assert parse_header(raw).is_a?(SignError)
+  end
+end

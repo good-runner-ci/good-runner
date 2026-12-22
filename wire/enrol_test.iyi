@@ -1,0 +1,26 @@
+module wire/enrol_test
+
+import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
+
+test "round-trips enrolment payloads and ignores unknown keys" do
+  req = EnrolRequest.new("pub_b64", "mac-studio", "macos", "arm64", 12, 65536, "0.1.0")
+  req2 = EnrolRequest.from_json(req.to_json)
+  assert req2.name == "mac-studio"
+  assert req2.memory_mb == 65536
+
+  resp = EnrolResponse.from_json(%({"user_code":"ABCD-1234","verify_url":"https://goodrunner.dev/enrol","poll_secret":"sec","expires_at":1700000900,"extra":1}))
+  assert resp.user_code == "ABCD-1234"
+  assert resp.expires_at == 1700000900_i64
+
+  poll_req = EnrolPollRequest.from_json(EnrolPollRequest.new("sec").to_json)
+  assert poll_req.poll_secret == "sec"
+
+  pending = EnrolPollResponse.from_json(%({"state":"pending"}))
+  assert pending.state == EnrolState::Pending
+  assert pending.machine_id.nil?
+
+  approved = EnrolPollResponse.new(EnrolState::Approved, "mach_1")
+  approved2 = EnrolPollResponse.from_json(approved.to_json)
+  assert approved2.state == EnrolState::Approved
+  assert approved2.machine_id == "mach_1"
+end

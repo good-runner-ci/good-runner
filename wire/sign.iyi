@@ -1,0 +1,243 @@
+# Ed25519 request signing and verification for GoodRunner machine requests.
+module wire/sign
+
+import std/base64::{Base64, Base64Error}
+import std/curve25519::{Ed25519, Ed25519PublicKey, CurveError}
+import std/digest::{SHA256}
+
+pub SCHEME                 = "GoodRunner"
+pub MAX_CLOCK_SKEW_SECONDS = 300_i64
+
+pub enum SignFailureKind
+  MalformedHeader
+  ClockSkew
+  Replay
+  InvalidKey
+  InvalidSignature
+end
+
+pub struct SignError
+  getter kind : SignFailureKind
+  getter message : String
+
+  def initialize(@kind : SignFailureKind, @message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for SignError
+  def message : String
+    @message
+  end
+end
+
+pub struct AuthHeader
+  getter machine_id : String
+  getter ts : Int64
+  getter seq : Int64
+  getter signature : String
+
+  def initialize(@machine_id : String, @ts : Int64, @seq : Int64, @signature : String)
+  end
+
+  def sig_base64 : String
+    Base64.encode(@signature)
+  end
+
+  def to_header_value : String
+    "#{SCHEME} m=#{@machine_id},ts=#{@ts},seq=#{@seq},sig=#{sig_base64}"
+  end
+end
+
+pub def encode_public_key(public_key : String) : String | SignError
+  case Ed25519PublicKey.from_bytes(public_key)
+  in CurveError
+    return SignError.new(SignFailureKind::InvalidKey, it.message)
+  in Ed25519PublicKey
+    Base64.encode(public_key)
+  end
+end
+
+pub def decode_public_key(encoded : String) : String | SignError
+  decoded = Base64.decode?(encoded)
+  if decoded.is_a?(Base64Error)
+    return SignError.new(SignFailureKind::InvalidKey, "invalid base64 public key: #{decoded.message}")
+  end
+  case Ed25519PublicKey.from_bytes(decoded)
+  in CurveError
+    return SignError.new(SignFailureKind::InvalidKey, it.message)
+  in Ed25519PublicKey
+    decoded
+  end
+end
+
+pub def key_fingerprint(public_key : String) : String
+  SHA256.hexdigest(public_key)
+end
+
+pub def body_hash(body : String) : String
+  SHA256.hexdigest(body)
+end
+
+pub def signed_bytes(method : String, path : String, ts : Int64, seq : Int64, body : String) : String
+  "#{method}\n#{path}\n#{ts}\n#{seq}\n#{body_hash(body)}"
+end
+
+pub def sign_header(
+  machine_id : String,
+  seed : String,
+  method : String,
+  path : String,
+  ts : Int64,
+  seq : Int64,
+  body : String,
+) : String | SignError
+  if !valid_machine_id?(machine_id)
+    return SignError.new(SignFailureKind::MalformedHeader, "invalid machine_id")
+  end
+  if seed.bytesize != 32
+    return SignError.new(SignFailureKind::InvalidKey, "Ed25519 seed must be 32 bytes")
+  end
+  if seq <= 0_i64
+    return SignError.new(SignFailureKind::MalformedHeader, "seq must be positive")
+  end
+
+  payload = signed_bytes(method, path, ts, seq, body)
+  signature = Ed25519.sign(seed, payload)
+  AuthHeader.new(machine_id, ts, seq, signature).to_header_value
+end
+
+pub def parse_header(header : String) : AuthHeader | SignError
+  trimmed = header.strip
+  prefix = "#{SCHEME} "
+  if !trimmed.starts_with?(prefix)
+    return SignError.new(SignFailureKind::MalformedHeader, "authorization header must start with #{SCHEME}")
+  end
+
+  rest = trimmed[prefix.bytesize, trimmed.bytesize - prefix.bytesize]
+  if rest.empty?
+    return SignError.new(SignFailureKind::MalformedHeader, "missing authorization parameters")
+  end
+
+  machine_id = nil.as(String?)
+  ts = nil.as(Int64?)
+  seq = nil.as(Int64?)
+  sig = nil.as(String?)
+
+  rest.split(',').each do |part|
+    eq = part.index('=')
+    if eq.nil?
+      return SignError.new(SignFailureKind::MalformedHeader, "malformed authorization parameter")
+    end
+    key = part[0, eq]
+    value = part[eq + 1, part.bytesize - (eq + 1)]
+    case key
+    when "m"
+      if !machine_id.nil? || !valid_machine_id?(value)
+        return SignError.new(SignFailureKind::MalformedHeader, "invalid machine_id parameter")
+      end
+      machine_id = value
+    when "ts"
+      parsed_ts = parse_int64(value)
+      if !ts.nil? || parsed_ts.nil?
+        return SignError.new(SignFailureKind::MalformedHeader, "invalid ts parameter")
+      end
+      ts = parsed_ts
+    when "seq"
+      parsed_seq = parse_int64(value)
+      if !seq.nil? || parsed_seq.nil? || parsed_seq <= 0_i64
+        return SignError.new(SignFailureKind::MalformedHeader, "invalid seq parameter")
+      end
+      seq = parsed_seq
+    when "sig"
+      if !sig.nil? || value.empty?
+        return SignError.new(SignFailureKind::MalformedHeader, "invalid sig parameter")
+      end
+      decoded = Base64.decode?(value)
+      if decoded.is_a?(Base64Error) || decoded.bytesize != 64
+        return SignError.new(SignFailureKind::MalformedHeader, "sig must be base64 of 64 bytes")
+      end
+      sig = decoded
+    else
+      return SignError.new(SignFailureKind::MalformedHeader, "unknown authorization parameter #{key.inspect}")
+    end
+  end
+
+  if machine_id.nil? || ts.nil? || seq.nil? || sig.nil?
+    return SignError.new(SignFailureKind::MalformedHeader, "missing required authorization parameter")
+  end
+
+  AuthHeader.new(machine_id, ts, seq, sig)
+end
+
+pub def verify_request(
+  public_key : String,
+  header : AuthHeader,
+  method : String,
+  path : String,
+  body : String,
+  now : Int64,
+  last_seq : Int64,
+) : Nil | SignError
+  checked_key = Ed25519PublicKey.from_bytes(public_key)
+  if checked_key.is_a?(CurveError)
+    return SignError.new(SignFailureKind::InvalidKey, checked_key.message)
+  end
+
+  payload = signed_bytes(method, path, header.ts, header.seq, body)
+  if !checked_key.verify(payload, header.signature)
+    return SignError.new(SignFailureKind::InvalidSignature, "Ed25519 signature verification failed")
+  end
+
+  delta = now - header.ts
+  delta = -delta if delta < 0_i64
+  if delta > MAX_CLOCK_SKEW_SECONDS
+    return SignError.new(SignFailureKind::ClockSkew, "request timestamp outside 300s window")
+  end
+
+  if header.seq <= last_seq
+    return SignError.new(SignFailureKind::Replay, "sequence number is not greater than last seen")
+  end
+
+  nil
+end
+
+private def valid_machine_id?(value : String) : Bool
+  return false if value.empty?
+  i = 0
+  while i < value.bytesize
+    b = value.byte_at(i)
+    return false if b <= 32_u8 || b >= 127_u8 || b == 44_u8 || b == 61_u8
+    i = i + 1
+  end
+  true
+end
+
+private def parse_int64(text : String) : Int64?
+  return nil if text.empty?
+  negative = false
+  i = 0
+  if text.byte_at(0) == 45_u8
+    return nil if text.bytesize == 1
+    negative = true
+    i = 1
+  end
+  acc = 0_i64
+  while i < text.bytesize
+    b = text.byte_at(i)
+    return nil if b < 48_u8 || b > 57_u8
+    digit = (b - 48_u8).to_i64
+    if negative
+      return nil if acc < (-9223372036854775808_i64 + digit) // 10_i64
+      acc = acc * 10_i64 - digit
+    else
+      return nil if acc > (9223372036854775807_i64 - digit) // 10_i64
+      acc = acc * 10_i64 + digit
+    end
+    i = i + 1
+  end
+  acc
+end

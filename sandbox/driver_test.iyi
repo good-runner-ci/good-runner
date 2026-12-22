@@ -1,0 +1,74 @@
+module sandbox/driver_test
+
+import std/socket::{IyiSocket, SocketError}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import wire/lease::{Limits}
+
+struct FakeSandbox
+  getter id : String
+  property destroyed : Bool
+
+  def initialize(@id : String)
+    @destroyed = false
+  end
+end
+
+impl Sandbox for FakeSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    SocketError.new("dial", 0)
+  end
+
+  def running? : Bool
+    !@destroyed
+  end
+
+  def destroy : Nil | SandboxError
+    @destroyed = true
+    nil
+  end
+end
+
+struct FakeDriver
+  getter last_spec : Spec?
+
+  def initialize
+    @last_spec = nil
+  end
+end
+
+impl Driver for FakeDriver
+  def name : String
+    "fake"
+  end
+
+  def probe : Array(String) | SandboxError
+    ["linux-arm64"]
+  end
+
+  def start(spec : Spec) : Sandbox | SandboxError
+    FakeSandbox.new(spec.lease_id)
+  end
+
+  def reap(live : Array(String)) : Int32 | SandboxError
+    live.size
+  end
+end
+
+test "sandbox and driver traits satisfy contract signatures" do
+  driver = FakeDriver.new
+  assert driver.name == "fake"
+  assert driver.probe == ["linux-arm64"]
+
+  spec = Spec.new("lease_1", "linux", "arm64", "vm", "img@sha256:1", Limits.new(2, 2048, 10240, 600))
+  sb = driver.start(spec)
+  assert sb.is_a?(Sandbox)
+  if sb.is_a?(Sandbox)
+    assert sb.running?
+    assert sb.destroy.nil?
+    assert !sb.running?
+  end
+
+  assert driver.reap(["a", "b"]) == 2
+  err = SandboxError.new("boom")
+  assert err.message == "boom"
+end

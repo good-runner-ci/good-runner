@@ -1,0 +1,152 @@
+# Runner label parsing and formatting: good-runner/<os>-<arch>/<run_id>[/<slug>].
+module wire/label
+
+pub PREFIX    = "good-runner"
+pub SEPARATOR = "/"
+
+pub enum OS
+  Linux
+  Macos
+  Windows
+
+  def to_wire : String
+    case self
+    in .linux?   then "linux"
+    in .macos?   then "macos"
+    in .windows? then "windows"
+    end
+  end
+
+  def self.parse?(text : String) : OS?
+    case text
+    when "linux"   then OS::Linux
+    when "macos"   then OS::Macos
+    when "windows" then OS::Windows
+    else                nil
+    end
+  end
+end
+
+pub enum Arch
+  X64
+  Arm64
+
+  def to_wire : String
+    case self
+    in .x64?   then "x64"
+    in .arm64? then "arm64"
+    end
+  end
+
+  def self.parse?(text : String) : Arch?
+    case text
+    when "x64"   then Arch::X64
+    when "arm64" then Arch::Arm64
+    else              nil
+    end
+  end
+end
+
+pub struct LabelError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for LabelError
+  def message : String
+    @message
+  end
+end
+
+pub struct Label
+  getter os : OS
+  getter arch : Arch
+  getter run_id : Int64
+  getter slug : String?
+
+  def initialize(@os : OS, @arch : Arch, @run_id : Int64, @slug : String? = nil)
+  end
+
+  pub def self.parse(text : String) : Label | LabelError
+    parts = text.split(SEPARATOR[0])
+    if parts.size != 3 && parts.size != 4
+      return LabelError.new("invalid label: expected 3 or 4 segments")
+    end
+    if parts[0] != PREFIX
+      return LabelError.new("invalid label: must start with #{PREFIX}")
+    end
+
+    platform = parts[1].split('-')
+    if platform.size != 2
+      return LabelError.new("invalid label: platform must be <os>-<arch>")
+    end
+
+    os = OS.parse?(platform[0])
+    if os.nil?
+      return LabelError.new("invalid label: unsupported os #{platform[0].inspect}")
+    end
+
+    arch = Arch.parse?(platform[1])
+    if arch.nil?
+      return LabelError.new("invalid label: unsupported arch #{platform[1].inspect}")
+    end
+
+    run_id = parse_run_id(parts[2])
+    if run_id.nil?
+      return LabelError.new("invalid label: run_id must be a positive integer")
+    end
+
+    slug = nil.as(String?)
+    if parts.size == 4
+      candidate = parts[3]
+      if !valid_slug?(candidate)
+        return LabelError.new("invalid label: slug must be non-empty ASCII without whitespace")
+      end
+      slug = candidate
+    end
+
+    Label.new(os, arch, run_id, slug)
+  end
+
+  def to_s : String
+    base = "#{PREFIX}#{SEPARATOR}#{@os.to_wire}-#{@arch.to_wire}#{SEPARATOR}#{@run_id}"
+    if slug = @slug
+      "#{base}#{SEPARATOR}#{slug}"
+    else
+      base
+    end
+  end
+
+  private def self.parse_run_id(text : String) : Int64?
+    return nil if text.empty?
+    value = 0_i64
+    i = 0
+    while i < text.bytesize
+      b = text.byte_at(i)
+      return nil if b < 48_u8 || b > 57_u8
+      digit = (b - 48_u8).to_i64
+      return nil if value > (9223372036854775807_i64 - digit) // 10_i64
+      value = value * 10_i64 + digit
+      i = i + 1
+    end
+    return nil if value <= 0_i64
+    value
+  end
+
+  private def self.valid_slug?(text : String) : Bool
+    return false if text.empty?
+    i = 0
+    while i < text.bytesize
+      b = text.byte_at(i)
+      return false if b <= 32_u8 || b >= 127_u8
+      i = i + 1
+    end
+    true
+  end
+end
