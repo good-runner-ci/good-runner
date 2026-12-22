@@ -55,6 +55,14 @@ pub struct RemoteWorkflowJob
   end
 end
 
+pub struct RemoteRunner
+  getter id : Int64
+  getter name : String
+
+  def initialize(@id : Int64, @name : String)
+  end
+end
+
 pub trait GitHubClient
   abstract def generate_jitconfig(
     repo_full_name : String,
@@ -70,6 +78,12 @@ pub trait GitHubClient
     repo_id : Int64,
     runner_id : Int64,
   ) : Nil | GitHubError
+
+  abstract def list_runners(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+  ) : Array(RemoteRunner) | GitHubError
 
   abstract def list_queued_jobs(
     repo_full_name : String,
@@ -232,6 +246,38 @@ pub class GitHubApiClient
       return nil
     end
     GitHubError.new(resp.status, "delete runner failed (#{resp.status}): #{clip_body(resp.body)}")
+  end
+
+  def list_runners(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+  ) : Array(RemoteRunner) | GitHubError
+    token = create_installation_token(installation_id, repo_id, {"administration" => "read"})!
+    runners = [] of RemoteRunner
+    page = 1
+    loop do
+      url = "#{@api_url}/repos/#{repo_full_name}/actions/runners?per_page=100&page=#{page}"
+      resp = request_github("GET", url, token, "")!
+      if resp.status < 200 || resp.status >= 300
+        return GitHubError.new(resp.status, "list runners failed (#{resp.status})")
+      end
+      parsed = JSON.parse?(resp.body)
+      obj = parsed ? parsed.as_h? : nil
+      val = obj ? obj["runners"]? : nil
+      entries = val ? val.as_a? : nil
+      return GitHubError.new(0, "invalid runner list") if entries.nil?
+      entries.each do |entry|
+        runner = entry.as_h?
+        next unless runner
+        id = json_i64(runner, "id", 0_i64)
+        name = json_str(runner, "name")
+        runners << RemoteRunner.new(id, name) if id > 0_i64 && !name.empty?
+      end
+      break if entries.size < 100
+      page = page + 1
+    end
+    runners
   end
 
   def list_queued_jobs(

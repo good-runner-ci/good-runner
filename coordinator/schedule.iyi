@@ -6,7 +6,7 @@ import db/db/errors::{DBError}
 import wire/label::{Label}
 import wire/lease::{ISOLATION_HOST, Lease, Limits}
 import wire/sync::{SyncRequest}
-import coordinator/github::{GitHubClient, GitHubError, JitConfigResult, RemoteWorkflowJob}
+import coordinator/github::{GitHubClient, GitHubError, JitConfigResult, RemoteRunner, RemoteWorkflowJob}
 import coordinator/store::{ClaimedLease, Store, SyncMachineContext}
 import coordinator/webhook::{process_webhook}
 
@@ -151,6 +151,17 @@ pub class Scheduler
       result = @github.delete_runner(r.repo_full_name, r.installation_id, r.repo_id, r.github_runner_id)
       unless result.is_a?(GitHubError)
         @store.confirm_runner_deleted(r.repo_id, r.github_runner_id)!
+      end
+    end
+
+    cleanup_repos = @store.list_repos_with_ended_leases!
+    cleanup_repos.each do |repo|
+      runners = @github.list_runners(repo.full_name, repo.installation_id, repo.github_id)
+      if runners.is_a?(Array(RemoteRunner))
+        runners.each do |runner|
+          next unless @store.ended_lease_for_runner?(repo.github_id, runner.name)!
+          _ = @github.delete_runner(repo.full_name, repo.installation_id, repo.github_id, runner.id)
+        end
       end
     end
 

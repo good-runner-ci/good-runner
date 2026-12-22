@@ -227,6 +227,10 @@ pub class Store
   def initialize(@db : Database)
   end
 
+  private def executor_for(connection : Connection?) : Database | Connection
+    connection || @db
+  end
+
   pub def db : Database
     @db
   end
@@ -608,9 +612,10 @@ pub class Store
     account_login : String,
     account_type : String = "User",
     now : Time = Time.utc,
+    connection : Connection? = nil,
   ) : Nil | DBError
     kind = account_type == "Organization" ? "Organization" : "User"
-    _ = @db.exec(
+    _ = executor_for(connection).exec(
       "INSERT INTO installations (github_id, account_login, account_type, state, updated_at) " \
       "VALUES ($1, $2, $3, 'active', $4) " \
       "ON CONFLICT (github_id) DO NOTHING",
@@ -625,9 +630,10 @@ pub class Store
     account_type : String = "User",
     state : String = "active",
     now : Time = Time.utc,
+    connection : Connection? = nil,
   ) : Nil | DBError
     kind = account_type == "Organization" ? "Organization" : "User"
-    _ = @db.exec(
+    _ = executor_for(connection).exec(
       "INSERT INTO installations (github_id, account_login, account_type, state, updated_at) " \
       "VALUES ($1, $2, $3, $4, $5) " \
       "ON CONFLICT (github_id) DO UPDATE SET account_login = EXCLUDED.account_login, account_type = EXCLUDED.account_type, state = EXCLUDED.state, updated_at = EXCLUDED.updated_at",
@@ -636,15 +642,22 @@ pub class Store
     nil
   end
 
-  pub def set_installation_state(github_id : Int64, state : String, now : Time = Time.utc) : Nil | DBError
+  pub def set_installation_state(github_id : Int64, state : String, now : Time = Time.utc, connection : Connection? = nil) : Nil | DBError
+    if conn = connection
+      return set_installation_state_on(conn, github_id, state, now)
+    end
     tx_err = @db.transaction do |tx|
-      conn = tx.connection
-      _ = conn.exec("UPDATE installations SET state = $1, updated_at = $2 WHERE github_id = $3", state, now, github_id)!
-      if state == "deleted"
-        _ = conn.exec("UPDATE repos SET state = 'deleted', updated_at = $1 WHERE installation_id = $2", now, github_id)!
-      end
+      set_installation_state_on(tx.connection, github_id, state, now)!
     end
     tx_err.is_a?(DBError) ? tx_err : nil
+  end
+
+  private def set_installation_state_on(conn : Connection, github_id : Int64, state : String, now : Time) : Nil | DBError
+    _ = conn.exec("UPDATE installations SET state = $1, updated_at = $2 WHERE github_id = $3", state, now, github_id)!
+    if state == "deleted"
+      _ = conn.exec("UPDATE repos SET state = 'deleted', updated_at = $1 WHERE installation_id = $2", now, github_id)!
+    end
+    nil
   end
 
   pub def upsert_repo(
@@ -655,8 +668,9 @@ pub class Store
     is_private : Bool,
     state : String = "active",
     now : Time = Time.utc,
+    connection : Connection? = nil,
   ) : Nil | DBError
-    _ = @db.exec(
+    _ = executor_for(connection).exec(
       "INSERT INTO repos (github_id, installation_id, full_name, description, private, state, updated_at) " \
       "VALUES ($1, $2, $3, $4, $5, $6, $7) " \
       "ON CONFLICT (github_id) DO UPDATE SET " \
@@ -673,8 +687,8 @@ pub class Store
     nil
   end
 
-  pub def set_repo_state(repo_id : Int64, state : String, now : Time = Time.utc) : Nil | DBError
-    _ = @db.exec("UPDATE repos SET state = $1, updated_at = $2 WHERE github_id = $3", state, now, repo_id)!
+  pub def set_repo_state(repo_id : Int64, state : String, now : Time = Time.utc, connection : Connection? = nil) : Nil | DBError
+    _ = executor_for(connection).exec("UPDATE repos SET state = $1, updated_at = $2 WHERE github_id = $3", state, now, repo_id)!
     nil
   end
 
@@ -752,10 +766,11 @@ pub class Store
     runner_name : String?,
     conclusion : String?,
     now : Time = Time.utc,
+    connection : Connection? = nil,
   ) : Nil | DBError
     started_at = status == "in_progress" ? now : nil
     completed_at = status == "completed" ? now : nil
-    _ = @db.exec(
+    _ = executor_for(connection).exec(
       "INSERT INTO jobs (github_job_id, repo_id, run_id, event, name, label, os, arch, status, runner_name, conclusion, queued_at, started_at, completed_at, updated_at) " \
       "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $12) " \
       "ON CONFLICT (github_job_id) DO UPDATE SET " \
@@ -780,57 +795,65 @@ pub class Store
     run_id : Int64,
     repo_id : Int64,
     now : Time = Time.utc,
+    connection : Connection? = nil,
   ) : Nil | DBError
     return nil unless runner_name.starts_with?("gr-")
     lease_id = runner_name[3, runner_name.bytesize - 3]
     return nil if lease_id.empty?
 
+    if conn = connection
+      return rebind_lease_on(conn, lease_id, github_job_id, run_id, repo_id, now)
+    end
     tx_err = @db.transaction do |tx|
-      conn = tx.connection
-      machines = conn.query_all(
-        "SELECT m.id FROM machines m WHERE EXISTS (SELECT 1 FROM leases l " \
-        "WHERE l.machine_id = m.id AND l.repo_id = $1 AND l.state <> 'ended' " \
-        "AND (l.id = $2 OR COALESCE(l.actual_job_id, l.hinted_job_id) = $3)) " \
-        "ORDER BY m.id FOR UPDATE OF m",
-        repo_id, lease_id, github_job_id, as: String
-      )!
-      next if machines.empty?
-      row = conn.query_one?(
-        "SELECT l.id, l.machine_id, hj.run_id " \
-        "FROM leases l JOIN jobs hj ON hj.github_job_id = l.hinted_job_id " \
-        "WHERE l.id = $1 AND l.repo_id = $2 AND l.state <> 'ended' FOR UPDATE OF l",
-        lease_id, repo_id,
-        as: Tuple(String, String, Int64)
-      )!
-      next if row.nil?
-      _, machine_id, hinted_run_id = row
-      next if hinted_run_id != run_id
-
-      blocked = conn.query_one?(
-        "SELECT id FROM leases WHERE id <> $1 AND state IN ('started', 'running') " \
-        "AND COALESCE(actual_job_id, hinted_job_id) = $2 LIMIT 1",
-        lease_id, github_job_id, as: String
-      )!
-      next unless blocked.nil?
-      _ = conn.exec(
-        "UPDATE leases SET state = 'ended', end_reason = 'stopped', ended_at = $1, updated_at = $1, " \
-        "detail = 'displaced_by_github_binding' WHERE id <> $2 AND state = 'offered' " \
-        "AND COALESCE(actual_job_id, hinted_job_id) = $3",
-        now, lease_id, github_job_id
-      )!
-      _ = conn.exec(
-        "UPDATE leases SET actual_job_id = $1, " \
-        "state = CASE WHEN state IN ('offered', 'started') THEN 'running' ELSE state END, " \
-        "started_at = COALESCE(started_at, $2), updated_at = $2 " \
-        "WHERE id = $3 AND state <> 'ended'",
-        github_job_id, now, lease_id
-      )!
-      _ = conn.exec(
-        "UPDATE machines SET consecutive_no_shows = 0, updated_at = $1 WHERE id = $2",
-        now, machine_id
-      )!
+      rebind_lease_on(tx.connection, lease_id, github_job_id, run_id, repo_id, now)!
     end
     tx_err.is_a?(DBError) ? tx_err : nil
+  end
+
+  private def rebind_lease_on(conn : Connection, lease_id : String, github_job_id : Int64, run_id : Int64, repo_id : Int64, now : Time) : Nil | DBError
+    machines = conn.query_all(
+      "SELECT m.id FROM machines m WHERE EXISTS (SELECT 1 FROM leases l " \
+      "WHERE l.machine_id = m.id AND l.repo_id = $1 AND l.state <> 'ended' " \
+      "AND (l.id = $2 OR COALESCE(l.actual_job_id, l.hinted_job_id) = $3)) " \
+      "ORDER BY m.id FOR UPDATE OF m",
+      repo_id, lease_id, github_job_id, as: String
+    )!
+    return nil if machines.empty?
+    row = conn.query_one?(
+      "SELECT l.id, l.machine_id, hj.run_id " \
+      "FROM leases l JOIN jobs hj ON hj.github_job_id = l.hinted_job_id " \
+      "WHERE l.id = $1 AND l.repo_id = $2 AND l.state <> 'ended' FOR UPDATE OF l",
+      lease_id, repo_id,
+      as: Tuple(String, String, Int64)
+    )!
+    return nil if row.nil?
+    _, machine_id, hinted_run_id = row
+    return nil if hinted_run_id != run_id
+
+    blocked = conn.query_one?(
+      "SELECT id FROM leases WHERE id <> $1 AND state IN ('started', 'running') " \
+      "AND COALESCE(actual_job_id, hinted_job_id) = $2 LIMIT 1",
+      lease_id, github_job_id, as: String
+    )!
+    return nil unless blocked.nil?
+    _ = conn.exec(
+      "UPDATE leases SET state = 'ended', end_reason = 'stopped', ended_at = $1, updated_at = $1, " \
+      "detail = 'displaced_by_github_binding' WHERE id <> $2 AND state = 'offered' " \
+      "AND COALESCE(actual_job_id, hinted_job_id) = $3",
+      now, lease_id, github_job_id
+    )!
+    _ = conn.exec(
+      "UPDATE leases SET actual_job_id = $1, " \
+      "state = CASE WHEN state IN ('offered', 'started') THEN 'running' ELSE state END, " \
+      "started_at = COALESCE(started_at, $2), updated_at = $2 " \
+      "WHERE id = $3 AND state <> 'ended'",
+      github_job_id, now, lease_id
+    )!
+    _ = conn.exec(
+      "UPDATE machines SET consecutive_no_shows = 0, updated_at = $1 WHERE id = $2",
+      now, machine_id
+    )!
+    nil
   end
 
   pub def complete_lease_from_github(
@@ -840,10 +863,11 @@ pub class Store
     repo_id : Int64,
     conclusion : String?,
     now : Time = Time.utc,
+    connection : Connection? = nil,
   ) : Nil | DBError
     return nil unless runner_name.starts_with?("gr-")
     lease_id = runner_name[3, runner_name.bytesize - 3]
-    _ = @db.exec(
+    _ = executor_for(connection).exec(
       "UPDATE leases l SET state = 'ended', end_reason = 'completed', ended_at = $1, " \
       "updated_at = $1, detail = $2 FROM jobs j " \
       "WHERE l.id = $3 AND l.repo_id = $4 AND l.state <> 'ended' " \
@@ -854,8 +878,8 @@ pub class Store
     nil
   end
 
-  pub def notify_queued_job : Nil
-    _ = @db.exec("NOTIFY good_runner_jobs")
+  pub def notify_queued_job(connection : Connection? = nil) : Nil
+    _ = executor_for(connection).exec("NOTIFY good_runner_jobs")
     nil
   end
 
@@ -1233,6 +1257,26 @@ pub class Store
     to_delete
   end
 
+  pub def list_repos_with_ended_leases : Array(RepoTarget) | DBError
+    @db.query_all(
+      "SELECT DISTINCT r.github_id, r.installation_id, r.full_name FROM repos r " \
+      "JOIN installations i ON i.github_id = r.installation_id " \
+      "WHERE i.state = 'active' AND EXISTS " \
+      "(SELECT 1 FROM leases l WHERE l.repo_id = r.github_id AND l.state = 'ended')",
+      as: RepoTarget
+    )
+  end
+
+  pub def ended_lease_for_runner?(repo_id : Int64, runner_name : String) : Bool | DBError
+    return false unless runner_name.starts_with?("gr-l_")
+    lease_id = runner_name[3, runner_name.bytesize - 3]
+    ended = @db.query_one?(
+      "SELECT id FROM leases WHERE id = $1 AND repo_id = $2 AND state = 'ended'",
+      lease_id, repo_id, as: String
+    )!
+    !ended.nil?
+  end
+
   pub def list_active_repos_for_tick : Array(RepoTarget) | DBError
     @db.query_all(
       "SELECT DISTINCT r.github_id, r.installation_id, r.full_name " \
@@ -1255,8 +1299,8 @@ pub class Store
 
   # ---- Audit & Notifications ----
 
-  pub def record_audit(actor : String, action : String, subject : String, detail_json : String = "{}", now : Time = Time.utc) : Nil | DBError
-    _ = @db.exec(
+  pub def record_audit(actor : String, action : String, subject : String, detail_json : String = "{}", now : Time = Time.utc, connection : Connection? = nil) : Nil | DBError
+    _ = executor_for(connection).exec(
       "INSERT INTO audit (actor, action, subject, detail, created_at) VALUES ($1, $2, $3, $4::jsonb, $5)",
       actor, action, subject, detail_json, now
     )!
