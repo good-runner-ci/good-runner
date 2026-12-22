@@ -1,10 +1,43 @@
 # Firecracker's vsock UDS has a line-oriented connection preface.
+@[Unsafe("uses Linux pidfds to signal only the process whose identity was inspected")]
 module sandbox/firecracker
 
 import std/socket::{IyiSocket, SocketError}
+import std/dir::{Dir}
+import std/process::{Process, ProcessResult, ChildProcess, Redirect}
+import std/random::{Random}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+
+{% if flag?(:linux) %}
+  lib LibFirecrackerPid
+    fun pidfd_open(pid : Int32, flags : UInt32) : Int32
+    fun pidfd_send_signal(fd : Int32, signal : Int32, info : Pointer(Void), flags : UInt32) : Int32
+    fun close(fd : Int32) : Int32
+  end
+{% end %}
+
+private def command(program : String, args : Array(String)) : SandboxError?
+  result = Process.run(program, args)
+  if result.is_a?(ProcessResult)
+    return nil if result.success?
+    return SandboxError.new("#{program} failed: #{result.stderr}")
+  end
+  SandboxError.new("#{program} failed")
+end
 
 # Match argument boundaries rather than substrings. The jailer forwards this
 # instance id to Firecracker when it execs the jailed binary.
+private def valid_id?(id : String) : Bool
+  return false unless id.starts_with?("gr-") && id.bytesize == 35
+  i = 3
+  while i < id.bytesize
+    c = id.byte_at(i)
+    return false unless (c >= 48_u8 && c <= 57_u8) || (c >= 97_u8 && c <= 102_u8)
+    i = i + 1
+  end
+  true
+end
+
 pub def has_instance_id(cmdline : String, id : String) : Bool
   args = cmdline.split('\0')
   i = 0
@@ -19,6 +52,8 @@ end
 pub def connect_guest(path : String) : IyiSocket | Cancelled | SocketError
   sock = IyiSocket.connect_unix(path)
   return sock unless sock.is_a?(IyiSocket)
+  sock.read_timeout_ms = 5000
+  sock.write_timeout_ms = 5000
   sent = sock.write("CONNECT 1024\n")
   if !sent.is_a?(Int32)
     sock.close
@@ -50,7 +85,11 @@ pub def connect_guest(path : String) : IyiSocket | Cancelled | SocketError
           valid = false unless b >= 48_u8 && b <= 57_u8
           i = i + 1
         end
-        return sock if valid
+        if valid
+          sock.read_timeout_ms = nil
+          sock.write_timeout_ms = nil
+          return sock
+        end
       end
       sock.close
       return SocketError.new("invalid vsock acknowledgement", 5)
@@ -59,4 +98,224 @@ pub def connect_guest(path : String) : IyiSocket | Cancelled | SocketError
   end
   sock.close
   SocketError.new("vsock acknowledgement too long", 5)
+end
+
+pub class FirecrackerSandbox
+  @destroyed : Bool
+
+  def initialize(@driver : FirecrackerDriver, @id : String, @child : ChildProcess, @socket : String)
+    @destroyed = false
+  end
+end
+
+impl Sandbox for FirecrackerSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    return SocketError.new("sandbox destroyed", 2) if @destroyed
+    connect_guest(@socket)
+  end
+
+  def running? : Bool
+    return false if @destroyed
+    @driver.process_running?(@id)
+  end
+
+  def destroy : Nil | SandboxError
+    return nil if @destroyed
+    result = @driver.cleanup(@id)
+    return result if result.is_a?(SandboxError)
+    _ = @child.wait
+    @destroyed = true
+    nil
+  end
+end
+
+pub struct FirecrackerDriver
+  def initialize(
+    @kernel_path : String,
+    @firecracker_path : String,
+    @jailer_path : String,
+    @jail_base : String,
+    @uid : Int32,
+    @gid : Int32,
+  )
+  end
+
+  def record_dir : String
+    "#{@jail_base}/.good-runner"
+  end
+
+  def jail_dir(id : String) : String
+    name = @firecracker_path.split('/').last
+    "#{@jail_base}/#{name}/#{id}"
+  end
+
+  def process_running?(id : String) : Bool
+    {% if flag?(:linux) %}
+      Dir.children("/proc").each do |entry|
+        next if entry.to_i?.nil?
+        cmdline = File.read?("/proc/#{entry}/cmdline")
+        return true if cmdline.is_a?(String) && has_instance_id(cmdline, id)
+      end
+    {% end %}
+    false
+  end
+
+  def cleanup(id : String) : Nil | SandboxError
+    return SandboxError.new("invalid Firecracker instance id") unless valid_id?(id)
+    {% if flag?(:linux) %}
+      Dir.children("/proc").each do |entry|
+        next if entry.to_i?.nil?
+        cmdline = File.read?("/proc/#{entry}/cmdline")
+        next unless cmdline.is_a?(String) && has_instance_id(cmdline, id)
+        pid = entry.to_i?
+        next if pid.nil?
+        fd = LibFirecrackerPid.pidfd_open(pid, 0_u32)
+        if fd < 0
+          next unless File.exists?("/proc/#{entry}")
+          return SandboxError.new("cannot open pidfd for #{entry}")
+        end
+        checked = File.read?("/proc/#{entry}/cmdline")
+        if checked.is_a?(String) && has_instance_id(checked, id)
+          sent = LibFirecrackerPid.pidfd_send_signal(fd, 9, Pointer(Void).new(0_u64), 0_u32)
+          _ = LibFirecrackerPid.close(fd)
+          return SandboxError.new("cannot stop Firecracker #{id}") if sent < 0 && File.exists?("/proc/#{entry}")
+        else
+          _ = LibFirecrackerPid.close(fd)
+        end
+      end
+      attempts = 0
+      while process_running?(id) && attempts < 100
+        _ = sleep(50)
+        attempts = attempts + 1
+      end
+      return SandboxError.new("Firecracker #{id} did not stop") if process_running?(id)
+      if File.exists?("/run/netns/#{id}")
+        failed = command("ip", ["netns", "delete", id])
+        return failed if failed
+      end
+      failed = command("rm", ["-rf", jail_dir(id)])
+      return failed if failed
+      failed = command("rm", ["-f", "#{record_dir}/#{id}"])
+      return failed if failed
+      nil
+    {% else %}
+      SandboxError.new("Firecracker requires Linux")
+    {% end %}
+  end
+end
+
+impl Driver for FirecrackerDriver
+  def name : String
+    "firecracker"
+  end
+
+  def probe : Array(String) | SandboxError
+    {% if flag?(:linux) && flag?(:x86_64) %}
+      return SandboxError.new("/dev/kvm is unavailable") unless File.exists?("/dev/kvm")
+      failed = command(@firecracker_path, ["--version"])
+      return failed if failed
+      failed = command(@jailer_path, ["--version"])
+      return failed if failed
+      ["linux-x64"]
+    {% else %}
+      SandboxError.new("Firecracker requires Linux x64")
+    {% end %}
+  end
+
+  def start(spec : Spec) : Sandbox | SandboxError
+    {% if flag?(:linux) && flag?(:x86_64) %}
+      unless spec.os == "linux" && spec.arch == "x64" && spec.isolation == "vm"
+        return SandboxError.new("Firecracker supports only linux-x64 vm")
+      end
+      if spec.lease_id.empty? || spec.image.empty? || spec.limits.cpus <= 0 || spec.limits.memory_mb <= 0 || spec.limits.disk_mb <= 0 || @uid <= 0 || @gid <= 0
+        return SandboxError.new("invalid Firecracker specification")
+      end
+      unless File.exists?(spec.image) && File.exists?(@kernel_path)
+        return SandboxError.new("Firecracker image or kernel missing")
+      end
+      size = spec.limits.disk_mb.to_i64 * 1024_i64 * 1024_i64
+      return SandboxError.new("rootfs exceeds disk limit") if File.size(spec.image) > size
+      id = "gr-#{Random::Secure.hex(16)}"
+      root = "#{jail_dir(id)}/root"
+      failed = command("mkdir", ["-p", record_dir, root])
+      return failed if failed
+      recorded = File.write?("#{record_dir}/#{id}", spec.lease_id)
+      return SandboxError.new("cannot record Firecracker lease") if recorded.is_a?(Error)
+      failed = command("ip", ["netns", "add", id])
+      if failed
+        _ = cleanup(id)
+        return failed
+      end
+      failed = command("cp", [spec.image, "#{root}/rootfs.ext4"])
+      if failed
+        _ = cleanup(id)
+        return failed
+      end
+      failed = command("truncate", ["-s", size.to_s, "#{root}/rootfs.ext4"])
+      if failed
+        _ = cleanup(id)
+        return failed
+      end
+      failed = command("resize2fs", ["#{root}/rootfs.ext4"])
+      if failed
+        _ = cleanup(id)
+        return failed
+      end
+      failed = command("cp", [@kernel_path, "#{root}/vmlinux"])
+      if failed
+        _ = cleanup(id)
+        return failed
+      end
+      config = %({"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/gr-init"},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":false}],"machine-config":{"vcpu_count":#{spec.limits.cpus},"mem_size_mib":#{spec.limits.memory_mb}},"vsock":{"guest_cid":3,"uds_path":"/vsock.sock"}})
+      written = File.write?("#{root}/config.json", config)
+      if written.is_a?(Error)
+        _ = cleanup(id)
+        return SandboxError.new("cannot write Firecracker configuration")
+      end
+      failed = command("chown", ["#{@uid}:#{@gid}", "#{root}/rootfs.ext4", "#{root}/vmlinux", "#{root}/config.json"])
+      if failed
+        _ = cleanup(id)
+        return failed
+      end
+      args = ["--id", id, "--exec-file", @firecracker_path, "--uid", @uid.to_s, "--gid", @gid.to_s, "--chroot-base-dir", @jail_base, "--netns", "/run/netns/#{id}", "--", "--no-api", "--config-file", "/config.json"]
+      child = Process.spawn(@jailer_path, args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+      if !child.is_a?(ChildProcess)
+        _ = cleanup(id)
+        return SandboxError.new("cannot start jailer: #{child.message}")
+      end
+      socket = "#{root}/vsock.sock"
+      n = 0
+      while !File.exists?(socket) && n < 200
+        _ = sleep(50)
+        n = n + 1
+      end
+      unless File.exists?(socket)
+        _ = cleanup(id)
+        _ = child.wait
+        return SandboxError.new("Firecracker vsock socket did not appear")
+      end
+      FirecrackerSandbox.new(self, id, child, socket)
+    {% else %}
+      SandboxError.new("Firecracker requires Linux x64")
+    {% end %}
+  end
+
+  def reap(live : Array(String)) : Int32 | SandboxError
+    {% if flag?(:linux) && flag?(:x86_64) %}
+      return 0 unless Dir.exists?(record_dir)
+      count = 0
+      Dir.children(record_dir).each do |id|
+        next unless valid_id?(id)
+        lease = File.read?("#{record_dir}/#{id}")
+        return SandboxError.new("cannot read Firecracker lease record") unless lease.is_a?(String)
+        next if live.includes?(lease)
+        result = cleanup(id)
+        return result if result.is_a?(SandboxError)
+        count = count + 1
+      end
+      count
+    {% else %}
+      SandboxError.new("Firecracker requires Linux x64")
+    {% end %}
+  end
 end
