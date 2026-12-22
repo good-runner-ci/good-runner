@@ -1,0 +1,66 @@
+#!/bin/sh
+# Run as the donating user from an unpacked release, not as root.
+set -eu
+
+if [ "$(id -u)" -eq 0 ]; then echo 'Run as the donating user, not root.' >&2; exit 1; fi
+: "${HOME:?HOME is required}"
+user=$(id -un)
+case "$user" in *[!a-zA-Z0-9_.-]*|'') echo 'Unsupported account name.' >&2; exit 1;; esac
+case "$HOME" in *'"'*|*'\'*|*'%'*|*'&'*|*'<'*|*'>'*|*'
+'*) echo 'Unsupported home directory characters.' >&2; exit 1;; esac
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+bin="$HOME/.local/share/good-runner/bin"
+state="$HOME/.local/state/good-runner/state.json"
+for file in good-runner gr-engine images.manifest images.manifest.sig; do
+  [ -f "$here/$file" ] || { echo "Missing release file: $file" >&2; exit 1; }
+done
+mkdir -p "$bin" "$(dirname "$state")"
+install -m 755 "$here/good-runner" "$bin/good-runner"
+install -m 755 "$here/gr-engine" "$bin/gr-engine"
+install -m 644 "$here/images.manifest" "$bin/images.manifest"
+install -m 644 "$here/images.manifest.sig" "$bin/images.manifest.sig"
+if [ ! -f "$state" ]; then
+  "$bin/good-runner" enrol --state "$state"
+fi
+"$bin/good-runner" status --state "$state"
+unit=$(mktemp)
+trap 'rm -f "$unit"' EXIT HUP INT TERM
+case "$(uname -s)" in
+  Linux)
+    cat > "$unit" <<EOF
+[Unit]
+Description=good-runner agent
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=$user
+Environment="HOME=$HOME"
+ExecStart="$bin/good-runner" run --state "$state"
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+    sudo install -m 644 "$unit" /etc/systemd/system/good-runner.service
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now good-runner.service
+    ;;
+  Darwin)
+    cat > "$unit" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>dev.goodrunner.agent</string>
+<key>UserName</key><string>$user</string>
+<key>EnvironmentVariables</key><dict><key>HOME</key><string>$HOME</string></dict>
+<key>ProgramArguments</key><array><string>$bin/good-runner</string><string>run</string><string>--state</string><string>$state</string></array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+</dict></plist>
+EOF
+    sudo install -m 644 "$unit" /Library/LaunchDaemons/dev.goodrunner.agent.plist
+    sudo launchctl bootstrap system /Library/LaunchDaemons/dev.goodrunner.agent.plist
+    sudo launchctl enable system/dev.goodrunner.agent
+    ;;
+  *) echo 'This installer supports Linux and macOS.' >&2; exit 1;;
+esac

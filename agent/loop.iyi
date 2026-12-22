@@ -19,7 +19,7 @@ import agent/drivers::{DriverPolicyError, DriverRegistry}
 import agent/guest::{GuestEgress, GuestSessionOutcomeKind, run_guest_session}
 import agent/image::{ImageError, validate_lease_image, validate_approved_image}
 import agent/policy::{policy_allows_jobs}
-import agent/update::{ReleaseError, release_public_key}
+import agent/update::{ReleaseError, apply_update, release_public_key}
 import agent/state::{PersistedLease, StateError, StateStore, end_reason_wire}
 import agent/sysinfo::{AGENT_VERSION}
 
@@ -367,6 +367,12 @@ pub class RunnerAgent
           next_b = backoff_ms * 2
           backoff_ms = next_b > @cfg.max_backoff_ms ? @cfg.max_backoff_ms : next_b
         in SyncStepResult
+          if @active.empty?
+            if update = @pending_update
+              applied = apply_update(update, AGENT_VERSION)
+              return nil if applied.nil?
+            end
+          end
           backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
           wait_ms = step.retry_ms > 0 ? step.retry_ms : @cfg.default_retry_ms
           # If a lease just started or stopped during this step, yield briefly so

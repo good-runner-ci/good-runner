@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-24.04, windows: false }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm, windows: false }
+          - { platform: macos-arm64, runner: macos-15, windows: false }
+          - { platform: macos-x64, runner: macos-15-intel, windows: false }
+          - { platform: windows-x64, runner: windows-2022, windows: true }
+    runs-on: ${{ matrix.runner }}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install iyi (Unix)
+        if: ${{ !matrix.windows }}
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Install iyi (Windows)
+        if: ${{ matrix.windows }}
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $script = Join-Path $env:RUNNER_TEMP 'install-iyi.ps1'
+          Invoke-WebRequest "https://raw.githubusercontent.com/iyilang/iyi/v$env:IYI_VERSION/install.ps1" -OutFile $script
+          $prefix = Join-Path $env:USERPROFILE '.iyi'
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      - name: Set release version
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          node -e 'const fs=require("fs"), p="agent/sysinfo.iyi", s=fs.readFileSync(p,"utf8"), n=s.replace(/^pub AGENT_VERSION = "[^"]+"$/m, `pub AGENT_VERSION = "${process.env.GITHUB_REF_NAME.slice(1)}"`); if(n===s) throw Error("version declaration missing"); fs.writeFileSync(p,n)'
+      - name: Fetch dependencies
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: release-${{ matrix.platform }}
+      - name: Build agent and engine
+        shell: bash
+        run: |
+          mkdir -p out
+          suffix=''
+          if [[ '${{ matrix.windows }}' == 'true' ]]; then suffix='.exe'; fi
+          iyi build cmd/good_runner/main.iyi -o "out/good-runner-${{ matrix.platform }}${suffix}" --no-color
+          iyi build cmd/gr_engine/main.iyi -o "out/gr-engine-${{ matrix.platform }}${suffix}" --no-color
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error
+
+  sign-and-publish:
+    name: Sign and publish
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: out
+          merge-multiple: true
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_RELEASE_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_RELEASE_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Resolve and sign release artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION }}
+        run: |
+          set -euo pipefail
+          : "${PROJECT:?GCP_PROJECT_ID is required}" "${REGION:?GCP_REGION is required}"
+          repo=${GITHUB_REPOSITORY,,}
+          image="ghcr.io/${repo}-job"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          : > out/images.manifest
+          for arch in amd64 arm64; do
+            digest=$(docker manifest inspect -v "$image:${GITHUB_SHA}-${arch}" | jq -er 'if type == "array" then .[0].Descriptor.digest else .Descriptor.digest end')
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s@%s\n' "$image" "$digest" >> out/images.manifest
+          done
+          sign() {
+            gcloud kms asymmetric-sign --project="$PROJECT" --location="$REGION" --keyring=good-runner --key=release-ed25519 --version=1 --input-file="$1" --signature-file="$2" --quiet
+          }
+          { printf 'good-runner-images-v1\n'; cat out/images.manifest; } > "$RUNNER_TEMP/manifest.payload"
+          sign "$RUNNER_TEMP/manifest.payload" out/images.manifest.sig
+          version=${GITHUB_REF_NAME#v}
+          for artifact in out/good-runner-*; do
+            name=${artifact##*/}
+            sha=$(sha256sum "$artifact" | cut -d ' ' -f 1)
+            url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${name}"
+            printf 'good-runner-update-v1\n%s\n%s\n%s' "$version" "$url" "$sha" > "$RUNNER_TEMP/update.payload"
+            sign "$RUNNER_TEMP/update.payload" "$RUNNER_TEMP/update.sig"
+            signature=$(tr -d '\r\n' < "$RUNNER_TEMP/update.sig")
+            jq -n --arg version "$version" --arg url "$url" --arg sha256 "$sha" --arg signature "$signature" '{version:$version,url:$url,sha256:$sha256,signature:$signature}' > "$artifact.update.json"
+          done
+          for platform in linux-x64 linux-arm64 macos-arm64 macos-x64; do
+            dir="$RUNNER_TEMP/package-$platform"
+            mkdir -p "$dir"
+            cp "out/good-runner-$platform" "$dir/good-runner"
+            cp "out/gr-engine-$platform" "$dir/gr-engine"
+            cp out/images.manifest out/images.manifest.sig packaging/install.sh "$dir/"
+            chmod 755 "$dir/good-runner" "$dir/gr-engine" "$dir/install.sh"
+            tar -C "$dir" -czf "out/good-runner-$platform.tar.gz" .
+          done
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

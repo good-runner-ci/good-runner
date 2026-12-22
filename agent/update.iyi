@@ -4,6 +4,11 @@ module agent/update
 import std/base64::{Base64, Base64Error}
 import std/curve25519::{Ed25519PublicKey, CurveError}
 import std/digest::{SHA256}
+import std/file::{File, IOError}
+import std/http::{HTTP, HTTPError, Response}
+import std/path::{Path}
+import std/process::{Process}
+import std/socket::{SocketError}
 import wire/sync::{UpdateInfo}
 
 # Public half of KMS release-ed25519 version 1. The private key stays in KMS.
@@ -71,7 +76,7 @@ private def version_parts(version : String) : Array(Int32)?
   numbers
 end
 
-pub def verify_update(public_key : String, current_version : String, update : UpdateInfo, artifact : String) : Nil | ReleaseError
+pub def verify_update_metadata(public_key : String, current_version : String, update : UpdateInfo) : Nil | ReleaseError
   current = version_parts(current_version)
   proposed = version_parts(update.version)
   return ReleaseError.new("invalid update version") if current.nil? || proposed.nil?
@@ -86,6 +91,70 @@ pub def verify_update(public_key : String, current_version : String, update : Up
   end
   return ReleaseError.new("update is not newer") unless newer
   return ReleaseError.new("update URL must use HTTPS") unless update.url.starts_with?("https://")
-  return ReleaseError.new("update digest does not match") unless SHA256.hexdigest(artifact) == update.sha256
   verify_release_signature(public_key, update_signed_bytes(update), update.signature)
+end
+
+pub def verify_update(public_key : String, current_version : String, update : UpdateInfo, artifact : String) : Nil | ReleaseError
+  metadata = verify_update_metadata(public_key, current_version, update)
+  return metadata if metadata.is_a?(ReleaseError)
+  return ReleaseError.new("update digest does not match") unless SHA256.hexdigest(artifact) == update.sha256
+  nil
+end
+
+private def download(url : String) : String | ReleaseError
+  response = HTTP.request("GET", url, timeout_ms: 30000)
+  case response
+  in Cancelled
+    ReleaseError.new("update download cancelled")
+  in SocketError
+    ReleaseError.new("update download failed: #{response.message}")
+  in HTTPError
+    ReleaseError.new("update download failed: #{response.message}")
+  in Response
+    return ReleaseError.new("update download returned HTTP #{response.status}") unless response.status == 200
+    response.body
+  end
+end
+
+private def install_file(path : String, content : String, mode : Int32) : Nil | ReleaseError
+  tmp = "#{path}.tmp.#{Process.pid}"
+  wrote = File.write?(tmp, content)
+  return ReleaseError.new("cannot write update: #{wrote.message}") if wrote.is_a?(IOError)
+  File.chmod(tmp, mode)
+  File.rename(tmp, path)
+  nil
+end
+
+# Download and verify everything before changing files. After this succeeds the
+# service manager restarts the idle agent so it runs the replacement binary.
+pub def apply_update(update : UpdateInfo, current_version : String) : Nil | ReleaseError
+  {% if flag?(:win32) %}
+    return ReleaseError.new("automatic replacement is not supported on Windows")
+  {% else %}
+    key = release_public_key
+    return key if key.is_a?(ReleaseError)
+    metadata = verify_update_metadata(key, current_version, update)
+    return metadata if metadata.is_a?(ReleaseError)
+    binary = download(update.url)
+    return binary if binary.is_a?(ReleaseError)
+    checked = verify_update(key, current_version, update, binary)
+    return checked if checked.is_a?(ReleaseError)
+    slash = update.url.rindex('/')
+    return ReleaseError.new("update URL has no directory") if slash.nil?
+    base = update.url[0, slash]
+    manifest = download("#{base}/images.manifest")
+    return manifest if manifest.is_a?(ReleaseError)
+    signature = download("#{base}/images.manifest.sig")
+    return signature if signature.is_a?(ReleaseError)
+    signed = verify_release_signature(key, "good-runner-images-v1\n#{manifest}", signature.strip)
+    return signed if signed.is_a?(ReleaseError)
+    executable = Process.executable
+    return ReleaseError.new("cannot resolve agent executable") if executable.nil?
+    dir = Path[executable].parent
+    err = install_file(Path[dir, "images.manifest"].to_s, manifest, 0o644)
+    return err if err.is_a?(ReleaseError)
+    err = install_file(Path[dir, "images.manifest.sig"].to_s, signature, 0o644)
+    return err if err.is_a?(ReleaseError)
+    install_file(executable, binary, 0o755)
+  {% end %}
 end
