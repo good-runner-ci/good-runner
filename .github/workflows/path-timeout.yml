@@ -32,6 +32,7 @@ jobs:
         timeout-minutes: 1
         continue-on-error: true
         run: |
+          echo "TIMEOUT_STARTED=$(date +%s)" >> "$GITHUB_ENV"
           sleep 90
           echo timeout-did-not-stop-step
       - name: Check timeout outcome
@@ -40,5 +41,6 @@ jobs:
           NONCE: ${{ inputs.nonce }}
         run: |
           test "$OUTCOME" = failure
+          test $(( $(date +%s) - TIMEOUT_STARTED )) -lt 80
           echo "timeout-canary nonce=$NONCE"
           echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"
