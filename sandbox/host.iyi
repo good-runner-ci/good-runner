@@ -125,10 +125,10 @@ impl Driver for HostDriver
 end
 
 private def host_process_identity(pid : Int64) : String
-  {% if flag?(:win32) %}
-    res = Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Process -Id #{pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks"])
+  res = {% if flag?(:win32) %}
+    Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Process -Id #{pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks"])
   {% else %}
-    res = Process.run("ps", ["-o", "lstart=", "-p", pid.to_s])
+    Process.run("ps", ["-o", "lstart=", "-p", pid.to_s])
   {% end %}
   res.is_a?(ProcessResult) && res.success? ? res.stdout.strip : ""
 end

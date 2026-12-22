@@ -224,11 +224,7 @@ pub struct LaunchClient
     dest_dir : String,
     subpath : String = "",
   ) : String | LaunchError | TarError | IOError | Cancelled | SocketError | HTTPError
-    {% if flag?(:win32) %}
-      url = info.zip_url
-    {% else %}
-      url = info.tar_url
-    {% end %}
+    url = {% if flag?(:win32) %} info.zip_url {% else %} info.tar_url {% end %}
     if url.empty?
       return LaunchError.new("missing archive URL for action #{info.key}")
     end
