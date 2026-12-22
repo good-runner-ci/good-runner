@@ -214,6 +214,10 @@ fi
 if [ "$conclusion" != "success" ]; then
   echo "canary run failed (run_id=${run_id}, conclusion=${conclusion}, url=${run_url})" >&2
   gh run view "$run_id" --repo "$repo" --log >&2 || true
+  if [ -f "${tmp_dir}/engine.log" ]; then
+    echo "isolated guest output:" >&2
+    cat "${tmp_dir}/engine.log" >&2
+  fi
   exit 1
 fi
 
