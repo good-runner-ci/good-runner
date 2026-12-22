@@ -20,7 +20,7 @@
 <% if step > 2 && (first = machines[0].running[0]?) -%>
     <h2>The first job is running</h2><p><%= first.job %> for <%= t(first.repo) %>. <%= run_link(first.repo, first.run_id) %></p>
 <% else -%>
-    <h2>Watch the first job arrive</h2><p>It starts by itself. Nothing else is needed from you.</p>
+    <h2>Watch the first job arrive</h2><p><%= step == 2 && !machines[0].synced ? "It starts by itself once good-runner is running on the machine." : "It starts by itself. Nothing else is needed from you." %></p>
 <% end -%>
   </div></li>
 </ol>
