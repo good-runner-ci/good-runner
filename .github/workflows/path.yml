@@ -126,6 +126,14 @@ jobs:
     runs-on: ${{ inputs.label != '' && startsWith(inputs.label, 'good-runner/') && inputs.label || format('good-runner/linux-arm64/{0}', github.run_id) }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/local-canary
+        id: local_canary
+        with:
+          value: local-action-ok
+      - name: Check local action output
+        env:
+          RESULT: ${{ steps.local_canary.outputs.result }}
+        run: test "$RESULT" = local-action-ok
       - name: Report canary
         run: |
           echo "good-runner-canary nonce=${{ inputs.nonce }}"
