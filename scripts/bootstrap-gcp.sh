@@ -306,6 +306,7 @@ gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --quiet >/dev/null
 
 for role in \
+  roles/artifactregistry.admin \
   roles/artifactregistry.repoAdmin \
   roles/artifactregistry.writer \
   roles/cloudscheduler.admin \
