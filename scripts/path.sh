@@ -166,7 +166,7 @@ fi
 
 for _ in $(seq 1 30); do
   run_id="$(gh api "repos/${repo}/actions/workflows/${workflow_file}/runs?event=workflow_dispatch&per_page=10" \
-    --jq ".workflow_runs | map(select(.id > ${before_id})) | .[0].id // empty")"
+    --jq ".workflow_runs | map(select(.id > ${before_id} and .display_title == \"Canary ${nonce}\")) | .[0].id // empty")"
   if [ -n "$run_id" ]; then
     break
   fi
