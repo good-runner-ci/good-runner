@@ -1,5 +1,5 @@
 # Guest-side network shim: gr-guest/1 socket pool, hello control, DNS stub, and TCP redirect proxy.
-@[Unsafe("reads SO_ORIGINAL_DST via Linux getsockopt syscall and proxies raw byte buffers")]
+@[Unsafe("binds an AF_VSOCK listener, reads SO_ORIGINAL_DST and proxies raw byte buffers")]
 module guest/shim
 
 import std/file::{File}
@@ -8,9 +8,17 @@ import std/process::{Process, ProcessResult}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
 import std/udp::{UdpSocket}
-import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
-
-pub DEFAULT_PROXY_PORT    =     0
+ import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
+ 
+{% if flag?(:linux) %}
+  lib LibVsock
+    fun socket(domain : Int32, kind : Int32, protocol : Int32) : Int32
+    fun bind(fd : Int32, address : Pointer(UInt8), size : UInt32) : Int32
+    fun listen(fd : Int32, backlog : Int32) : Int32
+    fun close(fd : Int32) : Int32
+  end
+{% end %}
+ pub DEFAULT_PROXY_PORT    =     0
 pub DEFAULT_DNS_PORT      =    53
 pub MAX_DNS_PACKET        =  4096
 pub MAX_HELLO_REPLY_BYTES = 65536
@@ -92,20 +100,51 @@ pub class GuestShim
     @stop_ch = Channel(Bool).new(1)
   end
 
+  # Firecracker forwards host connections to the guest's AF_VSOCK listener.
+  pub def self.listen_vsock(port : Int32) : IyiSocket | GuestError
+    {% if flag?(:linux) %}
+      fd = LibVsock.socket(40, 1, 0)
+      return GuestError.new("cannot create vsock listener") if fd < 0
+      addr = Bytes.new(16)
+      addr[0] = 40_u8
+      addr[4] = (port & 255).to_u8
+      addr[5] = ((port >> 8) & 255).to_u8
+      addr[6] = ((port >> 16) & 255).to_u8
+      addr[7] = ((port >> 24) & 255).to_u8
+      addr[8] = 255_u8
+      addr[9] = 255_u8
+      addr[10] = 255_u8
+      addr[11] = 255_u8
+      if LibVsock.bind(fd, addr.to_unsafe, 16_u32) < 0 || LibVsock.listen(fd, 128) < 0
+        LibVsock.close(fd)
+        return GuestError.new("cannot bind or listen on vsock port #{port}")
+      end
+      if IyiSocket.__sys_set_nonblock(fd) < 0
+        LibVsock.close(fd)
+        return GuestError.new("cannot set vsock listener nonblocking")
+      end
+      IyiSocket.new(fd, 40)
+    {% else %}
+      GuestError.new("vsock listener requires Linux")
+    {% end %}
+  end
+
   pub def self.bind(
     listen_spec : ListenSpec,
     tcp_port : Int32 = DEFAULT_PROXY_PORT,
     dns_port : Int32 = DEFAULT_DNS_PORT,
     bind_host : String = "0.0.0.0",
   ) : GuestShim | GuestError
-    unless listen_spec.kind == ListenKind::Unix
-      return GuestError.new("vsock transport is not implemented yet (scheduled for S12)")
-    end
-
-    if File.exists?(listen_spec.path)
-      File.delete(listen_spec.path)
-    end
-    ctrl = IyiSocket.listen_unix(listen_spec.path)
+    ctrl = if listen_spec.kind == ListenKind::Unix
+             if File.exists?(listen_spec.path)
+               File.delete(listen_spec.path)
+             end
+             IyiSocket.listen_unix(listen_spec.path)
+           else
+             vsock = listen_vsock(listen_spec.port)
+             return vsock if vsock.is_a?(GuestError)
+             vsock
+           end
     tcp = IyiSocket.listen(bind_host, tcp_port)
     udp_res = UdpSocket.bind?(bind_host, dns_port)
     if udp_res.is_a?(SocketError)
