@@ -1,0 +1,50 @@
+# Firecracker's vsock UDS has a line-oriented connection preface.
+module sandbox/firecracker
+
+import std/socket::{IyiSocket, SocketError}
+
+# Read exactly the acknowledgement, leaving any guest bytes on the stream.
+pub def connect_guest(path : String) : IyiSocket | Cancelled | SocketError
+  sock = IyiSocket.connect_unix(path)
+  return sock unless sock.is_a?(IyiSocket)
+  sent = sock.write("CONNECT 1024\n")
+  if !sent.is_a?(Int32)
+    sock.close
+    return sent
+  end
+  if sent != 13
+    sock.close
+    return SocketError.new("short vsock CONNECT write", 5)
+  end
+
+  line = String::Builder.new
+  while line.bytesize < 32
+    part = sock.read(1)
+    if !part.is_a?(String)
+      sock.close
+      return part
+    end
+    if part.empty?
+      sock.close
+      return SocketError.new("vsock acknowledgement EOF", 5)
+    end
+    if part == "\n"
+      ack = line.to_s
+      if ack.starts_with?("OK ") && ack.bytesize > 3
+        i = 3
+        valid = true
+        while i < ack.bytesize
+          b = ack.byte_at(i)
+          valid = false unless b >= 48_u8 && b <= 57_u8
+          i = i + 1
+        end
+        return sock if valid
+      end
+      sock.close
+      return SocketError.new("invalid vsock acknowledgement", 5)
+    end
+    line << part
+  end
+  sock.close
+  SocketError.new("vsock acknowledgement too long", 5)
+end

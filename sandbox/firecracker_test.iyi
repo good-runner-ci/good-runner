@@ -1,0 +1,41 @@
+module sandbox/firecracker_test
+
+import std/socket::{IyiSocket, SocketError}
+import std/process::{Process}
+import sandbox/firecracker::{connect_guest}
+
+test "vsock handshake keeps guest bytes after acknowledgement" do
+  path = "/tmp/gr-fc-test-#{Process.pid}.sock"
+  listener = IyiSocket.listen_unix(path)
+  defer listener.close
+  group do |g|
+    g.spawn(unit: :same) do
+      peer = listener.accept.or_panic
+      defer peer.close
+      assert peer.read(13).or_panic == "CONNECT 1024\n"
+      _ = peer.write("OK 1234\nhello").or_panic
+      0
+    end
+    sock = connect_guest(path).or_panic
+    defer sock.close
+    assert sock.read(5).or_panic == "hello"
+  end
+  File.delete(path) if File.exists?(path)
+end
+
+test "vsock handshake rejects invalid replies" do
+  path = "/tmp/gr-fc-bad-#{Process.pid}.sock"
+  listener = IyiSocket.listen_unix(path)
+  defer listener.close
+  group do |g|
+    g.spawn(unit: :same) do
+      peer = listener.accept.or_panic
+      defer peer.close
+      _ = peer.read(13).or_panic
+      _ = peer.write("ERR denied\n").or_panic
+      0
+    end
+    assert connect_guest(path).is_a?(SocketError)
+  end
+  File.delete(path) if File.exists?(path)
+end
