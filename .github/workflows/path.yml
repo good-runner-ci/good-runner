@@ -52,13 +52,18 @@ jobs:
           test -n "$TEST_HOST" && test -n "$TEST_LAN"
           getent ahostsv4 github.com >/dev/null
           curl --fail --silent --show-error --max-time 20 https://github.com/ >/dev/null
-          for target in "$TEST_HOST" "$TEST_LAN" 169.254.169.254; do
-            if timeout 5 bash -c 'echo >/dev/tcp/"$1"/80' _ "$target" 2>/dev/null; then
-              echo "sandbox reached a denied address" >&2
+          for kind in host lan metadata; do
+            case "$kind" in
+              host) target="$TEST_HOST" ;;
+              lan) target="$TEST_LAN" ;;
+              metadata) target=169.254.169.254 ;;
+            esac
+            if curl --noproxy '*' --silent --max-time 5 "http://${target}/" >/dev/null; then
+              echo "sandbox received an HTTP response from denied ${kind}" >&2
               exit 1
             fi
           done
-          if timeout 5 bash -c 'echo >/dev/tcp/1.1.1.1/25' 2>/dev/null; then
+          if curl --noproxy '*' --silent --max-time 5 telnet://1.1.1.1:25 </dev/null >/dev/null; then
             echo "sandbox reached TCP port 25" >&2
             exit 1
           fi

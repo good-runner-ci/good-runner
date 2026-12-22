@@ -329,7 +329,7 @@ pub struct DnsResponder
   pub def self.clean_system_resolver : Tuple(Resolver, Array(String))
     conf_text = File.read?(Resolver::RESOLV_CONF)
     conf = conf_text.is_a?(String) ? ResolvConf.parse(conf_text) : ResolvConf.new
-    servers = conf.nameservers.empty? ? ["1.1.1.1", "8.8.8.8"] : conf.nameservers
+    servers = conf.nameservers
     clean_conf = ResolvConf.new(
       nameservers: servers,
       search: [] of String,
@@ -527,8 +527,9 @@ end
 pub class HostEgress
   @state : RelayState
   @ready : Bool
+  @on_denial : Proc(String, Int32, String, Nil)?
 
-  def initialize
+  def initialize(@on_denial : Proc(String, Int32, String, Nil)? = nil)
     resolver, servers = DnsResponder.clean_system_resolver
     @state = RelayState.new(EgressPolicy.new(PrefixSet.new), "", "", "", resolver, servers)
     @ready = false
@@ -549,6 +550,11 @@ impl GuestEgress for HostEgress
     unless @ready
       _ = sock.write("#{TcpReply.new(false, "host egress policy unavailable").to_json}\n")
       return
+    end
+    if reason = @state.policy.check_tcp(ip, port)
+      if callback = @on_denial
+        callback.call(ip, port, reason)
+      end
     end
     HostRelay.handle_tcp(sock, ip, port, Bytes.new(0), @state)
   end

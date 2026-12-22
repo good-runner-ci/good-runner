@@ -172,7 +172,7 @@ if [ "$mode" != "hosted" ] && [ "$has_engine" = "1" ] && [ "$path_miss" != "1" ]
     observed_ip="203.0.113.1"
     echo "No observed public IP supplied; this run does not exercise router-hairpin refusal."
   fi
-  GOOD_RUNNER_GUEST_IMAGE="$guest_image" GOOD_RUNNER_PATH_LEASE="$guest_lease" GOOD_RUNNER_OBSERVED_IP="$observed_ip" \
+  GOOD_RUNNER_GUEST_IMAGE="$guest_image" GOOD_RUNNER_PATH_LEASE="$guest_lease" GOOD_RUNNER_OBSERVED_IP="$observed_ip" GOOD_RUNNER_TEST_HOST="${host_ip:-}" GOOD_RUNNER_TEST_LAN="${lan_ip:-}" \
     "${tmp_dir}/path-guest" <<<"$jit_config" >"${tmp_dir}/engine.log" 2>&1 &
   engine_pid="$!"
 fi
@@ -261,6 +261,14 @@ if [ -n "$engine_pid" ]; then
     exit 1
   fi
   engine_pid=""
+fi
+if [ "$mode" = "engine" ]; then
+  for denial in host lan metadata port25; do
+    if ! grep -Fxq "egress denied ${denial}" "${tmp_dir}/engine.log"; then
+      echo "host relay did not record the ${denial} denial" >&2
+      exit 1
+    fi
+  done
 fi
 if [ "$mode" != "hosted" ]; then
   remaining="$(container ls --all --format json | jq --arg lease "$guest_lease" '[.[] | select(.configuration.labels["good-runner.lease"] == $lease)] | length')"

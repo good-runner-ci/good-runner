@@ -49,7 +49,22 @@ if jit.empty?
   exit 1
 end
 progress("checking host egress policy")
-egress = HostEgress.new
+test_host = ENV["GOOD_RUNNER_TEST_HOST"]? || ""
+test_lan = ENV["GOOD_RUNNER_TEST_LAN"]? || ""
+egress = HostEgress.new(->(ip : String, port : Int32, reason : String) do
+  if port == 80 && ip == test_host && !test_host.empty? && (reason.includes?("non-global") || reason.includes?("inside host interface subnet"))
+    progress("egress denied host")
+  end
+  if port == 80 && ip == test_lan && !test_lan.empty? && (reason.includes?("non-global") || reason.includes?("inside host interface subnet"))
+    progress("egress denied lan")
+  end
+  if port == 80 && ip == "169.254.169.254" && reason.includes?("non-global")
+    progress("egress denied metadata")
+  end
+  if port == 25 && ip == "1.1.1.1" && reason.includes?("only TCP 80 and 443")
+    progress("egress denied port25")
+  end
+end)
 unless egress.update_observed_ip(observed)
   puts "unable to establish a safe egress policy"
   exit 1
@@ -81,7 +96,7 @@ result = group do |g|
   end
   outcome = run_guest_session(lease, sandbox, stop_ch, egress) do |event|
     detail = event.detail || ""
-    if detail == "oauth_init_failed" || detail == "broker_session_failed" || detail == "broker_poll_failed"
+    if detail == "oauth_init_failed" || detail.starts_with?("broker_session_") || detail == "broker_poll_failed"
       progress("guest diagnostic: #{detail}")
     else
       progress("guest event: #{event.ev}")

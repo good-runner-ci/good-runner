@@ -376,7 +376,18 @@ private def run_guest_mode(args : Array(String)) : Int32
             if line_res.starts_with?("OAuth initialization failed:")
               ctrl.send_event(GuestEventKind::Listening, "oauth_init_failed")
             elsif line_res.starts_with?("broker create_session failed:")
-              ctrl.send_event(GuestEventKind::Listening, "broker_session_failed")
+              lower = line_res.downcase
+              if lower.includes?("timeout") || lower.includes?("timed out")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_timeout")
+              elsif lower.includes?("dns") || lower.includes?("resolv") || lower.includes?("name lookup")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_dns")
+              elsif lower.includes?("tls") || lower.includes?("certificate") || lower.includes?("ssl")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_tls")
+              elsif lower.includes?("refused")
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_refused")
+              else
+                ctrl.send_event(GuestEventKind::Listening, "broker_session_failed")
+              end
             elsif line_res.starts_with?("broker get_message")
               ctrl.send_event(GuestEventKind::Listening, "broker_poll_failed")
             end
