@@ -1,0 +1,43 @@
+# Image digest reference checks for VM leases.
+module agent/image
+
+import wire/lease::{ISOLATION_VM}
+
+pub struct ImageError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for ImageError
+  def message : String
+    @message
+  end
+end
+
+pub def validate_lease_image(isolation : String, image : String) : Nil | ImageError
+  return nil unless isolation == ISOLATION_VM
+  trimmed = image.strip
+  if trimmed.empty?
+    return ImageError.new("vm lease missing image reference")
+  end
+  marker = "@sha256:"
+  idx = trimmed.index('@')
+  if idx.nil? || idx == 0
+    return ImageError.new("vm lease image #{trimmed.inspect} must be pinned with @sha256:<digest>")
+  end
+  tail = trimmed[idx, trimmed.bytesize - idx]
+  unless tail.starts_with?(marker)
+    return ImageError.new("vm lease image #{trimmed.inspect} must be pinned with @sha256:<digest>")
+  end
+  digest = tail[marker.bytesize, tail.bytesize - marker.bytesize]
+  if digest.empty?
+    return ImageError.new("vm lease image #{trimmed.inspect} has empty sha256 digest")
+  end
+  nil
+end

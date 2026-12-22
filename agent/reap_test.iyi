@@ -1,0 +1,158 @@
+module agent/reap_test
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{Process, Redirect}
+import std/time::{Time}
+import wire/lease::{ISOLATION_VM, Lease, LeaseState, Limits}
+import agent/drivers::{DriverRegistry}
+import agent/enrol::{EnrolConfig, EnrolResult, enrol}
+import agent/loop::{AgentConfig, RunnerAgent}
+import agent/state::{StateStore}
+import agent/stub::{CoordinatorStub, FakeDriver, FakeGuestBehavior, make_temp_dir}
+
+private def run_agent_child : Nil
+  coord_url = ENV["GR_KILL9_COORD_URL"]? || ""
+  state_path = ENV["GR_KILL9_STATE"]? || ""
+  sandbox_dir = ENV["GR_KILL9_SANDBOX_DIR"]? || ""
+  mode = ENV["GR_KILL9_ROLE"]? || ""
+
+  store = StateStore.load(state_path).as(StateStore)
+  _ = store.set_enrolled(store.machine_id, coord_url, store.machine_name)
+
+  group do |g|
+    drv = FakeDriver.new(
+      sandbox_dir,
+      "fake",
+      ["linux-arm64"],
+      behavior: FakeGuestBehavior::StayRunningUntilStopped,
+      group: g
+    )
+    reg = DriverRegistry.new
+    reg.register(drv)
+    agent = RunnerAgent.new(
+      store,
+      reg,
+      AgentConfig.new(max_slots: 1, default_retry_ms: 20, dial_retry_ms: 10)
+    )
+    stop_ch = Channel(Bool).new(1)
+
+    if mode == "restart"
+      g.spawn(unit: :same) do
+        # Run until startup_recover reaped the orphan and the post-restart sync
+        # delivered every pending MachineLost report.
+        waited = 0
+        while (!store.state.pending_reports.empty? || store.seq == 0_i64) && waited < 5000
+          _ = sleep(20)
+          waited = waited + 20
+        end
+        _ = sleep(30)
+        _ = stop_ch.send(true)
+        0
+      end
+    end
+
+    _ = agent.run(stop_ch)
+    g.cancel_children
+  end
+end
+
+test "after kill -9 mid-job, restart reaps orphaned sandbox and preserves monotonic seq" do
+  role = ENV["GR_KILL9_ROLE"]? || ""
+  if role == "agent" || role == "restart"
+    run_agent_child
+    next
+  end
+
+  tmp = make_temp_dir("kill9_reap")
+  state_path = Path[tmp, "state.json"].to_s
+  sandbox_dir = Path[tmp, "sandboxes"].to_s
+  Dir.mkdir_p(sandbox_dir)
+
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 20)
+  marker_path = Path[sandbox_dir, "lease_kill9.sandbox"].to_s
+
+  group do |g|
+    stub.serve_in(g)
+
+    store = StateStore.load_or_init(state_path, stub.base_url, "kill9-box")
+    assert store.is_a?(StateStore)
+    if store.is_a?(StateStore)
+      enrol_res = enrol(store, EnrolConfig.new(stub.base_url, "kill9-box", poll_interval_ms: 10))
+      assert enrol_res.is_a?(EnrolResult)
+
+      limits = Limits.new(2, 2048, 8192, 120)
+      stub.queue_start(
+        Lease.new(
+          "lease_kill9",
+          "jwaldrip/good-runner",
+          "linux",
+          "arm64",
+          ISOLATION_VM,
+          "ghcr.io/jwaldrip/good-runner-linux@sha256:abc",
+          "jit_kill9",
+          "2.339.0",
+          Time.utc.to_unix + 120_i64,
+          limits
+        )
+      )
+
+      exe = Process.executable
+      assert !exe.nil?
+      if exe.is_a?(String)
+        child_env = {
+          "GR_KILL9_ROLE"        => "agent",
+          "GR_KILL9_COORD_URL"   => stub.base_url,
+          "GR_KILL9_STATE"       => state_path,
+          "GR_KILL9_SANDBOX_DIR" => sandbox_dir,
+        }
+        child1 = Process.spawn(exe, input: Redirect::Null, output: Redirect::Null, error: Redirect::Null, env: child_env)
+        assert child1.is_a?(Std::Process::ChildProcess)
+        if child1.is_a?(Std::Process::ChildProcess)
+          waited = 0
+          while (!File.exists?(marker_path) || !stub.has_report?("lease_kill9", LeaseState::Running)) && waited < 8000
+            _ = sleep(20)
+            waited = waited + 20
+          end
+          assert File.exists?(marker_path)
+          assert stub.has_report?("lease_kill9", LeaseState::Running)
+          seq_before_kill = stub.seqs_seen.last
+
+          # Hard kill mid-job (SIGKILL on Linux/macOS, TerminateProcess on Windows).
+          child1.kill
+          _ = child1.wait
+
+          # Sandbox orphan remains on disk immediately after kill -9.
+          assert File.exists?(marker_path)
+
+          # Restart agent against the same state and sandbox dir.
+          restart_env = {
+            "GR_KILL9_ROLE"        => "restart",
+            "GR_KILL9_COORD_URL"   => stub.base_url,
+            "GR_KILL9_STATE"       => state_path,
+            "GR_KILL9_SANDBOX_DIR" => sandbox_dir,
+          }
+          child2 = Process.spawn(exe, input: Redirect::Null, output: Redirect::Null, error: Redirect::Null, env: restart_env)
+          assert child2.is_a?(Std::Process::ChildProcess)
+          if child2.is_a?(Std::Process::ChildProcess)
+            st2 = child2.wait
+            assert st2.is_a?(Std::Process::ProcessStatus)
+
+            assert !File.exists?(marker_path)
+            assert !stub.replay_detected
+            assert stub.seqs_seen.last > seq_before_kill
+            assert stub.has_report?("lease_kill9", LeaseState::Ended, "machine_lost")
+          end
+        end
+      end
+    end
+
+    stub.close
+    g.cancel_children
+  end
+
+  FileUtils.rm_rf(tmp)
+end
