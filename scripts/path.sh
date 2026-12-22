@@ -194,11 +194,13 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     break
   fi
   if [ -n "$engine_pid" ] && ! kill -0 "$engine_pid" 2>/dev/null; then
-    wait "$engine_pid" || {
-      echo "gr-engine exited early; container output:" >&2
+    engine_status=0
+    wait "$engine_pid" || engine_status=$?
+    if [ "$engine_status" != "0" ]; then
+      echo "gr-engine exited early (status ${engine_status}); container output:" >&2
       cat "${tmp_dir}/engine.log" >&2 || true
       exit 1
-    }
+    fi
     engine_pid=""
   fi
   sleep 2

@@ -9,6 +9,14 @@ import sandbox/driver::{Driver, SandboxError, Spec}
 import sandbox/egress::{HostEgress}
 import wire/lease::{Lease, Limits}
 
+def progress(message : String) : Nil
+  out = File.open?("/dev/stderr", "w")
+  if out.is_a?(Std::File::FileIO)
+    _ = out.write?("#{message}\n")
+    _ = out.close?
+  end
+end
+
 image = ENV["GOOD_RUNNER_GUEST_IMAGE"]? || ""
 observed = ENV["GOOD_RUNNER_OBSERVED_IP"]? || ""
 if image.empty? || observed.empty?
@@ -20,6 +28,7 @@ if jit.empty?
   puts "missing JIT configuration"
   exit 1
 end
+progress("checking host egress policy")
 egress = HostEgress.new
 unless egress.update_observed_ip(observed)
   puts "unable to establish a safe egress policy"
@@ -33,15 +42,19 @@ if lease_id.empty?
 end
 lease = Lease.new(lease_id, "jwaldrip/good-runner", "linux", "arm64", "vm", image, jit, "2.339.0", 0_i64, limits)
 driver = AppleContainerDriver.new
+progress("starting guest sandbox")
 sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))
 if sandbox.is_a?(SandboxError)
   puts "sandbox start failed: #{sandbox.message}"
   exit 1
 end
+progress("starting guest session")
 stop_ch = Channel(Bool).new(1)
 result = run_guest_session(lease, sandbox, stop_ch, egress) do |event|
   puts "guest event: #{event.ev}"
 end
+progress("guest session ended: #{result.kind}, #{result.detail || ""}")
+progress("destroying guest sandbox")
 destroyed = sandbox.destroy
 if destroyed.is_a?(SandboxError)
   puts "sandbox cleanup failed: #{destroyed.message}"
