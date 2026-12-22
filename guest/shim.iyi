@@ -14,6 +14,8 @@ pub DEFAULT_PROXY_PORT    =     0
 pub DEFAULT_DNS_PORT      =    53
 pub MAX_DNS_PACKET        =  4096
 pub MAX_HELLO_REPLY_BYTES = 65536
+# TEST-NET-1: never a real destination, and denied by the host egress policy.
+pub GUEST_SOURCE_IP = "192.0.2.1"
 
 pub enum ListenKind
   Unix
@@ -126,7 +128,10 @@ pub class GuestShim
         return GuestError.new("write /etc/resolv.conf: #{resolv.message}")
       end
 
-      run_net_cmd("ip", ["route", "replace", "default", "dev", "lo"])!
+      # Without a non-loopback source address the kernel picks 0.0.0.0, and redirected
+      # connections stall once data flows. docker0 only hides this once dockerd has made it.
+      run_net_cmd("ip", ["addr", "replace", "#{GUEST_SOURCE_IP}/32", "dev", "lo"])!
+      run_net_cmd("ip", ["route", "replace", "default", "dev", "lo", "src", GUEST_SOURCE_IP])!
 
       _ = Process.run("update-alternatives", ["--set", "iptables", "/usr/sbin/iptables-legacy"])
       run_net_cmd("iptables-legacy", ["-t", "nat", "-F", "OUTPUT"])!
