@@ -9,7 +9,7 @@ on:
         required: false
         type: choice
         default: path
-        options: [path, local-action, live-console, timeout, annotations]
+        options: [path, local-action, live-console, timeout, annotations, expressions, composite]
       label:
         description: JIT runner label (defaults to good-runner/linux-arm64/<run_id>)
         required: false
@@ -77,6 +77,20 @@ jobs:
   annotations-canary:
     if: ${{ inputs.feature == 'annotations' }}
     uses: ./.github/workflows/path-annotations.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  expressions-canary:
+    if: ${{ inputs.feature == 'expressions' }}
+    uses: ./.github/workflows/path-expressions.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  composite-canary:
+    if: ${{ inputs.feature == 'composite' }}
+    uses: ./.github/workflows/path-composite.yml
     with:
       label: ${{ inputs.label }}
       nonce: ${{ inputs.nonce }}

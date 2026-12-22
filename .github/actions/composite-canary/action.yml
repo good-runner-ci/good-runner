@@ -1,0 +1,23 @@
+name: Composite action canary
+inputs:
+  value:
+    default: default-value
+outputs:
+  result:
+    value: ${{ steps.nested.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - id: node
+      uses: ./.github/actions/local-canary
+      with:
+        value: ${{ inputs.value }}
+    - id: nested
+      if: ${{ steps.node.outputs.result == inputs.value }}
+      uses: ./.github/actions/composite-inner
+      with:
+        value: ${{ steps.node.outputs.result }}
+    - shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: test "$ACTION_PATH" = "$GITHUB_ACTION_PATH"

@@ -1,0 +1,42 @@
+name: Canary Expression Functions
+
+on:
+  workflow_call:
+    inputs:
+      label:
+        required: true
+        type: string
+      nonce:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      label:
+        description: JIT runner label
+        required: true
+        type: string
+      nonce:
+        description: Fresh nonce echoed to the job log
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ${{ inputs.label }}
+    steps:
+      - name: Check expression functions
+        if: ${{ success() && contains('Hello', 'ELL') && startsWith('Hello', 'he') && endsWith('Hello', 'LO') }}
+        env:
+          FORMATTED: ${{ format('{0}-{1}', 'ok', 42) }}
+          JOINED: ${{ join(fromJSON('["one","two"]'), ',') }}
+          ROUND_TRIP: ${{ fromJSON(toJSON(github.event_name)) }}
+          NONCE: ${{ inputs.nonce }}
+        run: |
+          test "$FORMATTED" = ok-42
+          test "$JOINED" = one,two
+          test "$ROUND_TRIP" = workflow_dispatch
+          echo "expressions-canary nonce=$NONCE"
+          echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"
