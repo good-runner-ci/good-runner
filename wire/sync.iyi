@@ -1,0 +1,94 @@
+# Machine sync HTTP API payloads.
+module wire/sync
+
+import std/json::{JSON, serializable}
+import wire/lease::{Lease, LeaseState}
+
+pub PROTO_VERSION = 1
+
+pub struct Offer
+  getter os : String
+  getter arch : String
+  getter isolation : String
+  getter driver : String
+
+  def initialize(
+    @os : String,
+    @arch : String,
+    @isolation : String,
+    @driver : String,
+  )
+  end
+
+  derive serializable
+end
+
+pub struct LeaseReport
+  getter id : String
+  getter state : LeaseState
+  @[JSON::Field(emit_null: false)]
+  getter detail : String? = nil
+
+  def initialize(@id : String, @state : LeaseState, @detail : String? = nil)
+  end
+
+  derive serializable
+end
+
+pub struct SyncRequest
+  getter proto : Int32 = PROTO_VERSION
+  getter agent_version : String
+  getter offers : Array(Offer)
+  getter slots_free : Int32
+  getter draining : Bool
+  getter leases : Array(LeaseReport)
+
+  def initialize(
+    @agent_version : String,
+    @offers : Array(Offer),
+    @slots_free : Int32,
+    @draining : Bool,
+    @leases : Array(LeaseReport),
+    @proto : Int32 = PROTO_VERSION,
+  )
+  end
+
+  derive serializable
+end
+
+pub struct UpdateInfo
+  getter version : String
+  getter url : String
+  getter sha256 : String
+  getter signature : String
+
+  def initialize(
+    @version : String,
+    @url : String,
+    @sha256 : String,
+    @signature : String,
+  )
+  end
+
+  derive serializable
+end
+
+pub struct SyncResponse
+  getter retry_ms : Int32
+  getter observed_ip : String
+  getter start : Array(Lease)
+  getter stop : Array(String)
+  @[JSON::Field(emit_null: false)]
+  getter update : UpdateInfo? = nil
+
+  def initialize(
+    @retry_ms : Int32,
+    @observed_ip : String,
+    @start : Array(Lease),
+    @stop : Array(String),
+    @update : UpdateInfo? = nil,
+  )
+  end
+
+  derive serializable
+end

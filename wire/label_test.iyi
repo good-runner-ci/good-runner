@@ -1,0 +1,56 @@
+module wire/label_test
+
+import wire/label::{Arch, Label, LabelError, OS, PREFIX, SEPARATOR}
+
+test "parses valid labels with and without slug" do
+  a = Label.parse("good-runner/linux-arm64/123456")
+  assert a.is_a?(Label)
+  if a.is_a?(Label)
+    assert a.os == OS::Linux
+    assert a.arch == Arch::Arm64
+    assert a.run_id == 123456_i64
+    assert a.slug.nil?
+    assert a.to_s == "good-runner/linux-arm64/123456"
+  end
+
+  b = Label.parse("good-runner/macos-arm64/9876543210/canary")
+  assert b.is_a?(Label)
+  if b.is_a?(Label)
+    assert b.os == OS::Macos
+    assert b.arch == Arch::Arm64
+    assert b.run_id == 9876543210_i64
+    assert b.slug == "canary"
+    assert b.to_s == "good-runner/macos-arm64/9876543210/canary"
+  end
+
+  c = Label.parse("good-runner/windows-x64/42")
+  assert c.is_a?(Label)
+  if c.is_a?(Label)
+    assert c.os == OS::Windows
+    assert c.arch == Arch::X64
+    assert c.run_id == 42_i64
+  end
+end
+
+test "rejects invalid labels" do
+  bad = [
+    "",
+    "ubuntu-latest",
+    "good-runner/linux-arm64",
+    "good-runner/linux-arm64/0",
+    "good-runner/linux-arm64/-5",
+    "good-runner/linux-arm64/notanumber",
+    "good-runner/freebsd-arm64/123",
+    "good-runner/linux-riscv64/123",
+    "good-runner/linux/123",
+    "good-runner/linux-arm64/123/",
+    "good-runner/linux-arm64/123/has space",
+    "good-runner/linux-arm64/123/a/extra",
+  ]
+  bad.each do |raw|
+    res = Label.parse(raw)
+    assert res.is_a?(LabelError)
+  end
+  assert PREFIX == "good-runner"
+  assert SEPARATOR == "/"
+end
