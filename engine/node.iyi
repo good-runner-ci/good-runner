@@ -6,7 +6,6 @@ import std/path::{Path}
 import std/env::{ENV}
 import std/process::{Process, ProcessError, ProcessStatus, Redirect}
 import engine/commands::{CommandProcessor}
-import engine/platform::{path_separator}
 
 pub struct NodeError
   getter message : String
@@ -169,7 +168,8 @@ private def find_node_binary : String | NodeError
     return explicit if !explicit.empty? && File.exists?(explicit)
   end
   path_env = ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  path_env.split(path_separator).each do |dir|
+  separator = {% if flag?(:win32) %} ';' {% else %} ':' {% end %}
+  path_env.split(separator).each do |dir|
     next if dir.empty?
     node_name = {% if flag?(:win32) %} "node.exe" {% else %} "node" {% end %}
     cand = Path[dir, node_name].to_s

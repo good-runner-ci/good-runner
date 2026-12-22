@@ -7,7 +7,6 @@ import std/path::{Path}
 import std/env::{ENV}
 import std/process::{Process, ProcessError, ProcessStatus, Redirect}
 import engine/commands::{CommandProcessor}
-import engine/platform::{path_separator}
 
 pub struct ShellError
   getter message : String
@@ -216,7 +215,8 @@ end
 
 private def find_on_path(bin : String) : String?
   path_env = ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  path_env.split(path_separator).each do |dir|
+  separator = {% if flag?(:win32) %} ';' {% else %} ':' {% end %}
+  path_env.split(separator).each do |dir|
     next if dir.empty?
     executable = {% if flag?(:win32) %} "#{bin}.exe" {% else %} bin {% end %}
     cand = Path[dir, executable].to_s
