@@ -88,6 +88,10 @@ test "GitHubApiClient signs App JWT, scopes installation token to one repo, and 
         elsif req.method == "GET" && req.path == "/repos/octo/demo/collaborators/jwaldrip/permission"
           saw_maintainer_check = auth == "Bearer " + "stub_r_1"
           Response.new(200, %({"permission":"admin"}), {"Content-Type" => "application/json"})
+        elsif req.method == "GET" && req.path == "/repos/octo/demo/collaborators/maintainer/permission"
+          Response.new(200, %({"permission":"write","role_name":"maintain"}), {"Content-Type" => "application/json"})
+        elsif req.method == "GET" && req.path == "/repos/octo/demo/collaborators/writer/permission"
+          Response.new(200, %({"permission":"write","role_name":"write"}), {"Content-Type" => "application/json"})
         else
           Response.new(404, "not found")
         end
@@ -105,6 +109,8 @@ test "GitHubApiClient signs App JWT, scopes installation token to one repo, and 
     assert jobs.size == 1
     assert jobs[0].github_job_id == 888_i64
     assert client.maintainer?("octo/demo", 999_i64, 777_i64, "jwaldrip").or_panic
+    assert client.maintainer?("octo/demo", 999_i64, 777_i64, "maintainer").or_panic
+    assert !client.maintainer?("octo/demo", 999_i64, 777_i64, "writer").or_panic
 
     listener.close
 

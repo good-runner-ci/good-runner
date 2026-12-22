@@ -153,8 +153,7 @@ CREATE TABLE leases (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   CHECK ((state = 'ended' AND end_reason IS NOT NULL) OR (state <> 'ended' AND end_reason IS NULL))
 );
-CREATE UNIQUE INDEX leases_one_live_hinted_job_idx ON leases (hinted_job_id) WHERE state <> 'ended' AND actual_job_id IS NULL;
-CREATE UNIQUE INDEX leases_one_live_actual_job_idx ON leases (actual_job_id) WHERE state <> 'ended' AND actual_job_id IS NOT NULL;
+CREATE UNIQUE INDEX leases_one_live_effective_job_idx ON leases ((COALESCE(actual_job_id, hinted_job_id))) WHERE state <> 'ended';
 CREATE INDEX leases_machine_live_idx ON leases (machine_id) WHERE state <> 'ended';
 CREATE INDEX leases_repo_unapproved_live_idx ON leases (repo_id) WHERE state <> 'ended' AND approved_lease = FALSE;
 
@@ -162,6 +161,8 @@ CREATE TABLE webhook_deliveries (
   delivery_id TEXT PRIMARY KEY,
   event TEXT NOT NULL,
   action TEXT NOT NULL DEFAULT '',
+  payload TEXT NOT NULL,
+  processed BOOLEAN NOT NULL DEFAULT FALSE,
   received_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 

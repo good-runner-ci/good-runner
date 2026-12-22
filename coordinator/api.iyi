@@ -107,26 +107,23 @@ pub class GoogleOidcTickVerifier
 
   private def key_for_kid(kid : String) : RsaPublicKey?
     now = Time.utc.to_unix
-    cached = @cache.get do |state|
-      now < state.expires_at ? state.keys[kid]? : nil
-    end
-    if cached.is_a?(Tuple(String, String))
-      return parse_rsa_jwk(cached[0], cached[1])
-    end
-
-    resp = HTTP.get(@jwks_url)
-    return nil unless resp.is_a?(Response) && resp.status >= 200 && resp.status < 300
-    body_text = resp.body
-
     found = @cache.get do |state|
-      parsed_any = JSON.parse?(body_text)
+      if now < state.expires_at
+        next state.keys[kid]?
+      end
+
+      # Negative-cache failures as well, and serialize refreshes under the cache lock.
+      state.expires_at = now + 30_i64
+      state.keys.clear
+      resp = HTTP.get(@jwks_url)
+      next nil.as(Tuple(String, String)?) unless resp.is_a?(Response) && resp.status >= 200 && resp.status < 300
+      parsed_any = JSON.parse?(resp.body)
       parsed = parsed_any ? parsed_any.as_h? : nil
       next nil.as(Tuple(String, String)?) if parsed.nil?
       keys_val = parsed["keys"]?
       keys_arr = keys_val ? keys_val.as_a? : nil
       next nil.as(Tuple(String, String)?) if keys_arr.nil?
 
-      state.keys.clear
       keys_arr.each do |item|
         kobj = item.as_h?
         next unless kobj
@@ -329,6 +326,13 @@ pub def api_routes(
       end
     end
 
+    offered_ids = start_leases.map { |lease| lease.id }
+    allowed_result = store.authorized_offer_ids(ctx, offered_ids, clock.utc_now)
+    allowed_ids = case allowed_result
+                  in DBError       then next allowed_result
+                  in Array(String) then allowed_result
+                  end
+    start_leases = start_leases.select { |lease| allowed_ids.includes?(lease.id) }
     env.json(SyncResponse.new(config.sync_retry_ms, observed_ip, start_leases, stop_ids))
   end
 

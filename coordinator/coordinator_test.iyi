@@ -78,6 +78,7 @@ end
 class StubGitHubState
   property next_runner_id : Int64 = 5500_i64
   property fail_jit : Bool = false
+  property repo_private : Bool = false
   property deleted_runners : Array(Int64) = [] of Int64
   property jit_requests : Array(String) = [] of String
   property queued_jobs_json : String = %({"workflow_runs":[]})
@@ -152,6 +153,9 @@ def serve_stub_github(listener : IyiSocket, state : Mutex(StubGitHubState)) : Ni
         _ = state.lock { |s| s.deleted_runners << rid }
       end
       Response.new(204, "")
+    elsif req.method == "GET" && req.path.starts_with?("/repos/") && req.path.split('/').size == 4
+      private_repo = state.get { |s| s.repo_private }
+      Response.new(200, private_repo == true ? %({"private":true}) : %({"private":false}), {"Content-Type" => "application/json"})
     elsif req.method == "GET" && req.path.ends_with?("/actions/runs")
       payload = state.get { |s| s.queued_jobs_json }
       Response.new(200, payload.is_a?(String) ? payload : %({"workflow_runs":[]}), {"Content-Type" => "application/json"})
@@ -478,6 +482,17 @@ def run_test_private_repo_and_gates(store : Store) : Nil
     s8 = dispatch(handler, signed_sync_request(mach2.id, seed2, clock.utc_now.to_unix, 2_i64, SyncRequest.new("0.1.0", vm_x64, 1, false, [] of LeaseReport))).response
     assert SyncResponse.from_json(s8.body).start.size == 1
 
+    # A stale public snapshot cannot authorize work after GitHub makes the repo private.
+    store.db.exec("UPDATE leases SET state = 'ended', end_reason = 'completed', ended_at = $1 WHERE repo_id = 3002 AND state <> 'ended'", clock.utc_now).or_panic
+    store.db.exec("UPDATE jobs SET status = 'completed' WHERE repo_id = 3002").or_panic
+    stale_wh = workflow_job_webhook(3002_i64, "org/public-repo", false, 4001_i64, 7005_i64, 9105_i64, "queued", ["good-runner/linux-x64/9105"])
+    assert post_signed_webhook(handler, webhook_secret, "d-pub-stale", "workflow_job", stale_wh).status_code == 202
+    _ = gh_state.lock { |s| s.repo_private = true }
+    stale = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 8_i64, SyncRequest.new("0.1.0", host_offers, 1, false, [] of LeaseReport))).response
+    assert SyncResponse.from_json(stale.body).start.empty?
+    assert store.db.query_one("SELECT private FROM repos WHERE github_id = 3002", as: Bool).or_panic
+    assert store.db.query_one("SELECT public_help_accepted_at IS NULL FROM repos WHERE github_id = 3002", as: Bool).or_panic
+
     gh_listener.close
   end
   puts "  ok - unapproved machine gets nothing from private repo, and public help / allowlist / bare-metal gates hold"
@@ -596,6 +611,16 @@ def run_test_webhook_security(store : Store) : Nil
     assert row[0] == true
     assert row[1].nil?
 
+    # A delivery saved before an interrupted handler is replayed by the sweep.
+    archived = %({"action":"archived","repository":{"id":7701,"full_name":"jwaldrip/bad-label","private":true}})
+    store.db.exec(
+      "INSERT INTO webhook_deliveries (delivery_id, event, action, payload) VALUES ($1, $2, $3, $4)",
+      "d-pending", "repository", "archived", archived
+    ).or_panic
+    scheduler.tick(clock.utc_now).or_panic
+    assert store.db.query_one("SELECT state FROM repos WHERE github_id = 7701", as: String).or_panic == "deleted"
+    assert store.db.query_one("SELECT processed FROM webhook_deliveries WHERE delivery_id = 'd-pending'", as: Bool).or_panic
+
     gh_listener.close
   end
   puts "  ok - webhook rejects bad HMAC, logs invalid label setup error, and clears public help on privatize"
@@ -646,7 +671,7 @@ def run_test_omitted_lease_tick_and_backoff(store : Store) : Nil
     deleted = gh_state.get { |s| s.deleted_runners.size }
     assert deleted == 1
 
-    # 2. /internal/tick auth check + 3 consecutive expiries pause machine
+    # 2. /internal/tick auth check + an omission and two expiries pause the machine
     unauth_tick = dispatch(handler, json_request("POST", "/internal/tick", "{}", {"Authorization" => "Bearer " + "wrong"})).response
     assert unauth_tick.status_code == 401
 
@@ -654,19 +679,12 @@ def run_test_omitted_lease_tick_and_backoff(store : Store) : Nil
     clock.advance(61_i64)
     ok_tick1 = dispatch(handler, json_request("POST", "/internal/tick", "{}", {"Authorization" => "Bearer " + "tick-ok"})).response
     assert ok_tick1.status_code == 204
-    assert must_machine(store, mach.id).consecutive_no_shows == 1
+    assert must_machine(store, mach.id).consecutive_no_shows == 2
     assert !must_machine(store, mach.id).paused
 
-    # Claim again and expire #2
+    # Claim again and expire #2, reaching the three-no-show threshold.
     s3 = SyncResponse.from_json(dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 3_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response.body)
     assert s3.start.size == 1
-    clock.advance(61_i64)
-    assert dispatch(handler, json_request("POST", "/internal/tick", "{}", {"Authorization" => "Bearer " + "tick-ok"})).response.status_code == 204
-    assert must_machine(store, mach.id).consecutive_no_shows == 2
-
-    # Claim again and expire #3 -> machine pauses!
-    s4 = SyncResponse.from_json(dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 4_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response.body)
-    assert s4.start.size == 1
     clock.advance(61_i64)
     assert dispatch(handler, json_request("POST", "/internal/tick", "{}", {"Authorization" => "Bearer " + "tick-ok"})).response.status_code == 204
     paused_mach = must_machine(store, mach.id)
@@ -704,7 +722,7 @@ def run_test_omitted_lease_tick_and_backoff(store : Store) : Nil
 
     gh_listener.close
   end
-  puts "  ok - omitted offered lease requeues, tick expires and pauses after 3 no-shows, tick heals missed webhook, and GitHub failure backs off"
+  puts "  ok - omitted offers count toward the no-show pause, tick heals missed webhook, and GitHub failure backs off"
 end
 
 def run_test_long_poll_wakeup(store : Store) : Nil
@@ -752,6 +770,21 @@ def run_test_long_poll_wakeup(store : Store) : Nil
     parsed = SyncResponse.from_json(resp.body)
     assert parsed.start.size == 1
     assert parsed.start[0].repo == "jwaldrip/lp-repo"
+
+    # A replay that freezes the machine while another sync waits cannot release work.
+    g.spawn(unit: :same) do
+      sleep(150)
+      replay = signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 1_i64, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))
+      _ = dispatch(handler, replay)
+      wh = workflow_job_webhook(9502_i64, "jwaldrip/lp-repo", false, 9501_i64, 9505_i64, 9506_i64, "queued", ["good-runner/linux-arm64/9506"])
+      _ = post_signed_webhook(handler, secret, "d-lp-2", "workflow_job", wh)
+      0
+    end
+    waiting = SyncRequest.new("0.1.0", offers, 1, false, [LeaseReport.new(parsed.start[0].id, LeaseState::Started, nil)])
+    frozen_response = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 2_i64, waiting)).response
+    assert frozen_response.status_code == 200
+    assert SyncResponse.from_json(frozen_response.body).start.empty?
+    assert must_machine(store, mach.id).state == "frozen"
 
     gh_listener.close
   end

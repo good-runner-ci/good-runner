@@ -47,6 +47,30 @@ variable "github_app_client_id" {
   default     = ""
 }
 
+variable "pilot_logins" {
+  description = "Comma-separated GitHub logins allowed to participate in the pilot."
+  type        = string
+  default     = ""
+}
+
+variable "runner_version" {
+  description = "GitHub runner version offered to machines."
+  type        = string
+  default     = ""
+}
+
+variable "linux_arm64_image" {
+  description = "Digest-pinned Linux arm64 runner image."
+  type        = string
+  default     = ""
+}
+
+variable "linux_x64_image" {
+  description = "Digest-pinned Linux x64 runner image."
+  type        = string
+  default     = ""
+}
+
 variable "db_deletion_protection" {
   description = "Whether Cloud SQL deletion protection is enabled."
   type        = bool

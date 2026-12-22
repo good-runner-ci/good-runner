@@ -64,23 +64,52 @@ pub def process_webhook(
   end
 
   action = str_field(obj, "action")
-  inserted = store.record_webhook_delivery(delivery_id, event, action)!
-  unless inserted
-    return WebhookOutcome::Duplicate
-  end
+  _ = store.db.exec(
+    "INSERT INTO webhook_deliveries (delivery_id, event, action, payload) VALUES ($1, $2, $3, $4) " \
+    "ON CONFLICT (delivery_id) DO NOTHING",
+    delivery_id, event, action, raw_body
+  )!
+  outcome = nil.as(WebhookOutcome | WebhookError | DBError | Nil)
+  lock_result = store.db.transaction do |tx|
+    conn = tx.connection
+    _ = conn.exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", delivery_id)!
+    existing = conn.query_one?(
+      "SELECT event, payload, processed FROM webhook_deliveries WHERE delivery_id = $1",
+      delivery_id, as: Tuple(String, String, Bool)
+    )!
+    if existing
+      old_event, old_payload, processed = existing
+      if old_event != event || old_payload != raw_body
+        outcome = WebhookError.new(409, "delivery id reused with different event or payload")
+        next
+      end
+      if processed
+        outcome = WebhookOutcome::Duplicate
+        next
+      end
+    else
+      outcome = WebhookError.new(500, "webhook delivery disappeared")
+      next
+    end
 
-  case event
-  when "workflow_job"
-    handle_workflow_job(store, obj, action, now)
-  when "installation"
-    handle_installation(store, obj, action, now)
-  when "installation_repositories"
-    handle_installation_repositories(store, obj, action, now)
-  when "repository"
-    handle_repository(store, obj, action, now)
-  else
-    WebhookOutcome::Ignored
+    outcome = case event
+              when "workflow_job"
+                handle_workflow_job(store, obj, action, now)
+              when "installation"
+                handle_installation(store, obj, action, now)
+              when "installation_repositories"
+                handle_installation_repositories(store, obj, action, now)
+              when "repository"
+                handle_repository(store, obj, action, now)
+              else
+                WebhookOutcome::Ignored
+              end
+    if outcome.is_a?(WebhookOutcome) || outcome.is_a?(WebhookError)
+      _ = conn.exec("UPDATE webhook_deliveries SET processed = TRUE WHERE delivery_id = $1", delivery_id)!
+    end
   end
+  return lock_result if lock_result.is_a?(DBError)
+  outcome || WebhookError.new(500, "webhook processing did not produce an outcome")
 end
 
 private def handle_workflow_job(store : Store, obj : Hash(String, Any), action : String, now : Time) : WebhookOutcome | WebhookError | DBError
@@ -131,8 +160,10 @@ private def handle_workflow_job(store : Store, obj : Hash(String, Any), action :
     end
     case parsed = Label.parse(raw_lbl)
     in Label
-      matched_label = parsed
-      break
+      if parsed.run_id == run_id
+        matched_label = parsed
+        break
+      end
     in Error
       nil
     end
@@ -192,7 +223,7 @@ private def handle_workflow_job(store : Store, obj : Hash(String, Any), action :
     end
   elsif status == "completed"
     if rname = runner_name
-      store.rebind_lease_on_job_start(rname, job_id, run_id, repo_id, now)!
+      store.complete_lease_from_github(rname, job_id, run_id, repo_id, conclusion, now)!
     end
   end
 

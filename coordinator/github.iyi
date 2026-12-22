@@ -84,6 +84,12 @@ pub trait GitHubClient
     run_id : Int64,
   ) : Array(RemoteWorkflowJob) | GitHubError
 
+  abstract def repository_public?(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+  ) : Bool | GitHubError
+
   abstract def maintainer?(
     repo_full_name : String,
     installation_id : Int64,
@@ -234,26 +240,34 @@ pub class GitHubApiClient
     repo_id : Int64,
   ) : Array(RemoteWorkflowJob) | GitHubError
     token = create_installation_token(installation_id, repo_id, {"actions" => "read"})!
-    runs_url = "#{@api_url}/repos/#{repo_full_name}/actions/runs?status=queued&per_page=20"
-    runs_resp = request_github("GET", runs_url, token, "")!
-    if runs_resp.status < 200 || runs_resp.status >= 300
-      return GitHubError.new(runs_resp.status, "list queued runs failed (#{runs_resp.status}): #{clip_body(runs_resp.body)}")
-    end
-    parsed = JSON.parse?(runs_resp.body)
-    obj = parsed ? parsed.as_h? : nil
-    runs_val = obj ? obj["workflow_runs"]? : nil
-    runs_arr = runs_val ? runs_val.as_a? : nil
-    return [] of RemoteWorkflowJob if runs_arr.nil?
-
     collected = [] of RemoteWorkflowJob
-    runs_arr.each do |run_any|
-      run_obj = run_any.as_h?
-      next unless run_obj
-      run_id_val = run_obj["id"]?
-      run_id = run_id_val ? (run_id_val.as_i64? || 0_i64) : 0_i64
-      next if run_id <= 0_i64
-      jobs = list_jobs_with_token(repo_full_name, token, run_id)!
-      jobs.each { |j| collected << j }
+    seen_runs = [] of Int64
+    ["queued", "in_progress"].each do |status|
+      page = 1
+      loop do
+        runs_url = "#{@api_url}/repos/#{repo_full_name}/actions/runs?status=#{status}&per_page=100&page=#{page}"
+        runs_resp = request_github("GET", runs_url, token, "")!
+        if runs_resp.status < 200 || runs_resp.status >= 300
+          return GitHubError.new(runs_resp.status, "list workflow runs failed (#{runs_resp.status}): #{clip_body(runs_resp.body)}")
+        end
+        parsed = JSON.parse?(runs_resp.body)
+        obj = parsed ? parsed.as_h? : nil
+        runs_val = obj ? obj["workflow_runs"]? : nil
+        runs_arr = runs_val ? runs_val.as_a? : nil
+        break if runs_arr.nil? || runs_arr.empty?
+        runs_arr.each do |run_any|
+          run_obj = run_any.as_h?
+          next unless run_obj
+          run_id_val = run_obj["id"]?
+          run_id = run_id_val ? (run_id_val.as_i64? || 0_i64) : 0_i64
+          next if run_id <= 0_i64 || seen_runs.includes?(run_id)
+          seen_runs << run_id
+          jobs = list_jobs_with_token(repo_full_name, token, run_id)!
+          jobs.each { |j| collected << j }
+        end
+        break if runs_arr.size < 100
+        page = page + 1
+      end
     end
     collected
   end
@@ -266,6 +280,25 @@ pub class GitHubApiClient
   ) : Array(RemoteWorkflowJob) | GitHubError
     token = create_installation_token(installation_id, repo_id, {"actions" => "read"})!
     list_jobs_with_token(repo_full_name, token, run_id)
+  end
+
+  def repository_public?(
+    repo_full_name : String,
+    installation_id : Int64,
+    repo_id : Int64,
+  ) : Bool | GitHubError
+    token = create_installation_token(installation_id, repo_id, {"metadata" => "read"})!
+    resp = request_github("GET", "#{@api_url}/repos/#{repo_full_name}", token, "")!
+    if resp.status < 200 || resp.status >= 300
+      return GitHubError.new(resp.status, "repository visibility lookup failed")
+    end
+    parsed = JSON.parse?(resp.body)
+    obj = parsed ? parsed.as_h? : nil
+    private_value = obj ? obj["private"]? : nil
+    return GitHubError.new(0, "repository visibility missing") if private_value.nil?
+    value = private_value.as_bool?
+    return GitHubError.new(0, "repository visibility invalid") if value.nil?
+    !value
   end
 
   def maintainer?(
@@ -288,43 +321,49 @@ pub class GitHubApiClient
     obj = parsed ? parsed.as_h? : nil
     perm_val = obj ? obj["permission"]? : nil
     perm = perm_val ? (perm_val.as_s? || "") : ""
-    perm == "admin" || perm == "maintain"
+    role_val = obj ? obj["role_name"]? : nil
+    role = role_val ? (role_val.as_s? || "") : ""
+    perm == "admin" || role == "maintain"
   end
 
   private def list_jobs_with_token(repo_full_name : String, token : String, run_id : Int64) : Array(RemoteWorkflowJob) | GitHubError
-    url = "#{@api_url}/repos/#{repo_full_name}/actions/runs/#{run_id}/jobs?filter=latest&per_page=50"
-    resp = request_github("GET", url, token, "")!
-    if resp.status < 200 || resp.status >= 300
-      return GitHubError.new(resp.status, "list run jobs failed (#{resp.status}): #{clip_body(resp.body)}")
-    end
-    parsed = JSON.parse?(resp.body)
-    obj = parsed ? parsed.as_h? : nil
-    jobs_val = obj ? obj["jobs"]? : nil
-    jobs_arr = jobs_val ? jobs_val.as_a? : nil
-    return [] of RemoteWorkflowJob if jobs_arr.nil?
-
     out = [] of RemoteWorkflowJob
-    jobs_arr.each do |job_any|
-      job_obj = job_any.as_h?
-      next unless job_obj
-      jid = json_i64(job_obj, "id", 0_i64)
-      jrun = json_i64(job_obj, "run_id", run_id)
-      jname = json_str(job_obj, "name")
-      jstatus = json_str(job_obj, "status")
-      jconc = json_opt_str(job_obj, "conclusion")
-      jrunner = json_opt_str(job_obj, "runner_name")
-      labels = [] of String
-      if lbl_val = job_obj["labels"]?
-        if lbl_arr = lbl_val.as_a?
-          lbl_arr.each do |lbl_any|
-            if s = lbl_any.as_s?
-              labels << s
+    page = 1
+    loop do
+      url = "#{@api_url}/repos/#{repo_full_name}/actions/runs/#{run_id}/jobs?filter=latest&per_page=100&page=#{page}"
+      resp = request_github("GET", url, token, "")!
+      if resp.status < 200 || resp.status >= 300
+        return GitHubError.new(resp.status, "list run jobs failed (#{resp.status}): #{clip_body(resp.body)}")
+      end
+      parsed = JSON.parse?(resp.body)
+      obj = parsed ? parsed.as_h? : nil
+      jobs_val = obj ? obj["jobs"]? : nil
+      jobs_arr = jobs_val ? jobs_val.as_a? : nil
+      break if jobs_arr.nil? || jobs_arr.empty?
+      jobs_arr.each do |job_any|
+        job_obj = job_any.as_h?
+        next unless job_obj
+        jid = json_i64(job_obj, "id", 0_i64)
+        jrun = json_i64(job_obj, "run_id", run_id)
+        jname = json_str(job_obj, "name")
+        jstatus = json_str(job_obj, "status")
+        jconc = json_opt_str(job_obj, "conclusion")
+        jrunner = json_opt_str(job_obj, "runner_name")
+        labels = [] of String
+        if lbl_val = job_obj["labels"]?
+          if lbl_arr = lbl_val.as_a?
+            lbl_arr.each do |lbl_any|
+              if s = lbl_any.as_s?
+                labels << s
+              end
             end
           end
         end
+        next if jid <= 0_i64 || jstatus.empty?
+        out << RemoteWorkflowJob.new(jid, jrun, jname, jstatus, jconc, labels, jrunner)
       end
-      next if jid <= 0_i64 || jstatus.empty?
-      out << RemoteWorkflowJob.new(jid, jrun, jname, jstatus, jconc, labels, jrunner)
+      break if jobs_arr.size < 100
+      page = page + 1
     end
     out
   end

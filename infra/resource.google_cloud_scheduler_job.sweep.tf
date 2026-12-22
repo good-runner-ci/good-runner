@@ -9,11 +9,11 @@ resource "google_cloud_scheduler_job" "sweep" {
 
   http_target {
     http_method = "POST"
-    uri         = "${google_cloud_run_v2_service.coordinator[0].uri}/internal/sweep"
+    uri         = "${google_cloud_run_v2_service.coordinator[0].uri}/internal/tick"
 
     oidc_token {
       service_account_email = google_service_account.accounts["scheduler"].email
-      audience              = google_cloud_run_v2_service.coordinator[0].uri
+      audience              = var.public_base_url
     }
   }
 

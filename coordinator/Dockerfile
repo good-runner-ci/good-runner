@@ -20,7 +20,8 @@ COPY coordinator ./coordinator
 COPY cmd/coordinator ./cmd/coordinator
 COPY db ./db
 
-RUN iyi mod tidy --check \
+RUN mkdir -p /out \
+  && iyi mod tidy --check \
   && iyi build cmd/coordinator/main.iyi -o /out/coordinator --no-color
 
 FROM ubuntu:24.04
