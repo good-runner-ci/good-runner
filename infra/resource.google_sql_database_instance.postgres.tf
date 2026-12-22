@@ -34,6 +34,6 @@ resource "google_sql_database" "good_runner" {
 resource "google_sql_user" "coordinator" {
   project  = var.project_id
   instance = google_sql_database_instance.postgres.name
-  name     = trimsuffix(google_service_account.accounts["coordinator"].email, ".gserviceaccount.com")
-  type     = "CLOUD_IAM_SERVICE_ACCOUNT"
+  name     = "coordinator"
+  type     = "BUILT_IN"
 }
