@@ -374,7 +374,7 @@ pub struct DnsResponder
                 tcp_answer = query_tcp(host, port, safe_query, msg.id, qname, qtype, qclass)
                 return tcp_answer unless tcp_answer.nil?
               else
-                return got[0]
+                return got[0] if safe_dns_response?(got[0])
               end
             end
           end
@@ -407,8 +407,38 @@ pub struct DnsResponder
     return nil unless answer.is_a?(DnsMessage) && answer.id == id &&
                       (answer.flags & 0xFA00) == 0x8000 &&
                       answer.question_name == name && answer.question_type == qtype &&
-                      answer.question_class == qclass
+                      answer.question_class == qclass && safe_dns_response?(packet)
     packet
+  end
+
+  private def self.safe_dns_response?(packet : Bytes) : Bool
+    return false if packet.size < 12
+    question = DnsMessage.read_name(packet, 12)
+    return false if question.nil?
+    at = question[1] + 4
+    return false if at > packet.size
+    count = (packet[6].to_i32 << 8) | packet[7].to_i32
+    count = count + ((packet[8].to_i32 << 8) | packet[9].to_i32)
+    count = count + ((packet[10].to_i32 << 8) | packet[11].to_i32)
+    count.times do
+      name = DnsMessage.read_name(packet, at)
+      return false if name.nil?
+      at = name[1]
+      return false if at + 10 > packet.size
+      type = (packet[at].to_i32 << 8) | packet[at + 1].to_i32
+      length = (packet[at + 8].to_i32 << 8) | packet[at + 9].to_i32
+      at = at + 10
+      return false if at + length > packet.size
+      if type == DnsRecord::A
+        return false unless length == 4
+        ip = IP.v4(packet[at], packet[at + 1], packet[at + 2], packet[at + 3])
+        return false unless ip.global? && !ip.private? && !ip.loopback? && !ip.link_local? && !ip.multicast? && !ip.reserved? && !ip.unspecified?
+      elsif type == DnsRecord::AAAA
+        return false
+      end
+      at = at + length
+    end
+    at == packet.size
   end
 
   private def self.read_tcp_bytes(sock : IyiSocket, size : Int32) : Bytes?

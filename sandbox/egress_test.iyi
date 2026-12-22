@@ -155,6 +155,29 @@ test "DNS excludes private IPv4 answers" do
   end
 end
 
+test "DNS refuses private addresses in additional records" do
+  dns = UdpSocket.bind("127.0.0.1", 0)
+  defer dns.close
+  port = dns.local_port
+  conf = ResolvConf.new(nameservers: ["127.0.0.1:#{port}"], search: [] of String, ndots: 1, timeout_ms: 2000, attempts: 1)
+  resolver = Resolver.from_config(conf, "")
+  group do |g|
+    g.spawn(unit: :same) do
+      received = dns.receive_from(4096).or_panic
+      question = DnsMessage.parse(received[0]).or_panic
+      answer = DnsResponder.build_response(question.id, question.flags, question.question_name, question.question_type, question.question_class, DnsMessage::RCODE_NOERROR, [IPv4Address.new(10_u8, 1_u8, 2_u8, 3_u8)])
+      answer[7] = 0_u8
+      answer[11] = 1_u8
+      _ = dns.send_to(answer, received[1], received[2])
+      0
+    end
+    query = DnsMessage.query(0x2345_u16, "example.com", DnsRecord::TXT)
+    response = DnsResponder.resolve_wire(query, resolver, ["127.0.0.1:#{port}"])
+    parsed = DnsMessage.parse(response).or_panic
+    assert parsed.rcode != DnsMessage::RCODE_NOERROR
+  end
+end
+
 test "truncated DNS UDP replies are retried over TCP" do
   tcp = IyiSocket.listen("127.0.0.1", 0)
   defer tcp.close
