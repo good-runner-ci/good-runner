@@ -56,3 +56,32 @@ jobs:
           scope: installer-${{ matrix.os }}
       - name: Install and register service
         run: packaging/test-service.sh
+
+  service-windows:
+    name: Install and register (windows-2022)
+    runs-on: windows-2022
+    env:
+      IYI_VERSION: 0.22.0
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $prefix = Join-Path $env:RUNNER_TEMP 'iyi'
+          $script = Join-Path $env:RUNNER_TEMP 'install-iyi.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iyilang/iyi/v$($env:IYI_VERSION)/install.ps1" -OutFile $script
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      - name: Fetch dependencies
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: installer-windows
+      - name: Install and register startup task
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/test-service.ps1

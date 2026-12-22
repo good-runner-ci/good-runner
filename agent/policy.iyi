@@ -3,6 +3,20 @@ module agent/policy
 
 import std/file::{File}
 
+pub def valid_policy(raw : String) : Bool
+  fields = raw.strip.split(' ')
+  return false if fields.empty?
+  if fields[0] == "pause" || fields[0] == "drain"
+    return fields.size == 1
+  end
+  return false unless fields[0] == "run"
+  return true if fields.size == 1
+  return false unless fields.size == 3
+  start_hour = parse_hour(fields[1])
+  end_hour = parse_hour(fields[2])
+  !start_hour.nil? && !end_hour.nil? && start_hour != end_hour
+end
+
 # Missing policy means the default, available at every hour. A policy that
 # exists but is unreadable or malformed fails closed. Hours are UTC, with an
 # inclusive start and exclusive end; a range may cross midnight.
@@ -10,8 +24,8 @@ pub def policy_allows_jobs(path : String, now : Int64) : Bool
   return true unless File.exists?(path)
   raw = File.read?(path)
   return false unless raw.is_a?(String)
+  return false unless valid_policy(raw)
   fields = raw.strip.split(' ')
-  return false if fields.empty?
   return false if fields[0] == "pause" || fields[0] == "drain"
   return false unless fields[0] == "run"
   return true if fields.size == 1
