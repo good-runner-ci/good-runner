@@ -46,7 +46,7 @@ jobs:
         with:
           scope: fmt
       - name: Check formatting
-        run: iyi fmt --check wire sandbox
+        run: iyi fmt --check wire sandbox engine cmd
 
   check:
     name: Check
@@ -76,9 +76,39 @@ jobs:
           scope: check
       - name: Type-check modules
         run: |
-          for f in wire/*.iyi sandbox/driver.iyi; do
+          for f in wire/*.iyi sandbox/driver.iyi engine/*.iyi cmd/gr_engine/main.iyi; do
+            case "$f" in *_test.iyi) continue ;; esac
             iyi check "$f" --no-color
           done
+
+  build:
+    name: Build gr-engine
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before build (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: build
+      - name: Build gr-engine binary
+        run: iyi build cmd/gr_engine/main.iyi -o "$RUNNER_TEMP/gr-engine" --no-color
 
   test:
     name: Test

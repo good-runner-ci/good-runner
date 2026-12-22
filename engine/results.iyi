@@ -1,0 +1,354 @@
+# ResultsService client: Twirp step updates, Blob SAS step/job/summary uploads, and FeedStreamUrl WebSocket.
+module engine/results
+
+import std/http::{HTTP, HTTPError}
+import std/json::{JSON}
+import std/socket::{SocketError}
+import std/time::{Time}
+import std/websocket::{WebSocket, WebSocketError}
+import engine/mask::{Masker}
+
+pub STATUS_UNKNOWN     = 0
+pub STATUS_IN_PROGRESS = 3
+pub STATUS_PENDING     = 5
+pub STATUS_COMPLETED   = 6
+
+pub CONCLUSION_UNKNOWN   = 0
+pub CONCLUSION_SUCCESS   = 2
+pub CONCLUSION_FAILURE   = 3
+pub CONCLUSION_CANCELLED = 4
+pub CONCLUSION_SKIPPED   = 7
+
+pub struct ResultsError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for ResultsError
+  def message : String
+    @message
+  end
+end
+
+pub struct StepUpdateItem
+  getter external_id : String
+  getter number : Int32
+  getter name : String
+  getter status : Int32
+  getter started_at : String
+  getter completed_at : String
+  getter conclusion : Int32
+
+  def initialize(
+    @external_id : String,
+    @number : Int32,
+    @name : String,
+    @status : Int32,
+    @started_at : String = "",
+    @completed_at : String = "",
+    @conclusion : Int32 = CONCLUSION_UNKNOWN,
+  )
+  end
+end
+
+pub class ResultsClient
+  @base_url : String
+  @token : String
+  @masker : Masker
+  @change_order : Int64
+  @ws : WebSocket?
+
+  def initialize(results_url : String, @token : String, @masker : Masker)
+    @base_url = trim_trailing_slash(results_url)
+    @change_order = 1_i64
+    @ws = nil
+  end
+
+  pub def connect_feed(feed_stream_url : String) : Nil
+    return if feed_stream_url.empty?
+    ws_url = if feed_stream_url.starts_with?("https://")
+               "wss://" + feed_stream_url[8, feed_stream_url.bytesize - 8]
+             elsif feed_stream_url.starts_with?("http://")
+               "ws://" + feed_stream_url[7, feed_stream_url.bytesize - 7]
+             else
+               feed_stream_url
+             end
+    headers = {
+      "Authorization" => "Bearer #{@token}",
+      "User-Agent"    => "good-runner/0.1.0",
+    }
+    res = WebSocket.connect(ws_url, headers: headers)
+    if res.is_a?(WebSocket)
+      @ws = res
+    end
+    nil
+  end
+
+  pub def close_feed : Nil
+    if ws = @ws
+      _ = ws.close
+      @ws = nil
+    end
+  end
+
+  # Best-effort live console streaming in 1 KiB frames, always masked first.
+  pub def send_feed_lines(step_id : String, lines : Array(String), start_line : Int64) : Nil
+    ws = @ws
+    return if ws.nil? || lines.empty?
+    masked = lines.map { |l| @masker.mask(l) }
+    payload = JSON.build do |b|
+      b.object do
+        b.field("stepId", step_id)
+        b.field("value") do
+          b.array do
+            masked.each { |line| b.string(line) }
+          end
+        end
+        b.field("startLine", start_line)
+      end
+    end
+    _ = ws.send(payload)
+    nil
+  end
+
+  pub def update_steps(plan_id : String, job_id : String, steps : Array(StepUpdateItem)) : Nil | ResultsError | Cancelled | SocketError | HTTPError
+    order = @change_order
+    @change_order = @change_order + 1_i64
+    payload = JSON.build do |b|
+      b.object do
+        b.field("workflow_run_backend_id", plan_id)
+        b.field("workflow_job_run_backend_id", job_id)
+        b.field("change_order", order)
+        b.field("steps") do
+          b.array do
+            steps.each do |s|
+              b.object do
+                b.field("external_id", s.external_id)
+                b.field("number", s.number)
+                b.field("name", @masker.mask(s.name))
+                b.field("status", s.status)
+                b.field("started_at", s.started_at) unless s.started_at.empty?
+                b.field("completed_at", s.completed_at) unless s.completed_at.empty?
+                b.field("conclusion", s.conclusion)
+              end
+            end
+          end
+        end
+      end
+    end
+
+    url = "#{@base_url}/twirp/github.actions.results.api.v1.WorkflowStepUpdateService/WorkflowStepsUpdate"
+    resp = post_json(url, payload)!
+    if resp_err = check_http(resp.status, resp.body, "WorkflowStepsUpdate")
+      return resp_err
+    end
+    nil
+  end
+
+  pub def upload_step_logs(plan_id : String, job_id : String, step_id : String, lines : Array(String)) : Nil | ResultsError | Cancelled | SocketError | HTTPError
+    masked_lines = lines.map { |l| @masker.mask(l) }
+    body_text = masked_lines.empty? ? "" : masked_lines.join("\n") + "\n"
+    line_count = masked_lines.size.to_i64
+
+    req_url = "#{@base_url}/twirp/results.services.receiver.Receiver/GetStepLogsSignedBlobURL"
+    req_body = JSON.build do |b|
+      b.object do
+        b.field("workflow_run_backend_id", plan_id)
+        b.field("workflow_job_run_backend_id", job_id)
+        b.field("step_backend_id", step_id)
+      end
+    end
+    signed = post_json(req_url, req_body)!
+    if err = check_http(signed.status, signed.body, "GetStepLogsSignedBlobURL")
+      return err
+    end
+
+    parsed = JSON.parse?(signed.body)
+    obj = parsed ? parsed.as_h? : nil
+    if obj.nil?
+      return ResultsError.new("invalid JSON from GetStepLogsSignedBlobURL")
+    end
+    logs_url_any = obj["logs_url"]?
+    logs_url = logs_url_any ? (logs_url_any.as_s? || "") : ""
+    blob_any = obj["blob_storage_type"]?
+    blob_type = blob_any ? (blob_any.as_s? || "") : ""
+    if logs_url.empty?
+      return ResultsError.new("empty logs_url from GetStepLogsSignedBlobURL")
+    end
+
+    upload_append_blob(logs_url, blob_type, body_text)!
+
+    meta_url = "#{@base_url}/twirp/results.services.receiver.Receiver/CreateStepLogsMetadata"
+    meta_body = JSON.build do |b|
+      b.object do
+        b.field("workflow_run_backend_id", plan_id)
+        b.field("workflow_job_run_backend_id", job_id)
+        b.field("step_backend_id", step_id)
+        b.field("uploaded_at", Time.utc.to_rfc3339(3))
+        b.field("line_count", line_count)
+      end
+    end
+    meta_resp = post_json(meta_url, meta_body)!
+    if err = check_http(meta_resp.status, meta_resp.body, "CreateStepLogsMetadata")
+      return err
+    end
+    nil
+  end
+
+  pub def upload_job_logs(plan_id : String, job_id : String, lines : Array(String)) : Nil | ResultsError | Cancelled | SocketError | HTTPError
+    masked_lines = lines.map { |l| @masker.mask(l) }
+    body_text = masked_lines.empty? ? "" : masked_lines.join("\n") + "\n"
+    line_count = masked_lines.size.to_i64
+
+    req_url = "#{@base_url}/twirp/results.services.receiver.Receiver/GetJobLogsSignedBlobURL"
+    req_body = JSON.build do |b|
+      b.object do
+        b.field("workflow_run_backend_id", plan_id)
+        b.field("workflow_job_run_backend_id", job_id)
+      end
+    end
+    signed = post_json(req_url, req_body)!
+    if err = check_http(signed.status, signed.body, "GetJobLogsSignedBlobURL")
+      return err
+    end
+
+    parsed = JSON.parse?(signed.body)
+    obj = parsed ? parsed.as_h? : nil
+    if obj.nil?
+      return ResultsError.new("invalid JSON from GetJobLogsSignedBlobURL")
+    end
+    logs_url_any = obj["logs_url"]?
+    logs_url = logs_url_any ? (logs_url_any.as_s? || "") : ""
+    blob_any = obj["blob_storage_type"]?
+    blob_type = blob_any ? (blob_any.as_s? || "") : ""
+    if logs_url.empty?
+      return ResultsError.new("empty logs_url from GetJobLogsSignedBlobURL")
+    end
+
+    upload_append_blob(logs_url, blob_type, body_text)!
+
+    meta_url = "#{@base_url}/twirp/results.services.receiver.Receiver/CreateJobLogsMetadata"
+    meta_body = JSON.build do |b|
+      b.object do
+        b.field("workflow_run_backend_id", plan_id)
+        b.field("workflow_job_run_backend_id", job_id)
+        b.field("uploaded_at", Time.utc.to_rfc3339(3))
+        b.field("line_count", line_count)
+      end
+    end
+    meta_resp = post_json(meta_url, meta_body)!
+    if err = check_http(meta_resp.status, meta_resp.body, "CreateJobLogsMetadata")
+      return err
+    end
+    nil
+  end
+
+  pub def upload_step_summary(plan_id : String, job_id : String, step_id : String, markdown : String) : Nil | ResultsError | Cancelled | SocketError | HTTPError
+    return nil if markdown.empty?
+    masked = @masker.mask(markdown)
+
+    req_url = "#{@base_url}/twirp/results.services.receiver.Receiver/GetStepSummarySignedBlobURL"
+    req_body = JSON.build do |b|
+      b.object do
+        b.field("workflow_run_backend_id", plan_id)
+        b.field("workflow_job_run_backend_id", job_id)
+        b.field("step_backend_id", step_id)
+      end
+    end
+    signed = post_json(req_url, req_body)!
+    if err = check_http(signed.status, signed.body, "GetStepSummarySignedBlobURL")
+      return err
+    end
+
+    parsed = JSON.parse?(signed.body)
+    obj = parsed ? parsed.as_h? : nil
+    if obj.nil?
+      return ResultsError.new("invalid JSON from GetStepSummarySignedBlobURL")
+    end
+    summary_url_any = obj["summary_url"]?
+    summary_url = summary_url_any ? (summary_url_any.as_s? || "") : ""
+    blob_any = obj["blob_storage_type"]?
+    blob_type = blob_any ? (blob_any.as_s? || "") : ""
+    if summary_url.empty?
+      return ResultsError.new("empty summary_url from GetStepSummarySignedBlobURL")
+    end
+
+    put_headers = {"Content-Type" => "text/plain"}
+    if blob_type == "BLOB_STORAGE_TYPE_AZURE"
+      put_headers["x-ms-blob-type"] = "BlockBlob"
+    end
+    put_resp = HTTP.request("PUT", summary_url, headers: put_headers, body: masked, timeout_ms: 30000)!
+    if err = check_http(put_resp.status, put_resp.body, "UploadStepSummary")
+      return err
+    end
+
+    meta_url = "#{@base_url}/twirp/results.services.receiver.Receiver/CreateStepSummaryMetadata"
+    meta_body = JSON.build do |b|
+      b.object do
+        b.field("workflow_run_backend_id", plan_id)
+        b.field("workflow_job_run_backend_id", job_id)
+        b.field("step_backend_id", step_id)
+        b.field("size", masked.bytesize.to_i64)
+        b.field("uploaded_at", Time.utc.to_rfc3339(3))
+      end
+    end
+    meta_resp = post_json(meta_url, meta_body)!
+    if err = check_http(meta_resp.status, meta_resp.body, "CreateStepSummaryMetadata")
+      return err
+    end
+    nil
+  end
+
+  private def upload_append_blob(url : String, blob_type : String, content : String) : Nil | ResultsError | Cancelled | SocketError | HTTPError
+    azure = (blob_type == "BLOB_STORAGE_TYPE_AZURE")
+    create_headers = {} of String => String
+    if azure
+      create_headers["x-ms-blob-type"] = "AppendBlob"
+    end
+    create_resp = HTTP.request("PUT", url, headers: create_headers, body: "", timeout_ms: 30000)!
+    if err = check_http(create_resp.status, create_resp.body, "CreateAppendBlob")
+      return err
+    end
+
+    append_headers = {"Content-Type" => "text/plain"}
+    if azure
+      append_headers["x-ms-blob-sealed"] = "true"
+    end
+    sep = url.includes?("?") ? "&" : "?"
+    append_resp = HTTP.request("PUT", "#{url}#{sep}comp=appendblock&seal=true", headers: append_headers, body: content, timeout_ms: 30000)!
+    if err = check_http(append_resp.status, append_resp.body, "AppendBlockSeal")
+      return err
+    end
+    nil
+  end
+
+  private def post_json(url : String, body : String)
+    headers = {
+      "Authorization" => "Bearer #{@token}",
+      "Content-Type"  => "application/json",
+      "Accept"        => "application/json",
+      "User-Agent"    => "good-runner/0.1.0",
+    }
+    HTTP.request("POST", url, headers: headers, body: body, timeout_ms: 30000)
+  end
+end
+
+private def check_http(status : Int32, body : String, op : String) : ResultsError?
+  return nil if status >= 200 && status < 300
+  snippet = body.bytesize > 200 ? body[0, 200] : body
+  ResultsError.new("#{op} failed with HTTP #{status}: #{snippet}")
+end
+
+private def trim_trailing_slash(url : String) : String
+  end_pos = url.bytesize
+  while end_pos > 0 && url.byte_at(end_pos - 1) == 47_u8
+    end_pos = end_pos - 1
+  end
+  url[0, end_pos]
+end

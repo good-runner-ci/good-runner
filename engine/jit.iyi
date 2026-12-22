@@ -1,0 +1,300 @@
+# JIT config blob parsing for GitHub Actions runners.
+module engine/jit
+
+import std/base64::{Base64, Base64Error}
+import std/json::{Any, JSON}
+
+pub struct JitError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for JitError
+  def message : String
+    @message
+  end
+end
+
+pub struct RunnerSettings
+  getter agent_id : Int64
+  getter agent_name : String
+  getter pool_id : Int64
+  getter pool_name : String
+  getter server_url : String
+  getter work_folder : String
+  getter github_url : String
+  getter ephemeral : Bool
+  getter disable_update : Bool
+  getter use_v2_flow : Bool
+  getter server_url_v2 : String
+  getter use_runner_admin_flow : Bool
+  getter is_hosted_server : Bool
+
+  def initialize(
+    @agent_id : Int64,
+    @agent_name : String,
+    @pool_id : Int64,
+    @pool_name : String,
+    @server_url : String,
+    @work_folder : String,
+    @github_url : String,
+    @ephemeral : Bool,
+    @disable_update : Bool,
+    @use_v2_flow : Bool,
+    @server_url_v2 : String,
+    @use_runner_admin_flow : Bool,
+    @is_hosted_server : Bool,
+  )
+  end
+
+  pub def self.from_json_text(text : String) : RunnerSettings | JitError
+    obj = parse_object(text, ".runner")!
+    agent_id = int_field(obj, "agentId", "AgentId", 0_i64)
+    agent_name = str_field(obj, "agentName", "AgentName", "")
+    pool_id = int_field(obj, "poolId", "PoolId", 0_i64)
+    pool_name = str_field(obj, "poolName", "PoolName", "")
+    server_url = str_field(obj, "serverUrl", "ServerUrl", "")
+    work_folder = str_field(obj, "workFolder", "WorkFolder", "_work")
+    github_url = str_field(obj, "gitHubUrl", "GitHubUrl", "")
+    ephemeral = bool_field(obj, "ephemeral", "Ephemeral", true)
+    disable_update = bool_field(obj, "disableUpdate", "DisableUpdate", true)
+    use_v2_flow = bool_field(obj, "useV2Flow", "UseV2Flow", false)
+    server_url_v2 = str_field(obj, "serverUrlV2", "ServerUrlV2", "")
+    use_runner_admin_flow = bool_field(obj, "useRunnerAdminFlow", "UseRunnerAdminFlow", false)
+    is_hosted_server = bool_field(obj, "isHostedServer", "IsHostedServer", false)
+
+    if agent_name.empty?
+      return JitError.new("missing agentName in .runner")
+    end
+    if server_url_v2.empty? && server_url.empty?
+      return JitError.new("missing serverUrl and serverUrlV2 in .runner")
+    end
+
+    RunnerSettings.new(
+      agent_id,
+      agent_name,
+      pool_id,
+      pool_name,
+      server_url,
+      work_folder,
+      github_url,
+      ephemeral,
+      disable_update,
+      use_v2_flow,
+      server_url_v2,
+      use_runner_admin_flow,
+      is_hosted_server
+    )
+  end
+end
+
+pub struct OAuthCredentials
+  getter scheme : String
+  getter client_id : String
+  getter authorization_url : String
+  getter authorization_url_v2 : String
+  getter oauth_endpoint_url : String
+  getter require_fips_cryptography : Bool
+
+  def initialize(
+    @scheme : String,
+    @client_id : String,
+    @authorization_url : String,
+    @authorization_url_v2 : String,
+    @oauth_endpoint_url : String,
+    @require_fips_cryptography : Bool,
+  )
+  end
+
+  pub def token_endpoint : String
+    return @oauth_endpoint_url unless @oauth_endpoint_url.empty?
+    @authorization_url
+  end
+
+  pub def use_ps256?(server_url_v2 : String) : Bool
+    @require_fips_cryptography || !server_url_v2.empty?
+  end
+
+  pub def self.from_json_text(text : String) : OAuthCredentials | JitError
+    obj = parse_object(text, ".credentials")!
+    scheme = str_field(obj, "scheme", "Scheme", "")
+    if scheme != "OAuth"
+      return JitError.new("unsupported credential scheme #{scheme.inspect}")
+    end
+    data_val = obj["data"]? || obj["Data"]?
+    data = data_val ? data_val.as_h? : nil
+    if data.nil?
+      return JitError.new("missing data object in .credentials")
+    end
+
+    client_id = str_field(data, "clientId", "ClientId", "")
+    auth_url = str_field(data, "authorizationUrl", "AuthorizationUrl", "")
+    auth_url_v2 = str_field(data, "authorizationUrlV2", "AuthorizationUrlV2", "")
+    oauth_url = str_field(data, "oauthEndpointUrl", "OAuthEndpointUrl", "")
+    fips = bool_field(data, "requireFipsCryptography", "RequireFipsCryptography", false)
+
+    if client_id.empty? || auth_url.empty?
+      return JitError.new("missing clientId or authorizationUrl in .credentials")
+    end
+
+    OAuthCredentials.new(scheme, client_id, auth_url, auth_url_v2, oauth_url, fips)
+  end
+end
+
+pub struct RsaParams
+  getter d : Array(UInt8)
+  getter dp : Array(UInt8)
+  getter dq : Array(UInt8)
+  getter exponent : Array(UInt8)
+  getter inverse_q : Array(UInt8)
+  getter modulus : Array(UInt8)
+  getter p : Array(UInt8)
+  getter q : Array(UInt8)
+
+  def initialize(
+    @d : Array(UInt8),
+    @dp : Array(UInt8),
+    @dq : Array(UInt8),
+    @exponent : Array(UInt8),
+    @inverse_q : Array(UInt8),
+    @modulus : Array(UInt8),
+    @p : Array(UInt8),
+    @q : Array(UInt8),
+  )
+  end
+
+  pub def self.from_json_text(text : String) : RsaParams | JitError
+    obj = parse_object(text, ".credentials_rsaparams")!
+    d = decode_param(obj, "d", "D")!
+    dp = decode_param(obj, "dp", "DP")!
+    dq = decode_param(obj, "dq", "DQ")!
+    exponent = decode_param(obj, "exponent", "Exponent")!
+    inverse_q = decode_param(obj, "inverseQ", "InverseQ")!
+    modulus = decode_param(obj, "modulus", "Modulus")!
+    p = decode_param(obj, "p", "P")!
+    q = decode_param(obj, "q", "Q")!
+    RsaParams.new(d, dp, dq, exponent, inverse_q, modulus, p, q)
+  end
+
+  private def self.decode_param(obj : Hash(String, Any), k1 : String, k2 : String) : Array(UInt8) | JitError
+    raw = str_field(obj, k1, k2, "")
+    if raw.empty?
+      return JitError.new("missing #{k1} in .credentials_rsaparams")
+    end
+    decoded = Base64.decode_secret(raw)
+    if decoded.is_a?(Base64Error)
+      return JitError.new("invalid base64 for #{k1} in .credentials_rsaparams")
+    end
+    decoded
+  end
+end
+
+pub struct JitConfig
+  getter runner : RunnerSettings
+  getter credentials : OAuthCredentials
+  getter rsa_params : RsaParams
+
+  def initialize(@runner : RunnerSettings, @credentials : OAuthCredentials, @rsa_params : RsaParams)
+  end
+
+  pub def self.parse(raw_input : String) : JitConfig | JitError
+    trimmed = raw_input.strip
+    if trimmed.empty?
+      return JitError.new("JIT config input is empty")
+    end
+
+    outer_json = trimmed
+    if !trimmed.starts_with?('{')
+      decoded = Base64.decode?(trimmed)
+      if decoded.is_a?(Base64Error)
+        return JitError.new("invalid base64 JIT config")
+      end
+      outer_json = decoded
+    end
+
+    outer = parse_object(outer_json, "jitconfig")!
+    runner_b64 = str_field(outer, ".runner", ".runner", "")
+    creds_b64 = str_field(outer, ".credentials", ".credentials", "")
+    rsa_b64 = str_field(outer, ".credentials_rsaparams", ".credentials_rsaparams", "")
+
+    if runner_b64.empty? || creds_b64.empty? || rsa_b64.empty?
+      return JitError.new("JIT config must contain .runner, .credentials, and .credentials_rsaparams")
+    end
+
+    runner_json = decode_utf8_entry(runner_b64, ".runner")!
+    creds_json = decode_utf8_entry(creds_b64, ".credentials")!
+    rsa_json = decode_utf8_entry(rsa_b64, ".credentials_rsaparams")!
+
+    runner = RunnerSettings.from_json_text(runner_json)!
+    creds = OAuthCredentials.from_json_text(creds_json)!
+    rsa = RsaParams.from_json_text(rsa_json)!
+    JitConfig.new(runner, creds, rsa)
+  end
+
+  private def self.decode_utf8_entry(b64 : String, name : String) : String | JitError
+    decoded = Base64.decode?(b64)
+    if decoded.is_a?(Base64Error)
+      return JitError.new("invalid base64 payload for #{name}")
+    end
+    strip_bom(decoded)
+  end
+end
+
+private def strip_bom(text : String) : String
+  if text.bytesize >= 3 && text.byte_at(0) == 0xEF_u8 && text.byte_at(1) == 0xBB_u8 && text.byte_at(2) == 0xBF_u8
+    return text[3, text.bytesize - 3]
+  end
+  text
+end
+
+private def parse_object(text : String, label : String) : Hash(String, Any) | JitError
+  cleaned = strip_bom(text).strip
+  parsed = JSON.parse?(cleaned)
+  if parsed.nil?
+    return JitError.new("invalid JSON in #{label}")
+  end
+  obj = parsed.as_h?
+  if obj.nil?
+    return JitError.new("expected JSON object in #{label}")
+  end
+  obj
+end
+
+private def lookup_any(obj : Hash(String, Any), k1 : String, k2 : String) : Any?
+  if v = obj[k1]?
+    return v
+  end
+  obj[k2]?
+end
+
+private def str_field(obj : Hash(String, Any), k1 : String, k2 : String, default : String) : String
+  val = lookup_any(obj, k1, k2)
+  return default if val.nil?
+  val.as_s? || default
+end
+
+private def int_field(obj : Hash(String, Any), k1 : String, k2 : String, default : Int64) : Int64
+  val = lookup_any(obj, k1, k2)
+  return default if val.nil?
+  val.as_i64? || default
+end
+
+private def bool_field(obj : Hash(String, Any), k1 : String, k2 : String, default : Bool) : Bool
+  val = lookup_any(obj, k1, k2)
+  return default if val.nil?
+  b = val.as_bool?
+  return b unless b.nil?
+  s = val.as_s?
+  if !s.nil?
+    low = s.downcase
+    return true if low == "true"
+    return false if low == "false"
+  end
+  default
+end

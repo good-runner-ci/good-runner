@@ -1,0 +1,322 @@
+# Action resolution via LaunchService, tarball download with redirect auth stripping, and action.yml parsing.
+module engine/launch
+
+import std/dir::{Dir}
+import std/file::{File, IOError}
+import std/http::{HTTP, HTTPError}
+import std/json::{JSON}
+import std/path::{Path}
+import std/socket::{SocketError}
+import std/tar::{TarError, TarReader}
+import std/yaml::{YAML}
+import engine/message::{StepReference, StepSourceType}
+
+pub struct LaunchError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for LaunchError
+  def message : String
+    @message
+  end
+end
+
+pub struct ActionDownloadInfo
+  getter key : String
+  getter resolved_name : String
+  getter resolved_sha : String
+  getter tar_url : String
+  getter auth_token : String
+
+  def initialize(
+    @key : String,
+    @resolved_name : String,
+    @resolved_sha : String,
+    @tar_url : String,
+    @auth_token : String,
+  )
+  end
+end
+
+pub struct ActionInputDef
+  getter name : String
+  getter default_val : String?
+  getter required : Bool
+
+  def initialize(@name : String, @default_val : String?, @required : Bool)
+  end
+end
+
+pub struct ActionManifest
+  getter name : String
+  getter using : String
+  getter pre : String
+  getter pre_if : String
+  getter main : String
+  getter post : String
+  getter post_if : String
+  getter inputs : Array(ActionInputDef)
+
+  def initialize(
+    @name : String,
+    @using : String,
+    @pre : String,
+    @pre_if : String,
+    @main : String,
+    @post : String,
+    @post_if : String,
+    @inputs : Array(ActionInputDef),
+  )
+  end
+
+  pub def self.load_from_dir(action_dir : String) : ActionManifest | LaunchError | IOError
+    yml = Path[action_dir, "action.yml"].to_s
+    yaml = Path[action_dir, "action.yaml"].to_s
+    chosen = if File.exists?(yml)
+               yml
+             elsif File.exists?(yaml)
+               yaml
+             else
+               return LaunchError.new("action manifest (action.yml/action.yaml) not found in #{action_dir}")
+             end
+
+    raw = File.read?(chosen)!
+    doc = YAML.parse?(raw)
+    if doc.nil?
+      return LaunchError.new("invalid YAML in #{chosen}")
+    end
+    root = doc.as_h?
+    if root.nil?
+      return LaunchError.new("action manifest must be a YAML mapping in #{chosen}")
+    end
+
+    name = yaml_str(root, "name", "")
+    runs_any = yaml_get(root, "runs")
+    runs_map = runs_any ? runs_any.as_h? : nil
+    if runs_map.nil?
+      return LaunchError.new("action manifest #{chosen} missing 'runs' section")
+    end
+
+    runtime = yaml_str(runs_map, "using", "")
+    unless supported_node_using?(runtime)
+      return LaunchError.new("unsupported action runtime runs.using=#{runtime.inspect} in #{name.empty? ? chosen : name}")
+    end
+
+    pre = yaml_str(runs_map, "pre", "")
+    pre_if = yaml_str(runs_map, "pre-if", "always()")
+    main = yaml_str(runs_map, "main", "")
+    post = yaml_str(runs_map, "post", "")
+    post_if = yaml_str(runs_map, "post-if", "always()")
+    if main.empty?
+      return LaunchError.new("action manifest #{chosen} missing runs.main")
+    end
+
+    inputs = [] of ActionInputDef
+    if inputs_any = yaml_get(root, "inputs")
+      if inputs_map = inputs_any.as_h?
+        inputs_map.each do |k_any, v_any|
+          if k_name = k_any.as_s?
+            def_val = nil.as(String?)
+            req = false
+            if v_map = v_any.as_h?
+              if d_any = yaml_get(v_map, "default")
+                def_val = yaml_scalar_to_string(d_any)
+              end
+              if r_any = yaml_get(v_map, "required")
+                req = r_any.as_bool? || false
+              end
+            end
+            inputs << ActionInputDef.new(k_name, def_val, req)
+          end
+        end
+      end
+    end
+
+    ActionManifest.new(name, runtime, pre, pre_if, main, post, post_if, inputs)
+  end
+end
+
+pub struct LaunchClient
+  pub def self.resolve_actions(
+    launch_url : String,
+    job_token : String,
+    plan_id : String,
+    job_id : String,
+    refs : Array(StepReference),
+  ) : Hash(String, ActionDownloadInfo) | LaunchError | Cancelled | SocketError | HTTPError
+    result = {} of String => ActionDownloadInfo
+    return result if refs.empty?
+
+    base = trim_trailing_slash(launch_url)
+    url = "#{base}/actions/build/#{plan_id}/jobs/#{job_id}/runnerresolve/actions"
+
+    body = JSON.build do |b|
+      b.object do
+        b.field("actions") do
+          b.array do
+            refs.each do |r|
+              b.object do
+                b.field("action", r.name)
+                b.field("version", r.ref)
+                b.field("path", r.path) unless r.path.empty?
+              end
+            end
+          end
+        end
+      end
+    end
+
+    headers = {
+      "Authorization" => "Bearer #{job_token}",
+      "Content-Type"  => "application/json",
+      "Accept"        => "application/json",
+      "User-Agent"    => "good-runner/0.1.0",
+    }
+    resp = HTTP.request("POST", url, headers: headers, body: body, timeout_ms: 30000)!
+    if resp.status < 200 || resp.status >= 300
+      snippet = resp.body.bytesize > 200 ? resp.body[0, 200] : resp.body
+      return LaunchError.new("runnerresolve/actions failed with HTTP #{resp.status}: #{snippet}")
+    end
+
+    parsed = JSON.parse?(resp.body)
+    root = parsed ? parsed.as_h? : nil
+    if root
+      if act_any = root["actions"]?
+        if act_map = act_any.as_h?
+          act_map.each do |k, v_any|
+            if v_obj = v_any.as_h?
+              r_name = json_str(v_obj, "resolved_name_with_owner")
+              r_name = json_str(v_obj, "resolved_name") if r_name.empty?
+              r_sha = json_str(v_obj, "resolved_sha")
+              tar_url = json_str(v_obj, "tar_url")
+              tok = ""
+              if auth_any = v_obj["authentication"]?
+                if auth_obj = auth_any.as_h?
+                  tok = json_str(auth_obj, "token")
+                end
+              end
+              result[k] = ActionDownloadInfo.new(k, r_name, r_sha, tar_url, tok)
+            end
+          end
+        end
+      end
+    end
+
+    result
+  end
+
+  # Downloads tarball (std/http strips Authorization on cross-host redirects),
+  # extracts into `dest_dir`, and returns the directory containing action.yml.
+  pub def self.download_and_extract(
+    info : ActionDownloadInfo,
+    fallback_token : String,
+    dest_dir : String,
+    subpath : String = "",
+  ) : String | LaunchError | TarError | IOError | Cancelled | SocketError | HTTPError
+    if info.tar_url.empty?
+      return LaunchError.new("missing tar_url for action #{info.key}")
+    end
+    Dir.mkdir_p(dest_dir)
+    tar_path = Path[dest_dir, "_download.tar.gz"].to_s
+
+    tok = info.auth_token.empty? ? fallback_token : info.auth_token
+    headers = {} of String => String
+    headers["Authorization"] = "Bearer #{tok}" unless tok.empty?
+
+    resp = HTTP.request("GET", info.tar_url, headers: headers, redirects: 10, timeout_ms: 60000)!
+    if resp.status < 200 || resp.status >= 300
+      return LaunchError.new("action download #{info.key} failed with HTTP #{resp.status}")
+    end
+    File.write?(tar_path, resp.body)!
+
+    file = File.open?(tar_path, "r")!
+    extract_err = TarReader.new(file).extract(dest_dir)
+    _ = file.close?
+    File.delete(tar_path) if File.exists?(tar_path)
+    if extract_err.is_a?(TarError)
+      return extract_err
+    end
+
+    root_dir = find_extracted_root(dest_dir)
+    if subpath.empty?
+      root_dir
+    else
+      Path[root_dir, subpath].to_s
+    end
+  end
+end
+
+private def find_extracted_root(dest_dir : String) : String
+  if File.exists?(Path[dest_dir, "action.yml"].to_s) || File.exists?(Path[dest_dir, "action.yaml"].to_s)
+    return dest_dir
+  end
+  entries = Dir.children(dest_dir)
+  dirs = [] of String
+  entries.each do |entry|
+    next if entry.starts_with?(".")
+    cand = Path[dest_dir, entry].to_s
+    dirs << cand if Dir.exists?(cand)
+  end
+  return dirs[0] if dirs.size == 1
+  dest_dir
+end
+
+private def supported_node_using?(runtime : String) : Bool
+  case runtime.downcase
+  when "node20", "node24", "node16", "node12"
+    true
+  else
+    false
+  end
+end
+
+private def yaml_get(map : Hash(Std::Yaml::Any, Std::Yaml::Any), key : String) : Std::Yaml::Any?
+  map.each do |k, v|
+    if ks = k.as_s?
+      return v if ks == key
+    end
+  end
+  nil
+end
+
+private def yaml_str(map : Hash(Std::Yaml::Any, Std::Yaml::Any), key : String, default : String) : String
+  v = yaml_get(map, key)
+  return default if v.nil?
+  v.as_s? || default
+end
+
+private def yaml_scalar_to_string(v : Std::Yaml::Any) : String?
+  return nil if v.raw.nil?
+  if s = v.as_s?
+    return s
+  elsif b = v.as_bool?
+    return b ? "true" : "false"
+  elsif iv = v.as_i?
+    return iv.to_s
+  elsif fv = v.as_f?
+    return fv.to_s
+  end
+  nil
+end
+
+private def json_str(obj : Hash(String, Std::Json::Any), key : String) : String
+  if v = obj[key]?
+    return v.as_s? || ""
+  end
+  ""
+end
+
+private def trim_trailing_slash(url : String) : String
+  end_pos = url.bytesize
+  while end_pos > 0 && url.byte_at(end_pos - 1) == 47_u8
+    end_pos = end_pos - 1
+  end
+  url[0, end_pos]
+end

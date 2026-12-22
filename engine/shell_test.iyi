@@ -1,0 +1,44 @@
+module engine/shell_test
+
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import engine/commands::{CommandProcessor}
+import engine/files::{StepCommandFiles, parse_kv_file}
+import engine/mask::{Masker}
+import engine/shell::{ShellError, ShellResult, run_script}
+
+test "runs bash script, masks secrets, processes file commands, and rejects unsupported shell by name" do
+  tmp = Path["/tmp", "gr_shell_test_1"].to_s
+  FileUtils.rm_rf(tmp)
+  Dir.mkdir_p(tmp)
+  fc = StepCommandFiles.create(tmp, "s1").or_panic
+
+  masker = Masker.new
+  cp = CommandProcessor.new(masker, false)
+  env = {
+    "PATH"          => "/usr/local/bin:/usr/bin:/bin",
+    "GITHUB_ENV"    => fc.env_path,
+    "GITHUB_OUTPUT" => fc.output_path,
+  }
+  script = "echo '::add-mask::mysecret42'\necho 'value=mysecret42'\necho 'GREETING=hello' >> \"$GITHUB_ENV\"\necho 'res=ok' >> \"$GITHUB_OUTPUT\"\n"
+  res = run_script(script, "", tmp, tmp, "s1", env, cp)
+  assert res.is_a?(ShellResult)
+  if res.is_a?(ShellResult)
+    assert res.exit_code == 0
+    assert res.lines == ["value=***"]
+  end
+
+  env_pairs = parse_kv_file(fc.env_path).or_panic
+  assert env_pairs.size == 1 && env_pairs[0].key == "GREETING" && env_pairs[0].value == "hello"
+  out_pairs = parse_kv_file(fc.output_path).or_panic
+  assert out_pairs.size == 1 && out_pairs[0].key == "res" && out_pairs[0].value == "ok"
+
+  bad = run_script("Write-Host hi", "pwsh", tmp, tmp, "s2", env, cp)
+  assert bad.is_a?(ShellError)
+  if bad.is_a?(ShellError)
+    assert bad.message.includes?("pwsh")
+  end
+
+  FileUtils.rm_rf(tmp)
+end

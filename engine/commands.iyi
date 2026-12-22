@@ -1,0 +1,272 @@
+# Workflow stdout command parser (::cmd k=v::data and ##[cmd k=v]data).
+module engine/commands
+
+import engine/mask::{Masker}
+
+pub struct ParsedCommand
+  getter command : String
+  getter properties : Hash(String, String)
+  getter data : String
+
+  def initialize(
+    @command : String,
+    @properties : Hash(String, String) = {} of String => String,
+    @data : String = "",
+  )
+  end
+end
+
+pub struct AnnotationRecord
+  getter level : String
+  getter message : String
+  getter title : String
+  getter file : String
+  getter line : Int64
+  getter end_line : Int64
+  getter col : Int64
+  getter end_col : Int64
+
+  def initialize(
+    @level : String,
+    @message : String,
+    @title : String = "",
+    @file : String = "",
+    @line : Int64 = 0_i64,
+    @end_line : Int64 = 0_i64,
+    @col : Int64 = 0_i64,
+    @end_col : Int64 = 0_i64,
+  )
+  end
+end
+
+# Parses V1 `##[cmd k=v;]data` anywhere on a line (preceded by optional prefix).
+pub def try_parse_v1(line : String) : ParsedCommand?
+  prefix = "##["
+  idx = line.byte_index(prefix, 0)
+  return nil if idx.nil?
+  start = idx + prefix.bytesize
+  close = line.byte_index("]", start)
+  return nil if close.nil?
+
+  inside = line[start, close - start]
+  data = line[close + 1, line.bytesize - (close + 1)]
+  split_cmd_header(inside, ';', data, false)
+end
+
+# Parses V2 `::cmd k=v,::data` with only optional leading spaces.
+pub def try_parse_v2(line : String) : ParsedCommand?
+  i = 0
+  while i < line.bytesize && (line.byte_at(i) == 32_u8 || line.byte_at(i) == 9_u8)
+    i = i + 1
+  end
+  return nil unless i + 2 <= line.bytesize && line.byte_at(i) == 58_u8 && line.byte_at(i + 1) == 58_u8
+
+  start = i + 2
+  close = line.byte_index("::", start)
+  return nil if close.nil?
+
+  inside = line[start, close - start]
+  data = line[close + 2, line.bytesize - (close + 2)]
+  split_cmd_header(inside, ',', data, true)
+end
+
+pub class CommandProcessor
+  getter masker : Masker
+  getter annotations : Array(AnnotationRecord)
+  getter outputs : Hash(String, String)
+  getter states : Hash(String, String)
+  getter env_updates : Hash(String, String)
+  getter path_updates : Array(String)
+  getter errors : Array(String)
+  getter echo_commands : Bool
+  @stop_token : String
+  @allow_unsecure : Bool
+
+  def initialize(@masker : Masker, @allow_unsecure : Bool = false)
+    @annotations = [] of AnnotationRecord
+    @outputs = {} of String => String
+    @states = {} of String => String
+    @env_updates = {} of String => String
+    @path_updates = [] of String
+    @errors = [] of String
+    @echo_commands = false
+    @stop_token = ""
+  end
+
+  # Processes one line of stdout/stderr. Returns masked text to log, or nil if
+  # the line was a silent control command (like add-mask / stop-commands).
+  pub def process_line(line : String) : String?
+    cmd = try_parse_v2(line) || try_parse_v1(line)
+    if cmd.nil?
+      return @masker.mask(line)
+    end
+
+    if !@stop_token.empty?
+      if cmd.command == @stop_token && cmd.properties.empty? && cmd.data.empty?
+        @stop_token = ""
+        return nil
+      end
+      return @masker.mask(line)
+    end
+
+    case cmd.command
+    when "add-mask"
+      @masker.add_secret(cmd.data) unless cmd.data.empty?
+      nil
+    when "stop-commands"
+      token = cmd.data.strip
+      unless token.empty? || token == "pause-logging" || reserved_command?(token)
+        @stop_token = token
+      end
+      nil
+    when "echo"
+      mode = cmd.data.strip.downcase
+      @echo_commands = true if mode == "on"
+      @echo_commands = false if mode == "off"
+      nil
+    when "debug"
+      @masker.mask("##[debug]#{cmd.data}")
+    when "group"
+      @masker.mask("##[group]#{cmd.data}")
+    when "endgroup"
+      "##[endgroup]"
+    when "warning", "error", "notice"
+      level = cmd.command == "error" ? "failure" : cmd.command
+      msg = @masker.mask(cmd.data)
+      props = cmd.properties
+      ann = AnnotationRecord.new(
+        level: level,
+        message: msg,
+        title: @masker.mask(props["title"]? || ""),
+        file: props["file"]? || "",
+        line: parse_i64_or_zero(props["line"]? || ""),
+        end_line: parse_i64_or_zero(props["endLine"]? || props["line"]? || ""),
+        col: parse_i64_or_zero(props["col"]? || ""),
+        end_col: parse_i64_or_zero(props["endColumn"]? || props["col"]? || "")
+      )
+      @annotations << ann
+      @masker.mask("##[#{cmd.command}]#{msg}")
+    when "set-output"
+      if name = cmd.properties["name"]?
+        @outputs[name] = cmd.data unless name.empty?
+      end
+      nil
+    when "save-state"
+      if name = cmd.properties["name"]?
+        @states[name] = cmd.data unless name.empty?
+      end
+      nil
+    when "set-env"
+      unless @allow_unsecure
+        @errors << "unsupported command 'set-env': disabled unless ACTIONS_ALLOW_UNSECURE_COMMANDS=true"
+        return @masker.mask(line)
+      end
+      if name = cmd.properties["name"]?
+        @env_updates[name] = cmd.data unless name.empty?
+      end
+      nil
+    when "add-path"
+      unless @allow_unsecure
+        @errors << "unsupported command 'add-path': disabled unless ACTIONS_ALLOW_UNSECURE_COMMANDS=true"
+        return @masker.mask(line)
+      end
+      @path_updates << cmd.data unless cmd.data.empty?
+      nil
+    when "add-matcher", "remove-matcher"
+      @masker.mask("##[debug]problem matcher command '#{cmd.command}' ignored (E6)")
+    else
+      @masker.mask(line)
+    end
+  end
+end
+
+private def split_cmd_header(inside : String, prop_sep : Char, raw_data : String, v2 : Bool) : ParsedCommand?
+  return nil if inside.empty?
+  space_idx = inside.byte_index(" ", 0)
+  cmd_name = space_idx.nil? ? inside : inside[0, space_idx]
+  return nil if cmd_name.empty?
+
+  props = {} of String => String
+  if !space_idx.nil?
+    rest = inside[space_idx + 1, inside.bytesize - (space_idx + 1)]
+    rest.split(prop_sep).each do |pair|
+      next if pair.empty?
+      eq = pair.byte_index("=", 0)
+      next if eq.nil? || eq == 0
+      k = pair[0, eq].strip
+      v = pair[eq + 1, pair.bytesize - (eq + 1)]
+      next if k.empty? || v.empty?
+      props[k] = unescape(v, v2, true)
+    end
+  end
+
+  ParsedCommand.new(cmd_name.downcase, props, unescape(raw_data, v2, false))
+end
+
+private def unescape(text : String, v2 : Bool, is_prop : Bool) : String
+  return text unless text.includes?("%")
+  String.build do |buf|
+    i = 0
+    n = text.bytesize
+    while i < n
+      if text.byte_at(i) == 37_u8 && i + 2 < n
+        code = text[i + 1, 2].upcase
+        if code == "25"
+          buf << '%'
+          i = i + 3
+          next
+        elsif code == "0D"
+          buf << '\r'
+          i = i + 3
+          next
+        elsif code == "0A"
+          buf << '\n'
+          i = i + 3
+          next
+        elsif v2 && is_prop && code == "3A"
+          buf << ':'
+          i = i + 3
+          next
+        elsif v2 && is_prop && code == "2C"
+          buf << ','
+          i = i + 3
+          next
+        elsif !v2 && is_prop && code == "3B"
+          buf << ';'
+          i = i + 3
+          next
+        elsif !v2 && is_prop && code == "5D"
+          buf << ']'
+          i = i + 3
+          next
+        elsif !v2 && !is_prop && code == "5D"
+          buf << ']'
+          i = i + 3
+          next
+        elsif !v2 && !is_prop && code == "3B"
+          buf << ';'
+          i = i + 3
+          next
+        end
+      end
+      buf.write_byte(text.byte_at(i))
+      i = i + 1
+    end
+  end
+end
+
+private def reserved_command?(cmd : String) : Bool
+  case cmd.downcase
+  when "add-mask", "debug", "warning", "error", "notice", "group", "endgroup", "stop-commands", "echo", "set-output", "save-state", "set-env", "add-path", "add-matcher", "remove-matcher"
+    true
+  else
+    false
+  end
+end
+
+private def parse_i64_or_zero(text : String) : Int64
+  return 0_i64 if text.empty?
+  iv = text.to_i?
+  return 0_i64 if iv.nil?
+  iv.to_i64
+end

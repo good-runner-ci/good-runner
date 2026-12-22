@@ -17,6 +17,8 @@ Proves `gr-engine` executes a real GitHub Actions job end to end.
 
 `PATH_MISS=1 bash scripts/path.sh` skips starting the engine and must exit non-zero because no runner picks up the job.
 
+`bash scripts/path.sh --secret` dispatches `.github/workflows/path-secret.yml`, echoes the registered `GOOD_RUNNER_CANARY_SECRET` secret, and verifies `secret_check=***` appears in the GitHub job log.
+
 ## Path B: Hosted user path (`bash scripts/path.sh --hosted`)
 
 Proves the full hosted pipeline from webhook to donor machine without a local `gh` JIT call.

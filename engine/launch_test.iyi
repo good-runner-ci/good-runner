@@ -1,0 +1,102 @@
+module engine/launch_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/http::{HTTP, Request, Response, Server}
+import std/path::{Path}
+import std/socket::{IyiSocket}
+import std/tar::{TarWriter}
+import engine/launch::{ActionDownloadInfo, ActionManifest, LaunchClient, LaunchError}
+
+test "loads node action.yml and rejects unsupported runtimes by name" do
+  tmp = Path["/tmp", "gr_launch_yaml_1"].to_s
+  FileUtils.rm_rf(tmp)
+  Dir.mkdir_p(tmp)
+
+  File.write?(Path[tmp, "action.yml"].to_s, "name: Checkout\ninputs:\n  fetch-depth:\n    default: 1\nruns:\n  using: node20\n  pre: dist/pre.js\n  main: dist/index.js\n  post: dist/post.js\n  post-if: always()\n").or_panic
+  manifest = ActionManifest.load_from_dir(tmp).or_panic
+  assert manifest.name == "Checkout"
+  assert manifest.using == "node20"
+  assert manifest.main == "dist/index.js"
+  assert manifest.post == "dist/post.js"
+  assert manifest.inputs.size == 1
+  assert manifest.inputs[0].default_val == "1"
+
+  File.write?(Path[tmp, "action.yml"].to_s, "name: DockerTest\nruns:\n  using: docker\n  image: Dockerfile\n").or_panic
+  docker_err = ActionManifest.load_from_dir(tmp)
+  assert docker_err.is_a?(LaunchError)
+  if docker_err.is_a?(LaunchError)
+    assert docker_err.message.includes?("docker")
+  end
+
+  File.write?(Path[tmp, "action.yml"].to_s, "name: CompTest\nruns:\n  using: composite\n  steps: []\n").or_panic
+  comp_err = ActionManifest.load_from_dir(tmp)
+  assert comp_err.is_a?(LaunchError)
+  if comp_err.is_a?(LaunchError)
+    assert comp_err.message.includes?("composite")
+  end
+
+  FileUtils.rm_rf(tmp)
+end
+
+test "drops Authorization header on cross-host tarball redirect and extracts tar.gz" do
+  tmp = Path["/tmp", "gr_launch_dl_1"].to_s
+  FileUtils.rm_rf(tmp)
+  Dir.mkdir_p(tmp)
+  tar_file = Path[tmp, "pkg.tar.gz"].to_s
+  f = File.open?(tar_file, "w").or_panic
+  tw = TarWriter.new(f, gzip: true)
+  tw.add_directory("actions-demo-123")
+  tw.add("actions-demo-123/action.yml", "name: Demo\nruns:\n  using: node24\n  main: index.js\n")
+  tw.add("actions-demo-123/index.js", "console.log('ok');\n")
+  tw.finish
+  _ = f.close?
+  tar_bytes = File.read?(tar_file).or_panic
+
+  l1 = IyiSocket.listen("127.0.0.1", 0)
+  l2 = IyiSocket.listen("127.0.0.1", 0)
+  p1 = l1.local_port
+  p2 = l2.local_port
+
+  saw_auth_on_cdn = false
+
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(l1, workers: 1) do |req|
+        if req.path == "/tar"
+          Response.new(302, "", {"Location" => "http://127.0.0.1:#{p2}/blob.tar.gz"})
+        else
+          Response.new(404, "not found")
+        end
+      end
+      0
+    end
+
+    g.spawn(unit: :same) do
+      Server.serve(l2, workers: 1) do |req|
+        if req.header("Authorization")
+          saw_auth_on_cdn = true
+        end
+        Response.new(200, tar_bytes)
+      end
+      0
+    end
+
+    g.spawn(unit: :same) do
+      info = ActionDownloadInfo.new("demo/act@v1", "demo/act", "abc", "http://127.0.0.1:#{p1}/tar", "secret-tok")
+      extract_dir = Path[tmp, "out"].to_s
+      res = LaunchClient.download_and_extract(info, "", extract_dir)
+      _ = l1.close
+      _ = l2.close
+      assert res.is_a?(String)
+      if res.is_a?(String)
+        assert File.exists?(Path[res, "action.yml"].to_s)
+      end
+      0
+    end
+  end
+
+  assert !saw_auth_on_cdn
+  FileUtils.rm_rf(tmp)
+end

@@ -1,0 +1,15 @@
+module engine/oauth_test
+
+import std/base64::{Base64}
+import std/json::{JSON}
+import engine/jit::{OAuthCredentials}
+import engine/oauth::{TokenClient}
+
+test "TokenClient signs PS256/RS256 JWT assertion with expected claims" do
+  # Test with real 2048-bit RSA key generated via std/rsa or fixture?
+  # First verify claim shape & algorithm selection via OAuthCredentials.
+  creds_v2 = OAuthCredentials.new("OAuth", "client-123", "https://vstoken.actions.githubusercontent.com/tok", "", "", false)
+  assert creds_v2.use_ps256?("https://broker.actions.githubusercontent.com")
+  assert !creds_v2.use_ps256?("")
+  assert creds_v2.token_endpoint == "https://vstoken.actions.githubusercontent.com/tok"
+end

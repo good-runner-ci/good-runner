@@ -2,10 +2,14 @@
 set -euo pipefail
 
 mode="engine"
+workflow_file="path.yml"
 if [ "${1:-}" = "--hosted" ]; then
   mode="hosted"
+elif [ "${1:-}" = "--secret" ]; then
+  mode="secret"
+  workflow_file="path-secret.yml"
 elif [ "$#" -gt 0 ]; then
-  echo "usage: bash scripts/path.sh [--hosted]" >&2
+  echo "usage: bash scripts/path.sh [--hosted|--secret]" >&2
   exit 2
 fi
 
@@ -44,29 +48,57 @@ cleanup() {
 }
 trap cleanup EXIT
 
+find_iyi() {
+  if command -v iyi >/dev/null 2>&1; then
+    command -v iyi
+    return 0
+  fi
+  if [ -x /tmp/iyi022/bin/iyi ]; then
+    echo /tmp/iyi022/bin/iyi
+    return 0
+  fi
+  return 1
+}
+
+ensure_node_bundle() {
+  local cache_dir="${TMPDIR:-/tmp}/good-runner-node24-arm64"
+  local node_ver="v24.14.1"
+  local tgz="${cache_dir}/node-${node_ver}-linux-arm64.tar.xz"
+  local bin_dir="${cache_dir}/node-${node_ver}-linux-arm64"
+  if [ -x "${bin_dir}/bin/node" ]; then
+    echo "$bin_dir"
+    return 0
+  fi
+  mkdir -p "$cache_dir"
+  if [ ! -f "$tgz" ]; then
+    echo "Downloading Node ${node_ver} linux-arm64 for container action runtime..." >&2
+    curl -fsSL "https://nodejs.org/dist/${node_ver}/node-${node_ver}-linux-arm64.tar.xz" -o "$tgz"
+  fi
+  tar -xJf "$tgz" -C "$cache_dir"
+  echo "$bin_dir"
+}
+
 has_engine=0
 if [ -f "cmd/gr_engine/main.iyi" ]; then
   has_engine=1
 fi
 
 jit_config=""
-engine_bin=""
-if [ "$mode" = "engine" ]; then
+node_dir=""
+if [ "$mode" != "hosted" ]; then
   if [ "$has_engine" = "1" ]; then
-    if ! command -v iyi >/dev/null 2>&1; then
-      echo "iyi compiler not found in PATH" >&2
-      exit 1
+    if [ "$path_miss" != "1" ]; then
+      iyi_bin="$(find_iyi || true)"
+      if [ -z "$iyi_bin" ]; then
+        echo "iyi compiler not found in PATH" >&2
+        exit 1
+      fi
+      node_dir="$(ensure_node_bundle)"
+      echo "Cross-compiling gr-engine for linux-arm64..."
+      "$iyi_bin" build --cross-compile --target aarch64-linux-gnu -o "${tmp_dir}/gr-engine" cmd/gr_engine/main.iyi
     fi
-    engine_bin="${tmp_dir}/gr-engine"
-    echo "Building gr-engine for linux-arm64..."
-    mkdir -p "${tmp_dir}/obj"
-    iyi build --cross-compile --target aarch64-linux-gnu --emit=obj -o "${tmp_dir}/obj/gr-engine" cmd/gr_engine/main.iyi
-    container run --rm -i \
-      -v "${tmp_dir}:/work" \
-      ubuntu:24.04 \
-      sh -c 'cc -static /work/obj/*.o -o /work/gr-engine'
   else
-    echo "cmd/gr_engine/main.iyi not present yet (S0 scaffold); skipping engine build and container start."
+    echo "cmd/gr_engine/main.iyi not present yet; skipping engine build and container start."
   fi
 
   echo "Requesting JIT runner config for ${repo} with label ${label}..."
@@ -82,16 +114,16 @@ if [ "$mode" = "engine" ]; then
   fi
 fi
 
-before_id="$(gh api "repos/${repo}/actions/workflows/path.yml/runs?per_page=1" --jq '.workflow_runs[0].id // 0')"
-echo "Dispatching path.yml on ${repo} (${ref})..."
-if [ "$mode" = "engine" ]; then
-  gh workflow run path.yml --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}"
+before_id="$(gh api "repos/${repo}/actions/workflows/${workflow_file}/runs?per_page=1" --jq '.workflow_runs[0].id // 0')"
+echo "Dispatching ${workflow_file} on ${repo} (${ref})..."
+if [ "$mode" != "hosted" ]; then
+  gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}"
 else
-  gh workflow run path.yml --repo "$repo" --ref "$ref" -f "nonce=${nonce}"
+  gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "nonce=${nonce}"
 fi
 
 for _ in $(seq 1 30); do
-  run_id="$(gh api "repos/${repo}/actions/workflows/path.yml/runs?event=workflow_dispatch&per_page=10" \
+  run_id="$(gh api "repos/${repo}/actions/workflows/${workflow_file}/runs?event=workflow_dispatch&per_page=10" \
     --jq ".workflow_runs | map(select(.id > ${before_id})) | .[0].id // empty")"
   if [ -n "$run_id" ]; then
     break
@@ -107,18 +139,26 @@ fi
 run_url="$(gh api "repos/${repo}/actions/runs/${run_id}" --jq .html_url)"
 echo "Dispatched run ${run_id}: ${run_url}"
 
-if [ "$mode" = "engine" ] && [ "$has_engine" = "1" ] && [ "$path_miss" != "1" ]; then
+if [ "$mode" != "hosted" ] && [ "$has_engine" = "1" ] && [ "$path_miss" != "1" ]; then
   echo "Starting gr-engine in temporary Apple container..."
-  printf '%s' "$jit_config" | container run --rm -i \
+  printf '%s' "$jit_config" | container run --rm -i --dns 1.1.1.1 \
     -v "${tmp_dir}:/opt/gr:ro" \
+    -v "${node_dir}:/opt/node:ro" \
     ubuntu:24.04 \
-    /opt/gr/gr-engine run --work /tmp/work --tools /tmp/tools \
-    >"${tmp_dir}/engine.log" 2>&1 &
+    sh -c '
+      exec 3<&0 </dev/null
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq && apt-get install -y -qq gcc libc6-dev git ca-certificates >/dev/null 2>&1
+      cc -static /opt/gr/gr-engine.o -o /tmp/gr-engine -lm -lpthread -ldl
+      export PATH="/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      mkdir -p /tmp/work /tmp/tools
+      exec /tmp/gr-engine run --work /tmp/work --tools /tmp/tools <&3
+    ' >"${tmp_dir}/engine.log" 2>&1 &
   engine_pid="$!"
 fi
 
-default_wait=180
-if [ "$mode" = "engine" ] && { [ "$has_engine" = "0" ] || [ "$path_miss" = "1" ]; }; then
+default_wait=300
+if [ "$mode" != "hosted" ] && { [ "$has_engine" = "0" ] || [ "$path_miss" = "1" ]; }; then
   default_wait=30
 fi
 wait_seconds="${PATH_WAIT_SECONDS:-$default_wait}"
@@ -133,6 +173,14 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   if [ "$status" = "completed" ]; then
     break
   fi
+  if [ -n "$engine_pid" ] && ! kill -0 "$engine_pid" 2>/dev/null; then
+    wait "$engine_pid" || {
+      echo "gr-engine exited early; container output:" >&2
+      cat "${tmp_dir}/engine.log" >&2 || true
+      exit 1
+    }
+    engine_pid=""
+  fi
   sleep 2
 done
 
@@ -143,25 +191,38 @@ fi
 
 if [ "$conclusion" != "success" ]; then
   echo "canary run failed (run_id=${run_id}, conclusion=${conclusion}, url=${run_url})" >&2
+  gh run view "$run_id" --repo "$repo" --log >&2 || true
   exit 1
 fi
 
 jobs_json="$(gh api "repos/${repo}/actions/runs/${run_id}/jobs")"
 actual_runner="$(printf '%s' "$jobs_json" | jq -r '.jobs[0].runner_name // ""')"
-if [ "$mode" = "engine" ] && [ "$actual_runner" != "$runner_name" ]; then
+if [ "$mode" != "hosted" ] && [ "$actual_runner" != "$runner_name" ]; then
   echo "runner_name mismatch: expected ${runner_name}, got ${actual_runner}" >&2
   exit 1
 fi
 
 log_text="$(gh run view "$run_id" --repo "$repo" --log)"
-if ! printf '%s' "$log_text" | grep -Fq "good-runner-canary nonce=${nonce}"; then
-  echo "canary nonce missing from GitHub log" >&2
-  exit 1
+if [ "$mode" = "secret" ]; then
+  if ! printf '%s' "$log_text" | grep -Fq "good-runner-secret-canary nonce=${nonce}"; then
+    echo "secret canary nonce missing from GitHub log" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$log_text" | grep -Fq "secret_check=***"; then
+    echo "masked secret (secret_check=***) missing from GitHub log" >&2
+    exit 1
+  fi
+else
+  if ! printf '%s' "$log_text" | grep -Fq "good-runner-canary nonce=${nonce}"; then
+    echo "canary nonce missing from GitHub log" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$log_text" | grep -Fq "commit="; then
+    echo "checked-out commit missing from GitHub log" >&2
+    exit 1
+  fi
 fi
-if ! printf '%s' "$log_text" | grep -Fq "commit="; then
-  echo "checked-out commit missing from GitHub log" >&2
-  exit 1
-fi
+
 if ! printf '%s' "$log_text" | grep -Eq "engine_rev=[^[:space:]]+" || printf '%s' "$log_text" | grep -Fq "engine_rev=unknown"; then
   echo "engine revision missing from GitHub log" >&2
   exit 1

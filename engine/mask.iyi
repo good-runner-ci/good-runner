@@ -1,0 +1,80 @@
+# Secret masking across console, step logs, job logs, summaries, and annotations.
+module engine/mask
+
+import std/indexable
+import std/regex::{Regex}
+
+pub class Masker
+  @literals : Array(String)
+  @seen : Hash(String, Bool)
+  @regexes : Array(Regex)
+
+  def initialize
+    @literals = [] of String
+    @seen = {} of String => Bool
+    @regexes = [] of Regex
+  end
+
+  pub def add_secret(value : String) : Nil
+    return if value.empty?
+    add_literal(value)
+    # Mask each non-empty line independently so multi-line secrets (PEM keys,
+    # multiline env values) cannot leak line by line.
+    normalized = replace_all(value, "\r\n", "\n")
+    normalized = replace_all(normalized, "\r", "\n")
+    normalized.split('\n').each do |line|
+      add_literal(line) unless line.empty?
+    end
+  end
+
+  pub def add_regex(pattern : String) : Nil
+    return if pattern.empty?
+    @regexes << Regex.compile(pattern)
+  end
+
+  pub def mask(text : String) : String
+    return text if text.empty?
+    result = text
+    @regexes.each do |rx|
+      result = result.gsub(rx, "***")
+    end
+    @literals.each do |secret|
+      result = replace_all(result, secret, "***")
+    end
+    result
+  end
+
+  private def add_literal(secret : String) : Nil
+    return if secret.empty? || @seen.has_key?(secret)
+    @seen[secret] = true
+    # Keep longest secrets first so a shorter substring secret never breaks
+    # replacement of a longer enclosing secret.
+    idx = 0
+    while idx < @literals.size && @literals[idx].bytesize >= secret.bytesize
+      idx = idx + 1
+    end
+    @literals.insert(idx, secret)
+  end
+end
+
+private def replace_all(haystack : String, needle : String, replacement : String) : String
+  return haystack if needle.empty? || haystack.empty?
+  first = haystack.byte_index(needle, 0)
+  return haystack if first.nil?
+
+  String.build do |buf|
+    pos = 0
+    idx = first
+    while !idx.nil?
+      if idx > pos
+        buf << haystack[pos, idx - pos]
+      end
+      buf << replacement
+      pos = idx + needle.bytesize
+      idx = haystack.byte_index(needle, pos)
+    end
+    if pos < haystack.bytesize
+      buf << haystack[pos, haystack.bytesize - pos]
+    end
+  end
+end

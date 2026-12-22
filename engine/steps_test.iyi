@@ -1,0 +1,110 @@
+module engine/steps_test
+
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/http::{Request, Response, Server}
+import std/json::{JSON}
+import std/path::{Path}
+import std/socket::{IyiSocket}
+import engine/message::{AgentJobRequestMessage}
+import engine/steps::{run_job}
+
+test "run_job executes run steps, masks secrets, uploads results, and completes job" do
+  tmp = Path["/tmp", "gr_steps_e2e_1"].to_s
+  FileUtils.rm_rf(tmp)
+  Dir.mkdir_p(tmp)
+  work_dir = Path[tmp, "work"].to_s
+  tools_dir = Path[tmp, "tools"].to_s
+
+  l = IyiSocket.listen("127.0.0.1", 0)
+  port = l.local_port
+  base_url = "http://127.0.0.1:#{port}"
+
+  renew_count = 0
+  complete_conclusion = ""
+  complete_step_count = 0
+  uploaded_step_log = ""
+  uploaded_job_log = ""
+  step_update_calls = 0
+
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(l, workers: 1) do |req|
+        if req.path == "/renewjob"
+          renew_count = renew_count + 1
+          Response.new(200, %({"lockedUntil":"2099-01-01T00:00:00Z"}))
+        elsif req.path == "/twirp/github.actions.results.api.v1.WorkflowStepUpdateService/WorkflowStepsUpdate"
+          step_update_calls = step_update_calls + 1
+          Response.new(200, "{}")
+        elsif req.path == "/twirp/results.services.receiver.Receiver/GetStepLogsSignedBlobURL"
+          Response.new(200, %({"logs_url":"#{base_url}/blob/step?sig=1","blob_storage_type":"BLOB_STORAGE_TYPE_AZURE"}))
+        elsif req.path == "/twirp/results.services.receiver.Receiver/GetJobLogsSignedBlobURL"
+          Response.new(200, %({"logs_url":"#{base_url}/blob/job?sig=1","blob_storage_type":"BLOB_STORAGE_TYPE_AZURE"}))
+        elsif req.path == "/blob/step" && req.method == "PUT"
+          uploaded_step_log = req.body unless req.body.empty?
+          Response.new(201, "")
+        elsif req.path == "/blob/job" && req.method == "PUT"
+          uploaded_job_log = req.body unless req.body.empty?
+          Response.new(201, "")
+        elsif req.path == "/twirp/results.services.receiver.Receiver/CreateStepLogsMetadata" || req.path == "/twirp/results.services.receiver.Receiver/CreateJobLogsMetadata"
+          Response.new(200, %({"ok":true}))
+        elsif req.path == "/completejob"
+          if parsed = JSON.parse?(req.body)
+            if obj = parsed.as_h?
+              if c = obj["conclusion"]?
+                complete_conclusion = c.as_s? || ""
+              end
+              if sr = obj["stepResults"]?
+                if arr = sr.as_a?
+                  complete_step_count = arr.size
+                end
+              end
+            end
+          end
+          Response.new(200, "{}")
+        else
+          Response.new(404, "not found")
+        end
+      end
+      0
+    end
+
+    g.spawn(unit: :same) do
+      job_json = %({
+        "messageType":"RunnerJobRequest",
+        "plan":{"planId":"plan-1"},
+        "timeline":{"id":"tl-1"},
+        "jobId":"job-1",
+        "jobDisplayName":"Canary",
+        "jobName":"canary",
+        "requestId":1,
+        "billingOwnerId":"owner-1",
+        "resources":{"endpoints":[{"name":"SystemVssConnection","url":"#{base_url}","authorization":{"parameters":{"AccessToken":"job_tok_123"}},"data":{"ResultsServiceUrl":"#{base_url}"}}]},
+        "variables":{"MY_SECRET":{"value":"super_secret_val","isSecret":true}},
+        "contextData":{"github":{"t":2,"d":[{"k":"repository","v":{"t":0,"s":"jwaldrip/good-runner"}},{"k":"sha","v":{"t":0,"s":"abc123"}}]}},
+        "steps":[
+          {"id":"11111111-1111-1111-1111-111111111111","name":"s1","contextName":"s1","displayName":"Echo","condition":"success()","reference":{"type":"script"},"inputs":{"type":2,"map":[{"Key":"script","Value":"echo val=super_secret_val"}]}},
+          {"id":"22222222-2222-2222-2222-222222222222","name":"s2","contextName":"s2","displayName":"Docker","condition":"success()","reference":{"type":"containerregistry","image":"alpine:3.20"}}
+        ]
+      })
+      msg = AgentJobRequestMessage.from_json_text(job_json).as(AgentJobRequestMessage)
+      cancel_ch = Channel(Bool).new(1)
+      res = run_job(msg, work_dir, tools_dir, "gr-test-1", cancel_ch)
+      _ = l.close
+      assert res == "failed"
+      0
+    end
+  end
+
+  assert renew_count >= 1
+  assert complete_conclusion == "failed"
+  assert complete_step_count == 2
+  assert step_update_calls >= 3
+  assert uploaded_job_log.includes?("val=***")
+  assert !uploaded_job_log.includes?("super_secret_val")
+  assert uploaded_job_log.includes?("unsupported docker action")
+  assert uploaded_job_log.includes?("alpine:3.20")
+  _ = uploaded_step_log
+
+  FileUtils.rm_rf(tmp)
+end

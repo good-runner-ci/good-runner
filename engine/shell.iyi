@@ -1,0 +1,210 @@
+# Run step script execution for bash and sh.
+module engine/shell
+
+import std/dir::{Dir}
+import std/file::{File, IOError}
+import std/path::{Path}
+import std/env::{ENV}
+import std/process::{Process, ProcessError, ProcessStatus, Redirect}
+import engine/commands::{CommandProcessor}
+
+pub struct ShellError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for ShellError
+  def message : String
+    @message
+  end
+end
+
+pub struct ShellResult
+  getter exit_code : Int32
+  getter timed_out : Bool
+  getter cancelled : Bool
+  getter lines : Array(String)
+
+  def initialize(@exit_code : Int32, @timed_out : Bool, @cancelled : Bool, @lines : Array(String))
+  end
+end
+
+pub def run_script(
+  script : String,
+  shell_name : String,
+  working_dir : String,
+  temp_dir : String,
+  step_id : String,
+  env : Hash(String, String),
+  commands : CommandProcessor,
+  timeout_ms : Int64 = 0_i64,
+  cancel_ch : Channel(Bool)? = nil,
+) : ShellResult | ShellError | IOError | ProcessError
+  resolved_cmd, resolved_args = resolve_shell(shell_name)!
+
+  Dir.mkdir_p(temp_dir)
+  script_path = Path[temp_dir, "step_#{step_id}.sh"].to_s
+  normalized = replace_crlf(script)
+  File.write?(script_path, normalized)!
+
+  argv = resolved_args.map { |arg| arg == "{0}" ? script_path : arg }
+
+  child = Process.spawn(
+    resolved_cmd,
+    args: argv,
+    input: Redirect::Null,
+    output: Redirect::Pipe,
+    error: Redirect::Pipe,
+    chdir: working_dir,
+    env: env
+  )!
+
+  lines = [] of String
+  timed_out = false
+  was_cancelled = false
+  done_ch = Channel(Bool).new(1)
+
+  group do |g|
+    g.spawn(unit: :same) do
+      loop do
+        case line = child.stdout.read_line
+        in String
+          if processed = commands.process_line(line)
+            lines << processed
+          end
+        in Nil
+          break
+        in Cancelled
+          break
+        end
+      end
+      0
+    end
+
+    g.spawn(unit: :same) do
+      loop do
+        case line = child.stderr.read_line
+        in String
+          if processed = commands.process_line(line)
+            lines << processed
+          end
+        in Nil
+          break
+        in Cancelled
+          break
+        end
+      end
+      0
+    end
+
+    if timeout_ms > 0_i64 || !cancel_ch.nil?
+      g.spawn(unit: :same) do
+        if timeout_ms > 0_i64 && !cancel_ch.nil?
+          cch = cancel_ch
+          select
+          when done_ch.receive
+            nil
+          when cch.receive
+            was_cancelled = true
+            child.terminate
+          when timeout(timeout_ms.to_i32)
+            timed_out = true
+            child.terminate
+          end
+        elsif timeout_ms > 0_i64
+          select
+          when done_ch.receive
+            nil
+          when timeout(timeout_ms.to_i32)
+            timed_out = true
+            child.terminate
+          end
+        elsif cch = cancel_ch
+          select
+          when done_ch.receive
+            nil
+          when cch.receive
+            was_cancelled = true
+            child.terminate
+          end
+        end
+        0
+      end
+    end
+
+    status = child.wait
+    _ = done_ch.send(true)
+    _ = done_ch.close
+
+    code = case status
+           in Cancelled
+             was_cancelled = true
+             1
+           in ProcessStatus
+             status.exit_code
+           end
+
+    File.delete(script_path) if File.exists?(script_path)
+    return ShellResult.new(code, timed_out, was_cancelled, lines)
+  end
+
+  File.delete(script_path) if File.exists?(script_path)
+  ShellResult.new(1, timed_out, was_cancelled, lines)
+end
+
+private def resolve_shell(shell_name : String) : Tuple(String, Array(String)) | ShellError
+  trimmed = shell_name.strip
+  low = trimmed.downcase
+  if low.empty?
+    if bash_path = find_on_path("bash")
+      return {bash_path, ["--noprofile", "--norc", "-e", "-o", "pipefail", "{0}"]}
+    elsif sh_path = find_on_path("sh")
+      return {sh_path, ["-e", "{0}"]}
+    end
+    return ShellError.new("neither 'bash' nor 'sh' was found on PATH")
+  elsif low == "bash"
+    if bash_path = find_on_path("bash")
+      return {bash_path, ["--noprofile", "--norc", "-e", "-o", "pipefail", "{0}"]}
+    end
+    return ShellError.new("shell 'bash' requested but 'bash' was not found on PATH")
+  elsif low == "sh"
+    if sh_path = find_on_path("sh")
+      return {sh_path, ["-e", "{0}"]}
+    end
+    return ShellError.new("shell 'sh' requested but 'sh' was not found on PATH")
+  end
+  ShellError.new("unsupported shell #{trimmed.inspect} (E1 supports bash and sh)")
+end
+
+private def find_on_path(bin : String) : String?
+  path_env = ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  path_env.split(':').each do |dir|
+    next if dir.empty?
+    cand = Path[dir, bin].to_s
+    return cand if File.exists?(cand)
+  end
+  nil
+end
+
+private def replace_crlf(text : String) : String
+  return text unless text.includes?("\r\n")
+  String.build do |buf|
+    i = 0
+    n = text.bytesize
+    while i < n
+      if text.byte_at(i) == 13_u8 && i + 1 < n && text.byte_at(i + 1) == 10_u8
+        buf << '\n'
+        i = i + 2
+      else
+        buf.write_byte(text.byte_at(i))
+        i = i + 1
+      end
+    end
+  end
+end
