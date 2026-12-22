@@ -1,0 +1,504 @@
+# Local coordinator HTTP stub (built from wire/) and disk-backed FakeDriver for S5 tests.
+module agent/stub
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File, IOError}
+import std/file_utils::{FileUtils}
+import std/http::{Request, Response, Server}
+import std/json::{JSON}
+import std/path::{Path}
+import std/process::{Process}
+import std/random::{Random}
+import std/socket::{IyiSocket, SocketError}
+import std/time::{Time}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
+import wire/guest::{GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
+import wire/lease::{Lease, LeaseState}
+import wire/sign::{SignError, SignFailureKind, decode_public_key, parse_header, verify_request}
+import wire/sync::{LeaseReport, Offer, SyncRequest, SyncResponse, UpdateInfo}
+
+pub def make_temp_dir(label : String) : String
+  base = {% if flag?(:win32) %} (ENV["TEMP"]? || ".") {% else %} "/tmp" {% end %}
+  dir = Path[base, "gr_#{label}_#{Process.pid}"].to_s
+  FileUtils.rm_rf(dir)
+  Dir.mkdir_p(dir)
+  dir
+end
+
+pub enum FakeGuestBehavior
+  CompleteAfterStart
+  StayRunningUntilStopped
+  RefuseVersion
+  NoJob
+  TcpProbeThenComplete
+end
+
+pub class FakeSandbox
+  getter id : String
+  getter marker_path : String
+  getter spec : Spec
+  getter behavior : FakeGuestBehavior
+  getter job_delay_ms : Int32
+  property observed_hello_jit : String
+  property observed_hello_version : String
+  property tcp_probe_rejected : Bool
+  property destroyed : Bool
+  property destroy_count : Int32
+
+  @listener : IyiSocket?
+  @accepted : Array(IyiSocket)
+  @running : Bool
+
+  def initialize(
+    @id : String,
+    @marker_path : String,
+    @spec : Spec,
+    @behavior : FakeGuestBehavior = FakeGuestBehavior::CompleteAfterStart,
+    @job_delay_ms : Int32 = 20,
+    g : IyiGroup? = nil,
+  )
+    @observed_hello_jit = ""
+    @observed_hello_version = ""
+    @tcp_probe_rejected = false
+    @destroyed = false
+    @destroy_count = 0
+    @accepted = [] of IyiSocket
+    @running = true
+
+    l = IyiSocket.listen("127.0.0.1", 0)
+    @listener = l
+    port = l.local_port
+
+    if grp = g
+      grp.spawn(unit: :same) do
+        run_guest(l, port)
+        0
+      end
+    end
+  end
+
+  def port : Int32
+    if l = @listener
+      return l.local_port unless l.closed?
+    end
+    0
+  end
+
+  private def run_guest(l : IyiSocket, _port : Int32) : Nil
+    hello_done = false
+    tcp_done = false
+    while @running && !l.closed?
+      acc = l.accept
+      case acc
+      in Cancelled
+        break
+      in SocketError
+        break
+      in IyiSocket
+        sock = acc
+        @accepted << sock
+        if !tcp_done && @behavior == FakeGuestBehavior::TcpProbeThenComplete
+          tcp_done = true
+          _ = sock.write(GuestRequest.tcp("140.82.112.4", 443).to_json + "\n")
+          reply_line = read_line(sock)
+          if !reply_line.nil?
+            tr = TcpReply.from_json(reply_line)
+            @tcp_probe_rejected = !tr.ok
+          end
+          sock.close unless sock.closed?
+        elsif !hello_done
+          hello_done = true
+          _ = sock.write(GuestRequest.hello.to_json + "\n")
+          reply_line = read_line(sock)
+          if reply_line.nil?
+            sock.close unless sock.closed?
+            next
+          end
+          hr = HelloReply.from_json(reply_line)
+          @observed_hello_jit = hr.jit_config
+          @observed_hello_version = hr.runner_version
+
+          _ = sock.write(GuestEvent.new(GuestEventKind::Listening, "listening").to_json + "\n")
+
+          case @behavior
+          in FakeGuestBehavior::RefuseVersion
+            _ = sock.write(GuestEvent.new(GuestEventKind::Refused, "runner version refused").to_json + "\n")
+          in FakeGuestBehavior::NoJob
+            _ = sock.write(GuestEvent.new(GuestEventKind::JobFinished, "no_job").to_json + "\n")
+          in FakeGuestBehavior::CompleteAfterStart, FakeGuestBehavior::TcpProbeThenComplete
+            _ = sock.write(GuestEvent.new(GuestEventKind::JobStarted, "job_1").to_json + "\n")
+            _ = sleep(@job_delay_ms) if @job_delay_ms > 0
+            if @running
+              _ = sock.write(GuestEvent.new(GuestEventKind::JobFinished, "completed").to_json + "\n")
+            end
+          in FakeGuestBehavior::StayRunningUntilStopped
+            _ = sock.write(GuestEvent.new(GuestEventKind::JobStarted, "job_long").to_json + "\n")
+            while @running && !sock.closed?
+              slept = sleep(20)
+              break if slept.is_a?(Cancelled)
+            end
+          end
+          sock.close unless sock.closed?
+        else
+          # Idle pool socket kept open in @accepted until destroy closes it.
+          nil
+        end
+      end
+    end
+  end
+
+  private def read_line(sock : IyiSocket) : String?
+    buf = String::Builder.new
+    total = 0
+    while total <= MAX_LINE_BYTES
+      chunk = sock.read(1)
+      return nil if chunk.is_a?(Cancelled) || chunk.is_a?(SocketError) || chunk.empty?
+      b = chunk.byte_at(0)
+      return buf.to_s if b == 10_u8
+      buf.write_byte(b) unless b == 13_u8
+      total = total + 1
+    end
+    nil
+  end
+end
+
+impl Sandbox for FakeSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    l = @listener
+    if l.nil? || l.closed? || !@running
+      return SocketError.new("fake sandbox not running", 0)
+    end
+    IyiSocket.connect("127.0.0.1", l.local_port, timeout_ms: 2000)
+  end
+
+  def running? : Bool
+    @running
+  end
+
+  def destroy : Nil | SandboxError
+    @running = false
+    @destroyed = true
+    @destroy_count = @destroy_count + 1
+    if l = @listener
+      l.close unless l.closed?
+    end
+    @accepted.each do |s|
+      s.close unless s.closed?
+    end
+    if File.exists?(@marker_path)
+      File.delete(@marker_path)
+    end
+    nil
+  end
+end
+
+pub class FakeDriver
+  getter driver_name : String
+  getter capabilities : Array(String)
+  getter state_dir : String
+  getter started_specs : Array(Spec)
+  getter sandboxes : Array(FakeSandbox)
+  getter reaped_ids : Array(String)
+  property fail_probe : Bool
+  property fail_start : Bool
+  property behavior : FakeGuestBehavior
+  property job_delay_ms : Int32
+  @group : IyiGroup?
+
+  def initialize(
+    @state_dir : String,
+    @driver_name : String = "fake",
+    @capabilities : Array(String) = ["linux-arm64", "linux-x64"],
+    @behavior : FakeGuestBehavior = FakeGuestBehavior::CompleteAfterStart,
+    @job_delay_ms : Int32 = 20,
+    @fail_probe : Bool = false,
+    @fail_start : Bool = false,
+    group : IyiGroup? = nil,
+  )
+    @started_specs = [] of Spec
+    @sandboxes = [] of FakeSandbox
+    @reaped_ids = [] of String
+    @group = group
+    Dir.mkdir_p(@state_dir) unless @state_dir.empty?
+  end
+
+  def marker_exists?(lease_id : String) : Bool
+    File.exists?(Path[@state_dir, "#{lease_id}.sandbox"].to_s)
+  end
+end
+
+impl Driver for FakeDriver
+  def name : String
+    @driver_name
+  end
+
+  def probe : Array(String) | SandboxError
+    if @fail_probe
+      return SandboxError.new("fake probe failed")
+    end
+    @capabilities
+  end
+
+  def start(spec : Spec) : Sandbox | SandboxError
+    if @fail_start
+      return SandboxError.new("fake start failed")
+    end
+    Dir.mkdir_p(@state_dir)
+    marker = Path[@state_dir, "#{spec.lease_id}.sandbox"].to_s
+    wrote = File.write?(marker, "#{@driver_name}:#{spec.lease_id}\n")
+    if wrote.is_a?(IOError)
+      return SandboxError.new("failed to write fake sandbox marker: #{wrote.message}")
+    end
+    sb = FakeSandbox.new(spec.lease_id, marker, spec, @behavior, @job_delay_ms, @group)
+    @started_specs << spec
+    @sandboxes << sb
+    sb
+  end
+
+  def reap(live : Array(String)) : Int32 | SandboxError
+    return 0 unless Dir.exists?(@state_dir)
+    live_set = {} of String => Bool
+    live.each { |id| live_set[id] = true }
+
+    reaped = 0
+    Dir.children(@state_dir).each do |entry|
+      next unless entry.ends_with?(".sandbox")
+      lid = entry[0, entry.bytesize - 8]
+      next if live_set.has_key?(lid)
+      p = Path[@state_dir, entry].to_s
+      if File.exists?(p)
+        File.delete(p)
+        @reaped_ids << lid
+        reaped = reaped + 1
+      end
+    end
+    reaped
+  end
+end
+
+pub class StubEnrolmentRecord
+  getter user_code : String
+  getter poll_secret : String
+  getter public_key_raw : String
+  getter req : EnrolRequest
+  property state : EnrolState
+  property machine_id : String?
+  getter expires_at : Int64
+
+  def initialize(
+    @user_code : String,
+    @poll_secret : String,
+    @public_key_raw : String,
+    @req : EnrolRequest,
+    @expires_at : Int64,
+    @state : EnrolState = EnrolState::Pending,
+    @machine_id : String? = nil,
+  )
+  end
+end
+
+pub class StubMachineRecord
+  getter machine_id : String
+  getter public_key_raw : String
+  property last_seq : Int64
+  property frozen : Bool
+
+  def initialize(@machine_id : String, @public_key_raw : String, @last_seq : Int64 = 0_i64, @frozen : Bool = false)
+  end
+end
+
+pub class RecordedSync
+  getter machine_id : String
+  getter seq : Int64
+  getter req : SyncRequest
+
+  def initialize(@machine_id : String, @seq : Int64, @req : SyncRequest)
+  end
+end
+
+pub class CoordinatorStub
+  getter listener : IyiSocket
+  getter base_url : String
+  getter enrolments_by_secret : Hash(String, StubEnrolmentRecord)
+  getter enrolments_by_code : Hash(String, StubEnrolmentRecord)
+  getter machines : Hash(String, StubMachineRecord)
+  getter syncs : Array(RecordedSync)
+  getter lease_reports : Array(LeaseReport)
+  getter seqs_seen : Array(Int64)
+  getter replay_detected : Bool
+  property auto_approve : Bool
+  property deny_next_enrol : Bool
+  property retry_ms : Int32
+  property observed_ip : String
+  property next_update : UpdateInfo?
+
+  @queued_starts : Array(Lease)
+  @queued_stops : Array(String)
+  @seq_counter : Int32
+
+  def initialize(@auto_approve : Bool = false, @retry_ms : Int32 = 25, @observed_ip : String = "198.51.100.42")
+    @listener = IyiSocket.listen("127.0.0.1", 0)
+    @base_url = "http://127.0.0.1:#{@listener.local_port}"
+    @enrolments_by_secret = {} of String => StubEnrolmentRecord
+    @enrolments_by_code = {} of String => StubEnrolmentRecord
+    @machines = {} of String => StubMachineRecord
+    @syncs = [] of RecordedSync
+    @lease_reports = [] of LeaseReport
+    @seqs_seen = [] of Int64
+    @replay_detected = false
+    @deny_next_enrol = false
+    @next_update = nil
+    @queued_starts = [] of Lease
+    @queued_stops = [] of String
+    @seq_counter = 0
+  end
+
+  def register_machine(machine_id : String, public_key_raw : String, last_seq : Int64 = 0_i64) : Nil
+    @machines[machine_id] = StubMachineRecord.new(machine_id, public_key_raw, last_seq, false)
+  end
+
+  def approve_enrolment(user_code : String, machine_id : String = "") : Bool
+    rec = @enrolments_by_code[user_code]?
+    return false if rec.nil?
+    mid = machine_id.empty? ? "mach_#{@machines.size + 1}" : machine_id
+    rec.state = EnrolState::Approved
+    rec.machine_id = mid
+    @machines[mid] = StubMachineRecord.new(mid, rec.public_key_raw, 0_i64, false)
+    true
+  end
+
+  def deny_enrolment(user_code : String) : Bool
+    rec = @enrolments_by_code[user_code]?
+    return false if rec.nil?
+    rec.state = EnrolState::Denied
+    true
+  end
+
+  def queue_start(lease : Lease) : Nil
+    @queued_starts << lease
+  end
+
+  def queue_stop(lease_id : String) : Nil
+    @queued_stops << lease_id
+  end
+
+  def serve_in(g : IyiGroup) : Nil
+    g.spawn(unit: :same) do
+      Server.serve(@listener, workers: 1) do |req|
+        handle_request(req)
+      end
+      0
+    end
+  end
+
+  def close : Nil
+    @listener.close unless @listener.closed?
+  end
+
+  def has_report?(lease_id : String, state : LeaseState, detail : String? = nil) : Bool
+    @lease_reports.each do |r|
+      if r.id == lease_id && r.state == state
+        if detail.nil? || r.detail == detail
+          return true
+        end
+      end
+    end
+    false
+  end
+
+  def handle_request(req : Request) : Response
+    if req.method == "POST" && req.path == "/v1/enrolments"
+      parsed = JSON.parse?(req.body)
+      return Response.new(400, "invalid json") if parsed.nil? || parsed.as_h?.nil?
+      er = EnrolRequest.from_json(req.body)
+      pub_raw = decode_public_key(er.public_key)
+      if pub_raw.is_a?(SignError)
+        return Response.new(400, pub_raw.message)
+      end
+      @seq_counter = @seq_counter + 1
+      code = "CODE-#{@seq_counter}"
+      secret = "sec_#{@seq_counter}_#{Random::Secure.new.hex(8)}"
+      exp = Time.utc.to_unix + 900_i64
+      rec = StubEnrolmentRecord.new(code, secret, pub_raw, er, exp)
+      if @deny_next_enrol
+        rec.state = EnrolState::Denied
+      elsif @auto_approve
+        mid = "mach_#{@machines.size + 1}"
+        rec.state = EnrolState::Approved
+        rec.machine_id = mid
+        @machines[mid] = StubMachineRecord.new(mid, pub_raw, 0_i64, false)
+      end
+      @enrolments_by_secret[secret] = rec
+      @enrolments_by_code[code] = rec
+      resp = EnrolResponse.new(code, "#{@base_url}/enrol/#{code}", secret, exp)
+      return Response.new(200, resp.to_json, {"Content-Type" => "application/json"})
+    elsif req.method == "POST" && req.path == "/v1/enrolments/poll"
+      parsed = JSON.parse?(req.body)
+      return Response.new(400, "invalid json") if parsed.nil? || parsed.as_h?.nil?
+      pr = EnrolPollRequest.from_json(req.body)
+      rec = @enrolments_by_secret[pr.poll_secret]?
+      return Response.new(404, "unknown poll_secret") if rec.nil?
+      resp = EnrolPollResponse.new(rec.state, rec.machine_id)
+      return Response.new(200, resp.to_json, {"Content-Type" => "application/json"})
+    elsif req.method == "POST" && req.path == "/v1/machine/sync"
+      auth_hdr = req.header("Authorization") || ""
+      parsed_auth = parse_header(auth_hdr)
+      if parsed_auth.is_a?(SignError)
+        return Response.new(401, parsed_auth.message)
+      end
+      mach = @machines[parsed_auth.machine_id]?
+      if mach.nil?
+        return Response.new(401, "unknown machine")
+      end
+      if mach.frozen
+        return Response.new(403, "machine is frozen")
+      end
+
+      now = Time.utc.to_unix
+      ver = verify_request(mach.public_key_raw, parsed_auth, req.method, req.path, req.body, now, mach.last_seq)
+      if ver.is_a?(SignError)
+        if ver.kind == SignFailureKind::Replay
+          mach.frozen = true
+          @replay_detected = true
+          return Response.new(403, "replayed seq: machine frozen")
+        end
+        return Response.new(401, ver.message)
+      end
+
+      mach.last_seq = parsed_auth.seq
+      @seqs_seen << parsed_auth.seq
+
+      parsed_body = JSON.parse?(req.body)
+      return Response.new(400, "invalid json") if parsed_body.nil? || parsed_body.as_h?.nil?
+      sync_req = SyncRequest.from_json(req.body)
+      @syncs << RecordedSync.new(mach.machine_id, parsed_auth.seq, sync_req)
+      sync_req.leases.each do |lr|
+        @lease_reports << lr
+      end
+
+      starts = [] of Lease
+      if sync_req.slots_free > 0 && !sync_req.draining && !@queued_starts.empty?
+        take = sync_req.slots_free < @queued_starts.size ? sync_req.slots_free : @queued_starts.size
+        k = 0
+        while k < take
+          starts << @queued_starts.shift
+          k = k + 1
+        end
+      end
+
+      stops = [] of String
+      while !@queued_stops.empty?
+        stops << @queued_stops.shift
+      end
+
+      upd = @next_update
+      @next_update = nil
+      sync_resp = SyncResponse.new(@retry_ms, @observed_ip, starts, stops, upd)
+      return Response.new(200, sync_resp.to_json, {"Content-Type" => "application/json"})
+    end
+
+    Response.new(404, "not found")
+  end
+end

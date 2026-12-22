@@ -1,0 +1,180 @@
+# Machine enrolment client against POST /v1/enrolments and POST /v1/enrolments/poll.
+module agent/enrol
+
+import std/http::{HTTP, HTTPError, Response}
+import std/json::{JSON}
+import std/socket::{SocketError}
+import std/time::{Time}
+import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
+import agent/state::{StateError, StateStore}
+import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
+
+pub struct EnrolError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for EnrolError
+  def message : String
+    @message
+  end
+end
+
+pub struct EnrolConfig
+  getter coordinator_url : String
+  getter machine_name : String
+  getter poll_interval_ms : Int32
+  getter timeout_seconds : Int64
+
+  def initialize(
+    @coordinator_url : String,
+    @machine_name : String = "",
+    @poll_interval_ms : Int32 = 2000,
+    @timeout_seconds : Int64 = 900_i64,
+  )
+  end
+end
+
+pub struct EnrolResult
+  getter machine_id : String
+  getter user_code : String
+  getter verify_url : String
+  getter fingerprint : String
+
+  def initialize(
+    @machine_id : String,
+    @user_code : String,
+    @verify_url : String,
+    @fingerprint : String,
+  )
+  end
+end
+
+pub def request_enrolment(store : StateStore, cfg : EnrolConfig) : EnrolResponse | EnrolError
+  pub_b64 = store.public_key_base64
+  if pub_b64.is_a?(StateError)
+    return EnrolError.new(pub_b64.message)
+  end
+
+  name = cfg.machine_name.empty? ? (store.machine_name.empty? ? host_name : store.machine_name) : cfg.machine_name
+  req = EnrolRequest.new(
+    pub_b64,
+    name,
+    host_os,
+    host_arch,
+    host_cpus,
+    host_memory_mb,
+    AGENT_VERSION
+  )
+
+  url = "#{trim_slash(cfg.coordinator_url)}/v1/enrolments"
+  headers = {
+    "Content-Type" => "application/json",
+    "Accept"       => "application/json",
+    "User-Agent"   => "good-runner/#{AGENT_VERSION}",
+  }
+  resp = HTTP.request("POST", url, headers: headers, body: req.to_json, timeout_ms: 15000)
+  case resp
+  in Cancelled
+    return EnrolError.new("enrolment request cancelled")
+  in SocketError
+    return EnrolError.new("enrolment request failed: #{resp.message}")
+  in HTTPError
+    return EnrolError.new("enrolment request HTTP error: #{resp.message}")
+  in Response
+    if resp.status < 200 || resp.status >= 300
+      return EnrolError.new("POST /v1/enrolments failed with HTTP #{resp.status}: #{resp.body}")
+    end
+    parsed = JSON.parse?(resp.body)
+    if parsed.nil? || parsed.as_h?.nil?
+      return EnrolError.new("invalid JSON from POST /v1/enrolments")
+    end
+    EnrolResponse.from_json(resp.body)
+  end
+end
+
+pub def poll_enrolment_once(coordinator_url : String, poll_secret : String) : EnrolPollResponse | EnrolError
+  url = "#{trim_slash(coordinator_url)}/v1/enrolments/poll"
+  headers = {
+    "Content-Type" => "application/json",
+    "Accept"       => "application/json",
+    "User-Agent"   => "good-runner/#{AGENT_VERSION}",
+  }
+  body = EnrolPollRequest.new(poll_secret).to_json
+  resp = HTTP.request("POST", url, headers: headers, body: body, timeout_ms: 15000)
+  case resp
+  in Cancelled
+    return EnrolError.new("enrolment poll cancelled")
+  in SocketError
+    return EnrolError.new("enrolment poll failed: #{resp.message}")
+  in HTTPError
+    return EnrolError.new("enrolment poll HTTP error: #{resp.message}")
+  in Response
+    if resp.status < 200 || resp.status >= 300
+      return EnrolError.new("POST /v1/enrolments/poll failed with HTTP #{resp.status}: #{resp.body}")
+    end
+    parsed = JSON.parse?(resp.body)
+    if parsed.nil? || parsed.as_h?.nil?
+      return EnrolError.new("invalid JSON from POST /v1/enrolments/poll")
+    end
+    EnrolPollResponse.from_json(resp.body)
+  end
+end
+
+pub def enrol(store : StateStore, cfg : EnrolConfig, &on_prompt : EnrolResponse -> Nil) : EnrolResult | EnrolError
+  fp = store.fingerprint
+  if fp.is_a?(StateError)
+    return EnrolError.new(fp.message)
+  end
+  name = cfg.machine_name.empty? ? (store.machine_name.empty? ? host_name : store.machine_name) : cfg.machine_name
+
+  enrol_resp = request_enrolment(store, cfg)!
+  on_prompt.call(enrol_resp)
+
+  local_deadline = Time.utc.to_unix + cfg.timeout_seconds
+  deadline = enrol_resp.expires_at < local_deadline ? enrol_resp.expires_at : local_deadline
+  interval = cfg.poll_interval_ms > 0 ? cfg.poll_interval_ms : 2000
+
+  loop do
+    poll_resp = poll_enrolment_once(cfg.coordinator_url, enrol_resp.poll_secret)!
+    case poll_resp.state
+    in EnrolState::Approved
+      mid = poll_resp.machine_id || ""
+      if mid.empty?
+        return EnrolError.new("enrolment approved without machine_id")
+      end
+      saved = store.set_enrolled(mid, trim_slash(cfg.coordinator_url), name)
+      if saved.is_a?(StateError)
+        return EnrolError.new(saved.message)
+      end
+      return EnrolResult.new(mid, enrol_resp.user_code, enrol_resp.verify_url, fp)
+    in EnrolState::Denied
+      return EnrolError.new("enrolment was denied")
+    in EnrolState::Pending
+      now = Time.utc.to_unix
+      if now >= deadline
+        return EnrolError.new("enrolment timed out waiting for approval")
+      end
+      slept = sleep(interval)
+      return EnrolError.new("enrolment cancelled") if slept.is_a?(Cancelled)
+    end
+  end
+end
+
+pub def enrol(store : StateStore, cfg : EnrolConfig) : EnrolResult | EnrolError
+  enrol(store, cfg) { |_| nil }
+end
+
+private def trim_slash(url : String) : String
+  end_pos = url.bytesize
+  while end_pos > 0 && url.byte_at(end_pos - 1) == 47_u8
+    end_pos = end_pos - 1
+  end
+  url[0, end_pos]
+end

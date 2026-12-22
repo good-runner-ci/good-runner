@@ -1,0 +1,316 @@
+# good-runner agent CLI entrypoint: enrol, run, reap, status, version.
+module cmd/good_runner/main
+
+import std/env::{ENV}
+import std/file::{File}
+import std/http::{HTTP}
+import std/signal::{Signal}
+import std/tls::{TlsConfig, TlsVersion}
+import agent/drivers::{DriverRegistry}
+import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, enrol}
+import agent/loop::{AgentConfig, AgentError, RunnerAgent, StartupRecovery}
+import agent/state::{StateError, StateStore}
+import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
+
+DEFAULT_COORDINATOR_URL = "https://goodrunner.dev"
+
+def main : Int32
+  args = Program.args
+  if args.empty?
+    print_usage
+    return 2
+  end
+
+  cmd = args[0]
+  if cmd == "--help" || cmd == "-h" || cmd == "help"
+    print_usage
+    return 0
+  elsif cmd == "version" || cmd == "--version"
+    puts "good-runner #{AGENT_VERSION} (#{host_os}-#{host_arch})"
+    return 0
+  end
+
+  tls_cfg = TlsConfig.new
+  tls_cfg.min_version = TlsVersion::TLS12
+  tls_cfg.alpn = ["http/1.1"]
+  HTTP.tls_config = tls_cfg
+
+  case cmd
+  when "enrol"
+    cmd_enrol(args)
+  when "run"
+    cmd_run(args)
+  when "reap"
+    cmd_reap(args)
+  when "status"
+    cmd_status(args)
+  else
+    print_err("unknown command #{cmd.inspect}")
+    print_usage
+    2
+  end
+end
+
+private def cmd_enrol(args : Array(String)) : Int32
+  coordinator_url = ENV["GOOD_RUNNER_COORDINATOR_URL"]? || DEFAULT_COORDINATOR_URL
+  state_path = ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+  machine_name = ""
+  poll_ms = 2000
+
+  i = 1
+  while i < args.size
+    arg = args[i]
+    if arg == "--coordinator" && i + 1 < args.size
+      coordinator_url = args[i + 1]
+      i = i + 2
+    elsif arg == "--state" && i + 1 < args.size
+      state_path = args[i + 1]
+      i = i + 2
+    elsif arg == "--name" && i + 1 < args.size
+      machine_name = args[i + 1]
+      i = i + 2
+    elsif arg == "--poll-ms" && i + 1 < args.size
+      parsed = parse_positive_int(args[i + 1])
+      if parsed.nil?
+        print_err("invalid --poll-ms #{args[i + 1].inspect}")
+        return 2
+      end
+      poll_ms = parsed
+      i = i + 2
+    else
+      print_err("unknown or incomplete flag #{arg.inspect}")
+      return 2
+    end
+  end
+
+  resolved_name = machine_name.empty? ? host_name : machine_name
+  store = StateStore.load_or_init(state_path, coordinator_url, resolved_name)
+  if store.is_a?(StateError)
+    print_err("state error: #{store.message}")
+    return 1
+  end
+
+  fp = store.fingerprint
+  if fp.is_a?(StateError)
+    print_err("key error: #{fp.message}")
+    return 1
+  end
+
+  cfg = EnrolConfig.new(coordinator_url, resolved_name, poll_ms)
+  res = enrol(store, cfg) do |prompt|
+    puts "Open: #{prompt.verify_url}"
+    puts "User code: #{prompt.user_code}"
+    puts "Key fingerprint: #{fp}"
+  end
+
+  case res
+  in EnrolError
+    print_err("enrolment failed: #{res.message}")
+    1
+  in EnrolResult
+    puts "Enrolled machine #{res.machine_id} (fingerprint=#{res.fingerprint})"
+    0
+  end
+end
+
+private def cmd_run(args : Array(String)) : Int32
+  coordinator_url = ENV["GOOD_RUNNER_COORDINATOR_URL"]? || ""
+  state_path = ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+  max_slots = 1
+  allow_bare_metal = false
+  draining = false
+  retry_ms = 1000
+
+  i = 1
+  while i < args.size
+    arg = args[i]
+    if arg == "--coordinator" && i + 1 < args.size
+      coordinator_url = args[i + 1]
+      i = i + 2
+    elsif arg == "--state" && i + 1 < args.size
+      state_path = args[i + 1]
+      i = i + 2
+    elsif arg == "--slots" && i + 1 < args.size
+      parsed = parse_positive_int(args[i + 1])
+      if parsed.nil?
+        print_err("invalid --slots #{args[i + 1].inspect}")
+        return 2
+      end
+      max_slots = parsed
+      i = i + 2
+    elsif arg == "--retry-ms" && i + 1 < args.size
+      parsed = parse_positive_int(args[i + 1])
+      if parsed.nil?
+        print_err("invalid --retry-ms #{args[i + 1].inspect}")
+        return 2
+      end
+      retry_ms = parsed
+      i = i + 2
+    elsif arg == "--allow-bare-metal"
+      allow_bare_metal = true
+      i = i + 1
+    elsif arg == "--drain"
+      draining = true
+      i = i + 1
+    else
+      print_err("unknown or incomplete flag #{arg.inspect}")
+      return 2
+    end
+  end
+
+  store = StateStore.load(state_path)
+  if store.is_a?(StateError)
+    print_err("state error: #{store.message}")
+    return 1
+  end
+  if !coordinator_url.empty? && store.coordinator_url != coordinator_url
+    _ = store.set_enrolled(store.machine_id, coordinator_url, store.machine_name)
+  end
+  unless store.enrolled?
+    print_err("machine is not enrolled; run 'good-runner enrol' first")
+    return 1
+  end
+
+  drivers = build_drivers(allow_bare_metal)
+  cfg = AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms)
+  agent = RunnerAgent.new(store, drivers, cfg)
+  stop_ch = Channel(Bool).new(1)
+
+  group do |g|
+    g.spawn(unit: :same) do
+      _ = Signal.wait(Signal::INT, Signal::TERM)
+      if !stop_ch.closed? && stop_ch.send_ready?
+        _ = stop_ch.send(true)
+      end
+      0
+    end
+
+    res = agent.run(stop_ch)
+    g.cancel_children
+    if res.is_a?(AgentError)
+      print_err("agent stopped: #{res.message}")
+      return 1
+    end
+    return 0
+  end
+
+  0
+end
+
+private def cmd_reap(args : Array(String)) : Int32
+  state_path = ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+  allow_bare_metal = false
+
+  i = 1
+  while i < args.size
+    arg = args[i]
+    if arg == "--state" && i + 1 < args.size
+      state_path = args[i + 1]
+      i = i + 2
+    elsif arg == "--allow-bare-metal"
+      allow_bare_metal = true
+      i = i + 1
+    else
+      print_err("unknown or incomplete flag #{arg.inspect}")
+      return 2
+    end
+  end
+
+  store = StateStore.load(state_path)
+  if store.is_a?(StateError)
+    print_err("state error: #{store.message}")
+    return 1
+  end
+
+  drivers = build_drivers(allow_bare_metal)
+  agent = RunnerAgent.new(store, drivers)
+  rec = agent.startup_recover
+  case rec
+  in AgentError
+    print_err("reap failed: #{rec.message}")
+    1
+  in StartupRecovery
+    puts "Reaped #{rec.reaped_sandboxes} orphan sandbox(es), recovered #{rec.recovered_leases} lease(s)"
+    0
+  end
+end
+
+private def cmd_status(args : Array(String)) : Int32
+  state_path = ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+  allow_bare_metal = false
+
+  i = 1
+  while i < args.size
+    arg = args[i]
+    if arg == "--state" && i + 1 < args.size
+      state_path = args[i + 1]
+      i = i + 2
+    elsif arg == "--allow-bare-metal"
+      allow_bare_metal = true
+      i = i + 1
+    else
+      print_err("unknown or incomplete flag #{arg.inspect}")
+      return 2
+    end
+  end
+
+  store = StateStore.load(state_path)
+  if store.is_a?(StateError)
+    print_err("state error: #{store.message}")
+    return 1
+  end
+
+  fp = store.fingerprint
+  fp_str = fp.is_a?(String) ? fp : "invalid"
+  drivers = build_drivers(allow_bare_metal)
+  offers = drivers.probe_offers
+
+  puts "machine_id: #{store.machine_id.empty? ? "(not enrolled)" : store.machine_id}"
+  puts "name: #{store.machine_name}"
+  puts "coordinator: #{store.coordinator_url}"
+  puts "fingerprint: #{fp_str}"
+  puts "seq: #{store.seq}"
+  puts "host: #{host_os}-#{host_arch} cpus=#{host_cpus} memory_mb=#{host_memory_mb}"
+  puts "active_leases: #{store.state.active_leases.size}"
+  puts "pending_reports: #{store.state.pending_reports.size}"
+  puts "offers: #{offers.size}"
+  0
+end
+
+# Only cmd/* wires concrete sandbox drivers together (section 4.1).
+# Concrete sandbox drivers (applecontainer, firecracker, host, hyperv) are
+# registered here as their slices land.
+private def build_drivers(_allow_bare_metal : Bool) : DriverRegistry
+  DriverRegistry.new
+end
+
+private def parse_positive_int(text : String) : Int32?
+  return nil if text.empty?
+  acc = 0
+  i = 0
+  while i < text.bytesize
+    b = text.byte_at(i)
+    return nil if b < 48_u8 || b > 57_u8
+    digit = (b - 48_u8).to_i32
+    return nil if acc > (2147483647 - digit) // 10
+    acc = acc * 10 + digit
+    i = i + 1
+  end
+  acc > 0 ? acc : nil
+end
+
+private def print_usage : Nil
+  puts "usage: good-runner <enrol|run|reap|status|version> [options]"
+end
+
+private def print_err(msg : String) : Nil
+  f = File.open?("/dev/stderr", "w")
+  if f.is_a?(Std::File::FileIO)
+    _ = f.write?("#{msg}\n")
+    _ = f.close?
+  else
+    puts msg
+  end
+end
+
+exit main

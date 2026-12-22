@@ -1,0 +1,274 @@
+# Host-side gr-guest/1 connection pool and hello/event session handler.
+module agent/guest
+
+import std/json::{JSON}
+import std/socket::{IyiSocket, SocketError}
+import std/time::{Time}
+import sandbox/driver::{Sandbox}
+import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestOp, GuestRequest, HelloReply, MAX_LINE_BYTES, POOL_SIZE, PROTO_VERSION, TcpReply}
+import wire/lease::{EndReason, Lease}
+
+pub trait GuestEgress
+  abstract def handle_tcp(sock : IyiSocket, ip : String, port : Int32) : Nil
+  abstract def handle_dns(sock : IyiSocket) : Nil
+end
+
+pub enum GuestSessionOutcomeKind
+  Completed
+  NoJob
+  Stopped
+  Expired
+  RefusedVersion
+  DriverError
+end
+
+pub struct GuestSessionOutcome
+  getter kind : GuestSessionOutcomeKind
+  getter detail : String?
+
+  def initialize(@kind : GuestSessionOutcomeKind, @detail : String? = nil)
+  end
+end
+
+pub def run_guest_session(
+  lease : Lease,
+  sandbox : Sandbox,
+  stop_ch : Channel(Bool),
+  egress : GuestEgress? = nil,
+  dial_retry_ms : Int32 = 50,
+  &on_event : GuestEvent -> Nil
+) : GuestSessionOutcome
+  pool_size = POOL_SIZE
+  dial_delay = dial_retry_ms > 0 ? dial_retry_ms : 50
+
+  shutdown = false
+  hello_claimed = false
+  outcome = nil.as(GuestSessionOutcome?)
+  open_sockets = {} of Int32 => IyiSocket
+  next_sock_id = 0
+  done_ch = Channel(Bool).new(1)
+
+  finish_session = -> do
+    shutdown = true
+    if !done_ch.closed? && done_ch.send_ready?
+      _ = done_ch.send(true)
+    end
+    open_sockets.values.each do |s|
+      s.close unless s.closed?
+    end
+    open_sockets.clear
+  end
+
+  started_at = Time.utc.to_unix
+  wall_deadline = lease.limits.wall_seconds > 0 ? started_at + lease.limits.wall_seconds.to_i64 : 0_i64
+
+  group do |g|
+    # Stop / wall-time / expiry watcher.
+    g.spawn(unit: :same) do
+      loop do
+        break if shutdown
+        now = Time.utc.to_unix
+        deadline_at = wall_deadline
+        is_ready_deadline = false
+        if !hello_claimed && lease.ready_by > 0_i64
+          if deadline_at <= 0_i64 || lease.ready_by < deadline_at
+            deadline_at = lease.ready_by
+            is_ready_deadline = true
+          end
+        end
+
+        if deadline_at > 0_i64
+          rem_sec = deadline_at - now
+          if rem_sec <= 0_i64
+            reason_msg = is_ready_deadline ? "ready_by expired" : "wall limit reached"
+            outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::Expired, reason_msg) if outcome.nil?
+            finish_session.call
+            break
+          end
+          rem_ms64 = rem_sec * 1000_i64
+          rem_ms = rem_ms64 > 60000_i64 ? 60000 : rem_ms64.to_i32
+          select
+          when done_ch.receive
+            break
+          when stop_ch.receive
+            outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::Stopped, "stopped") if outcome.nil?
+            finish_session.call
+            break
+          when timeout(rem_ms)
+            nil
+          end
+        else
+          select
+          when done_ch.receive
+            break
+          when stop_ch.receive
+            outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::Stopped, "stopped") if outcome.nil?
+            finish_session.call
+            break
+          end
+        end
+      end
+      0
+    end
+
+    # Maintain POOL_SIZE (8) host-dialed idle connections to the guest.
+    worker_i = 0
+    while worker_i < pool_size
+      g.spawn(unit: :same) do
+        while !shutdown
+          unless sandbox.running?
+            if outcome.nil?
+              outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "sandbox stopped")
+              finish_session.call
+            end
+            break
+          end
+
+          dialed = sandbox.dial
+          case dialed
+          in Cancelled
+            break
+          in SocketError
+            break if shutdown
+            slept = sleep(dial_delay)
+            break if slept.is_a?(Cancelled) || shutdown
+            next
+          in IyiSocket
+            sock = dialed
+            if shutdown
+              sock.close unless sock.closed?
+              break
+            end
+            sid = next_sock_id
+            next_sock_id = next_sock_id + 1
+            open_sockets[sid] = sock
+
+            line = read_line_exact(sock, MAX_LINE_BYTES)
+            if line.nil?
+              open_sockets.delete(sid)
+              sock.close unless sock.closed?
+              break if shutdown
+              slept = sleep(dial_delay)
+              break if slept.is_a?(Cancelled) || shutdown
+              next
+            end
+
+            req = GuestRequest.parse_line(line)
+            if req.is_a?(GuestError)
+              open_sockets.delete(sid)
+              sock.close unless sock.closed?
+              next
+            end
+
+            case req.op
+            in GuestOp::Hello
+              if hello_claimed || req.proto != PROTO_VERSION
+                open_sockets.delete(sid)
+                sock.close unless sock.closed?
+                next
+              end
+              hello_claimed = true
+              reply = HelloReply.new(lease.id, lease.jit_config, lease.runner_version).to_json + "\n"
+              wrote = sock.write(reply)
+              if wrote.is_a?(Cancelled) || wrote.is_a?(SocketError)
+                open_sockets.delete(sid)
+                sock.close unless sock.closed?
+                if outcome.nil?
+                  outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "hello reply failed")
+                  finish_session.call
+                end
+                break
+              end
+
+              # Stream guest events until job_finished, refused, or EOF.
+              while !shutdown
+                ev_line = read_line_exact(sock, MAX_LINE_BYTES)
+                break if ev_line.nil?
+                trimmed_ev = ev_line.strip
+                next if trimmed_ev.empty?
+                parsed_ev = JSON.parse?(trimmed_ev)
+                next if parsed_ev.nil? || parsed_ev.as_h?.nil?
+                ev = GuestEvent.from_json(trimmed_ev)
+                on_event.call(ev)
+                case ev.ev
+                when GuestEventKind::JobFinished
+                  if ev.detail == "no_job"
+                    outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::NoJob, ev.detail)
+                  else
+                    outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::Completed, ev.detail)
+                  end
+                  finish_session.call
+                  break
+                when GuestEventKind::Refused
+                  outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::RefusedVersion, ev.detail)
+                  finish_session.call
+                  break
+                else
+                  nil
+                end
+              end
+
+              open_sockets.delete(sid)
+              sock.close unless sock.closed?
+              if outcome.nil? && !shutdown
+                outcome = GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "guest closed hello stream")
+                finish_session.call
+              end
+              break
+            in GuestOp::Tcp
+              if eg = egress
+                ip = req.ip || ""
+                port = req.port || 0
+                eg.handle_tcp(sock, ip, port)
+              else
+                _ = sock.write(TcpReply.new(false, "egress policy disabled").to_json + "\n")
+              end
+              open_sockets.delete(sid)
+              sock.close unless sock.closed?
+            in GuestOp::Dns
+              if eg = egress
+                eg.handle_dns(sock)
+              end
+              open_sockets.delete(sid)
+              sock.close unless sock.closed?
+            end
+          end
+        end
+        0
+      end
+      worker_i = worker_i + 1
+    end
+    0
+  end
+
+  finish_session.call
+  if final = outcome
+    final
+  else
+    GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "session ended without outcome")
+  end
+end
+
+private def read_line_exact(sock : IyiSocket, max_bytes : Int32) : String?
+  buf = String::Builder.new
+  total = 0
+  while total <= max_bytes
+    chunk = sock.read(1)
+    if chunk.is_a?(Cancelled) || chunk.is_a?(SocketError)
+      return nil
+    end
+    if chunk.empty?
+      return total > 0 ? buf.to_s : nil
+    end
+    b = chunk.byte_at(0)
+    if b == 10_u8
+      return buf.to_s
+    end
+    if total == max_bytes
+      return nil
+    end
+    buf.write_byte(b) unless b == 13_u8
+    total = total + 1
+  end
+  nil
+end

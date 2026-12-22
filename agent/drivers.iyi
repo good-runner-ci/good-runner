@@ -1,0 +1,101 @@
+# Driver registration, capability probing, selection, and orphan reaping.
+module agent/drivers
+
+import sandbox/driver::{Driver, SandboxError}
+import wire/label::{Arch, OS}
+import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease}
+import wire/sync::{Offer}
+
+pub struct DriverPolicyError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for DriverPolicyError
+  def message : String
+    @message
+  end
+end
+
+pub struct RegisteredDriver
+  getter driver : Driver
+  getter isolation : String
+  getter enabled : Bool
+
+  def initialize(@driver : Driver, @isolation : String, @enabled : Bool = true)
+  end
+end
+
+pub class DriverRegistry
+  getter entries : Array(RegisteredDriver)
+
+  def initialize
+    @entries = [] of RegisteredDriver
+  end
+
+  def register(driver : Driver, isolation : String = "", enabled : Bool = true) : Nil
+    resolved_iso = isolation.empty? ? (driver.name == "host" ? ISOLATION_HOST : ISOLATION_VM) : isolation
+    @entries << RegisteredDriver.new(driver, resolved_iso, enabled)
+  end
+
+  def register_with_policy(driver : Driver, allow_bare_metal : Bool = false) : Nil
+    if driver.name == "host"
+      register(driver, ISOLATION_HOST, allow_bare_metal)
+    else
+      register(driver, ISOLATION_VM, true)
+    end
+  end
+
+  def probe_offers : Array(Offer)
+    offers = [] of Offer
+    seen = {} of String => Bool
+    @entries.each do |entry|
+      next unless entry.enabled
+      probed = entry.driver.probe
+      next if probed.is_a?(SandboxError)
+      probed.each do |cap|
+        parts = cap.split('-')
+        next unless parts.size == 2
+        os_val = OS.parse?(parts[0])
+        arch_val = Arch.parse?(parts[1])
+        next if os_val.nil? || arch_val.nil?
+        key = "#{parts[0]}|#{parts[1]}|#{entry.isolation}|#{entry.driver.name}"
+        next if seen.has_key?(key)
+        seen[key] = true
+        offers << Offer.new(parts[0], parts[1], entry.isolation, entry.driver.name)
+      end
+    end
+    offers
+  end
+
+  def select_driver(lease : Lease) : Driver | DriverPolicyError
+    target = "#{lease.os}-#{lease.arch}"
+    @entries.each do |entry|
+      next unless entry.enabled
+      next unless entry.isolation == lease.isolation
+      probed = entry.driver.probe
+      next if probed.is_a?(SandboxError)
+      if probed.includes?(target)
+        return entry.driver
+      end
+    end
+    DriverPolicyError.new("no enabled driver matches #{target} with isolation #{lease.isolation}")
+  end
+
+  def reap_all(live_ids : Array(String)) : Int32
+    total = 0
+    @entries.each do |entry|
+      res = entry.driver.reap(live_ids)
+      if res.is_a?(Int32)
+        total = total + res
+      end
+    end
+    total
+  end
+end
