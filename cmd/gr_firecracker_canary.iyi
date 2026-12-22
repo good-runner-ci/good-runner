@@ -10,7 +10,7 @@ import sandbox/firecracker::{FirecrackerDriver}
 import wire/lease::{Lease, Limits}
 
 def progress(message : String) : Nil
-  out = File.open?("/dev/stderr", "w")
+  out = File.open?("/dev/stderr", "a")
   if out.is_a?(Std::File::FileIO)
     _ = out.write?("#{message}\n")
     _ = out.close?
