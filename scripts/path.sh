@@ -241,11 +241,31 @@ else
     echo "checked-out commit missing from GitHub log" >&2
     exit 1
   fi
+  if [ "$mode" = "engine" ] && ! printf '%s' "$log_text" | grep -Fq "sandbox network checks passed"; then
+    echo "sandbox network check result missing from GitHub log" >&2
+    exit 1
+  fi
 fi
 
 if ! printf '%s' "$log_text" | grep -Eq "engine_rev=[^[:space:]]+" || printf '%s' "$log_text" | grep -Fq "engine_rev=unknown"; then
   echo "engine revision missing from GitHub log" >&2
   exit 1
+fi
+
+if [ -n "$engine_pid" ]; then
+  if ! wait "$engine_pid"; then
+    echo "isolated guest did not finish cleanly:" >&2
+    cat "${tmp_dir}/engine.log" >&2
+    exit 1
+  fi
+  engine_pid=""
+fi
+if [ "$mode" != "hosted" ]; then
+  remaining="$(container ls --all --format json | jq --arg lease "$guest_lease" '[.[] | select(.configuration.labels["good-runner.lease"] == $lease)] | length')"
+  if [ "$remaining" != "0" ]; then
+    echo "canary sandbox remains after completion" >&2
+    exit 1
+  fi
 fi
 
 echo "Canary passed: ${run_url} (runner=${actual_runner})"
