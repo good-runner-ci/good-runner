@@ -1,10 +1,12 @@
 # Signed sync loop, lease lifecycle management, and startup crash recovery/reaping.
 module agent/loop
 
-import std/http::{HTTP, HTTPError, Response}
+import std/dns::{DnsError, ResolvConf}
+import std/http::{HTTPClient, HTTPError, Response}
 import std/json::{JSON}
-import std/socket::{SocketError}
+import std/socket::{IPv4Address, IPAddress, Resolver, SocketError}
 import std/time::{Time}
+import std/uri::{URI}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import wire/guest::{GuestEvent, GuestEventKind}
 import wire/lease::{EndReason, Lease, LeaseState}
@@ -98,7 +100,33 @@ pub class CoordinatorClient
       "User-Agent"    => "good-runner/#{AGENT_VERSION}",
     }
 
-    resp = HTTP.request("POST", url, headers: headers, body: body, timeout_ms: timeout_ms)
+    uri = URI.parse?(url)
+    host = uri ? uri.hostname : nil
+    if host.nil? || host.empty?
+      return AgentError.new(AgentErrorKind::HttpFailure, "invalid coordinator hostname")
+    end
+    addresses = Resolver.system.resolve(host)
+    case addresses
+    in Cancelled
+      return AgentError.new(AgentErrorKind::Cancelled, "coordinator IPv4 lookup cancelled")
+    in DnsError
+      return AgentError.new(AgentErrorKind::HttpFailure, "coordinator IPv4 lookup failed: #{addresses.message}")
+    in Array(IPAddress)
+      nil
+    end
+    hosts = String::Builder.new
+    addresses.each do |address|
+      if address.is_a?(IPv4Address)
+        hosts << address.to_s << " " << host << "\n"
+      end
+    end
+    if hosts.bytesize == 0
+      return AgentError.new(AgentErrorKind::HttpFailure, "coordinator has no IPv4 address")
+    end
+    resolver = Resolver.from_config(ResolvConf.new, hosts.to_s)
+    client = HTTPClient.new(timeout_ms: timeout_ms, resolver: resolver)
+    defer client.close
+    resp = client.request("POST", url, headers: headers, body: body, redirects: 0)
     case resp
     in Cancelled
       return AgentError.new(AgentErrorKind::Cancelled, "sync request cancelled")

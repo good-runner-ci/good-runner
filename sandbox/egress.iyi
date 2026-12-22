@@ -3,7 +3,6 @@
 module sandbox/egress
 
 import std/dns::{DnsError, DnsMessage, DnsName, DnsRecord, ResolvConf}
-import std/file::{File}
 import std/json::{JSON}
 import std/mutex::{Mutex}
 import std/netip::{IP, NetipError, Prefix, PrefixSet}
@@ -75,6 +74,9 @@ pub struct EgressPolicy
     unless observed_ip.empty?
       parsed = IP.parse_v4(observed_ip)
       return SandboxError.new("invalid observed host IP") if parsed.is_a?(NetipError)
+      unless parsed.global? && !parsed.private? && !parsed.loopback? && !parsed.link_local? && !parsed.multicast? && !parsed.reserved? && !parsed.unspecified?
+        return SandboxError.new("observed host IP is not global IPv4")
+      end
       obs = parsed
     end
     EgressPolicy.new(set, obs, max_connections)
@@ -101,6 +103,36 @@ pub struct EgressPolicy
       end
     end
     nil
+  end
+
+  pub def self.uses_default_route?(ip : String) : Bool
+    {% if flag?(:darwin) %}
+      target = Process.run("route", ["-n", "get", "-inet", ip])
+      default = Process.run("route", ["-n", "get", "-inet", "default"])
+      return false unless target.is_a?(ProcessResult) && target.success?
+      return false unless default.is_a?(ProcessResult) && default.success?
+      target_gateway = route_field(target.stdout, "gateway")
+      target_interface = route_field(target.stdout, "interface")
+      return false unless route_field(target.stdout, "destination") == "default"
+      return false if target_gateway.empty? || target_interface.empty?
+      target_gateway == route_field(default.stdout, "gateway") &&
+        target_interface == route_field(default.stdout, "interface")
+    {% elsif flag?(:linux) %}
+      route = Process.run("ip", ["-4", "route", "get", "fibmatch", ip])
+      return false unless route.is_a?(ProcessResult) && route.success?
+      route.stdout.strip.starts_with?("default ") && route.stdout.includes?(" dev ")
+    {% else %}
+      false
+    {% end %}
+  end
+
+  private def self.route_field(output : String, field : String) : String
+    output.split('\n').each do |line|
+      row = line.strip
+      prefix = "#{field}:"
+      return row[prefix.bytesize, row.bytesize - prefix.bytesize].strip if row.starts_with?(prefix)
+    end
+    ""
   end
 
   # Discovers all IPv4 subnets attached to local host interfaces.
@@ -270,7 +302,11 @@ pub struct DnsResponder
     end
 
     msg = parsed
-    if msg.question_name.empty? || msg.question_type <= 0
+    if msg.question_name.empty? || msg.question_type <= 0 ||
+       !DnsName.valid?(msg.question_name) || msg.question_class != DnsRecord::IN ||
+       (msg.flags & 0xFEFF) != 0 || query_bytes[4] != 0_u8 || query_bytes[5] != 1_u8 ||
+       query_bytes[6] != 0_u8 || query_bytes[7] != 0_u8 ||
+       query_bytes[8] != 0_u8 || query_bytes[9] != 0_u8
       return build_response(msg.id, msg.flags, "", 0, 0, DnsMessage::RCODE_FORMERR, [] of IPv4Address)
     end
 
@@ -289,7 +325,12 @@ pub struct DnsResponder
       in Array(IPAddress)
         v4s = [] of IPv4Address
         res.each do |addr|
-          v4s << addr if addr.is_a?(IPv4Address)
+          if addr.is_a?(IPv4Address)
+            ip = IP.parse_v4(addr.to_s)
+            if ip.is_a?(IP) && ip.global? && !ip.multicast? && !ip.loopback? && !ip.link_local? && !ip.unspecified? && !ip.reserved? && !ip.private?
+              v4s << addr
+            end
+          end
         end
         return build_response(msg.id, msg.flags, qname, qtype, qclass, DnsMessage::RCODE_NOERROR, v4s)
       in DnsError
@@ -308,17 +349,35 @@ pub struct DnsResponder
       end
     end
 
-    # Other record types (TXT, SRV, CNAME, PTR, MX): forward raw datagram to upstream nameservers.
+    # Rebuild the question instead of forwarding guest-controlled wire bytes.
+    safe_query = DnsMessage.query(msg.id, qname, qtype)
     upstream_servers.each do |ns|
       host, port = split_server(ns)
       next if host.empty?
       sock = UdpSocket.client
       defer sock.close
-      sock.send_to(query_bytes, host, port)
-      ready = sock.poll_read(DNS_TIMEOUT_MS)
-      if ready
+      sock.send_to(safe_query, host, port)
+      deadline = Time.monotonic_nanoseconds.to_i64 + DNS_TIMEOUT_MS.to_i64 * 1_000_000_i64
+      while !sock.poll_read(0) && Time.monotonic_nanoseconds.to_i64 < deadline
+        slept = sleep(10)
+        break if slept.is_a?(Cancelled)
+      end
+      if sock.poll_read(0)
         if got = sock.receive_from?(MAX_DNS_PACKET)
-          return got[0]
+          if got[1] == host && got[2] == port
+            answer = DnsMessage.parse(got[0])
+            if answer.is_a?(DnsMessage) && answer.id == msg.id &&
+               (answer.flags & 0xF800) == 0x8000 &&
+               answer.question_name == qname && answer.question_type == qtype &&
+               answer.question_class == qclass
+              if (answer.flags & 0x0200) != 0
+                tcp_answer = query_tcp(host, port, safe_query, msg.id, qname, qtype, qclass)
+                return tcp_answer unless tcp_answer.nil?
+              else
+                return got[0]
+              end
+            end
+          end
         end
       end
     end
@@ -326,11 +385,50 @@ pub struct DnsResponder
     build_response(msg.id, msg.flags, qname, qtype, qclass, DnsMessage::RCODE_NOTIMP, [] of IPv4Address)
   end
 
-  # Builds a clean system Resolver without donor /etc/hosts or LAN search domains.
+  private def self.query_tcp(host : String, port : Int32, query : Bytes, id : UInt16, name : String, qtype : Int32, qclass : Int32) : Bytes?
+    connected = IyiSocket.connect(host, port, timeout_ms: DNS_TIMEOUT_MS)
+    return nil unless connected.is_a?(IyiSocket)
+    sock = connected
+    defer sock.close
+    sock.read_timeout_ms = DNS_TIMEOUT_MS
+    frame = Bytes.new(query.size + 2)
+    frame[0] = ((query.size >> 8) & 255).to_u8
+    frame[1] = (query.size & 255).to_u8
+    (frame.to_unsafe + 2).copy_from(query.to_unsafe, query.size)
+    wrote = sock.write(frame)
+    return nil unless wrote.is_a?(Int32) && wrote == frame.size
+    length = read_tcp_bytes(sock, 2)
+    return nil if length.nil?
+    size = (length[0].to_i32 << 8) | length[1].to_i32
+    return nil if size < 12 || size > MAX_DNS_PACKET
+    packet = read_tcp_bytes(sock, size)
+    return nil if packet.nil?
+    answer = DnsMessage.parse(packet)
+    return nil unless answer.is_a?(DnsMessage) && answer.id == id &&
+                      (answer.flags & 0xFA00) == 0x8000 &&
+                      answer.question_name == name && answer.question_type == qtype &&
+                      answer.question_class == qclass
+    packet
+  end
+
+  private def self.read_tcp_bytes(sock : IyiSocket, size : Int32) : Bytes?
+    result = Bytes.new(size)
+    have = 0
+    deadline = Time.monotonic_nanoseconds.to_i64 + DNS_TIMEOUT_MS.to_i64 * 1_000_000_i64
+    while have < size
+      remaining = deadline - Time.monotonic_nanoseconds.to_i64
+      return nil if remaining <= 0_i64
+      sock.read_timeout_ms = ((remaining + 999_999_i64) / 1_000_000_i64).to_i32
+      got = sock.read(result.to_unsafe + have, size - have)
+      return nil unless got.is_a?(Int32) && got > 0
+      have = have + got
+    end
+    result
+  end
+
+  # Never use the donor's DNS settings or hosts file for guest queries.
   pub def self.clean_system_resolver : Tuple(Resolver, Array(String))
-    conf_text = File.read?(Resolver::RESOLV_CONF)
-    conf = conf_text.is_a?(String) ? ResolvConf.parse(conf_text) : ResolvConf.new
-    servers = conf.nameservers
+    servers = ["1.1.1.1", "8.8.8.8"]
     clean_conf = ResolvConf.new(
       nameservers: servers,
       search: [] of String,
@@ -400,6 +498,7 @@ class RelayState
   getter runner_version : String
   getter resolver : Resolver
   getter upstream_servers : Array(String)
+  getter enforce_routes : Bool
   @mu : Mutex(RelayCounters)
 
   def initialize(
@@ -409,6 +508,7 @@ class RelayState
     @runner_version : String,
     @resolver : Resolver,
     @upstream_servers : Array(String),
+    @enforce_routes : Bool = false,
   )
     @mu = Mutex.new { RelayCounters.new }
   end
@@ -553,7 +653,7 @@ pub class HostEgress
 
   def initialize(@on_denial : Proc(String, Int32, String, Nil)? = nil)
     resolver, servers = DnsResponder.clean_system_resolver
-    @state = RelayState.new(EgressPolicy.new(PrefixSet.new), "", "", "", resolver, servers)
+    @state = RelayState.new(EgressPolicy.new(PrefixSet.new), "", "", "", resolver, servers, true)
     @ready = false
   end
 end
@@ -585,6 +685,14 @@ impl GuestEgress for HostEgress
       if callback = @on_denial
         callback.call(ip, port, reason)
       end
+    elsif !EgressPolicy.uses_default_route?(ip)
+      reason = "destination is not on the default route"
+      if callback = @on_denial
+        callback.call(ip, port, reason)
+      end
+      @state.record_tcp_denied
+      _ = sock.write("#{TcpReply.new(false, reason).to_json}\n")
+      return
     end
     HostRelay.handle_tcp(sock, ip, port, Bytes.new(0), @state)
   end
@@ -718,6 +826,14 @@ pub struct HostRelay
       break if q_res.nil?
       q_bytes, pending = q_res
 
+      if state.enforce_routes
+        routes_ok = true
+        state.upstream_servers.each do |server|
+          routes_ok = false unless state.policy.check_tcp(server, 443).nil?
+          routes_ok = false unless EgressPolicy.uses_default_route?(server)
+        end
+        break unless routes_ok
+      end
       reply = DnsResponder.resolve_wire(q_bytes, state.resolver, state.upstream_servers)
       frame = Bytes.new(2 + reply.size)
       frame[0] = ((reply.size >> 8) & 0xFF).to_u8

@@ -1,3 +1,4 @@
+@[Unsafe("builds a framed DNS test response and reads socket bytes")]
 module sandbox/egress_test
 
 import std/dns::{DnsMessage, DnsRecord, ResolvConf}
@@ -113,8 +114,94 @@ test "egress refuses missing or invalid observed host address" do
   egress = HostEgress.new
   assert !egress.update_observed_ip("")
   assert !egress.update_observed_ip("invalid")
+  assert !egress.update_observed_ip("10.2.3.4")
+  assert !egress.update_observed_ip("0.0.0.0")
   assert egress.update_observed_ip("8.8.4.4")
   assert !egress.update_observed_ip("")
+end
+
+test "locally routed addresses do not use the default internet route" do
+  assert !EgressPolicy.uses_default_route?("127.0.0.1")
+end
+
+test "DNS rejects non-query messages and uses fixed public resolvers" do
+  resolver, servers = DnsResponder.clean_system_resolver
+  assert servers == ["1.1.1.1", "8.8.8.8"]
+  query = DnsMessage.query(0x1234_u16, "example.com", DnsRecord::AAAA)
+  query[2] = 0x81_u8
+  response = DnsResponder.resolve_wire(query, resolver)
+  parsed = DnsMessage.parse(response).or_panic
+  assert parsed.rcode == DnsMessage::RCODE_FORMERR
+end
+
+test "DNS excludes private IPv4 answers" do
+  dns = UdpSocket.bind("127.0.0.1", 0)
+  defer dns.close
+  port = dns.local_port
+  group do |g|
+    g.spawn(unit: :same) do
+      received = dns.receive_from(4096).or_panic
+      question = DnsMessage.parse(received[0]).or_panic
+      answer = DnsResponder.build_response(question.id, question.flags, question.question_name, question.question_type, question.question_class, DnsMessage::RCODE_NOERROR, [IPv4Address.new(10_u8, 2_u8, 3_u8, 4_u8)])
+      _ = dns.send_to(answer, received[1], received[2])
+      0
+    end
+    conf = ResolvConf.new(nameservers: ["127.0.0.1:#{port}"], search: [] of String, ndots: 1, timeout_ms: 2000, attempts: 1)
+    resolver = Resolver.from_config(conf, "")
+    query = DnsMessage.query(0x5678_u16, "example.com", DnsRecord::A)
+    response = DnsResponder.resolve_wire(query, resolver)
+    parsed = DnsMessage.parse(response).or_panic
+    assert parsed.answers.empty?
+  end
+end
+
+test "truncated DNS UDP replies are retried over TCP" do
+  tcp = IyiSocket.listen("127.0.0.1", 0)
+  defer tcp.close
+  port = tcp.local_port
+  udp = UdpSocket.bind("127.0.0.1", port)
+  defer udp.close
+  conf = ResolvConf.new(nameservers: ["127.0.0.1:#{port}"], search: [] of String, ndots: 1, timeout_ms: 2000, attempts: 1)
+  resolver = Resolver.from_config(conf, "")
+  group do |g|
+    g.spawn(unit: :same) do
+      received = udp.receive_from(4096).or_panic
+      question = DnsMessage.parse(received[0]).or_panic
+      answer = DnsResponder.build_response(question.id, question.flags, question.question_name, question.question_type, question.question_class, DnsMessage::RCODE_NOERROR, [] of IPv4Address)
+      answer[2] = answer[2] | 0x02_u8
+      _ = udp.send_to(answer, received[1], received[2])
+      0
+    end
+    g.spawn(unit: :same) do
+      sock = tcp.accept.or_panic
+      defer sock.close
+      sock.read_timeout_ms = 2000
+      prefix = Bytes.new(2)
+      assert sock.read(prefix).or_panic == 2
+      size = (prefix[0].to_i32 << 8) | prefix[1].to_i32
+      packet = Bytes.new(size)
+      have = 0
+      while have < size
+        count = sock.read(packet.to_unsafe + have, size - have).or_panic
+        assert count > 0
+        have = have + count
+      end
+      question = DnsMessage.parse(packet).or_panic
+      answer = DnsResponder.build_response(question.id, question.flags, question.question_name, question.question_type, question.question_class, DnsMessage::RCODE_NOERROR, [] of IPv4Address)
+      frame = Bytes.new(answer.size + 2)
+      frame[0] = ((answer.size >> 8) & 255).to_u8
+      frame[1] = (answer.size & 255).to_u8
+      (frame.to_unsafe + 2).copy_from(answer.to_unsafe, answer.size)
+      _ = sock.write(frame)
+      0
+    end
+    query = DnsMessage.query(0x3456_u16, "example.com", DnsRecord::TXT)
+    response = DnsResponder.resolve_wire(query, resolver, ["127.0.0.1:#{port}"])
+    parsed = DnsMessage.parse(response).or_panic
+    assert parsed.id == 0x3456_u16
+    assert parsed.rcode == DnsMessage::RCODE_NOERROR
+    assert (parsed.flags & 0x0200) == 0
+  end
 end
 
 test "dns responder returns empty NOERROR for AAAA and resolves A against local DNS" do
