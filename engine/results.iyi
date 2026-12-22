@@ -104,6 +104,7 @@ pub class ResultsClient
     masked = lines.map { |l| @masker.mask(l) }
     payload = JSON.build do |b|
       b.object do
+        b.field("count", masked.size)
         b.field("stepId", step_id)
         b.field("value") do
           b.array do

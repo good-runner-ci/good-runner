@@ -11,8 +11,11 @@ elif [ "${1:-}" = "--secret" ]; then
 elif [ "${1:-}" = "--local-action" ]; then
   mode="local-action"
   workflow_file="path-local-action.yml"
+elif [ "${1:-}" = "--live-console" ]; then
+  mode="live-console"
+  workflow_file="path-live-console.yml"
 elif [ "$#" -gt 0 ]; then
-  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action]" >&2
+  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action|--live-console]" >&2
   exit 2
 fi
 
@@ -239,6 +242,12 @@ if [ "$mode" = "secret" ]; then
   fi
   if ! printf '%s' "$log_text" | grep -Fq "secret_check=***"; then
     echo "masked secret (secret_check=***) missing from GitHub log" >&2
+    exit 1
+  fi
+elif [ "$mode" = "live-console" ]; then
+  if ! printf '%s' "$log_text" | grep -Fq "live-console-canary nonce=${nonce}" ||
+     ! printf '%s' "$log_text" | grep -Fq "live-console-end=${nonce}"; then
+    echo "live console canary output missing from GitHub log" >&2
     exit 1
   fi
 elif [ "$mode" = "local-action" ]; then

@@ -90,6 +90,7 @@ pub def run_script(
         in String
           if processed = commands.process_line(line)
             lines << processed
+            commands.emit_log_line(processed)
           end
         in Nil
           break
@@ -106,6 +107,7 @@ pub def run_script(
         in String
           if processed = commands.process_line(line)
             lines << processed
+            commands.emit_log_line(processed)
           end
         in Nil
           break

@@ -1,0 +1,29 @@
+name: Canary Live Console
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: JIT runner label
+        required: true
+        type: string
+      nonce:
+        description: Fresh nonce echoed to the job log
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ${{ inputs.label }}
+    steps:
+      - name: Emit output while running
+        env:
+          NONCE: ${{ inputs.nonce }}
+        run: |
+          echo "live-console-canary nonce=$NONCE"
+          sleep 5
+          echo "live-console-end=$NONCE"
+          echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"

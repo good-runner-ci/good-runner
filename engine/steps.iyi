@@ -363,6 +363,15 @@ pub def run_job(
         continue_on_error = eval_bool_token(st.continue_on_error, eval_ctx)
         allow_unsecure = (step_env["ACTIONS_ALLOW_UNSECURE_COMMANDS"]? || "").downcase == "true"
         cp = CommandProcessor.new(masker, allow_unsecure)
+        streamed_lines = 0
+        if feed_client = results
+          cp.set_log_sink(->(line : String) do
+            streamed_lines = streamed_lines + 1
+            if client = feed_client
+              client.send_feed_lines(st.id, [line], streamed_lines.to_i64)
+            end
+          end)
+        end
 
         step_failed = false
         step_cancelled = false
@@ -543,7 +552,9 @@ pub def run_job(
         end
 
         if rc = results
-          rc.send_feed_lines(st.id, step_lines, 1_i64)
+          if streamed_lines < step_lines.size
+            rc.send_feed_lines(st.id, step_lines[streamed_lines, step_lines.size - streamed_lines], streamed_lines.to_i64 + 1_i64)
+          end
           sum_text = read_step_summary(step_files.summary_path)
           if sum_text.is_a?(String) && !sum_text.empty?
             _ = rc.upload_step_summary(msg.plan_id, msg.job_id, st.id, sum_text)
@@ -650,6 +661,15 @@ pub def run_job(
         pe.states.each { |sk, sv| post_env["STATE_#{sk}"] = sv }
 
         cp = CommandProcessor.new(masker, false)
+        streamed_post_lines = 0
+        if post_feed_client = results
+          cp.set_log_sink(->(line : String) do
+            streamed_post_lines = streamed_post_lines + 1
+            if client = post_feed_client
+              client.send_feed_lines(post_id, [line], streamed_post_lines.to_i64)
+            end
+          end)
+        end
         post_failed = false
         post_res = run_node_script(pe.action_dir, pe.manifest.post, ws.repo_work, post_env, cp, 0_i64, nil)
         case post_res
@@ -663,7 +683,9 @@ pub def run_job(
 
         cp.annotations.each { |a| post_anns << a }
         if rc = results
-          rc.send_feed_lines(post_id, post_lines, 1_i64)
+          if streamed_post_lines < post_lines.size
+            rc.send_feed_lines(post_id, post_lines[streamed_post_lines, post_lines.size - streamed_post_lines], streamed_post_lines.to_i64 + 1_i64)
+          end
         end
 
         completed_at = Time.utc.to_rfc3339(3)
