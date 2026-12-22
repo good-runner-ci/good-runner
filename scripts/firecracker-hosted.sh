@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${GR_FC_JIT:?missing JIT configuration}"
-: "${GR_FC_LABEL:?missing canary label}"
+diagnostic=${GR_FC_DIAGNOSTIC:-0}
 : "${GITHUB_REPOSITORY:?missing repository}"
-: "${GITHUB_HEAD_REF:?missing pull request branch}"
-: "${GH_TOKEN:?missing GitHub token}"
+if [ "$diagnostic" != 1 ]; then
+  : "${GR_FC_JIT:?missing JIT configuration}"
+  : "${GR_FC_LABEL:?missing canary label}"
+  : "${GITHUB_HEAD_REF:?missing pull request branch}"
+  : "${GH_TOKEN:?missing GitHub token}"
+fi
 
 if [ ! -c /dev/kvm ]; then
   echo '/dev/kvm is unavailable on this runner' >&2
@@ -39,6 +42,7 @@ gid=$(id -g grfirecracker)
 if [ -z "${GR_FC_OBSERVED_IP:-}" ]; then
   echo 'No observed public IP supplied; router-hairpin refusal is not exercised.'
 fi
+if [ "$diagnostic" != 1 ]; then
 run_url=$(gh workflow run path.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_HEAD_REF" \
   -f "label=$GR_FC_LABEL" -f "nonce=$GR_FC_LABEL" -f sandbox_checks=true \
   -f "test_host=$host_ip" -f "test_lan=$lan_ip")
@@ -48,8 +52,10 @@ case "$run_url" in
 esac
 case "$run_id" in *[!0-9]*|'') echo 'Invalid workflow run ID.' >&2; exit 1 ;; esac
 echo "$run_url"
+fi
 
-printf '%s' "$GR_FC_JIT" | sudo env \
+printf '%s' "${GR_FC_JIT:-}" | sudo env \
+  GR_FC_DIAGNOSTIC="$diagnostic" \
   GR_FC_ROOTFS="$run_dir/root.ext4" GR_FC_KERNEL="$RUNNER_TEMP/firecracker-kernel/vmlinux" \
   GR_FC_BINARY="$run_dir/firecracker" GR_FC_JAILER="$run_dir/jailer" \
   GR_FC_JAIL_BASE="$jail_base" GR_FC_UID="$uid" GR_FC_GID="$gid" \
@@ -57,6 +63,7 @@ printf '%s' "$GR_FC_JIT" | sudo env \
   GR_FC_TEST_HOST="$host_ip" GR_FC_TEST_LAN="$lan_ip" GR_FC_LEASE="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
   GR_FC_REPO="$GITHUB_REPOSITORY" "$run_dir/canary" 2> "$run_dir/engine.log"
 
+if [ "$diagnostic" != 1 ]; then
 for denial in host lan metadata port25; do
   if ! grep -Fq "egress denied $denial: " "$run_dir/engine.log"; then
     echo "host relay did not record $denial denial" >&2
@@ -67,6 +74,7 @@ gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status
 log=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --log)
 grep -Fq "good-runner-canary nonce=$GR_FC_LABEL" <<< "$log"
 grep -Fq 'sandbox network checks passed' <<< "$log"
+fi
 if sudo find "$jail_base" -mindepth 3 -maxdepth 3 -type d -name root -print -quit | grep -q .; then
   echo 'a Firecracker jail remains' >&2
   exit 1
@@ -79,5 +87,9 @@ if sudo ip netns list | grep -q '^gr-'; then
   echo 'a Firecracker network namespace remains' >&2
   exit 1
 fi
-echo "Canary passed: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
-run_id=''
+if [ "$diagnostic" = 1 ]; then
+  echo 'Firecracker guest pool diagnostic passed.'
+else
+  echo "Canary passed: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
+  run_id=''
+fi

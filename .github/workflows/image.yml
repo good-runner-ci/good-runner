@@ -129,6 +129,22 @@ jobs:
           digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image-metadata.json")
           echo "$IMAGE@$digest"
 
+  publish-manifest:
+    name: Publish multi-architecture guest image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Publish commit tag
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ghcr.io/jwaldrip/good-runner-job
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:${{ github.sha }}" \
+            "$IMAGE:${{ github.sha }}-amd64" "$IMAGE:${{ github.sha }}-arm64"
+
   kernel:
     name: Build Firecracker kernel
     runs-on: ubuntu-24.04
@@ -179,8 +195,7 @@ jobs:
 
   canary-build:
     name: Build Firecracker canary
-    if: github.event_name == 'pull_request' && needs.canary-config.outputs.enabled == 'true'
-    needs: [canary-config]
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     # The output is in RUNNER_TEMP, which is not restored on a Stoop hit.
     env:
@@ -207,6 +222,42 @@ jobs:
           name: firecracker-canary
           path: ${{ runner.temp }}/gr-firecracker-canary
           if-no-files-found: error
+
+  firecracker-diagnostic:
+    name: Firecracker guest pool diagnostic
+    if: github.event_name == 'pull_request'
+    needs: [image, kernel, canary-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-rootfs
+          path: ${{ runner.temp }}/firecracker-rootfs
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-kernel
+          path: ${{ runner.temp }}/firecracker-kernel
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-canary
+          path: ${{ runner.temp }}/firecracker-canary
+      - name: Install diagnostic dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 e2fsprogs
+          curl -fsSL https://github.com/firecracker-microvm/firecracker/releases/download/v1.10.1/firecracker-v1.10.1-x86_64.tgz | tar -xz -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/firecracker-bin" "$RUNNER_TEMP/gr-firecracker"
+          install -m 0755 "$RUNNER_TEMP/release-v1.10.1-x86_64/firecracker-v1.10.1-x86_64" "$RUNNER_TEMP/firecracker-bin/firecracker"
+          install -m 0755 "$RUNNER_TEMP/release-v1.10.1-x86_64/jailer-v1.10.1-x86_64" "$RUNNER_TEMP/firecracker-bin/jailer"
+          install -m 0755 "$RUNNER_TEMP/firecracker-canary/gr-firecracker-canary" "$RUNNER_TEMP/gr-firecracker/canary"
+      - name: Probe guest pool
+        shell: bash
+        env:
+          GR_FC_DIAGNOSTIC: '1'
+        run: bash scripts/firecracker-hosted.sh
 
   firecracker-canary:
     name: Firecracker Linux x64 canary
