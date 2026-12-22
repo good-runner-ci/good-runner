@@ -1,0 +1,165 @@
+name: Infra
+
+on:
+  pull_request:
+    paths:
+      - 'infra/**'
+      - '.github/workflows/infra.yml'
+      - 'cmd/coordinator/**'
+      - 'coordinator/**'
+      - 'db/migrations/**'
+  push:
+    branches: [main]
+    paths:
+      - 'infra/**'
+      - '.github/workflows/infra.yml'
+      - 'cmd/coordinator/**'
+      - 'coordinator/**'
+      - 'db/migrations/**'
+
+permissions:
+  contents: read
+
+env:
+  TF_IN_AUTOMATION: 'true'
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.15.8'
+          terraform_wrapper: false
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: infra-fmt
+      - name: Check Terraform formatting
+        run: terraform -chdir=infra fmt -check -recursive
+
+  validate:
+    name: Validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.15.8'
+          terraform_wrapper: false
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: infra-validate
+      - name: Initialize and validate Terraform
+        run: terraform -chdir=infra init -backend=false -input=false && terraform -chdir=infra validate
+
+  plan:
+    name: Plan
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.GCP_WIF_PROVIDER != '' }}
+    needs: [fmt, validate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID || 'good-runner-prod' }}
+      TF_VAR_region: ${{ vars.GCP_REGION || 'us-central1' }}
+      TF_VAR_billing_account: ${{ vars.GCP_BILLING_ACCOUNT || '' }}
+      TF_VAR_coordinator_image: ${{ vars.COORDINATOR_IMAGE || '' }}
+      TF_VAR_public_base_url: ${{ vars.PUBLIC_BASE_URL || 'https://goodrunner.dev' }}
+      TF_VAR_github_app_id: ${{ vars.GITHUB_APP_ID || '' }}
+      TF_VAR_github_app_client_id: ${{ vars.GITHUB_APP_CLIENT_ID || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID || 'good-runner-prod' }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_PLAN_SERVICE_ACCOUNT }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.15.8'
+          terraform_wrapper: false
+      - name: Initialize and plan Terraform
+        run: |
+          terraform -chdir=infra init -input=false -no-color
+          terraform -chdir=infra plan -input=false -lock=false -no-color
+
+  deploy:
+    name: Deploy
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GCP_WIF_PROVIDER != '' }}
+    needs: [fmt, validate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID || 'good-runner-prod' }}
+      GCP_REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID || 'good-runner-prod' }}
+      TF_VAR_region: ${{ vars.GCP_REGION || 'us-central1' }}
+      TF_VAR_billing_account: ${{ vars.GCP_BILLING_ACCOUNT || '' }}
+      TF_VAR_coordinator_image: ${{ vars.COORDINATOR_IMAGE || '' }}
+      TF_VAR_public_base_url: ${{ vars.PUBLIC_BASE_URL || 'https://goodrunner.dev' }}
+      TF_VAR_github_app_id: ${{ vars.GITHUB_APP_ID || '' }}
+      TF_VAR_github_app_client_id: ${{ vars.GITHUB_APP_CLIENT_ID || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID || 'good-runner-prod' }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.15.8'
+          terraform_wrapper: false
+      - name: Build and push coordinator image if Dockerfile exists
+        id: image
+        run: |
+          if [[ -f coordinator/Dockerfile ]]; then
+            gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+            tag="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/good-runner/coordinator:${GITHUB_SHA}"
+            docker build -f coordinator/Dockerfile -t "$tag" .
+            docker push "$tag"
+            digest=$(gcloud artifacts docker images describe "$tag" --format='value(image_summary.digest)')
+            echo "coordinator_image=${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/good-runner/coordinator@${digest}" >> "$GITHUB_OUTPUT"
+          else
+            echo "coordinator_image=${TF_VAR_coordinator_image}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Apply Terraform
+        env:
+          TF_VAR_coordinator_image: ${{ steps.image.outputs.coordinator_image }}
+        run: |
+          terraform -chdir=infra init -input=false -no-color
+          terraform -chdir=infra apply -auto-approve -input=false -no-color
+      - name: Verify live coordinator revision
+        if: ${{ steps.image.outputs.coordinator_image != '' }}
+        run: |
+          url=$(terraform -chdir=infra output -raw coordinator_url)
+          curl -fsSL "${url}/healthz" || curl -fsSL "$url" >/dev/null
