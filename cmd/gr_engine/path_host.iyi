@@ -1,0 +1,37 @@
+# Runs a JIT lease through the native host driver and the agent session protocol.
+module cmd/gr_engine/path_host
+
+import std/env::{ENV}
+import std/path::{Path}
+import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
+import agent/sysinfo::{host_arch, host_os}
+import sandbox/driver::{Driver, SandboxError, Spec}
+import sandbox/host::{HostDriver}
+import wire/lease::{Lease, Limits}
+
+engine = ENV["GOOD_RUNNER_ENGINE"]? || ""
+root = ENV["GOOD_RUNNER_HOST_ROOT"]? || ""
+lease_id = ENV["GOOD_RUNNER_PATH_LEASE"]? || ""
+jit = STDIN.read_all.strip
+if engine.empty? || root.empty? || lease_id.empty? || jit.empty?
+  STDERR.puts "engine, host root, lease id and JIT configuration are required"
+  exit 1
+end
+limits = Limits.new(2, 4096, 20480, 600)
+lease = Lease.new(lease_id, "canary/canary", host_os, host_arch, "host", "", jit, "2.339.0", 0_i64, limits)
+driver = HostDriver.new(engine, root)
+sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))
+if sandbox.is_a?(SandboxError)
+  STDERR.puts "host start failed: #{sandbox.message}"
+  exit 1
+end
+stop_ch = Channel(Bool).new(1)
+result = run_guest_session(lease, sandbox, stop_ch, nil) do |event|
+  STDERR.puts "host event: #{event.ev}"
+end
+destroyed = sandbox.destroy
+if destroyed.is_a?(SandboxError)
+  STDERR.puts "host cleanup failed: #{destroyed.message}"
+  exit 1
+end
+exit(result.kind == GuestSessionOutcomeKind::Completed ? 0 : 1)

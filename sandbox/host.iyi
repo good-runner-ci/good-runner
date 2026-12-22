@@ -1,0 +1,143 @@
+# Explicitly opted-in bare-metal driver. Jobs have the donor user's access.
+@[Unsafe("signals the dedicated host engine process group during teardown")]
+module sandbox/host
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{ChildProcess, Process, ProcessResult, Redirect}
+import std/random::{Random}
+import std/socket::{IyiSocket, SocketError}
+import agent/sysinfo::{host_arch, host_os}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+
+{% unless flag?(:win32) %}
+  lib LibHostKill
+    fun kill(pid : Int32, signal : Int32) : Int32
+  end
+{% end %}
+
+pub class HostSandbox
+  def initialize(@child : ChildProcess, @dir : String, @socket_path : String)
+  end
+end
+
+impl Sandbox for HostSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    IyiSocket.connect_unix(@socket_path)
+  end
+
+  def running? : Bool
+    !@child.ended?
+  end
+
+  def destroy : Nil | SandboxError
+    unless @child.ended?
+      _ = stop_host_process(@child.pid)
+      @child.kill unless @child.ended?
+      _ = @child.wait
+    end
+    FileUtils.rm_rf(@dir)
+    nil
+  end
+end
+
+pub class HostDriver
+  @root : String
+  @engine : String
+
+  def initialize(@engine : String, @root : String)
+  end
+end
+
+impl Driver for HostDriver
+  def name : String
+    "host"
+  end
+
+  def probe : Array(String) | SandboxError
+    return [] of String unless File.exists?(@engine)
+    os = host_os
+    arch = host_arch
+    return [] of String if os == "unknown" || arch == "unknown"
+    ["#{os}-#{arch}"]
+  end
+
+  def start(spec : Spec) : Sandbox | SandboxError
+    unless spec.isolation == "host" && spec.os == host_os && spec.arch == host_arch
+      return SandboxError.new("host driver requires the native OS and architecture with host isolation")
+    end
+    if spec.lease_id.empty? || spec.lease_id.includes?("/") || spec.lease_id.includes?("\\") || spec.lease_id.includes?("..")
+      return SandboxError.new("invalid host lease id")
+    end
+    Dir.mkdir_p(@root)
+    dir = Path[@root, "#{spec.lease_id}-#{Random::Secure.hex(4)}"].to_s
+    Dir.mkdir_p(dir)
+    sock = Path[dir, "guest.sock"].to_s
+    child = Process.spawn(@engine, args: ["host", "--listen", sock, "--work", Path[dir, "work"].to_s, "--tools", Path[dir, "tools"].to_s], input: Redirect::Null, output: Redirect::Inherit, error: Redirect::Inherit)
+    unless child.is_a?(ChildProcess)
+      FileUtils.rm_rf(dir)
+      return SandboxError.new("starting host engine failed")
+    end
+    identity = host_process_identity(child.pid)
+    if identity.empty?
+      child.kill
+      _ = child.wait
+      FileUtils.rm_rf(dir)
+      return SandboxError.new("could not identify host engine process")
+    end
+    result = File.write?(Path[dir, "process"].to_s, "#{spec.lease_id}\n#{child.pid}\n#{identity}\n")
+    if result.is_a?(Error)
+      child.kill
+      _ = child.wait
+      FileUtils.rm_rf(dir)
+      return SandboxError.new("could not record host engine process")
+    end
+    HostSandbox.new(child, dir, sock)
+  end
+
+  def reap(live : Array(String)) : Int32 | SandboxError
+    return 0 unless Dir.exists?(@root)
+    count = 0
+    Dir.children(@root).each do |entry|
+      dir = Path[@root, entry].to_s
+      next unless Dir.exists?(dir)
+      raw = File.read?(Path[dir, "process"].to_s)
+      next unless raw.is_a?(String)
+      parts = raw.lines
+      next if parts.size < 3 || live.includes?(parts[0].strip)
+      pid = parts[1].strip.to_i64?
+      next if pid.nil? || pid <= 0_i64
+      expected = parts[2].strip
+      actual = host_process_identity(pid)
+      unless actual.empty?
+        next unless actual == expected
+        stopped = stop_host_process(pid)
+        return SandboxError.new("failed to stop orphan host engine #{pid}") unless stopped
+      end
+      FileUtils.rm_rf(dir)
+      count = count + 1
+    end
+    count
+  end
+end
+
+private def host_process_identity(pid : Int64) : String
+  {% if flag?(:win32) %}
+    res = Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Process -Id #{pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks"])
+  {% else %}
+    res = Process.run("ps", ["-o", "lstart=", "-p", pid.to_s])
+  {% end %}
+  res.is_a?(ProcessResult) && res.success? ? res.stdout.strip : ""
+end
+
+private def stop_host_process(pid : Int64) : Bool
+  {% if flag?(:win32) %}
+    res = Process.run("taskkill", ["/PID", pid.to_s, "/T", "/F"])
+    res.is_a?(ProcessResult) && res.success?
+  {% else %}
+    LibHostKill.kill(-pid.to_i32, 9) == 0
+  {% end %}
+end

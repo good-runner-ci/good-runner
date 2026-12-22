@@ -309,7 +309,7 @@ pub class RunnerAgent
 
     started_count = 0
     resp.start.each do |lease|
-      if !egress_ready
+      if !egress_ready && lease.isolation != "host"
         _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
         signal_wake
       elsif start_lease(g, lease)

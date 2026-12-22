@@ -6,7 +6,7 @@ import std/path::{Path}
 import std/socket::{IPv4Address, IPv6Address, IPAddress, IyiSocket}
 import agent/guest::{GuestEgress}
 import std/time::{Time}
-import wire/lease::{ISOLATION_VM, Lease, LeaseState, Limits}
+import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease, LeaseState, Limits}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolResult, enrol}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, ipv4_hosts}
@@ -220,6 +220,7 @@ test "sync refuses leases without an observed IP and refreshes it before startin
     drv = FakeDriver.new(Path[tmp, "sandboxes"].to_s, "fake", ["linux-arm64"], behavior: FakeGuestBehavior::NoJob, group: g)
     reg = DriverRegistry.new
     reg.register(drv)
+    reg.register(drv, ISOLATION_HOST)
     egress = RecordingEgress.new
     agent = RunnerAgent.new(store, reg, AgentConfig.new, egress)
     limits = Limits.new(2, 2048, 8192, 60)
@@ -228,11 +229,17 @@ test "sync refuses leases without an observed IP and refreshes it before startin
     assert egress.observed == ""
     assert drv.sandboxes.empty?
 
+    stub.queue_start(Lease.new("host-accepted", "o/r", "linux", "arm64", ISOLATION_HOST, "img@sha256:x", "jit", "2.339.0", Time.utc.to_unix + 60_i64, limits))
+    _ = agent.sync_once(g).or_panic
+    assert egress.observed == ""
+    assert drv.sandboxes.size == 1
+    agent.shutdown_active_leases
+
     stub.observed_ip = "8.8.4.4"
     stub.queue_start(Lease.new("accepted", "o/r", "linux", "arm64", ISOLATION_VM, "img@sha256:x", "jit", "2.339.0", Time.utc.to_unix + 60_i64, limits))
     _ = agent.sync_once(g).or_panic
     assert egress.observed == "8.8.4.4"
-    assert drv.sandboxes.size == 1
+    assert drv.sandboxes.size == 2
     agent.shutdown_active_leases
     stub.close
     g.cancel_children
