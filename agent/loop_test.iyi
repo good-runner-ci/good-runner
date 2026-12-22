@@ -3,6 +3,7 @@ module agent/loop_test
 import std/base64::{Base64}
 import std/curve25519::{Ed25519}
 import std/dir::{Dir}
+import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
 import std/socket::{IPv4Address, IPv6Address, IPAddress, IyiSocket}
@@ -22,6 +23,20 @@ private def signed_test_config(max_slots : Int32 = 1, default_retry_ms : Int32 =
   sig = Base64.encode(Ed25519.sign(seed, "good-runner-images-v1\n#{manifest}"))
   AgentConfig.new(max_slots: max_slots, default_retry_ms: default_retry_ms, dial_retry_ms: dial_retry_ms,
     image_manifest: manifest, image_signature: sig, image_public_key: Ed25519.public_key(seed))
+end
+
+test "slot availability follows policy changes without restarting the agent" do
+  tmp = make_temp_dir("loop_policy")
+  defer FileUtils.rm_rf(tmp)
+  store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, "http://127.0.0.1:1", "policy-runner").or_panic
+  agent = RunnerAgent.new(store, DriverRegistry.new)
+  assert agent.slots_free == 1
+  _ = File.write?(Path[tmp, "policy"].to_s, "pause\n")
+  assert agent.slots_free == 0
+  _ = File.write?(Path[tmp, "policy"].to_s, "drain\n")
+  assert agent.slots_free == 0
+  _ = File.write?(Path[tmp, "policy"].to_s, "run\n")
+  assert agent.slots_free == 1
 end
 
 class RecordingEgress

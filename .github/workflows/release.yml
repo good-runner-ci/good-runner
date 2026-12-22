@@ -123,6 +123,7 @@ jobs:
             signature=$(tr -d '\r\n' < "$RUNNER_TEMP/update.sig")
             jq -n --arg version "$version" --arg url "$url" --arg sha256 "$sha" --arg signature "$signature" '{version:$version,url:$url,sha256:$sha256,signature:$signature}' > "$artifact.update.json"
           done
+          node -e 'const fs=require("fs"), p="out/", x={}; for(const n of fs.readdirSync(p)){if(!n.startsWith("good-runner-")||!n.endsWith(".update.json")) continue; const platform=n.slice(12,-12).replace(/\.exe$/,""); x[platform]=JSON.parse(fs.readFileSync(p+n,"utf8"));} if(Object.keys(x).length!==5) throw Error("missing platform update metadata"); fs.writeFileSync(p+"releases.json",JSON.stringify(x))'
           for platform in linux-x64 linux-arm64 macos-arm64 macos-x64; do
             dir="$RUNNER_TEMP/package-$platform"
             mkdir -p "$dir"
