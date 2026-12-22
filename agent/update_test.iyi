@@ -3,7 +3,7 @@ module agent/update_test
 import std/base64::{Base64}
 import std/curve25519::{Ed25519}
 import std/digest::{SHA256}
-import agent/update::{ReleaseError, update_signed_bytes, verify_update}
+import agent/update::{ReleaseError, parse_update_metadata, update_signed_bytes, verify_update}
 import wire/sync::{UpdateInfo}
 
 SEED = "0123456789abcdef0123456789abcdef"
@@ -19,4 +19,10 @@ test "signed update rejects tampered bytes, metadata and downgrade" do
   assert verify_update(key, "0.2.0", update, artifact).is_a?(ReleaseError)
   changed = UpdateInfo.new(update.version, "https://example.test/other", update.sha256, signature)
   assert verify_update(key, "0.1.0", changed, artifact).is_a?(ReleaseError)
+  assert parse_update_metadata("{}").is_a?(ReleaseError)
+  parsed = parse_update_metadata(update.to_json)
+  assert parsed.is_a?(UpdateInfo)
+  if parsed.is_a?(UpdateInfo)
+    assert verify_update(key, "0.1.0", parsed, artifact).nil?
+  end
 end

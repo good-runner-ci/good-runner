@@ -47,7 +47,7 @@ jobs:
         shell: bash
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          node -e 'const fs=require("fs"), p="agent/sysinfo.iyi", s=fs.readFileSync(p,"utf8"), n=s.replace(/^pub AGENT_VERSION = "[^"]+"$/m, `pub AGENT_VERSION = "${process.env.GITHUB_REF_NAME.slice(1)}"`); if(n===s) throw Error("version declaration missing"); fs.writeFileSync(p,n)'
+          node -e 'const fs=require("fs"), p="agent/sysinfo.iyi", s=fs.readFileSync(p,"utf8"), re=/^pub AGENT_VERSION = "[^"]+"$/m; if(!re.test(s)) throw Error("version declaration missing"); fs.writeFileSync(p,s.replace(re, `pub AGENT_VERSION = "${process.env.GITHUB_REF_NAME.slice(1)}"`))'
       - name: Fetch dependencies
         shell: bash
         run: iyi mod tidy --check
@@ -114,7 +114,7 @@ jobs:
           { printf 'good-runner-images-v1\n'; cat out/images.manifest; } > "$RUNNER_TEMP/manifest.payload"
           sign "$RUNNER_TEMP/manifest.payload" out/images.manifest.sig
           version=${GITHUB_REF_NAME#v}
-          for artifact in out/good-runner-*; do
+          for artifact in out/good-runner-* out/gr-engine-*; do
             name=${artifact##*/}
             sha=$(sha256sum "$artifact" | cut -d ' ' -f 1)
             url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${name}"

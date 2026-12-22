@@ -384,6 +384,8 @@ gh variable set GCP_TFSTATE_BUCKET --repo "$REPO" --body "$STATE_BUCKET"
 gh variable set GCP_WIF_PROVIDER --repo "$REPO" --body "$WIF_PROVIDER"
 gh variable set GCP_DEPLOY_SERVICE_ACCOUNT --repo "$REPO" --body "$DEPLOYER_SA"
 gh variable set GCP_PLAN_SERVICE_ACCOUNT --repo "$REPO" --body "$PLANNER_SA"
+gh variable set GCP_RELEASE_WIF_PROVIDER --repo "$REPO" --body "projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-release/providers/github-release"
+gh variable set GCP_RELEASE_SERVICE_ACCOUNT --repo "$REPO" --body "$RELEASE_SA"
 
 echo ""
 echo "Bootstrap complete for ${PROJECT_ID}."

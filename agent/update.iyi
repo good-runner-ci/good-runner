@@ -6,6 +6,7 @@ import std/curve25519::{Ed25519PublicKey, CurveError}
 import std/digest::{SHA256}
 import std/file::{File, IOError}
 import std/http::{HTTP, HTTPError, Response}
+import std/json::{JSON}
 import std/path::{Path}
 import std/process::{Process}
 import std/socket::{SocketError}
@@ -101,6 +102,23 @@ pub def verify_update(public_key : String, current_version : String, update : Up
   nil
 end
 
+pub def parse_update_metadata(raw : String) : UpdateInfo | ReleaseError
+  parsed = JSON.parse?(raw)
+  fields = parsed ? parsed.as_h? : nil
+  return ReleaseError.new("invalid update metadata") if fields.nil?
+  version = fields["version"]?
+  url = fields["url"]?
+  digest = fields["sha256"]?
+  signature = fields["signature"]?
+  return ReleaseError.new("incomplete update metadata") if version.nil? || url.nil? || digest.nil? || signature.nil?
+  v = version.as_s? || ""
+  u = url.as_s? || ""
+  d = digest.as_s? || ""
+  s = signature.as_s? || ""
+  return ReleaseError.new("incomplete update metadata") if v.empty? || u.empty? || d.empty? || s.empty?
+  UpdateInfo.new(v, u, d, s)
+end
+
 private def download(url : String) : String | ReleaseError
   response = HTTP.request("GET", url, timeout_ms: 30000)
   case response
@@ -142,6 +160,20 @@ pub def apply_update(update : UpdateInfo, current_version : String) : Nil | Rele
     slash = update.url.rindex('/')
     return ReleaseError.new("update URL has no directory") if slash.nil?
     base = update.url[0, slash]
+    filename = update.url[slash + 1, update.url.bytesize - slash - 1]
+    return ReleaseError.new("unexpected update filename") unless filename.starts_with?("good-runner-")
+    engine_url = "#{base}/gr-engine-#{filename[12, filename.bytesize - 12]}"
+    engine_metadata_raw = download("#{engine_url}.update.json")
+    return engine_metadata_raw if engine_metadata_raw.is_a?(ReleaseError)
+    engine_metadata = parse_update_metadata(engine_metadata_raw)
+    return engine_metadata if engine_metadata.is_a?(ReleaseError)
+    return ReleaseError.new("engine release mismatch") unless engine_metadata.version == update.version && engine_metadata.url == engine_url
+    checked_engine_metadata = verify_update_metadata(key, current_version, engine_metadata)
+    return checked_engine_metadata if checked_engine_metadata.is_a?(ReleaseError)
+    engine = download(engine_url)
+    return engine if engine.is_a?(ReleaseError)
+    checked_engine = verify_update(key, current_version, engine_metadata, engine)
+    return checked_engine if checked_engine.is_a?(ReleaseError)
     manifest = download("#{base}/images.manifest")
     return manifest if manifest.is_a?(ReleaseError)
     signature = download("#{base}/images.manifest.sig")
@@ -154,6 +186,8 @@ pub def apply_update(update : UpdateInfo, current_version : String) : Nil | Rele
     err = install_file(Path[dir, "images.manifest"].to_s, manifest, 0o644)
     return err if err.is_a?(ReleaseError)
     err = install_file(Path[dir, "images.manifest.sig"].to_s, signature, 0o644)
+    return err if err.is_a?(ReleaseError)
+    err = install_file(Path[dir, "gr-engine"].to_s, engine, 0o755)
     return err if err.is_a?(ReleaseError)
     install_file(executable, binary, 0o755)
   {% end %}
