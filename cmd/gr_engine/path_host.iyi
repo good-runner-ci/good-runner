@@ -27,12 +27,13 @@ if sandbox.is_a?(SandboxError)
   STDERR.puts "host start failed: #{sandbox.message}"
   exit 1
 end
+
 def process_running(pid : String) : Bool
   result = {% if flag?(:win32) %}
-    Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", "if (Get-Process -Id #{pid} -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"])
-  {% else %}
-    Process.run("kill", ["-0", pid])
-  {% end %}
+             Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", "if (Get-Process -Id #{pid} -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"])
+           {% else %}
+             Process.run("kill", ["-0", pid])
+           {% end %}
   result.is_a?(ProcessResult) && result.success?
 end
 

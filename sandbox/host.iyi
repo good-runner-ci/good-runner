@@ -138,10 +138,10 @@ end
 
 private def host_process_identity(pid : Int64) : String
   res = {% if flag?(:win32) %}
-    Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Process -Id #{pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks"])
-  {% else %}
-    Process.run("ps", ["-o", "lstart=", "-p", pid.to_s])
-  {% end %}
+          Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Process -Id #{pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks"])
+        {% else %}
+          Process.run("ps", ["-o", "lstart=", "-p", pid.to_s])
+        {% end %}
   res.is_a?(ProcessResult) && res.success? ? res.stdout.strip : ""
 end
 
