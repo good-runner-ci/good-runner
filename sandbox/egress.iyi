@@ -111,12 +111,7 @@ pub struct EgressPolicy
       default = Process.run("route", ["-n", "get", "-inet", "default"])
       return false unless target.is_a?(ProcessResult) && target.success?
       return false unless default.is_a?(ProcessResult) && default.success?
-      target_gateway = route_field(target.stdout, "gateway")
-      target_interface = route_field(target.stdout, "interface")
-      return false unless route_field(target.stdout, "destination") == "default"
-      return false if target_gateway.empty? || target_interface.empty?
-      target_gateway == route_field(default.stdout, "gateway") &&
-        target_interface == route_field(default.stdout, "interface")
+      route_matches_default?(target.stdout, default.stdout)
     {% elsif flag?(:linux) %}
       route = Process.run("ip", ["-4", "route", "get", "fibmatch", ip])
       return false unless route.is_a?(ProcessResult) && route.success?
@@ -124,6 +119,17 @@ pub struct EgressPolicy
     {% else %}
       false
     {% end %}
+  end
+
+  pub def self.route_matches_default?(target : String, default : String) : Bool
+    destination = route_field(target, "destination")
+    flags = route_field(target, "flags")
+    return false unless destination == "default" || flags.includes?("WASCLONED")
+    gateway = route_field(target, "gateway")
+    interface = route_field(target, "interface")
+    return false if gateway.empty? || interface.empty?
+    gateway == route_field(default, "gateway") &&
+      interface == route_field(default, "interface")
   end
 
   private def self.route_field(output : String, field : String) : String

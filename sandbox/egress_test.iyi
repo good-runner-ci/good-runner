@@ -122,6 +122,12 @@ end
 
 test "locally routed addresses do not use the default internet route" do
   assert !EgressPolicy.uses_default_route?("127.0.0.1")
+  default = "destination: default\ngateway: 10.0.0.1\ninterface: en0\nflags: <UP,GATEWAY>"
+  cloned = "destination: 1.1.1.1\ngateway: 10.0.0.1\ninterface: en0\nflags: <UP,GATEWAY,HOST,WASCLONED>"
+  local = "destination: 1.1.1.1\ngateway: 10.0.0.2\ninterface: en0\nflags: <UP,GATEWAY,HOST,WASCLONED>"
+  assert EgressPolicy.route_matches_default?(default, default)
+  assert EgressPolicy.route_matches_default?(cloned, default)
+  assert !EgressPolicy.route_matches_default?(local, default)
 end
 
 test "DNS rejects non-query messages and uses fixed public resolvers" do
@@ -377,6 +383,19 @@ test "host relay maintains 8-connection pool, serves hello, refuses disallowed t
     assert rm.rcode == DnsMessage::RCODE_NOERROR
     assert rm.answers.empty?
     dns_c.close
+
+    # A guest cannot hold a claimed stream indefinitely with a partial DNS frame.
+    stalled = replenished
+    _ = stalled.write("#{GuestRequest.dns.to_json}\n").or_panic
+    partial = Bytes.new(3)
+    partial[0] = 0_u8
+    partial[1] = 20_u8
+    partial[2] = 1_u8
+    _ = stalled.write(partial).or_panic
+    stalled.read_timeout_ms = 6000
+    closed = stalled.read(1)
+    assert closed.is_a?(String) && closed.empty?
+    stalled.close
 
     # Close control with job_finished
     _ = ctrl.write("#{GuestEvent.new(GuestEventKind::JobFinished, "0").to_json}\n").or_panic
