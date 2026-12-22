@@ -137,14 +137,20 @@ pub def run_job(
     gh_ctx = ExprValue.object(false)
     eval_ctx.set_context("github", gh_ctx)
   end
+  secrets_ctx = eval_ctx.get_context("secrets")
+  unless secrets_ctx.kind.object?
+    secrets_ctx = ExprValue.object(false)
+    eval_ctx.set_context("secrets", secrets_ctx)
+  end
+  msg.variables.each do |vk, vv|
+    low_vk = vk.downcase
+    if vv.is_secret && low_vk != "system.accesstoken" && low_vk != "system.github.token"
+      secrets_ctx.set(vk, ExprValue.string(vv.value))
+    end
+  end
   if gh_tok = msg.var("system.github.token")
     unless gh_tok.empty?
       gh_ctx.set("token", ExprValue.string(gh_tok))
-      secrets_ctx = eval_ctx.get_context("secrets")
-      unless secrets_ctx.kind.object?
-        secrets_ctx = ExprValue.object(false)
-        eval_ctx.set_context("secrets", secrets_ctx)
-      end
       if secrets_ctx.get("GITHUB_TOKEN").nil?
         secrets_ctx.set("GITHUB_TOKEN", ExprValue.string(gh_tok))
       end

@@ -83,7 +83,7 @@ test "run_job executes run steps, masks secrets, uploads results, and completes 
         "variables":{"MY_SECRET":{"value":"super_secret_val","isSecret":true}},
         "contextData":{"github":{"t":2,"d":[{"k":"repository","v":{"t":0,"s":"jwaldrip/good-runner"}},{"k":"sha","v":{"t":0,"s":"abc123"}}]}},
         "steps":[
-          {"id":"11111111-1111-1111-1111-111111111111","name":"s1","contextName":"s1","displayName":"Echo","condition":"success()","reference":{"type":"script"},"inputs":{"type":2,"map":[{"Key":"script","Value":"echo val=super_secret_val"}]}},
+          {"id":"11111111-1111-1111-1111-111111111111","name":"s1","contextName":"s1","displayName":"Echo","condition":"success()","reference":{"type":"script"},"environment":{"type":2,"map":[{"Key":"CANARY_SEC","Value":{"type":3,"expr":"secrets.MY_SECRET"}}]},"inputs":{"type":2,"map":[{"Key":"script","Value":"echo val=$CANARY_SEC"}]}},
           {"id":"22222222-2222-2222-2222-222222222222","name":"s2","contextName":"s2","displayName":"Docker","condition":"success()","reference":{"type":"containerregistry","image":"alpine:3.20"}}
         ]
       })
