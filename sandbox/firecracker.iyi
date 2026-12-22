@@ -137,6 +137,7 @@ pub struct FirecrackerDriver
     @jail_base : String,
     @uid : Int32,
     @gid : Int32,
+    @kvm_path : String = "/dev/kvm",
   )
   end
 
@@ -170,6 +171,12 @@ pub struct FirecrackerDriver
     end
     return false unless File.exists?("/proc/#{entry}")
     SandboxError.new("cannot inspect process #{entry} for Firecracker #{id}")
+  end
+
+  def cleanup_after_failure(id : String, original : SandboxError) : SandboxError
+    result = cleanup(id)
+    return SandboxError.new("#{original.message}; cleanup failed: #{result.message}") if result.is_a?(SandboxError)
+    original
   end
 
   def process_running?(id : String) : Bool
@@ -239,7 +246,7 @@ impl Driver for FirecrackerDriver
 
   def probe : Array(String) | SandboxError
     {% if flag?(:linux) && flag?(:x86_64) %}
-      return SandboxError.new("/dev/kvm is unavailable") unless File.exists?("/dev/kvm")
+      return SandboxError.new("#{@kvm_path} is unavailable") unless File.exists?(@kvm_path)
       failed = command(@firecracker_path, ["--version"])
       return failed if failed
       failed = command(@jailer_path, ["--version"])
@@ -268,48 +275,48 @@ impl Driver for FirecrackerDriver
       failed = command("mkdir", ["-p", record_dir, root])
       return failed if failed
       recorded = File.write?("#{record_dir}/#{id}", spec.lease_id)
-      return SandboxError.new("cannot record Firecracker lease") if recorded.is_a?(Error)
+      if recorded.is_a?(Error)
+        failed = command("rm", ["-rf", jail_dir(id)])
+        return failed if failed
+        return SandboxError.new("cannot record Firecracker lease")
+      end
       failed = command("ip", ["netns", "add", id])
       if failed
-        _ = cleanup(id)
-        return failed
+        return cleanup_after_failure(id, failed)
       end
       failed = command("cp", [spec.image, "#{root}/rootfs.ext4"])
       if failed
-        _ = cleanup(id)
-        return failed
+        return cleanup_after_failure(id, failed)
       end
       failed = command("truncate", ["-s", size.to_s, "#{root}/rootfs.ext4"])
       if failed
-        _ = cleanup(id)
-        return failed
+        return cleanup_after_failure(id, failed)
       end
       failed = command("resize2fs", ["#{root}/rootfs.ext4"])
       if failed
-        _ = cleanup(id)
-        return failed
+        return cleanup_after_failure(id, failed)
       end
       failed = command("cp", [@kernel_path, "#{root}/vmlinux"])
       if failed
-        _ = cleanup(id)
-        return failed
+        return cleanup_after_failure(id, failed)
       end
       config = %({"boot-source":{"kernel_image_path":"/vmlinux","boot_args":"console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/gr-init"},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":false}],"machine-config":{"vcpu_count":#{spec.limits.cpus},"mem_size_mib":#{spec.limits.memory_mb}},"vsock":{"guest_cid":3,"uds_path":"/vsock.sock"}})
       written = File.write?("#{root}/config.json", config)
       if written.is_a?(Error)
-        _ = cleanup(id)
-        return SandboxError.new("cannot write Firecracker configuration")
+        return cleanup_after_failure(id, SandboxError.new("cannot write Firecracker configuration"))
       end
       failed = command("chown", ["#{@uid}:#{@gid}", "#{root}/rootfs.ext4", "#{root}/vmlinux", "#{root}/config.json"])
       if failed
-        _ = cleanup(id)
-        return failed
+        return cleanup_after_failure(id, failed)
+      end
+      failed = command("chmod", ["u+rw", "#{root}/rootfs.ext4"])
+      if failed
+        return cleanup_after_failure(id, failed)
       end
       args = ["--id", id, "--exec-file", @firecracker_path, "--uid", @uid.to_s, "--gid", @gid.to_s, "--chroot-base-dir", @jail_base, "--netns", "/run/netns/#{id}", "--", "--no-api", "--config-file", "/config.json"]
       child = Process.spawn(@jailer_path, args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Inherit)
       if !child.is_a?(ChildProcess)
-        _ = cleanup(id)
-        return SandboxError.new("cannot start jailer: #{child.message}")
+        return cleanup_after_failure(id, SandboxError.new("cannot start jailer: #{child.message}"))
       end
       socket = "#{root}/vsock.sock"
       n = 0
@@ -318,9 +325,9 @@ impl Driver for FirecrackerDriver
         n = n + 1
       end
       unless File.exists?(socket)
-        _ = cleanup(id)
-        _ = child.wait
-        return SandboxError.new("Firecracker vsock socket did not appear")
+        failure = cleanup_after_failure(id, SandboxError.new("Firecracker vsock socket did not appear"))
+        _ = child.wait unless process_running?(id)
+        return failure
       end
       FirecrackerSandbox.new(self, id, child, socket)
     {% else %}

@@ -1,8 +1,87 @@
 module sandbox/firecracker_test
 
 import std/socket::{IyiSocket, SocketError}
-import std/process::{Process}
-import sandbox/firecracker::{connect_guest, has_instance_id}
+import std/process::{Process, ProcessResult, ChildProcess, Redirect}
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/random::{Random}
+import sandbox/firecracker::{connect_guest, has_instance_id, FirecrackerDriver}
+import sandbox/driver::{Driver, SandboxError}
+
+test "probe invokes fake Firecracker and jailer" do
+  {% if flag?(:linux) && flag?(:x86_64) %}
+    dir = "/tmp/gr-fake-#{Random::Secure.hex(8)}"
+    Dir.mkdir_p(dir)
+    firecracker = "#{dir}/firecracker"
+    jailer = "#{dir}/jailer"
+    log = "#{dir}/calls"
+    kvm = "#{dir}/kvm"
+    File.write(kvm, "")
+    File.write(firecracker, "#!/bin/sh\necho firecracker >> #{log}\n")
+    File.write(jailer, "#!/bin/sh\necho jailer >> #{log}\n")
+    chmod = Process.run("chmod", ["+x", firecracker, jailer])
+    assert chmod.is_a?(ProcessResult) && chmod.success?
+    driver = FirecrackerDriver.new("#{dir}/kernel", firecracker, jailer, dir, 1000, 1000, kvm)
+    result = driver.probe
+    assert result.is_a?(Array(String))
+    assert File.read(log) == "firecracker\njailer\n"
+    FileUtils.rm_rf(dir)
+  {% end %}
+end
+
+test "reap keeps a live lease and ignores foreign record names" do
+  {% if flag?(:linux) && flag?(:x86_64) %}
+    dir = "/tmp/gr-reap-#{Random::Secure.hex(8)}"
+    records = "#{dir}/.good-runner"
+    Dir.mkdir_p(records)
+    owned = "#{records}/gr-0123456789abcdef0123456789abcdef"
+    foreign = "#{records}/gr-not-ours"
+    File.write(owned, "lease-live")
+    File.write(foreign, "lease-other")
+    driver = FirecrackerDriver.new("/kernel", "/firecracker", "/jailer", dir, 1000, 1000)
+    assert driver.reap(["lease-live"]) == 0
+    assert File.exists?(owned)
+    assert File.exists?(foreign)
+    FileUtils.rm_rf(dir)
+  {% end %}
+end
+
+test "reap kills its fake jailer but not a different jail" do
+  {% if flag?(:linux) && flag?(:x86_64) %}
+    dir = "/tmp/gr-reap-process-#{Random::Secure.hex(8)}"
+    id = "gr-0123456789abcdef0123456789abcdef"
+    records = "#{dir}/.good-runner"
+    jail = "#{dir}/true/#{id}"
+    Dir.mkdir_p(records)
+    Dir.mkdir_p(jail)
+    File.write("#{records}/#{id}", "lease-dead")
+    args = ["-c", "read x", "--id", id, "--exec-file", "/bin/true", "--chroot-base-dir", dir]
+    other_args = ["-c", "read x", "--id", id, "--exec-file", "/bin/true", "--chroot-base-dir", "#{dir}-other"]
+    owned = Process.spawn("/bin/sh", args, input: Redirect::Pipe, output: Redirect::Null, error: Redirect::Null)
+    other = Process.spawn("/bin/sh", other_args, input: Redirect::Pipe, output: Redirect::Null, error: Redirect::Null)
+    assert owned.is_a?(ChildProcess) && other.is_a?(ChildProcess)
+    if owned.is_a?(ChildProcess) && other.is_a?(ChildProcess)
+      defer owned.kill
+      defer other.kill
+      attempts = 0
+      while attempts < 100
+        line = File.read?("/proc/#{owned.pid}/cmdline")
+        break if line.is_a?(String) && has_instance_id(line, id)
+        _ = sleep(10)
+        attempts = attempts + 1
+      end
+      driver = FirecrackerDriver.new("/kernel", "/bin/true", "/bin/sh", dir, 1000, 1000)
+      assert driver.reap([] of String) == 1
+      _ = owned.wait
+      assert File.exists?("/proc/#{other.pid}")
+      assert !Dir.exists?(jail)
+      assert !File.exists?("#{records}/#{id}")
+      other.kill
+      _ = other.wait
+    end
+    FileUtils.rm_rf(dir)
+  {% end %}
+end
 
 test "instance matching requires a complete id argument" do
   assert has_instance_id("/usr/bin/jailer\0--id\0gr-abc\0--uid\01000\0", "gr-abc")
