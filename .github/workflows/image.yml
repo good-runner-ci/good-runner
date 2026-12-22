@@ -132,6 +132,11 @@ jobs:
   kernel:
     name: Build Firecracker kernel
     runs-on: ubuntu-24.04
+    # The output is in RUNNER_TEMP, which is not restored on a Stoop hit.
+    env:
+      STOOP_ENV: |
+        GITHUB_RUN_ID
+        GITHUB_RUN_ATTEMPT
     defaults:
       run:
         shell: stoop sh {0}
@@ -177,6 +182,11 @@ jobs:
     if: github.event_name == 'pull_request' && needs.canary-config.outputs.enabled == 'true'
     needs: [canary-config]
     runs-on: ubuntu-24.04
+    # The output is in RUNNER_TEMP, which is not restored on a Stoop hit.
+    env:
+      STOOP_ENV: |
+        GITHUB_RUN_ID
+        GITHUB_RUN_ATTEMPT
     defaults:
       run:
         shell: stoop sh {0}

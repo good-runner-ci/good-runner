@@ -105,7 +105,7 @@ pub class GuestShim
     {% if flag?(:linux) %}
       fd = LibVsock.socket(40, 1, 0)
       return GuestError.new("cannot create vsock listener") if fd < 0
-      addr = Bytes.new(16)
+      addr = Bytes.new(16, 0_u8)
       addr[0] = 40_u8
       addr[4] = (port & 255).to_u8
       addr[5] = ((port >> 8) & 255).to_u8
