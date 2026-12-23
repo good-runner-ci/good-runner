@@ -137,7 +137,12 @@ pub struct EgressPolicy
       # MIB_IPFORWARDROW is 14 DWORDs; the first two are destination and mask.
       row = Bytes.new(56, 0_u8)
       return false unless LibIpHelper.get_best_route(dest, 0_u32, row.to_unsafe) == 0_u32
-      (0...8).all? { |n| row[n] == 0_u8 }
+      n = 0
+      while n < 8
+        return false unless row[n] == 0_u8
+        n = n + 1
+      end
+      true
     {% else %}
       false
     {% end %}
