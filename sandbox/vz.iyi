@@ -90,9 +90,10 @@ impl Sandbox for VzSandbox
     return SandboxError.new("untrusted macOS VM helper") unless vz_trusted_helper?(@helper, @recipe)
     # Reap the owned child before asking the separate cleanup process to check
     # its PID. An exited, unreaped child still appears alive to that process.
+    # A measured guest shutdown took 11 seconds; allow 20 before retrying.
     attempts = 0
     until @child.ended?
-      return SandboxError.new("macOS VM helper is still stopping") if attempts >= 100
+      return SandboxError.new("macOS VM helper is still stopping") if attempts >= 400
       _ = sleep(50)
       attempts = attempts + 1
     end
