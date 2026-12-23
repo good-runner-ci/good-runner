@@ -10,6 +10,8 @@ import std/socket::{IyiSocket, SocketError}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 
 pub class VzSandbox
+  getter run_dir : String
+  getter sock_dir : String
   @destroyed : Bool
 
   def initialize(@helper : String, @run_dir : String, @sock_dir : String, @control : IyiSocket, @child : ChildProcess)
@@ -76,6 +78,18 @@ pub struct VzDriver
     "#{@state}/base/#{key}"
   end
 
+  def abort_start(child : ChildProcess, run_dir : String, sock_dir : String, message : String) : SandboxError
+    _ = child.kill
+    _ = child.wait
+    if Dir.exists?(run_dir)
+      result = Process.run(@helper, ["cleanup", "--run", run_dir, "--sock", sock_dir])
+      unless result.is_a?(ProcessResult) && result.success?
+        return SandboxError.new("#{message}; unable to clean failed VM")
+      end
+    end
+    SandboxError.new(message)
+  end
+
   def verify(image : String, base : String) : Nil | SandboxError
     result = Process.run(@helper, ["verify", "--recipe", @recipe, "--tools", @tools, "--base", base, "--image", image])
     return nil if result.is_a?(ProcessResult) && result.success?
@@ -131,22 +145,25 @@ impl Driver for VzDriver
       child = Process.spawn(@helper, args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Inherit)
       return SandboxError.new("cannot start macOS VM: #{child.message}") unless child.is_a?(ChildProcess)
       n = 0
-      while !File.exists?("#{sock_dir}/control.sock") && n < 300
+      control = nil.as(IyiSocket?)
+      while control.nil? && n < 200
+        attempt = IyiSocket.connect_unix("#{sock_dir}/control.sock")
+        if attempt.is_a?(IyiSocket)
+          control = attempt
+          break
+        end
+        return abort_start(child, run_dir, sock_dir, "macOS VM startup cancelled") if attempt.is_a?(Cancelled)
         _ = sleep(50)
         n = n + 1
       end
-      unless File.exists?("#{sock_dir}/control.sock")
-        return SandboxError.new("macOS VM control socket did not appear")
-      end
-      control = IyiSocket.connect_unix("#{sock_dir}/control.sock")
-      return SandboxError.new("cannot connect macOS VM control socket") unless control.is_a?(IyiSocket)
+      return abort_start(child, run_dir, sock_dir, "macOS VM control socket did not appear") if control.nil?
       control.read_timeout_ms = 120000
       line = String::Builder.new
       while line.bytesize < 4096
         part = control.read(1)
         unless part.is_a?(String) && !part.empty?
           control.close
-          return SandboxError.new("macOS VM did not report startup")
+          return abort_start(child, run_dir, sock_dir, "macOS VM did not report startup")
         end
         break if part == "\n"
         line << part
@@ -157,7 +174,7 @@ impl Driver for VzDriver
       status = value ? value.as_s? : nil
       unless status == "running"
         control.close
-        return SandboxError.new("macOS VM failed to start: #{line.to_s}")
+        return abort_start(child, run_dir, sock_dir, "macOS VM failed to start: #{line.to_s}")
       end
       control.read_timeout_ms = nil
       VzSandbox.new(@helper, run_dir, sock_dir, control, child)

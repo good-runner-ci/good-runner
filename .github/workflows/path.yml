@@ -224,6 +224,7 @@ jobs:
           echo "github_sha=${GITHUB_SHA}"
           echo "runner_name=${RUNNER_NAME}"
           echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"
+          if [ "${RUNNER_OS}" = macOS ]; then sw_vers; fi
       - name: Exercise bash
         if: inputs.native_platform != 'none'
         shell: bash
@@ -265,7 +266,11 @@ jobs:
         run: |
           set -eu
           test -n "$TEST_HOST" && test -n "$TEST_LAN"
-          getent ahostsv4 github.com >/dev/null
+          if [ "${RUNNER_OS}" = macOS ]; then
+            dscacheutil -q host -a name github.com | grep -q '^ip_address:'
+          else
+            getent ahostsv4 github.com >/dev/null
+          fi
           curl --fail --silent --show-error --max-time 20 https://github.com/ >/dev/null
           for kind in host lan metadata; do
             case "$kind" in
@@ -282,10 +287,12 @@ jobs:
             echo "sandbox received an HTTP response from TCP port 25" >&2
             exit 1
           fi
-          docker run --rm --network host ubuntu:24.04 sh -ec '
-            getent ahostsv4 github.com >/dev/null
-            apt-get update -qq
-            apt-get install -y -qq curl ca-certificates >/dev/null
-            curl --fail --silent --show-error --max-time 20 https://github.com/ >/dev/null
-          '
+          if [ "${RUNNER_OS}" != macOS ]; then
+            docker run --rm --network host ubuntu:24.04 sh -ec '
+              getent ahostsv4 github.com >/dev/null
+              apt-get update -qq
+              apt-get install -y -qq curl ca-certificates >/dev/null
+              curl --fail --silent --show-error --max-time 20 https://github.com/ >/dev/null
+            '
+          fi
           echo "sandbox network checks passed"
