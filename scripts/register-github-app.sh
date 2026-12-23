@@ -8,7 +8,7 @@ export CLOUDSDK_PYTHON_SITEPACKAGES=1
 repo=good-runner-ci/good-runner
 project=good-runner-prod
 region=us-central1
-base_url=https://coordinator-103146527801.us-central1.run.app
+base_url=https://goodrunner.dev
 while (($#)); do
   case "$1" in
     --base-url) base_url=${2:?missing --base-url value}; shift 2 ;;

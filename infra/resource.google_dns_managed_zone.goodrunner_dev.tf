@@ -5,6 +5,12 @@ resource "google_dns_managed_zone" "goodrunner_dev" {
   description = "Public DNS zone for goodrunner.dev."
   visibility  = "public"
 
+  # The registrar publishes this zone's key as the DS record for goodrunner.dev.
+  dnssec_config {
+    state         = "on"
+    non_existence = "nsec3"
+  }
+
   depends_on = [google_project_service.apis["dns.googleapis.com"]]
 }
 

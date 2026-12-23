@@ -7,7 +7,7 @@ import std/random::{Random}
 import std/socket::{IyiSocket, SocketError}
 import std/tls::{TlsConfig, TlsVersion}
 
-DEFAULT_BASE = "https://coordinator-103146527801.us-central1.run.app"
+DEFAULT_BASE = "https://goodrunner.dev"
 
 def main : Int32
   args = Program.args
