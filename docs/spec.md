@@ -67,12 +67,12 @@ wire/           lease.iyi sync.iyi enrol.iyi guest.iyi sign.iyi label.iyi
 engine/         jit oauth broker runservice results launch message template expr
                 steps shell files commands mask node  (one .iyi each)
 guest/          shim.iyi (redirect, DNS stub, socket pool)
-sandbox/        driver.iyi egress.iyi host.iyi applecontainer.iyi firecracker.iyi hyperv.iyi
+sandbox/        driver.iyi egress.iyi host.iyi applecontainer.iyi firecracker.iyi hyperv.iyi vz.iyi
 agent/          loop.iyi enrol.iyi state.iyi image.iyi policy.iyi update.iyi
 coordinator/    github.iyi kms.iyi webhook.iyi schedule.iyi admission.iyi api.iyi
                 store.iyi web/ views/ public/
 cmd/            gr_engine/main.iyi  good_runner/main.iyi  coordinator/main.iyi
-db/migrations/  images/linux/  infra/  scripts/path.sh  docs/mocks/  site/
+db/migrations/  images/linux/  images/macos/  vz/  infra/  scripts/path.sh  docs/mocks/  site/
 ```
 
 Import rules:
@@ -136,7 +136,11 @@ pub trait Driver
 end
 ```
 
-A sandbox driver never mounts host paths and never attaches a network card. The opt-in `host` driver runs directly on the donor's machine and is not sandboxed: jobs can access the donor's files and local network. It is offered only after the donor accepts bare-metal execution.
+A job sandbox never mounts host paths or attaches a network card. Building the macOS base temporarily uses NAT for unattended provisioning; no job runs during that build. The macOS driver clones a donor-built base for each VM and attaches a read-only tools disk. The base includes the donor's own Xcode and is not redistributed.
+
+The macOS VM's disk limit is its visible disk size, not a host reservation. Admission accounts for existing VM growth budgets and requires the new budget plus 10 GiB free; the default budget is 20 GiB and `GOOD_RUNNER_VZ_GROWTH_MB` changes it. While running, the helper stops the VM if private clone growth exceeds the budget or free space drops below 10 GiB. This monitoring is reactive, not a filesystem quota or a guaranteed free-space floor. At most two macOS VM leases run per machine. A macOS VM offer requires macOS 27 or later, a logged-in console session, a complete base, and the current Apple notice acceptance.
+
+The opt-in `host` driver runs directly on the donor's machine and is not sandboxed: jobs can access the donor's files and local network. It is offered only after the donor accepts bare-metal execution.
 
 ### 4.6 Host to guest protocol, `gr-guest/1`
 The host keeps 8 idle connections open to the guest. The guest claims one by writing a JSON line of at most 4 KiB:

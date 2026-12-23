@@ -21,6 +21,12 @@ The guest retains Apple's default read-only system paths. Docker jobs requiring 
 
 `PATH_MISS=1 bash scripts/path.sh` skips starting the engine and must exit non-zero because no runner picks up the job.
 
+## macOS VM canary (`bash scripts/path.sh --macos`)
+
+Uses a fresh `good-runner/macos-arm64/<run_id>/<nonce>` JIT label, a donor-built base and a read-only tools disk. It verifies the job's nonce, runner identity, checked-out commit, engine revision, `sw_vers`, egress denials and VM cleanup. `PATH_MISS=1 bash scripts/path.sh --macos` skips starting the VM and must fail.
+
+Set `GOOD_RUNNER_VZ_HELPER`, `GOOD_RUNNER_VZ_RECIPE`, `GOOD_RUNNER_VZ_TOOLS` and `GOOD_RUNNER_VZ_STATE` to the helper, recipe, tools disk and VM state directory. `GOOD_RUNNER_VZ_GROWTH_MB` changes the clone-growth budget. The helper stops the VM when monitoring detects less than 10 GiB free; that is an abort threshold, not a guaranteed floor. The signed recipe's helper and tools hashes are checked before starting the VM.
+
 `bash scripts/path.sh --secret` dispatches `.github/workflows/path-secret.yml`, echoes the registered `GOOD_RUNNER_CANARY_SECRET` secret, and verifies `secret_check=***` appears in the GitHub job log.
 
 ## Path B: Hosted user path (`bash scripts/path.sh --hosted`)

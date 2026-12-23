@@ -2,11 +2,13 @@
 module cmd/gr_engine/path_guest
 
 import std/env::{ENV}
+import std/dir::{Dir}
 import std/file::{File}
 import std/process::{ChildProcess, Process, Redirect}
 import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
 import sandbox/applecontainer::{AppleContainerDriver, AppleContainerSandbox}
 import sandbox/driver::{Driver, SandboxError, Spec}
+import sandbox/vz::{VzDriver, VzSandbox}
 import sandbox/egress::{HostEgress}
 import wire/lease::{Lease, Limits}
 
@@ -69,16 +71,26 @@ unless egress.update_observed_ip(observed)
   puts "unable to establish a safe egress policy"
   exit 1
 end
-limits = Limits.new(2, 4096, 20480, 600)
+macos = ENV["GOOD_RUNNER_PATH_MACOS"]? == "1"
+limits = macos ? Limits.new(4, 8192, 81920, 600) : Limits.new(2, 4096, 20480, 600)
 lease_id = ENV["GOOD_RUNNER_PATH_LEASE"]? || ""
 if lease_id.empty?
   puts "canary lease ID is required"
   exit 1
 end
-lease = Lease.new(lease_id, "good-runner-ci/good-runner", "linux", "arm64", "vm", image, jit, "2.339.0", 0_i64, limits)
-driver = AppleContainerDriver.new
+lease = Lease.new(lease_id, "good-runner-ci/good-runner", macos ? "macos" : "linux", "arm64", "vm", image, jit, "2.339.0", 0_i64, limits)
 progress("starting guest sandbox")
-sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))
+spec = Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits)
+sandbox = if macos
+            helper = ENV["GOOD_RUNNER_VZ_HELPER"]? || ""
+            recipe = ENV["GOOD_RUNNER_VZ_RECIPE"]? || ""
+            tools = ENV["GOOD_RUNNER_VZ_TOOLS"]? || ""
+            state = ENV["GOOD_RUNNER_VZ_STATE"]? || ""
+            growth = (ENV["GOOD_RUNNER_VZ_GROWTH_MB"]? || "20480").to_i? || 0
+            VzDriver.new(helper, recipe, tools, state, growth).start(spec)
+          else
+            AppleContainerDriver.new.start(spec)
+          end
 if sandbox.is_a?(SandboxError)
   puts "sandbox start failed: #{sandbox.message}"
   exit 1
@@ -115,5 +127,12 @@ destroyed = sandbox.destroy
 if destroyed.is_a?(SandboxError)
   puts "sandbox cleanup failed: #{destroyed.message}"
   exit 1
+end
+if sandbox.is_a?(VzSandbox)
+  if Dir.exists?(sandbox.run_dir) || Dir.exists?(sandbox.sock_dir)
+    puts "macOS VM clone or sockets remain"
+    exit 1
+  end
+  progress("macOS VM stopped; clone and sockets removed")
 end
 exit(result.kind == GuestSessionOutcomeKind::Completed ? 0 : 1)

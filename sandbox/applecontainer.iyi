@@ -285,6 +285,9 @@ impl Driver for AppleContainerDriver
   end
 
   def reap(live : Array(String)) : Int32 | SandboxError
+    {% unless flag?(:darwin) && flag?(:aarch64) %}
+      return 0
+    {% end %}
     res = Process.run("container", ["ls", "--all", "--format", "json"])
     case res
     in ProcessResult
@@ -317,6 +320,7 @@ impl Driver for AppleContainerDriver
     in Cancelled
       SandboxError.new("container ls cancelled")
     in Error
+      return 0 if res.is_a?(ProcessError) && res.not_found?
       SandboxError.new("container ls failed: #{res.message}")
     end
   end

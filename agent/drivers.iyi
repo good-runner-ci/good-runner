@@ -91,9 +91,7 @@ pub class DriverRegistry
   def reap_all(live_ids : Array(String)) : Int32 | SandboxError
     total = 0
     @entries.each do |entry|
-      availability = entry.driver.probe
-      return availability if availability.is_a?(SandboxError)
-      next if availability.empty?
+      next unless entry.enabled
       res = entry.driver.reap(live_ids)
       return res if res.is_a?(SandboxError)
       total = total + res

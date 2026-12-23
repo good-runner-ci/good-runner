@@ -3,7 +3,9 @@ set -euo pipefail
 
 mode="engine"
 workflow_file="path.yml"
-if [ "${1:-}" = "--hosted" ]; then
+if [ "${1:-}" = "--macos" ]; then
+  mode="macos"
+elif [ "${1:-}" = "--hosted" ]; then
   mode="hosted"
 elif [ "${1:-}" = "--secret" ]; then
   mode="secret"
@@ -25,7 +27,7 @@ elif [ "${1:-}" = "--hashfiles" ]; then
 elif [ "${1:-}" = "--e3" ]; then
   mode="e3"
 elif [ "$#" -gt 0 ]; then
-  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action|--live-console|--timeout|--annotations|--expressions|--composite|--hashfiles|--e3]" >&2
+  echo "usage: bash scripts/path.sh [--macos|--hosted|--secret|--local-action|--live-console|--timeout|--annotations|--expressions|--composite|--hashfiles|--e3]" >&2
   exit 2
 fi
 
@@ -41,6 +43,9 @@ nonce="gr-${run_id_num}-${RANDOM}"
 runner_name="gr-${nonce}"
 runner_name2="${runner_name}-second"
 label="good-runner/linux-arm64/${run_id_num}/${nonce}"
+if [ "$mode" = "macos" ]; then
+  label="good-runner/macos-arm64/${run_id_num}/${nonce}"
+fi
 
 runner_id=""
 runner_id2=""
@@ -73,7 +78,7 @@ cleanup() {
   if [ -n "$runner_id2" ]; then
     gh api -X DELETE "repos/${repo}/actions/runners/${runner_id2}" >/dev/null 2>&1 || true
   fi
-  if [ "$mode" != "hosted" ] && [ "$path_miss" != "1" ]; then
+  if [ "$mode" != "hosted" ] && [ "$mode" != "macos" ] && [ "$path_miss" != "1" ]; then
     container ls --all --format json 2>/dev/null | jq -r --arg lease "$guest_lease" --arg lease2 "$guest_lease2" '.[] | select(.configuration.labels["good-runner.lease"] == $lease or .configuration.labels["good-runner.lease"] == $lease2) | .id' | while IFS= read -r id; do
       container delete --force "$id" >/dev/null 2>&1 || true
     done
@@ -128,17 +133,26 @@ if [ "$mode" != "hosted" ]; then
         echo "iyi compiler not found in PATH" >&2
         exit 1
       fi
-      echo "Building the isolated Linux guest..."
-      "$iyi_bin" build --cross-compile --target aarch64-linux-gnu -o "${tmp_dir}/gr-engine" cmd/gr_engine/main.iyi
       "$iyi_bin" build cmd/gr_engine/path_guest.iyi -o "${tmp_dir}/path-guest" --no-color
-      mkdir -p "${tmp_dir}/image/.build"
-      container run --rm -v "${tmp_dir}:/opt/gr" ubuntu:24.04 sh -c '
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq && apt-get install -y -qq gcc libc6-dev >/dev/null 2>&1
-        cc -static /opt/gr/gr-engine.o -o /opt/gr/image/.build/gr-engine -lm -lpthread -ldl
-      '
-      cp images/linux/Dockerfile "${tmp_dir}/image/Dockerfile"
-      container build --arch arm64 --build-arg TARGETARCH=arm64 -t "$guest_image" "${tmp_dir}/image"
+      if [ "$mode" = "macos" ]; then
+        : "${GOOD_RUNNER_VZ_HELPER:?set GOOD_RUNNER_VZ_HELPER}"
+        : "${GOOD_RUNNER_VZ_RECIPE:?set GOOD_RUNNER_VZ_RECIPE}"
+        : "${GOOD_RUNNER_VZ_TOOLS:?set GOOD_RUNNER_VZ_TOOLS}"
+        : "${GOOD_RUNNER_VZ_STATE:?set GOOD_RUNNER_VZ_STATE}"
+        recipe_digest="$(shasum -a 256 "$GOOD_RUNNER_VZ_RECIPE" | awk '{print $1}')"
+        guest_image="goodrunner.dev/macos-arm64@sha256:${recipe_digest}"
+      else
+        echo "Building the isolated Linux guest..."
+        "$iyi_bin" build --cross-compile --target aarch64-linux-gnu -o "${tmp_dir}/gr-engine" cmd/gr_engine/main.iyi
+        mkdir -p "${tmp_dir}/image/.build"
+        container run --rm -v "${tmp_dir}:/opt/gr" ubuntu:24.04 sh -c '
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq && apt-get install -y -qq gcc libc6-dev >/dev/null 2>&1
+          cc -static /opt/gr/gr-engine.o -o /opt/gr/image/.build/gr-engine -lm -lpthread -ldl
+        '
+        cp images/linux/Dockerfile "${tmp_dir}/image/Dockerfile"
+        container build --arch arm64 --build-arg TARGETARCH=arm64 -t "$guest_image" "${tmp_dir}/image"
+      fi
     fi
   else
     echo "cmd/gr_engine/main.iyi not present yet; skipping engine build and container start."
@@ -169,7 +183,7 @@ fi
 
 before_id="$(gh api "repos/${repo}/actions/workflows/${workflow_file}/runs?per_page=1" --jq '.workflow_runs[0].id // 0')"
 echo "Dispatching ${workflow_file} on ${repo} (${ref})..."
-if [ "$mode" = "engine" ] && [ "$path_miss" != "1" ]; then
+if { [ "$mode" = "engine" ] || [ "$mode" = "macos" ]; } && [ "$path_miss" != "1" ]; then
   default_route="$(route -n get default)"
   host_if="$(printf '%s\n' "$default_route" | awk '/interface:/{print $2; exit}')"
   lan_ip="$(printf '%s\n' "$default_route" | awk '/gateway:/{print $2; exit}')"
@@ -211,7 +225,7 @@ if [ "$mode" != "hosted" ] && [ "$has_engine" = "1" ] && [ "$path_miss" != "1" ]
     observed_ip="93.184.216.34"
     echo "No observed public IP supplied; this run does not exercise router-hairpin refusal."
   fi
-  GOOD_RUNNER_GUEST_IMAGE="$guest_image" GOOD_RUNNER_PATH_LEASE="$guest_lease" GOOD_RUNNER_OBSERVED_IP="$observed_ip" GOOD_RUNNER_TEST_HOST="${host_ip:-}" GOOD_RUNNER_TEST_LAN="${lan_ip:-}" \
+  GOOD_RUNNER_PATH_MACOS="$([ "$mode" = macos ] && printf 1 || printf 0)" GOOD_RUNNER_GUEST_IMAGE="$guest_image" GOOD_RUNNER_PATH_LEASE="$guest_lease" GOOD_RUNNER_OBSERVED_IP="$observed_ip" GOOD_RUNNER_TEST_HOST="${host_ip:-}" GOOD_RUNNER_TEST_LAN="${lan_ip:-}" \
     "${tmp_dir}/path-guest" <<<"$jit_config" >"${tmp_dir}/engine.log" 2>&1 &
   engine_pid="$!"
   if [ "$mode" = "e3" ]; then
@@ -345,7 +359,7 @@ else
     echo "checked-out commit missing from GitHub log" >&2
     exit 1
   fi
-  if [ "$mode" = "engine" ] && ! printf '%s' "$log_text" | grep -Fq "sandbox network checks passed"; then
+  if { [ "$mode" = "engine" ] || [ "$mode" = "macos" ]; } && ! printf '%s' "$log_text" | grep -Fq "sandbox network checks passed"; then
     echo "sandbox network check result missing from GitHub log" >&2
     exit 1
   fi
@@ -372,7 +386,7 @@ if [ -n "$engine_pid2" ]; then
   fi
   engine_pid2=""
 fi
-if [ "$mode" = "engine" ]; then
+if [ "$mode" = "engine" ] || [ "$mode" = "macos" ]; then
   for denial in host lan metadata port25; do
     if ! grep -Fq "egress denied ${denial}: " "${tmp_dir}/engine.log"; then
       echo "host relay did not record the ${denial} denial" >&2
@@ -380,7 +394,16 @@ if [ "$mode" = "engine" ]; then
     fi
   done
 fi
-if [ "$mode" != "hosted" ]; then
+if [ "$mode" = "macos" ]; then
+  if ! grep -Fq "macOS VM stopped; clone and sockets removed" "${tmp_dir}/engine.log"; then
+    echo "macOS VM cleanup was not confirmed" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$log_text" | grep -Fq 'ProductVersion:'; then
+    echo "macOS guest version missing from GitHub log" >&2
+    exit 1
+  fi
+elif [ "$mode" != "hosted" ]; then
   remaining="$(container ls --all --format json | jq --arg lease "$guest_lease" --arg lease2 "$guest_lease2" '[.[] | select(.configuration.labels["good-runner.lease"] == $lease or .configuration.labels["good-runner.lease"] == $lease2)] | length')"
   if [ "$remaining" != "0" ]; then
     echo "canary sandbox remains after completion" >&2

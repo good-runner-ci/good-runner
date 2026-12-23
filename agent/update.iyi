@@ -1,16 +1,26 @@
 # Verification of release metadata and its associated bytes.
+@[Unsafe("publishes a verified macOS bundle with exclusive atomic rename")]
 module agent/update
 
 import std/base64::{Base64, Base64Error}
 import std/curve25519::{Ed25519PublicKey, CurveError}
 import std/digest::{SHA256}
+import std/dir::{Dir}
 import std/file::{File, IOError}
+import std/file_utils::{FileUtils}
 import std/http::{HTTP, HTTPError, Response}
 import std/json::{JSON}
 import std/path::{Path}
-import std/process::{Process}
+import std/process::{Process, ProcessResult}
+import std/random::{Random}
 import std/socket::{SocketError}
 import wire/sync::{UpdateInfo}
+
+{% if flag?(:darwin) %}
+  lib LibBundlePublish
+    fun renamex_np(from : UInt8*, to : UInt8*, flags : UInt32) : Int32
+  end
+{% end %}
 
 # Public half of KMS release-ed25519 version 1. The private key stays in KMS.
 pub RELEASE_KEY_BASE64 = "bHKEQGGad41twtKOE494ZCBDSuP8z96jUi+iFfCo72A="
@@ -119,8 +129,8 @@ pub def parse_update_metadata(raw : String) : UpdateInfo | ReleaseError
   UpdateInfo.new(v, u, d, s)
 end
 
-private def download(url : String) : String | ReleaseError
-  response = HTTP.request("GET", url, timeout_ms: 30000)
+private def download(url : String, timeout_ms : Int32 = 30000) : String | ReleaseError
+  response = HTTP.request("GET", url, timeout_ms: timeout_ms)
   case response
   in Cancelled
     ReleaseError.new("update download cancelled")
@@ -141,6 +151,110 @@ private def install_file(path : String, content : String, mode : Int32) : Nil | 
   File.chmod(tmp, mode)
   File.rename(tmp, path)
   nil
+end
+
+pub def release_file_sha256(path : String) : String | ReleaseError
+  io = File.open?(path)
+  return ReleaseError.new("cannot open release artifact: #{io.message}") if io.is_a?(IOError)
+  defer io.close
+  digest = SHA256.new
+  loop do
+    chunk = io.read_bytes(65536)
+    break if chunk.empty?
+    digest.update(chunk)
+  end
+  if error = io.read_error
+    return ReleaseError.new("cannot read release artifact: #{error.message}")
+  end
+  digest.hexfinal
+end
+
+# A signed manifest authenticates the recipe, which in turn pins the helper
+# and tools disk. Verify all three before installing or executing them.
+pub def validate_macos_artifact_hashes(key : String, manifest : String, signature : String, recipe : String, helper_hash : String, tools_hash : String) : Nil | ReleaseError
+  signed = verify_release_signature(key, "good-runner-images-v1\n#{manifest}", signature.strip)
+  return signed if signed.is_a?(ReleaseError)
+  reference = "goodrunner.dev/macos-arm64@sha256:#{SHA256.hexdigest(recipe)}"
+  approved = false
+  manifest.each_line { |line| approved = true if line == reference }
+  return ReleaseError.new("macOS recipe not in signed image manifest") unless approved
+  parsed = JSON.parse?(recipe)
+  obj = parsed ? parsed.as_h? : nil
+  return ReleaseError.new("invalid macOS recipe") if obj.nil?
+  helper_value = obj["helper_sha256"]?
+  tools_value = obj["tools_sha256"]?
+  expected_helper = helper_value ? helper_value.as_s? : nil
+  expected_tools = tools_value ? tools_value.as_s? : nil
+  if expected_helper.nil? || expected_tools.nil? || helper_hash != expected_helper || tools_hash != expected_tools
+    return ReleaseError.new("macOS helper or tools digest mismatch")
+  end
+  nil
+end
+
+# Copy into a private staging directory, verify the copied bytes, then publish
+# the whole directory under the recipe digest. Published bundles are never
+# overwritten, so a running driver keeps the same paths across updates.
+pub def stage_macos_bundle(key : String, bin : String) : String | ReleaseError
+  recipe = File.read?(Path[bin, "macos-recipe.json"].to_s)
+  return ReleaseError.new("macOS release recipe is missing") unless recipe.is_a?(String)
+  root = Path[bin, "macos-bundles"].to_s
+  Dir.mkdir_p(root, 0o700)
+  File.chmod(root, 0o700)
+  bundle = Path[root, SHA256.hexdigest(recipe)].to_s
+  if !Dir.exists?(bundle)
+    staging = Path[root, ".staging-#{Random::Secure.hex(16)}"].to_s
+    Dir.mkdir(staging, 0o700)
+    names = ["images.manifest", "images.manifest.sig", "macos-recipe.json", "gr-vz", "macos-tools.img"]
+    names.each do |name|
+      copied = Process.run("cp", [Path[bin, name].to_s, Path[staging, name].to_s])
+      unless copied.is_a?(ProcessResult) && copied.success?
+        FileUtils.rm_rf(staging)
+        return ReleaseError.new("cannot stage macOS release artifact #{name}")
+      end
+    end
+    checked = verify_macos_bundle(key, staging)
+    if checked.is_a?(ReleaseError)
+      FileUtils.rm_rf(staging)
+      return checked
+    end
+    # The source may have changed while it was copied.
+    staged_recipe = File.read?(Path[staging, "macos-recipe.json"].to_s)
+    if !staged_recipe.is_a?(String) || SHA256.hexdigest(staged_recipe) != SHA256.hexdigest(recipe)
+      FileUtils.rm_rf(staging)
+      return ReleaseError.new("macOS recipe changed while staging")
+    end
+    # RENAME_EXCL either publishes the whole verified directory or leaves the
+    # winner untouched; plain mv -n can nest a loser inside a directory.
+    {% if flag?(:darwin) %}
+      renamed = LibBundlePublish.renamex_np(staging.to_unsafe, bundle.to_unsafe, 4_u32)
+      if renamed != 0
+        FileUtils.rm_rf(staging)
+        return ReleaseError.new("cannot publish macOS release bundle") unless Dir.exists?(bundle)
+      end
+    {% else %}
+      FileUtils.rm_rf(staging)
+      return ReleaseError.new("macOS release bundles require Darwin")
+    {% end %}
+  end
+  checked = verify_macos_bundle(key, bundle)
+  return checked if checked.is_a?(ReleaseError)
+  published_recipe = File.read?(Path[bundle, "macos-recipe.json"].to_s)
+  if !published_recipe.is_a?(String) || SHA256.hexdigest(published_recipe) != SHA256.hexdigest(recipe)
+    return ReleaseError.new("macOS bundle does not match its recipe identity")
+  end
+  bundle
+end
+
+pub def verify_macos_bundle(key : String, bundle : String) : Nil | ReleaseError
+  manifest = File.read?(Path[bundle, "images.manifest"].to_s)
+  signature = File.read?(Path[bundle, "images.manifest.sig"].to_s)
+  recipe = File.read?(Path[bundle, "macos-recipe.json"].to_s)
+  return ReleaseError.new("macOS release metadata is missing") unless manifest.is_a?(String) && signature.is_a?(String) && recipe.is_a?(String)
+  helper_hash = release_file_sha256(Path[bundle, "gr-vz"].to_s)
+  return helper_hash if helper_hash.is_a?(ReleaseError)
+  tools_hash = release_file_sha256(Path[bundle, "macos-tools.img"].to_s)
+  return tools_hash if tools_hash.is_a?(ReleaseError)
+  validate_macos_artifact_hashes(key, manifest, signature, recipe, helper_hash, tools_hash)
 end
 
 # Download and verify everything before changing files. After this succeeds the
@@ -177,6 +291,22 @@ pub def apply_update(update : UpdateInfo, current_version : String) : Nil | Rele
   return signature if signature.is_a?(ReleaseError)
   signed = verify_release_signature(key, "good-runner-images-v1\n#{manifest}", signature.strip)
   return signed if signed.is_a?(ReleaseError)
+  mac_recipe = ""
+  mac_helper = ""
+  mac_tools = ""
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    recipe_result = download("#{base}/macos-recipe.json")
+    return recipe_result if recipe_result.is_a?(ReleaseError)
+    helper_result = download("#{base}/gr-vz-macos-arm64")
+    return helper_result if helper_result.is_a?(ReleaseError)
+    tools_result = download("#{base}/macos-tools.img", 180000)
+    return tools_result if tools_result.is_a?(ReleaseError)
+    mac_recipe = recipe_result
+    mac_helper = helper_result
+    mac_tools = tools_result
+    mac_checked = validate_macos_artifact_hashes(key, manifest, signature, mac_recipe, SHA256.hexdigest(mac_helper), SHA256.hexdigest(mac_tools))
+    return mac_checked if mac_checked.is_a?(ReleaseError)
+  {% end %}
   executable = Process.executable
   return ReleaseError.new("cannot resolve agent executable") if executable.nil?
   dir = Path[executable].parent
@@ -187,5 +317,15 @@ pub def apply_update(update : UpdateInfo, current_version : String) : Nil | Rele
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
   err = install_file(Path[dir, engine_name].to_s, engine, 0o755)
   return err if err.is_a?(ReleaseError)
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    err = install_file(Path[dir, "macos-recipe.json"].to_s, mac_recipe, 0o644)
+    return err if err.is_a?(ReleaseError)
+    err = install_file(Path[dir, "gr-vz"].to_s, mac_helper, 0o755)
+    return err if err.is_a?(ReleaseError)
+    err = install_file(Path[dir, "macos-tools.img"].to_s, mac_tools, 0o644)
+    return err if err.is_a?(ReleaseError)
+    bundle = stage_macos_bundle(key, dir.to_s)
+    return bundle if bundle.is_a?(ReleaseError)
+  {% end %}
   install_file(executable, binary, 0o755)
 end
