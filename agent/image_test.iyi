@@ -15,3 +15,16 @@ test "signed manifest permits only listed image references" do
   assert validate_approved_image(public_key, manifest, sig, "ghcr.io/example/job@sha256:4321").is_a?(ImageError)
   assert validate_approved_image(public_key, "#{manifest}ghcr.io/example/job@sha256:4321\n", sig, image).is_a?(ImageError)
 end
+
+# The signature file is base64 text. A raw signature cannot be read back, so the
+# agent must say so rather than report an unexplained failure.
+test "a signature that is not base64 is refused with its reason" do
+  public_key = Ed25519.public_key(SEED)
+  image = "ghcr.io/example/job@sha256:1234"
+  err = validate_approved_image(public_key, "#{image}\n", "@@@", image)
+  if err
+    assert err.message == "invalid release signature encoding"
+  else
+    assert false, "a signature that is not base64 was accepted"
+  end
+end

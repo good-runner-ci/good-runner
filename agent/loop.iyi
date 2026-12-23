@@ -328,8 +328,7 @@ pub class RunnerAgent
     started_count = 0
     resp.start.each do |lease|
       if !egress_ready && lease.isolation != "host"
-        _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
-        signal_wake
+        _ = refuse_lease(lease.id, "no egress policy for the observed address #{resp.observed_ip.inspect}")
       elsif start_lease(g, lease)
         started_count = started_count + 1
       end
@@ -419,7 +418,15 @@ pub class RunnerAgent
     end
     @active.delete(lease_id)
     _ = @store.remove_active_lease(lease_id)
-    _ = @store.enqueue_report(LeaseReport.new(lease_id, LeaseState::Ended, end_reason_wire(final_reason)))
+    report = end_reason_wire(final_reason)
+    if final_reason == EndReason::DriverError
+      if cause = detail
+        cause = cause[0, 300] if cause.bytesize > 300
+        STDERR.puts "lease #{lease_id} ended: driver_error: #{cause}" unless cause.empty?
+        report = "#{report}: #{cause}" unless cause.empty?
+      end
+    end
+    _ = @store.enqueue_report(LeaseReport.new(lease_id, LeaseState::Ended, report))
     signal_wake
     true
   end
@@ -431,33 +438,46 @@ pub class RunnerAgent
     end
   end
 
-  private def approved_image?(lease : Lease) : Bool
-    return true if lease.isolation != "vm"
+  # Why a VM lease's image may not run, or nil when the signed manifest approves it.
+  private def image_refusal(lease : Lease) : String?
+    return nil if lease.isolation != "vm"
     if manifest = @cfg.image_manifest
       if signature = @cfg.image_signature
         if key = @cfg.image_public_key
-          return validate_approved_image(key, manifest, signature, lease.image).nil?
+          err = validate_approved_image(key, manifest, signature, lease.image)
+          return err.is_a?(ImageError) ? err.message : nil
         end
       end
-      return false
+      return "no signed image manifest is configured"
     end
     executable = Process.executable
-    return false if executable.nil?
+    return "the agent's own path is unknown" if executable.nil?
     directory = Path[executable].parent
     manifest = File.read?(Path[directory, "images.manifest"].to_s)
     signature = File.read?(Path[directory, "images.manifest.sig"].to_s)
+    unless manifest.is_a?(String) && signature.is_a?(String)
+      return "images.manifest or images.manifest.sig is missing beside the agent"
+    end
     key = release_public_key
-    return false unless manifest.is_a?(String) && signature.is_a?(String) && key.is_a?(String)
-    validate_approved_image(key, manifest, signature.strip, lease.image).nil?
+    return "the embedded release key is invalid" unless key.is_a?(String)
+    err = validate_approved_image(key, manifest, signature.strip, lease.image)
+    err.is_a?(ImageError) ? err.message : nil
+  end
+
+  # Ends a lease before it started, keeping the reason on the coordinator and in the agent's log.
+  private def refuse_lease(lease_id : String, cause : String) : Bool
+    text = cause.bytesize > 300 ? cause[0, 300] : cause
+    STDERR.puts "lease #{lease_id} ended before start: driver_error: #{text}"
+    _ = @store.enqueue_report(LeaseReport.new(lease_id, LeaseState::Ended, "#{end_reason_wire(EndReason::DriverError)}: #{text}"))
+    signal_wake
+    false
   end
 
   private def start_lease(g : IyiGroup, lease : Lease) : Bool
     return false if @active.has_key?(lease.id)
 
     if !accepting_jobs? || @active.size >= @max_slots
-      _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
-      signal_wake
-      return false
+      return refuse_lease(lease.id, "the agent is paused, draining, or has no free slot")
     end
 
     if lease.ready_by > 0_i64 && Time.utc.to_unix > lease.ready_by
@@ -467,17 +487,16 @@ pub class RunnerAgent
     end
 
     img_err = validate_lease_image(lease.isolation, lease.image)
-    if img_err.is_a?(ImageError) || !approved_image?(lease)
-      _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
-      signal_wake
-      return false
+    if img_err.is_a?(ImageError)
+      return refuse_lease(lease.id, img_err.message)
+    end
+    if refusal = image_refusal(lease)
+      return refuse_lease(lease.id, refusal)
     end
 
     drv = @drivers.select_driver(lease)
     if drv.is_a?(DriverPolicyError)
-      _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
-      signal_wake
-      return false
+      return refuse_lease(lease.id, drv.message)
     end
 
     # Persist Offered before calling driver.start so crash mid-start leaves a trace.
@@ -489,9 +508,7 @@ pub class RunnerAgent
     sb = drv.start(spec)
     if sb.is_a?(SandboxError)
       _ = @store.remove_active_lease(lease.id)
-      _ = @store.enqueue_report(LeaseReport.new(lease.id, LeaseState::Ended, end_reason_wire(EndReason::DriverError)))
-      signal_wake
-      return false
+      return refuse_lease(lease.id, sb.message)
     end
 
     lease_stop_ch = Channel(Bool).new(1)
@@ -531,7 +548,7 @@ pub class RunnerAgent
                  in GuestSessionOutcomeKind::RefusedVersion then EndReason::RefusedVersion
                  in GuestSessionOutcomeKind::DriverError    then EndReason::DriverError
                  end
-        _ = stop_lease(lease.id, reason)
+        _ = stop_lease(lease.id, reason, outcome.detail)
       end
       0
     end

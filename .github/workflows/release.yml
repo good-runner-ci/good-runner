@@ -134,8 +134,14 @@ jobs:
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             printf '%s\n' "$ref" >> out/images.manifest
           done
+          # KMS writes the raw 64-byte Ed25519 signature. The agent reads signatures as base64 text,
+          # so encode it here; anything else makes every machine refuse the image.
           sign() {
-            gcloud kms asymmetric-sign --project="$PROJECT" --location="$REGION" --keyring=good-runner --key=release-ed25519 --version=1 --input-file="$1" --signature-file="$2" --quiet
+            local raw
+            raw=$(mktemp)
+            gcloud kms asymmetric-sign --project="$PROJECT" --location="$REGION" --keyring=good-runner --key=release-ed25519 --version=1 --input-file="$1" --signature-file="$raw" --quiet
+            base64 -w0 "$raw" > "$2"
+            rm -f "$raw"
           }
           { printf 'good-runner-images-v1\n'; cat out/images.manifest; } > "$RUNNER_TEMP/manifest.payload"
           sign "$RUNNER_TEMP/manifest.payload" out/images.manifest.sig
@@ -165,6 +171,27 @@ jobs:
           cp out/gr-engine-windows-x64.exe "$dir/gr-engine.exe"
           cp out/images.manifest out/images.manifest.sig packaging/install.ps1 "$dir/"
           tar -C "$dir" -czf out/good-runner-windows-x64.tar.gz .
+      - name: Verify published signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'JS'
+          const c = require('crypto'), fs = require('fs');
+          const m = fs.readFileSync('agent/update.iyi', 'utf8').match(/RELEASE_KEY_BASE64 = "([^"]+)"/);
+          if (!m) throw new Error('release key missing from agent/update.iyi');
+          const key = c.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(m[1], 'base64')]), format: 'der', type: 'spki' });
+          const verifies = (payload, encoded) => {
+            const sig = Buffer.from(encoded.trim(), 'base64');
+            return sig.length === 64 && c.verify(null, Buffer.from(payload), key, sig);
+          };
+          const manifest = fs.readFileSync('out/images.manifest', 'utf8');
+          if (!verifies('good-runner-images-v1\n' + manifest, fs.readFileSync('out/images.manifest.sig', 'utf8'))) throw new Error('images.manifest signature does not verify');
+          const releases = JSON.parse(fs.readFileSync('out/releases.json', 'utf8'));
+          for (const [platform, u] of Object.entries(releases)) {
+            if (!verifies(`good-runner-update-v1\n${u.version}\n${u.url}\n${u.sha256}`, u.signature)) throw new Error(`update signature does not verify for ${platform}`);
+          }
+          console.log(`verified the image manifest and ${Object.keys(releases).length} update signatures`);
+          JS
       - name: Publish release
         shell: bash
         env:

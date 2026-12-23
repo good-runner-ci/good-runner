@@ -18,7 +18,7 @@
 <p class="keys soft"><span><i class="key pass"></i>Passed</span><span><i class="key fail"></i>Failed</span><span><i class="key none"></i>Didn’t finish</span><span><i class="key live"></i>Running now</span></p>
 <% if s = selected -%>
 <% o = outcome(s.end_reason, s.conclusion, s.frozen?) -%>
-<section class="sel" id="sel" aria-live="polite"><div><h2><%= t(s.repo) %></h2><p><%= s.job %> on <%= t(s.machine_name) %>, ended <%= moment(s.ended_at, "inline") %>, <%= plural(s.minutes, "minute") %></p></div><p class="res <%= o.kind %>"><%= icon(o.kind) %><%= o.words %></p><div class="row"><% if s.ran? %><%= run_link(s.repo, s.run_id) %><% end %><a href="/repos/<%= s.repo %>">About this repo</a><%= asks("report", "Report it", "link") %><%= asks("block", "Block this repo", "link red") %><a href="/activity<%= all ? "?all=1" : "" %>">Close</a></div></section>
+<section class="sel" id="sel" aria-live="polite"><div><h2><%= t(s.repo) %></h2><p><%= s.job %> on <%= t(s.machine_name) %>, ended <%= moment(s.ended_at, "inline") %>, <%= plural(s.minutes, "minute") %></p></div><p class="res <%= o.kind %>"><%= icon(o.kind) %><%= o.words %></p><% if s.detail.includes?(": ") -%><p class="soft">The machine reported: <%= s.detail %></p><% end -%><div class="row"><% if s.ran? %><%= run_link(s.repo, s.run_id) %><% end %><a href="/repos/<%= s.repo %>">About this repo</a><%= asks("report", "Report it", "link") %><%= asks("block", "Block this repo", "link red") %><a href="/activity<%= all ? "?all=1" : "" %>">Close</a></div></section>
 <%= report_question(frame, "report", s.repo) %>
 <%= block_question(frame, "block", s.repo) %>
 <% else -%>
