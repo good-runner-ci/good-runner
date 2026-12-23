@@ -180,6 +180,9 @@ jobs:
              c="$(docker ps -q --filter label=good-runner.lease)"
              if [ -n "$c" ]; then
                docker inspect "$c" --format 'container: isolation={{.HostConfig.Isolation}} network={{.HostConfig.NetworkMode}} mounts={{len .Mounts}}'
+               sleep 3
+               docker exec "$c" cmd /c "netsh winhttp show proxy" || true
+               docker exec -e HTTPS_PROXY=http://127.0.0.1:3128 -e HTTP_PROXY=http://127.0.0.1:3128 "$c" cmd /c "curl.exe -s -o NUL -w diag-crl=%{http_code} http://crl3.digicert.com/DigiCertGlobalRootG2.crl & echo. & curl.exe -sv -o NUL https://github.com/ 2>&1 | findstr /c:\"schannel\" /c:\"HTTP/\" & certutil -urlfetch -urlcache http://crl3.digicert.com/DigiCertGlobalRootG2.crl 2>&1 | findstr /i \"retrieve fail error success\"" || true
                break
              fi
              sleep 1
