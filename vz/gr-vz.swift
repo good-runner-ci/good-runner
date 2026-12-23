@@ -396,6 +396,24 @@ struct GoodRunnerVZ {
             url: run.appendingPathComponent("aux.img"))
         let config = VZVirtualMachineConfiguration()
         config.platform = platform
+        // Network.framework requires a live interface for URLSession. This
+        // datagram peer is never read or forwarded: it has no connection to
+        // the host network, another VM, NAT, a bridge or vmnet.
+        var isolatedPair = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &isolatedPair) == 0 else {
+            throw fail("cannot create isolated network socketpair")
+        }
+        let isolatedAttachment = FileHandle(fileDescriptor: isolatedPair[0], closeOnDealloc: true)
+        let isolatedPeer = FileHandle(fileDescriptor: isolatedPair[1], closeOnDealloc: true)
+        defer { try? isolatedPeer.close() }
+        let isolatedNetwork = VZVirtioNetworkDeviceConfiguration()
+        guard let isolatedMAC = VZMACAddress(string: "02:47:52:00:00:01") else {
+            throw fail("invalid isolated network address")
+        }
+        isolatedNetwork.macAddress = isolatedMAC
+        let attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: isolatedAttachment)
+        isolatedNetwork.attachment = attachment
+        config.networkDevices = [isolatedNetwork]
         config.bootLoader = VZMacOSBootLoader()
         config.cpuCount = cpus
         config.memorySize = memory * 1_048_576
@@ -415,8 +433,13 @@ struct GoodRunnerVZ {
         config.keyboards = [VZUSBKeyboardConfiguration()]
         config.pointingDevices = [VZUSBScreenCoordinatePointingDeviceConfiguration()]
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
-        guard config.networkDevices.isEmpty, config.directorySharingDevices.isEmpty,
-            config.audioDevices.isEmpty
+        guard config.networkDevices.count == 1,
+            config.networkDevices[0] === isolatedNetwork,
+            isolatedNetwork.attachment === attachment,
+            config.directorySharingDevices.isEmpty, config.audioDevices.isEmpty,
+            config.consoleDevices.isEmpty, config.serialPorts.isEmpty,
+            config.usbControllers.isEmpty, config.entropyDevices.isEmpty,
+            config.memoryBalloonDevices.isEmpty
         else { throw fail("unsafe VM device configuration") }
         try config.validate()
         let vm = VZVirtualMachine(configuration: config)
