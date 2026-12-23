@@ -138,7 +138,7 @@ end
 
 A job sandbox never mounts host paths or attaches a network card. Building the macOS base temporarily uses NAT for unattended provisioning; no job runs during that build. The macOS driver clones a donor-built base for each VM and attaches a read-only tools disk. The base includes the donor's own Xcode and is not redistributed.
 
-The macOS VM's disk limit is its visible disk size, not a host reservation. Admission requires the configured clone-growth budget plus 10 GiB free; the default budget is 20 GiB and `GOOD_RUNNER_VZ_GROWTH_MB` changes it. While running, the helper stops the VM if private clone growth exceeds the budget or free space drops below 10 GiB. At most two macOS VM leases run per machine. A macOS VM offer requires macOS 27 or later, a logged-in console session, a complete base, and the current Apple notice acceptance.
+The macOS VM's disk limit is its visible disk size, not a host reservation. Admission accounts for existing VM growth budgets and requires the new budget plus 10 GiB free; the default budget is 20 GiB and `GOOD_RUNNER_VZ_GROWTH_MB` changes it. While running, the helper stops the VM if private clone growth exceeds the budget or free space drops below 10 GiB. This monitoring is reactive, not a filesystem quota or a guaranteed free-space floor. At most two macOS VM leases run per machine. A macOS VM offer requires macOS 27 or later, a logged-in console session, a complete base, and the current Apple notice acceptance.
 
 The opt-in `host` driver runs directly on the donor's machine and is not sandboxed: jobs can access the donor's files and local network. It is offered only after the donor accepts bare-metal execution.
 

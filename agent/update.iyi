@@ -1,4 +1,5 @@
 # Verification of release metadata and its associated bytes.
+@[Unsafe("publishes a verified macOS bundle with exclusive atomic rename")]
 module agent/update
 
 import std/base64::{Base64, Base64Error}
@@ -14,6 +15,12 @@ import std/process::{Process, ProcessResult}
 import std/random::{Random}
 import std/socket::{SocketError}
 import wire/sync::{UpdateInfo}
+
+{% if flag?(:darwin) %}
+  lib LibBundlePublish
+    fun renamex_np(from : UInt8*, to : UInt8*, flags : UInt32) : Int32
+  end
+{% end %}
 
 # Public half of KMS release-ed25519 version 1. The private key stays in KMS.
 pub RELEASE_KEY_BASE64 = "bHKEQGGad41twtKOE494ZCBDSuP8z96jUi+iFfCo72A="
@@ -216,16 +223,18 @@ pub def stage_macos_bundle(key : String, bin : String) : String | ReleaseError
       FileUtils.rm_rf(staging)
       return ReleaseError.new("macOS recipe changed while staging")
     end
-    # rename cannot replace a non-empty published directory. If another
-    # publisher won the race, verify and reuse its completed bundle.
-    moved = Process.run("mv", ["-n", staging, bundle])
-    unless moved.is_a?(ProcessResult) && moved.success?
+    # RENAME_EXCL either publishes the whole verified directory or leaves the
+    # winner untouched; plain mv -n can nest a loser inside a directory.
+    {% if flag?(:darwin) %}
+      renamed = LibBundlePublish.renamex_np(staging.to_unsafe, bundle.to_unsafe, 4_u32)
+      if renamed != 0
+        FileUtils.rm_rf(staging)
+        return ReleaseError.new("cannot publish macOS release bundle") unless Dir.exists?(bundle)
+      end
+    {% else %}
       FileUtils.rm_rf(staging)
-      return ReleaseError.new("cannot publish macOS release bundle")
-    end
-    FileUtils.rm_rf(staging) if Dir.exists?(staging)
-    nested_staging = Path[bundle, Path[staging].basename].to_s
-    FileUtils.rm_rf(nested_staging) if Dir.exists?(nested_staging)
+      return ReleaseError.new("macOS release bundles require Darwin")
+    {% end %}
   end
   checked = verify_macos_bundle(key, bundle)
   return checked if checked.is_a?(ReleaseError)

@@ -27,6 +27,7 @@ test "macOS recipe binds signed manifest, helper and tools" do
   assert validate_macos_artifact_hashes(key, manifest + "other\n", signature, recipe, helper, tools).is_a?(ReleaseError)
 end
 
+{% if flag?(:darwin) %}
 test "published macOS bundle rejects swapped release artifacts" do
   root = "/tmp/gr-bundle-test-#{Random::Secure.hex(16)}"
   Dir.mkdir(root, 0o700)
@@ -73,6 +74,7 @@ test "published macOS bundle rejects swapped release artifacts" do
   end
   FileUtils.rm_rf(root)
 end
+{% end %}
 
 test "signed update rejects tampered bytes, metadata and downgrade" do
   artifact = "trusted binary"
