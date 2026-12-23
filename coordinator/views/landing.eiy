@@ -1,9 +1,8 @@
 <!doctype html>
 <html lang="en">
 <head>
-<title>good-runner: dedicate your idle hardware to the repos you choose</title>
-<meta name="description" content="good-runner turns a machine you aren’t using into a GitHub Actions runner for the repos you pick. Each job runs in a throwaway VM.">
-<%= render "_head.eiy" %></head>
+<%= render "_head.eiy" %>
+<%= render "_share.eiy" %></head>
 <body class="donor out">
 <header class="band"><div class="in"><a class="mark" href="/">good-runner</a><nav class="nav" aria-label="Pages"><a href="#machines">Which machines work</a><a href="#maintainers">For maintainers</a></nav><div class="who"><a class="link" href="/auth/github">Sign in</a></div></div></header>
 <main class="front">

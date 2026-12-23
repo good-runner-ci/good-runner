@@ -254,6 +254,40 @@ def isolation_words(m : MachineView) : String
   "None available"
 end
 
+# What a link to a page says about it in a chat or a feed. Nobody is signed in
+# there, so it holds only what anyone may read.
+pub struct Share
+  getter title : String
+  getter words : String
+  getter path : String
+  getter image : String
+  getter alt : String
+
+  def initialize(@title : String, @words : String, @path : String, @image : String, @alt : String)
+  end
+
+  pub def self.donors(path : String) : Share
+    new("good-runner: dedicate your idle hardware to the repos you choose",
+      "good-runner turns a machine you aren’t using into a GitHub Actions runner for the repos you pick. Pre-release.",
+      path, "share-donors.png", DONORS_ALT)
+  end
+
+  pub def self.maintainers(path : String) : Share
+    new("good-runner for maintainers: donated machines for your repo",
+      "Install the GitHub App, change one line in your workflow and choose who may help. Pre-release.",
+      path, "share-maintainers.png", "good-runner, pre-release: donated machines for your repo. A person working at a laptop on a kitchen table.")
+  end
+
+  # Only for a repo whose maintainer asked everyone for help.
+  pub def self.repo(full_name : String) : Share
+    new("#{full_name} on good-runner",
+      "#{full_name} accepts public help: donors can run its GitHub Actions jobs on machines they aren’t using. Pre-release.",
+      "/repos/" + full_name, "share-donors.png", DONORS_ALT)
+  end
+
+  DONORS_ALT = "good-runner, pre-release: dedicate your idle hardware to the repos you choose. A small desktop computer sitting idle on a bookshelf."
+end
+
 def platform_words(m : MachineView) : String
   sentence_list(m.platforms.map { |p| os_name(p) })
 end
@@ -273,7 +307,16 @@ pub class Pages
 
   pub def landing : String
     assets = @assets
+    site = @base_url
+    share = Share.donors("/")
     render "../views/landing.eiy"
+  end
+
+  # What someone who isn't signed in gets for any page that needs it.
+  pub def sign_in(side : String, share : Share, link : String) : String
+    assets = @assets
+    site = @base_url
+    render "../views/sign_in.eiy"
   end
 
   # A page for someone who may not be signed in: a refusal or a failure.
