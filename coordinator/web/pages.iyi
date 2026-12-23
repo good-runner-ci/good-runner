@@ -83,7 +83,7 @@ pub struct System
 end
 
 SYSTEMS = List.new([
-  System.new("mac", "Mac", "A Mac with Apple silicon, on macOS 26 or later. Intel Macs can’t take part. It runs Linux jobs, each in its own VM.", "./good-runner", true),
+  System.new("mac", "Mac", "A Mac with Apple silicon, on macOS 26 or later. It runs Linux jobs in VMs. On macOS 27 or later it can also run macOS jobs in a VM after setup and acceptance of the Apple license warning.", "./good-runner", true),
   System.new("linux", "Linux", "Any 64-bit Intel or AMD PC. To give each job its own VM it needs KVM, which most recent PCs have. Check with <code>ls /dev/kvm</code>.", "./good-runner", false),
   System.new("windows", "Windows", "Windows 11 Pro, Enterprise or Education with Hyper-V turned on. Windows Home has no Hyper-V, so it can’t take part.", ".\\good-runner.exe", false),
 ])
