@@ -28,7 +28,13 @@ try {
         if ($task.State -eq 'Running') { break }
         Start-Sleep -Seconds 1
     } while ([DateTime]::UtcNow -lt $deadline)
-    if ($task.State -ne 'Running') { throw 'Scheduled agent did not start.' }
+    if ($task.State -ne 'Running') {
+        $info = Get-ScheduledTaskInfo -TaskName 'good-runner'
+        Write-Host ("Task state={0} lastResult=0x{1:X8} lastRun={2}" -f $task.State, ([uint32]$info.LastTaskResult), $info.LastRunTime)
+        Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational'; StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -like '*good-runner*' } | Select-Object -First 10 TimeCreated, Id, Message | Format-List
+        throw 'Scheduled agent did not start.'
+    }
 } finally {
     Stop-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName 'good-runner' -Confirm:$false -ErrorAction SilentlyContinue
