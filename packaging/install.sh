@@ -54,12 +54,17 @@ EOF
     sudo systemctl enable --now good-runner.service
     ;;
   Darwin)
+    # A LaunchAgent in the user's own session, not a system daemon: Apple's container
+    # API server runs in that session, and a system daemon cannot reach it. It starts
+    # at login and needs no administrator password.
+    agents="$HOME/Library/LaunchAgents"
+    plist="$agents/dev.goodrunner.agent.plist"
+    mkdir -p "$agents"
     cat > "$unit" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>dev.goodrunner.agent</string>
-<key>UserName</key><string>$user</string>
 <key>EnvironmentVariables</key><dict><key>HOME</key><string>$HOME</string><key>PATH</key><string>$PATH</string></dict>
 <key>ProgramArguments</key><array><string>$bin/good-runner</string><string>run</string><string>--state</string><string>$state</string></array>
 <key>StandardOutPath</key><string>$HOME/.local/state/good-runner/agent.out</string>
@@ -67,9 +72,12 @@ EOF
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 </dict></plist>
 EOF
-    sudo install -m 644 "$unit" /Library/LaunchDaemons/dev.goodrunner.agent.plist
-    sudo launchctl bootstrap system /Library/LaunchDaemons/dev.goodrunner.agent.plist
-    sudo launchctl enable system/dev.goodrunner.agent
+    install -m 644 "$unit" "$plist"
+    domain="gui/$(id -u)"
+    launchctl bootout "$domain/dev.goodrunner.agent" 2>/dev/null || true
+    launchctl bootstrap "$domain" "$plist"
+    launchctl enable "$domain/dev.goodrunner.agent"
+    launchctl kickstart -k "$domain/dev.goodrunner.agent"
     ;;
   *) echo 'This installer supports Linux and macOS.' >&2; exit 1;;
 esac
