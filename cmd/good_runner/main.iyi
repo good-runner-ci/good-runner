@@ -16,7 +16,7 @@ import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
 import agent/policy::{valid_policy}
 import agent/state::{StateError, StateStore}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
-import agent/update::{ReleaseError, release_file_sha256, release_public_key, validate_macos_artifact_hashes}
+import agent/update::{ReleaseError, release_public_key, stage_macos_bundle, verify_macos_bundle}
 import sandbox/applecontainer::{AppleContainerDriver}
 import sandbox/driver::{SandboxError}
 import sandbox/egress::{HostEgress}
@@ -348,18 +348,10 @@ private def macos_state_dir : String
   Path[Path[StateStore.default_path].parent, "vz"].to_s
 end
 
-private def verify_macos_install(bin : String) : Nil | ReleaseError
+private def verify_macos_install(bin : String) : String | ReleaseError
   key = release_public_key
   return key if key.is_a?(ReleaseError)
-  manifest = File.read?(Path[bin, "images.manifest"].to_s)
-  signature = File.read?(Path[bin, "images.manifest.sig"].to_s)
-  recipe = File.read?(Path[bin, "macos-recipe.json"].to_s)
-  return ReleaseError.new("macOS release metadata is missing") unless manifest.is_a?(String) && signature.is_a?(String) && recipe.is_a?(String)
-  helper_hash = release_file_sha256(Path[bin, "gr-vz"].to_s)
-  return helper_hash if helper_hash.is_a?(ReleaseError)
-  tools_hash = release_file_sha256(Path[bin, "macos-tools.img"].to_s)
-  return tools_hash if tools_hash.is_a?(ReleaseError)
-  validate_macos_artifact_hashes(key, manifest, signature, recipe, helper_hash, tools_hash)
+  stage_macos_bundle(key, bin)
 end
 
 private def cmd_macos(args : Array(String)) : Int32
@@ -377,15 +369,27 @@ private def cmd_macos(args : Array(String)) : Int32
       return 1
     end
     bin = Path[executable].parent.to_s
+    if args[1] == "verify"
+      key = release_public_key
+      if key.is_a?(ReleaseError)
+        print_err("macOS release verification failed: #{key.message}")
+        return 1
+      end
+      result = verify_macos_bundle(key, bin)
+      if result.is_a?(ReleaseError)
+        print_err("macOS release verification failed: #{result.message}")
+        return 1
+      end
+      return 0
+    end
     checked = verify_macos_install(bin)
     if checked.is_a?(ReleaseError)
       print_err("macOS release verification failed: #{checked.message}")
       return 1
     end
-    return 0 if args[1] == "verify"
-    helper = Path[bin, "gr-vz"].to_s
-    recipe = Path[bin, "macos-recipe.json"].to_s
-    tools = Path[bin, "macos-tools.img"].to_s
+    helper = Path[checked, "gr-vz"].to_s
+    recipe = Path[checked, "macos-recipe.json"].to_s
+    tools = Path[checked, "macos-tools.img"].to_s
     state = macos_state_dir
     driver = VzDriver.new(helper, recipe, tools, state)
     base = driver.base_dir
@@ -398,6 +402,16 @@ private def cmd_macos(args : Array(String)) : Int32
       return 1
     end
     Dir.mkdir_p(Path[base].parent.to_s)
+    key = release_public_key
+    if key.is_a?(ReleaseError)
+      print_err("macOS release verification failed: #{key.message}")
+      return 1
+    end
+    rechecked = verify_macos_bundle(key, checked)
+    if rechecked.is_a?(ReleaseError)
+      print_err("macOS release verification failed: #{rechecked.message}")
+      return 1
+    end
     child = Process.spawn(helper, ["build-base", "--recipe", recipe, "--tools", tools, "--out", base], input: Redirect::Inherit, output: Redirect::Inherit, error: Redirect::Inherit)
     unless child.is_a?(ChildProcess)
       print_err("could not start macOS base setup")
@@ -421,10 +435,10 @@ private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
   {% if flag?(:darwin) && flag?(:aarch64) %}
     bin = Path[executable].parent.to_s
     verified = verify_macos_install(bin)
-    if verified.nil?
+    if verified.is_a?(String)
       raw_growth = ENV["GOOD_RUNNER_VZ_GROWTH_MB"]?
       growth = raw_growth ? (parse_positive_int(raw_growth) || 0) : 20480
-      driver = VzDriver.new(Path[bin, "gr-vz"].to_s, Path[bin, "macos-recipe.json"].to_s, Path[bin, "macos-tools.img"].to_s, macos_state_dir, growth)
+      driver = VzDriver.new(Path[verified, "gr-vz"].to_s, Path[verified, "macos-recipe.json"].to_s, Path[verified, "macos-tools.img"].to_s, macos_state_dir, growth)
       registry.register_with_policy(driver)
     end
   {% end %}
