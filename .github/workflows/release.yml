@@ -76,6 +76,7 @@ jobs:
               linux-arm64)
                 iyi build --cross-compile --target aarch64-linux-gnu "cmd/$program/main.iyi" -o "$output" --no-color
                 aarch64-linux-gnu-gcc "$output.o" -o "$output" -lm -lpthread -ldl
+                rm "$output.o"
                 ;;
               *)
                 iyi build "cmd/$program/main.iyi" -o "$output" --no-color
@@ -85,7 +86,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
-          path: out/*
+          path: |
+            out/good-runner-${{ matrix.platform }}${{ matrix.windows && '.exe' || '' }}
+            out/gr-engine-${{ matrix.platform }}${{ matrix.windows && '.exe' || '' }}
           if-no-files-found: error
 
   sign-and-publish:
