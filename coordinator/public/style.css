@@ -37,6 +37,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .btn:hover { background: #33473d; }
 .btn.plain { background: var(--white); color: var(--ink); }
 .btn.plain:hover { background: var(--tint); }
+.head + .btn { margin-top: 20px; }
 .btn.stop { background: var(--white); color: var(--red); border-color: var(--red); }
 .btn.stop:hover, .btn.stop.solid { background: var(--red); color: var(--white); }
 .btn[disabled], .btn.stop.solid[disabled] { background: var(--tint); color: var(--soft); border-color: var(--line); cursor: not-allowed; }

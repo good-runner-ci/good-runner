@@ -13,7 +13,7 @@ import coordinator/github::{GitHubClient, GitHubError}
 import coordinator/store::{MachineRecord, PilotAllowlist, StoreError, StoreErrorKind}
 import coordinator/web/data::{Account, Kept, Maintained, PUBLIC_HELP_VERSION, WebStore}
 import coordinator/web/model::{ALL_HOURS, Donor, MachineView, NIGHT_HOURS, RepoView}
-import coordinator/web/pages::{Frame, LABEL_PLATFORMS, Pages, system_named}
+import coordinator/web/pages::{Frame, LABEL_PLATFORMS, Pages, Share, system_named}
 import coordinator/web/signin::{Signin, own_path}
 
 CONTENT_SECURITY_POLICY = "default-src 'none'; img-src 'self' data:; style-src 'self'; style-src-attr 'unsafe-inline'; script-src 'self'; " \
@@ -77,18 +77,32 @@ pub class Site
     end
   end
 
-  # A page for someone signed in. Everyone else goes to GitHub and comes back.
+  # A page for someone signed in. Everyone else goes to GitHub and comes back,
+  # by way of a page rather than a redirect: whatever previews a shared link
+  # would follow a redirect and describe GitHub's sign-in instead.
   pub def page(env : Context, side : String, at : String, title : String, refresh : Int32 = 0, & : (Frame, Account) -> String | Nil) : String | DBError | Nil
     found = visitor(env)!
     if found.nil?
       query = env.request.query_string
-      env.redirect("/auth/github?to=" + URI.encode_www_form(env.request.path + (query.empty? ? "" : "?" + query)), 303)
-      return nil
+      share = share_for(env, side)!
+      env.response.headers["Cache-Control"] = "no-store"
+      return pages.sign_in(side, share, "/auth/github?to=" + URI.encode_www_form(env.request.path + (query.empty? ? "" : "?" + query)))
     end
     pending = web.pending_count(found.me)!
     env.response.headers["Cache-Control"] = "no-store"
     frame = Frame.new(found.me, side, at, title, signin.form_token(found.session), signin.said(env), pending, refresh)
     yield frame, found.me
+  end
+
+  # A repo that isn't open to everyone gets the same words as one that isn't here.
+  private def share_for(env : Context, side : String) : Share | DBError
+    path = env.request.path
+    return Share.maintainers(path) if side == "maint"
+    if path.starts_with?("/repos/")
+      name = web.open_repo(repo_param(env))!
+      return Share.repo(name) if name
+    end
+    Share.donors(path)
   end
 
   # A change by someone signed in, from a form this site gave them. A

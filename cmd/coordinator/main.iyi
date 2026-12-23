@@ -64,10 +64,10 @@ def resolve_kms_key_version : String
   "#{raw}/cryptoKeyVersions/#{ver}"
 end
 
-# Changes with the stylesheets and the script, and goes in their addresses, so
-# a browser never runs a copy it kept from an older version of the site.
+# Changes with the stylesheets, the script and the share pictures, and goes in
+# their addresses, so nobody is shown a copy kept from an older version of the site.
 def asset_version(folder : String) : String
-  text = ["tokens.css", "style.css", "app.js"].map do |name|
+  text = ["tokens.css", "style.css", "app.js", "img/share-donors.png", "img/share-maintainers.png"].map do |name|
     path = "#{folder}/#{name}"
     unless File.exists?(path)
       STDERR.puts "missing #{path}: set GOOD_RUNNER_PUBLIC_DIR to the site's public folder"

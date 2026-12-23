@@ -82,7 +82,7 @@ function look() {
       try {
         const answer = await fetch(location.href, { headers: { Accept: "text/html" } }), html = answer.ok && !answer.redirected ? await answer.text() : "";
         const next = html && $("main", new DOMParser().parseFromString(html, "text/html"));
-        if (next && mine === visit && !$("dialog[open]") && !$(".drag")) {
+        if (next && !$("[data-go]", next) && mine === visit && !$("dialog[open]") && !$(".drag")) {
           dress(next);
           if (next.textContent !== $("main").textContent) { const said = $("#toast").className; show(html, location.href, false); if (!said) $("#toast").className = ""; }
         }
@@ -97,8 +97,8 @@ let typing;
 async function search(form) {
   const url = form.action + "?" + new URLSearchParams(new FormData(form)), mine = ++visit;
   const answer = await fetch(url, { headers: { Accept: "text/html" } });
-  if (!answer.ok || answer.redirected) { location.href = url; return; }
-  const next = $("#found", new DOMParser().parseFromString(await answer.text(), "text/html"));
+  const next = answer.ok && $("#found", new DOMParser().parseFromString(await answer.text(), "text/html"));
+  if (!next) { location.href = url; return; }
   if (mine === visit) { $("#found").replaceWith(next); history.replaceState(null, "", url); }
 }
 document.addEventListener("input", (e) => {
@@ -189,3 +189,7 @@ function start() {
   look();
 }
 start();
+
+// Signed out: on to GitHub, leaving nothing to go back to.
+const go = $("[data-go]");
+if (go) location.replace(go.href);

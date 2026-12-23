@@ -12,3 +12,11 @@ render social-preview 1280
 render banner 1760
 # The two photographs are one ink on one paper, so a small palette holds them. GitHub's social preview limit is 1 MB.
 for f in social-preview banner; do magick "$f.png" -dither None -colors 32 "PNG8:$f.png"; done
+
+# What the site serves: the pictures its links unfurl with, and its icons.
+site=../coordinator/public
+for side in donors maintainers; do
+  rsvg-convert -w 1200 "share-$side.svg" | magick - -dither None -colors 32 "PNG8:$site/img/share-$side.png"
+done
+rsvg-convert -w 180 avatar.svg -o "$site/apple-touch-icon.png"
+rsvg-convert -w 48 "$site/favicon.svg" | magick - -define icon:auto-resize=48,32,16 "$site/favicon.ico"

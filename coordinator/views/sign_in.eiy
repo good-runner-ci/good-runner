@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en">
+<head>
+<%= render "_head.eiy" %>
+<%= render "_share.eiy" %></head>
+<body class="<%= side %> out">
+<header class="band"><div class="in"><a class="mark" href="/">good-runner</a></div></header>
+<main class="in"><div class="head"><div><h1><%= share.title %></h1><p class="lede"><%= share.words %></p></div></div><a class="btn" href="<%= link %>" data-go>Sign in with GitHub</a></main>
+</body>
+</html>

@@ -411,6 +411,16 @@ pub class WebStore
     row ? repo_view(row) : nil
   end
 
+  # The name of a repo whose maintainer turned on public help, for someone who
+  # isn't signed in.
+  pub def open_repo(full_name : String) : String? | DBError
+    @store.db.query_one?(
+      "SELECT r.full_name FROM repos r JOIN installations i ON i.github_id = r.installation_id WHERE lower(r.full_name) = lower($1) " \
+      "AND NOT r.private AND r.public_help_accepted_at IS NOT NULL AND r.state = 'active' AND i.state = 'active'",
+      full_name, as: String
+    )
+  end
+
   private def repo_view(row : RepoRow) : RepoView
     queue = {} of String => Int32
     row.queue.split(',').each do |part|

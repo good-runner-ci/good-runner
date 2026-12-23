@@ -166,8 +166,9 @@ end
 
 def run_test_signed_out(rig : Rig) : Nil
   away = rig.get(nil, "/machines")
-  assert away.status_code == 303
-  assert (away.headers["Location"]? || "") == "/auth/github?to=%2Fmachines"
+  assert away.status_code == 200
+  assert (away.headers["Cache-Control"]? || "") == "no-store"
+  assert away.body.includes?("href=\"/auth/github?to=%2Fmachines\"")
   assert rig.post(nil, "/setup/keeper/open/public-help", accepted, "made-up").status_code == 401
   assert rig.yes?(HELP_OFF)
 
@@ -175,6 +176,25 @@ def run_test_signed_out(rig : Rig) : Nil
   back = rig.get(nil, "/auth/callback?code=stolen&state=guess")
   assert back.status_code >= 400
   assert !(back.headers["Set-Cookie"]? || "").includes?("gr_session=")
+end
+
+# A shared link names a repo only while its maintainer has asked everyone for help.
+def run_test_shared_links(rig : Rig) : Nil
+  front = rig.get(nil, "/").body
+  assert front.includes?("<meta property=\"og:url\" content=\"https://goodrunner.dev/\">")
+  assert front.includes?("<meta property=\"og:image\" content=\"https://goodrunner.dev/img/share-donors.png?v=v1\">")
+  assert rig.get(nil, "/setup/keeper/open").body.includes?("https://goodrunner.dev/img/share-maintainers.png?v=v1")
+
+  named = "<meta property=\"og:title\" content=\"keeper/open on good-runner\">"
+  assert !rig.get(nil, "/repos/keeper/open").body.includes?(named)
+  rig.run("UPDATE repos SET public_help_accepted_at = now() WHERE github_id = 501")
+  assert rig.get(nil, "/repos/Keeper/Open").body.includes?(named)
+  rig.run("UPDATE repos SET public_help_accepted_at = NULL WHERE github_id = 501")
+
+  closed = rig.get(nil, "/repos/keeper/closed")
+  absent = rig.get(nil, "/repos/keeper/absent")
+  assert closed.status_code == absent.status_code
+  assert closed.body.gsub("closed", "absent") == absent.body
 end
 
 def run_test_forms_need_their_token(rig : Rig, keeper : Browser, donor : Browser) : Nil
@@ -316,7 +336,7 @@ end
 def run_test_signing_out_ends_it(rig : Rig, keeper : Browser) : Nil
   assert rig.get(keeper, "/setup").status_code == 200
   assert rig.post(keeper, "/signout", {} of String => String).status_code == 303
-  assert rig.get(keeper, "/setup").status_code == 303
+  assert rig.get(keeper, "/setup").body.includes?("href=\"/auth/github?to=%2Fsetup\"")
 end
 
 test "sign-in only returns to this site" do
@@ -329,6 +349,7 @@ end
 if rig = open_rig
   keeper, donor = furnish(rig)
   run_test_signed_out(rig)
+  run_test_shared_links(rig)
   run_test_forms_need_their_token(rig, keeper, donor)
   run_test_only_maintainers_decide(rig, keeper, donor)
   run_test_private_repo_is_unseen(rig, donor)
