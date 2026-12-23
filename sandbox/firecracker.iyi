@@ -50,6 +50,17 @@ pub def has_instance_id(cmdline : String, id : String) : Bool
   false
 end
 
+# A pivot_root inside a mount namespace can make readlink report "/" even
+# though the process root is the jail. Compare the followed inode instead.
+pub def same_root?(proc_root : String, jail_root : String) : Bool | SandboxError
+  result = Process.run("stat", ["-Lc", "%d:%i", proc_root, jail_root])
+  if !result.is_a?(ProcessResult) || !result.success?
+    return SandboxError.new("cannot stat Firecracker process root")
+  end
+  lines = result.stdout.strip.split('\n')
+  lines.size == 2 && lines[0] == lines[1]
+end
+
 private def dial_diagnostic(message : String) : Nil
   out = File.open?("/dev/stderr", "a")
   if out.is_a?(FileIO)
@@ -229,10 +240,8 @@ pub struct FirecrackerDriver
       end
       return true if has_exec && has_base
     end
-    result = Process.run("readlink", ["/proc/#{entry}/root"])
-    if result.is_a?(ProcessResult) && result.success?
-      return result.stdout.strip == "#{jail_dir(id)}/root"
-    end
+    result = same_root?("/proc/#{entry}/root", "#{jail_dir(id)}/root")
+    return result unless result.is_a?(SandboxError)
     return false unless File.exists?("/proc/#{entry}")
     SandboxError.new("cannot inspect process #{entry} for Firecracker #{id}")
   end

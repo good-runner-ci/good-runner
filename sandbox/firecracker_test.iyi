@@ -5,7 +5,7 @@ import std/process::{Process, ProcessResult, ChildProcess, Redirect}
 import std/dir::{Dir}
 import std/file_utils::{FileUtils}
 import std/random::{Random}
-import sandbox/firecracker::{connect_guest, has_instance_id, FirecrackerDriver}
+import sandbox/firecracker::{connect_guest, has_instance_id, same_root?, FirecrackerDriver}
 import sandbox/driver::{Driver, SandboxError, Spec}
 import wire/lease::{Limits}
 
@@ -32,6 +32,17 @@ test "oversized vsock path is rejected before creating jail state" do
       assert result.message.includes?("exceeds 107 bytes")
     end
     assert !Dir.exists?(base)
+    FileUtils.rm_rf(dir)
+  {% end %}
+end
+
+test "process root is compared by device and inode" do
+  {% if flag?(:linux) %}
+    dir = "/tmp/gr-root-#{Random::Secure.hex(8)}"
+    Dir.mkdir_p(dir)
+    assert same_root?("/proc/self/root", "/") == true
+    assert same_root?("/proc/self/root", dir) == false
+    assert same_root?("/proc/self/root", "#{dir}/missing").is_a?(SandboxError)
     FileUtils.rm_rf(dir)
   {% end %}
 end
