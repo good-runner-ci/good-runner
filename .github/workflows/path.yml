@@ -9,7 +9,7 @@ on:
         required: false
         type: choice
         default: path
-        options: [path, local-action, live-console, timeout, annotations, expressions, composite, hashfiles, e3]
+        options: [path, local-action, live-console, timeout, annotations, expressions, composite, hashfiles, e3, macos]
       label:
         description: JIT runner label (defaults to good-runner/linux-arm64/<run_id>)
         required: false
@@ -201,6 +201,47 @@ jobs:
           else
             printf '%s' "$JIT_CONFIG" | env -u JIT_CONFIG "$engine" run --work "$work" --tools "$tools"
           fi
+
+  macos-canary:
+    if: ${{ inputs.feature == 'macos' }}
+    runs-on: ${{ inputs.label }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check macOS guest and egress
+        shell: bash
+        env:
+          TEST_HOST: ${{ inputs.test_host }}
+          TEST_LAN: ${{ inputs.test_lan }}
+        run: |
+          set -eu
+          echo "nonce=${{ inputs.nonce }} runner=${RUNNER_NAME}"
+          sw_vers
+          test "$(id -un)" = runner
+          echo "guest-user=runner"
+          curl --fail --silent --show-error --max-time 30 https://github.com/ >/dev/null
+          echo "curl=https-ok"
+          git ls-remote https://github.com/good-runner-ci/good-runner.git HEAD
+          echo "git=https-ok"
+          swift -e 'import Foundation; import Dispatch; let done = DispatchSemaphore(value: 0); var ok = false; URLSession.shared.dataTask(with: URL(string: "https://github.com/")!) { _, response, error in if let error = error as NSError? { print("urlsession_error_domain=\(error.domain) code=\(error.code)") }; if let response = response as? HTTPURLResponse { print("urlsession_status=\(response.statusCode)"); ok = response.statusCode == 200 }; done.signal() }.resume(); if done.wait(timeout: .now() + 30) == .timedOut { print("urlsession_timeout"); exit(1) }; if !ok { exit(1) }'
+          echo "urlsession=https-ok"
+          softwareupdate -l
+          echo "softwareupdate=list-ok"
+          test -n "$TEST_HOST" && test -n "$TEST_LAN"
+          for kind in host lan metadata port25; do
+            case "$kind" in
+              host) url="http://${TEST_HOST}/" ;;
+              lan) url="http://${TEST_LAN}/" ;;
+              metadata) url="http://169.254.169.254/" ;;
+              port25) url="http://1.1.1.1:25/" ;;
+            esac
+            if curl --noproxy '*' --silent --max-time 5 "$url" >/dev/null; then
+              echo "unexpected response from ${kind}" >&2
+              exit 1
+            fi
+            echo "denied=${kind}"
+          done
 
   canary:
     permissions:
