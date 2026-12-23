@@ -8,6 +8,9 @@ on:
       - 'engine/**'
       - 'wire/**'
       - 'cmd/gr_engine/**'
+      - 'cmd/gr_firecracker_canary.iyi'
+      - 'sandbox/**'
+      - 'scripts/firecracker-hosted.sh'
       - 'iyi.mod'
       - 'iyi.sum'
       - '.github/workflows/image.yml'
@@ -19,9 +22,16 @@ on:
       - 'engine/**'
       - 'wire/**'
       - 'cmd/gr_engine/**'
+      - 'cmd/gr_firecracker_canary.iyi'
+      - 'sandbox/**'
+      - 'scripts/firecracker-hosted.sh'
       - 'iyi.mod'
       - 'iyi.sum'
       - '.github/workflows/image.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -99,14 +109,27 @@ jobs:
       - name: Build guest image
         shell: bash
         run: chmod +x .build/gr-engine && docker build --build-arg TARGETARCH=${{ matrix.arch }} -f images/linux/Dockerfile -t good-runner-guest:${{ matrix.arch }} .
+      # Stoop's no_new_privs blocks sudo; root is needed to preserve image ownership.
+      - name: Build Firecracker root filesystem
+        if: matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          images/linux/build-ext4.sh good-runner-guest:amd64 "$RUNNER_TEMP/guest.ext4" 8192
+          gzip -1 "$RUNNER_TEMP/guest.ext4"
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'amd64'
+        with:
+          name: firecracker-rootfs
+          path: ${{ runner.temp }}/guest.ext4.gz
+          if-no-files-found: error
       - name: Publish guest image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IMAGE: ghcr.io/good-runner-ci/good-runner-job
         run: |
           set -eu
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-job"
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker buildx build --provenance=false --push \
             --build-arg TARGETARCH=${{ matrix.arch }} \
@@ -115,3 +138,180 @@ jobs:
             -t "$IMAGE:${{ github.sha }}-${{ matrix.arch }}" .
           digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image-metadata.json")
           echo "$IMAGE@$digest"
+
+  publish-manifest:
+    name: Publish multi-architecture guest image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Publish commit tag
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-job"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:${{ github.sha }}" \
+            "$IMAGE:${{ github.sha }}-amd64" "$IMAGE:${{ github.sha }}-arm64"
+
+  kernel:
+    name: Build Firecracker kernel
+    runs-on: ubuntu-24.04
+    # The output is in RUNNER_TEMP, which is not restored on a Stoop hit.
+    env:
+      STOOP_ENV: |
+        GITHUB_RUN_ID
+        GITHUB_RUN_ATTEMPT
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kernel build dependencies
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y bc bison flex libelf-dev libssl-dev
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: firecracker-kernel
+      - name: Build Linux kernel
+        run: images/linux/build-kernel.sh "$RUNNER_TEMP/vmlinux"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firecracker-kernel
+          path: ${{ runner.temp }}/vmlinux
+          if-no-files-found: error
+
+  canary-config:
+    name: Check Firecracker canary configuration
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      enabled: ${{ steps.config.outputs.enabled }}
+    steps:
+      - name: Check canary configuration
+        id: config
+        shell: bash
+        env:
+          GR_FC_JIT: ${{ secrets.GR_FC_JIT }}
+          GR_FC_LABEL: ${{ secrets.GR_FC_LABEL }}
+        run: |
+          if [ -n "$GR_FC_JIT" ] && [ -n "$GR_FC_LABEL" ]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo 'Canary not configured for this run.'
+          fi
+
+  canary-build:
+    name: Build Firecracker canary
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    # The output is in RUNNER_TEMP, which is not restored on a Stoop hit.
+    env:
+      STOOP_ENV: |
+        GITHUB_RUN_ID
+        GITHUB_RUN_ATTEMPT
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/v0.22.0/install.sh | IYI_VERSION=0.22.0 IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: firecracker-canary-build
+      - name: Build canary
+        run: iyi build cmd/gr_firecracker_canary.iyi -o "$RUNNER_TEMP/gr-firecracker-canary" --no-color
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firecracker-canary
+          path: ${{ runner.temp }}/gr-firecracker-canary
+          if-no-files-found: error
+
+  firecracker-diagnostic:
+    name: Firecracker guest pool diagnostic
+    if: github.event_name == 'pull_request'
+    needs: [image, kernel, canary-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-rootfs
+          path: ${{ runner.temp }}/firecracker-rootfs
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-kernel
+          path: ${{ runner.temp }}/firecracker-kernel
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-canary
+          path: ${{ runner.temp }}/firecracker-canary
+      - name: Install diagnostic dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 e2fsprogs
+          curl -fsSL https://github.com/firecracker-microvm/firecracker/releases/download/v1.10.1/firecracker-v1.10.1-x86_64.tgz | tar -xz -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/firecracker-bin" "$RUNNER_TEMP/gr-firecracker"
+          install -m 0755 "$RUNNER_TEMP/release-v1.10.1-x86_64/firecracker-v1.10.1-x86_64" "$RUNNER_TEMP/firecracker-bin/firecracker"
+          install -m 0755 "$RUNNER_TEMP/release-v1.10.1-x86_64/jailer-v1.10.1-x86_64" "$RUNNER_TEMP/firecracker-bin/jailer"
+          install -m 0755 "$RUNNER_TEMP/firecracker-canary/gr-firecracker-canary" "$RUNNER_TEMP/gr-firecracker/canary"
+      - name: Probe guest pool
+        shell: bash
+        env:
+          GR_FC_DIAGNOSTIC: '1'
+        run: bash scripts/firecracker-hosted.sh
+
+  firecracker-canary:
+    name: Firecracker Linux x64 canary
+    if: github.event_name == 'pull_request' && needs.canary-config.outputs.enabled == 'true'
+    needs: [image, kernel, canary-config, canary-build]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-rootfs
+          path: ${{ runner.temp }}/firecracker-rootfs
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-kernel
+          path: ${{ runner.temp }}/firecracker-kernel
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-canary
+          path: ${{ runner.temp }}/firecracker-canary
+      - name: Install canary dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 e2fsprogs
+          curl -fsSL https://github.com/firecracker-microvm/firecracker/releases/download/v1.10.1/firecracker-v1.10.1-x86_64.tgz | tar -xz -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/firecracker-bin" "$RUNNER_TEMP/gr-firecracker"
+          install -m 0755 "$RUNNER_TEMP/release-v1.10.1-x86_64/firecracker-v1.10.1-x86_64" "$RUNNER_TEMP/firecracker-bin/firecracker"
+          install -m 0755 "$RUNNER_TEMP/release-v1.10.1-x86_64/jailer-v1.10.1-x86_64" "$RUNNER_TEMP/firecracker-bin/jailer"
+          install -m 0755 "$RUNNER_TEMP/firecracker-canary/gr-firecracker-canary" "$RUNNER_TEMP/gr-firecracker/canary"
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: firecracker-canary
+      # The jailer requires root and Stoop's no_new_privs blocks sudo.
+      - name: Run canary
+        shell: bash
+        env:
+          GR_FC_JIT: ${{ secrets.GR_FC_JIT }}
+          GR_FC_LABEL: ${{ secrets.GR_FC_LABEL }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/firecracker-hosted.sh

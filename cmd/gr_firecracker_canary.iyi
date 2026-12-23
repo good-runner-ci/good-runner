@@ -1,0 +1,108 @@
+# Runs a single JIT job in a Firecracker guest using the production egress relay.
+module cmd/gr_firecracker_canary
+
+import std/env::{ENV}
+import std/file::{File}
+import std/socket::{IyiSocket, SocketError}
+import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
+import sandbox/driver::{Driver, SandboxError, Spec}
+import sandbox/egress::{HostEgress}
+import sandbox/firecracker::{FirecrackerDriver}
+import wire/lease::{Lease, Limits}
+
+def progress(message : String) : Nil
+  out = File.open?("/dev/stderr", "a")
+  if out.is_a?(Std::File::FileIO)
+    _ = out.write?("#{message}\n")
+    _ = out.close?
+  end
+end
+
+def required(name : String) : String
+  value = ENV[name]? || ""
+  if value.empty?
+    progress("missing #{name}")
+    exit 1
+  end
+  value
+end
+
+image = required("GR_FC_ROOTFS")
+kernel = required("GR_FC_KERNEL")
+firecracker = required("GR_FC_BINARY")
+jailer = required("GR_FC_JAILER")
+jail_base = required("GR_FC_JAIL_BASE")
+uid = required("GR_FC_UID").to_i
+gid = required("GR_FC_GID").to_i
+observed = required("GR_FC_OBSERVED_IP")
+test_host = required("GR_FC_TEST_HOST")
+test_lan = required("GR_FC_TEST_LAN")
+lease_id = required("GR_FC_LEASE")
+repo = required("GR_FC_REPO")
+diagnostic = (ENV["GR_FC_DIAGNOSTIC"]? || "") == "1"
+jit = STDIN.read_all.strip
+if jit.empty? && !diagnostic
+  progress("missing JIT configuration")
+  exit 1
+end
+
+egress = HostEgress.new(->(ip : String, port : Int32, reason : String) do
+  if port == 80 && ip == test_host && (reason.includes?("non-global") || reason.includes?("inside host interface subnet"))
+    progress("egress denied host: #{reason}")
+  end
+  if port == 80 && ip == test_lan && (reason.includes?("non-global") || reason.includes?("inside host interface subnet"))
+    progress("egress denied lan: #{reason}")
+  end
+  if port == 80 && ip == "169.254.169.254" && reason.includes?("non-global")
+    progress("egress denied metadata: #{reason}")
+  end
+  if port == 25 && ip == "1.1.1.1" && reason.includes?("only TCP 80 and 443")
+    progress("egress denied port25: #{reason}")
+  end
+end)
+unless egress.update_observed_ip(observed)
+  progress("unable to establish a safe egress policy")
+  exit 1
+end
+limits = Limits.new(2, 4096, 8192, 1200)
+lease = Lease.new(lease_id, repo, "linux", "x64", "vm", image, jit, "2.339.0", 0_i64, limits)
+driver = FirecrackerDriver.new(kernel, firecracker, jailer, jail_base, uid, gid, console_output: true)
+sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))
+if sandbox.is_a?(SandboxError)
+  progress("sandbox start failed: #{sandbox.message}")
+  exit 1
+end
+if diagnostic
+  progress("probing host-to-guest pool")
+  sockets = [] of IyiSocket
+  while sockets.size < 8
+    dialed = sandbox.dial
+    case dialed
+    in IyiSocket
+      sockets << dialed
+      progress("guest pool connection #{sockets.size}/8")
+    in SocketError
+      _ = sleep(100)
+    in Cancelled
+      break
+    end
+  end
+  sockets.each { |socket| socket.close }
+  destroyed = sandbox.destroy
+  if destroyed.is_a?(SandboxError)
+    progress("sandbox cleanup failed: #{destroyed.message}")
+    exit 1
+  end
+  exit(sockets.size == 8 ? 0 : 1)
+end
+stop_ch = Channel(Bool).new(1)
+outcome = run_guest_session(lease, sandbox, stop_ch, egress) do |event|
+  progress("guest event: #{event.ev}")
+end
+progress("guest session ended: #{outcome.kind}, #{outcome.detail || ""}")
+destroyed = sandbox.destroy
+if destroyed.is_a?(SandboxError)
+  progress("sandbox cleanup failed: #{destroyed.message}")
+  exit 1
+end
+exit(outcome.kind == GuestSessionOutcomeKind::Completed ? 0 : 1)

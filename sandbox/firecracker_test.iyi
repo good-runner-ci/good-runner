@@ -1,0 +1,175 @@
+module sandbox/firecracker_test
+
+import std/socket::{IyiSocket, SocketError}
+import std/process::{Process, ProcessResult, ChildProcess, Redirect}
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/random::{Random}
+import sandbox/firecracker::{connect_guest, has_instance_id, same_root?, FirecrackerDriver}
+import sandbox/driver::{Driver, SandboxError, Spec}
+import wire/lease::{Limits}
+
+test "oversized vsock path is rejected before creating jail state" do
+  {% if flag?(:linux) && flag?(:x86_64) %}
+    dir = "/tmp/gr-long-path-#{Random::Secure.hex(8)}"
+    Dir.mkdir_p(dir)
+    image = "#{dir}/image"
+    kernel = "#{dir}/kernel"
+    File.write(image, "")
+    File.write(kernel, "")
+    component = String::Builder.new
+    i = 0
+    while i < 300
+      component << "a"
+      i = i + 1
+    end
+    base = "#{dir}/#{component.to_s}"
+    driver = FirecrackerDriver.new(kernel, "/firecracker", "/jailer", base, 1000, 1000)
+    spec = Spec.new("lease", "linux", "x64", "vm", image, Limits.new(1, 128, 1, 60))
+    result = driver.start(spec)
+    assert result.is_a?(SandboxError)
+    if result.is_a?(SandboxError)
+      assert result.message.includes?("exceeds 107 bytes")
+    end
+    assert !Dir.exists?(base)
+    FileUtils.rm_rf(dir)
+  {% end %}
+end
+
+test "process root is compared by device and inode" do
+  {% if flag?(:linux) %}
+    dir = "/tmp/gr-root-#{Random::Secure.hex(8)}"
+    Dir.mkdir_p(dir)
+    assert same_root?("/proc/self/root", "/") == true
+    assert same_root?("/proc/self/root", dir) == false
+    assert same_root?("/proc/self/root", "#{dir}/missing").is_a?(SandboxError)
+    FileUtils.rm_rf(dir)
+  {% end %}
+end
+
+test "probe invokes fake Firecracker and jailer" do
+  {% if flag?(:linux) && flag?(:x86_64) %}
+    dir = "/tmp/gr-fake-#{Random::Secure.hex(8)}"
+    Dir.mkdir_p(dir)
+    firecracker = "#{dir}/firecracker"
+    jailer = "#{dir}/jailer"
+    log = "#{dir}/calls"
+    kvm = "#{dir}/kvm"
+    File.write(kvm, "")
+    File.write(firecracker, "#!/bin/sh\necho firecracker >> #{log}\n")
+    File.write(jailer, "#!/bin/sh\necho jailer >> #{log}\n")
+    chmod = Process.run("chmod", ["+x", firecracker, jailer])
+    assert chmod.is_a?(ProcessResult) && chmod.success?
+    driver = FirecrackerDriver.new("#{dir}/kernel", firecracker, jailer, dir, 1000, 1000, kvm)
+    result = driver.probe
+    assert result.is_a?(Array(String))
+    assert File.read(log) == "firecracker\njailer\n"
+    FileUtils.rm_rf(dir)
+  {% end %}
+end
+
+test "probe skips an absent Firecracker installation" do
+  dir = "/tmp/gr-absent-#{Random::Secure.hex(8)}"
+  driver = FirecrackerDriver.new("#{dir}/kernel", "#{dir}/firecracker", "#{dir}/jailer", dir, 1000, 1000, "#{dir}/kvm")
+  result = driver.probe
+  assert result.is_a?(Array(String))
+  if result.is_a?(Array(String))
+    assert result.empty?
+  end
+end
+
+test "reap keeps a live lease and ignores foreign record names" do
+  {% if flag?(:linux) && flag?(:x86_64) %}
+    dir = "/tmp/gr-reap-#{Random::Secure.hex(8)}"
+    records = "#{dir}/.good-runner"
+    Dir.mkdir_p(records)
+    owned = "#{records}/gr-0123456789abcdef0123456789abcdef"
+    foreign = "#{records}/gr-not-ours"
+    File.write(owned, "lease-live")
+    File.write(foreign, "lease-other")
+    driver = FirecrackerDriver.new("/kernel", "/firecracker", "/jailer", dir, 1000, 1000)
+    assert driver.reap(["lease-live"]) == 0
+    assert File.exists?(owned)
+    assert File.exists?(foreign)
+    FileUtils.rm_rf(dir)
+  {% end %}
+end
+
+test "reap kills its fake jailer but not a different jail" do
+  {% if flag?(:linux) && flag?(:x86_64) %}
+    dir = "/tmp/gr-reap-process-#{Random::Secure.hex(8)}"
+    id = "gr-0123456789abcdef0123456789abcdef"
+    records = "#{dir}/.good-runner"
+    jail = "#{dir}/true/#{id}"
+    Dir.mkdir_p(records)
+    Dir.mkdir_p("#{jail}/root")
+    File.write("#{records}/#{id}", "lease-dead")
+    args = ["-c", "read x", "--id", id, "--exec-file", "/bin/true", "--chroot-base-dir", dir]
+    other_args = ["-c", "read x", "--id", id, "--exec-file", "/bin/true", "--chroot-base-dir", "#{dir}-other"]
+    owned = Process.spawn("/bin/sh", args, input: Redirect::Pipe, output: Redirect::Null, error: Redirect::Null)
+    other = Process.spawn("/bin/sh", other_args, input: Redirect::Pipe, output: Redirect::Null, error: Redirect::Null)
+    assert owned.is_a?(ChildProcess) && other.is_a?(ChildProcess)
+    if owned.is_a?(ChildProcess) && other.is_a?(ChildProcess)
+      defer owned.kill
+      defer other.kill
+      attempts = 0
+      while attempts < 100
+        line = File.read?("/proc/#{owned.pid}/cmdline")
+        break if line.is_a?(String) && has_instance_id(line, id)
+        _ = sleep(10)
+        attempts = attempts + 1
+      end
+      driver = FirecrackerDriver.new("/kernel", "/bin/true", "/bin/sh", dir, 1000, 1000)
+      assert driver.reap([] of String) == 1
+      _ = owned.wait
+      assert File.exists?("/proc/#{other.pid}")
+      assert !Dir.exists?(jail)
+      assert !File.exists?("#{records}/#{id}")
+      other.kill
+      _ = other.wait
+    end
+    FileUtils.rm_rf(dir)
+  {% end %}
+end
+
+test "instance matching requires a complete id argument" do
+  assert has_instance_id("/usr/bin/jailer\0--id\0gr-abc\0--uid\01000\0", "gr-abc")
+  assert !has_instance_id("/usr/bin/jailer\0--id\0gr-abcdef\0", "gr-abc")
+  assert !has_instance_id("/usr/bin/jailer\0--other\0gr-abc\0", "gr-abc")
+end
+
+test "vsock handshake keeps guest bytes after acknowledgement" do
+  path = "/tmp/gr-fc-test-#{Process.pid}.sock"
+  listener = IyiSocket.listen_unix(path)
+  defer listener.close
+  group do |g|
+    g.spawn(unit: :same) do
+      peer = listener.accept.or_panic
+      defer peer.close
+      assert peer.read(13).or_panic == "CONNECT 1024\n"
+      _ = peer.write("OK 1234\nhello").or_panic
+      0
+    end
+    sock = connect_guest(path).or_panic
+    defer sock.close
+    assert sock.read(5).or_panic == "hello"
+  end
+  File.delete(path) if File.exists?(path)
+end
+
+test "vsock handshake rejects invalid replies" do
+  path = "/tmp/gr-fc-bad-#{Process.pid}.sock"
+  listener = IyiSocket.listen_unix(path)
+  defer listener.close
+  group do |g|
+    g.spawn(unit: :same) do
+      peer = listener.accept.or_panic
+      defer peer.close
+      _ = peer.read(13).or_panic
+      _ = peer.write("ERR denied\n").or_panic
+      0
+    end
+    assert connect_guest(path).is_a?(SocketError)
+  end
+  File.delete(path) if File.exists?(path)
+end

@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm /run /tmp /sys/fs/cgroup
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+ip link set lo up
+for device in /sys/bus/virtio/devices/virtio*; do
+  [ -e "$device/device" ] || continue
+  printf 'guest virtio device %s: ' "$(cat "$device/device")"
+  readlink "$device/driver" || true
+done
+mkdir -p /run/docker /tmp/work /tmp/tools
+exec /usr/local/bin/gr-engine guest --listen vsock:1024 --work /tmp/work --tools /tmp/tools
