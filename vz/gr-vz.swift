@@ -52,6 +52,7 @@ private func listenUnix(_ path: String) throws -> Int32 {
     return fd
 }
 private func event(_ fd: Int32, _ name: String, _ detail: String = "") {
+    if name == "error" { fputs("gr-vz: \(detail)\n", stderr) }
     guard let data = try? JSONSerialization.data(withJSONObject: ["ev": name, "detail": detail]),
         var line = String(data: data, encoding: .utf8)
     else { return }

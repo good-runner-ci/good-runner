@@ -98,7 +98,11 @@ impl Driver for VzDriver
       return [] of String unless File.exists?(@helper) && File.exists?(@recipe) && File.exists?(@tools)
       base = base_dir
       return [] of String if base.is_a?(SandboxError)
-      return [] of String unless File.exists?("#{base}/base.json")
+      return [] of String unless File.exists?("#{base}/base.json") && File.exists?("#{base}/disk.img") && File.exists?("#{base}/aux.img") && File.exists?("#{base}/hardware-model.bin")
+      meta = File.read?("#{base}/base.json")
+      return [] of String unless meta.is_a?(String)
+      parsed = JSON.parse?(meta)
+      return [] of String if parsed.nil? || parsed.as_h?.nil?
       result = Process.run(@helper, ["probe"])
       return [] of String unless result.is_a?(ProcessResult) && result.success?
       ["macos-arm64"]
