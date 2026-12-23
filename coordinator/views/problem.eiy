@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en">
+<head>
+<title><%= title %>, good-runner</title>
+<%= render "_head.eiy" %></head>
+<body class="donor out">
+<header class="band"><div class="in"><a class="mark" href="/">good-runner</a></div></header>
+<main class="in"><div class="head"><div><h1><%= title %></h1><p class="lede"><%= words %></p></div></div><a class="btn" href="<%= link %>"><%= go %></a></main>
+</body>
+</html>

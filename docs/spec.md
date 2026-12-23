@@ -136,7 +136,7 @@ pub trait Driver
 end
 ```
 
-A driver never mounts host paths and never attaches a network card.
+A sandbox driver never mounts host paths and never attaches a network card. The opt-in `host` driver runs directly on the donor's machine and is not sandboxed: jobs can access the donor's files and local network. It is offered only after the donor accepts bare-metal execution.
 
 ### 4.6 Host to guest protocol, `gr-guest/1`
 The host keeps 8 idle connections open to the guest. The guest claims one by writing a JSON line of at most 4 KiB:
@@ -235,9 +235,19 @@ Jobs also see the donor's public IP address. The donor UI states this.
 | 3 | `host` (bare metal, opt-in) | macOS, Windows, Linux | Native | GitHub-hosted macOS, Windows and Linux runners |
 | 4 | `hyperv` (HCS, hvsock) | Windows Pro+ | Linux x64 | Hosted Windows runner. Nested Hyper-V there is [INFERENCE]; spike it first |
 | 5 | `vz` macOS guest | Apple silicon | macOS | Needs a rented or donated Mac. Hosted arm64 Macs have no hypervisor |
-| 6 | Windows Sandbox | Windows 11 24H2 Pro+ | Windows x64 | Needs real hardware |
+| 6 | `wincontainer` (Hyper-V-isolated Windows container) | Windows Pro, Enterprise, Education | Windows x64 | Hosted Windows runner can build the image; Hyper-V isolation there is [INFERENCE] |
 
 No gVisor or QEMU fallback in this plan.
+
+**Requirement.** Every supported machine runs jobs for its native OS and containerized Linux:
+
+| Host | Native OS jobs | Linux jobs |
+|---|---|---|
+| Linux | Linux, `firecracker` | the same |
+| macOS | macOS VM, `vz` | Linux container, `applecontainer` |
+| Windows | Windows container, `wincontainer` | Linux VM, `hyperv` |
+
+`wincontainer` replaces Windows Sandbox, which runs only one instance. Microsoft's container base image terms allow these containers on a client edition of Windows "for test or development purposes only", so donated client machines run builds and tests, not production deploys or releases. A container has no desktop or GUI, and the build tools are part of the image. Windows Home cannot run it.
 
 The Apple container driver applies CPU and memory limits and the agent applies the wall limit. The installed `container run` interface exposes no per-container writable-disk quota or host stdout/stderr log cap. The lease's `disk_mb` is therefore not enforced by this driver, and guest output can consume donor storage. Those limits remain open until the driver has a supported enforcement mechanism.
 
@@ -373,7 +383,7 @@ CI in every slice: one project and one role per job, run through `jwaldrip/stoop
 2. Engine E4.
 3. `hyperv`.
 4. `vz` macOS guests.
-5. Windows Sandbox.
+5. `wincontainer`.
 6. Engine E6.
 
 ### Review

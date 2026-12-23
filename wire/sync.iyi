@@ -80,6 +80,10 @@ pub struct SyncResponse
   getter stop : Array(String)
   @[JSON::Field(emit_null: false)]
   getter update : UpdateInfo? = nil
+  # Jobs at once, as the donor set it on the machine's page. Absent from a
+  # coordinator that leaves it to the agent's own --slots.
+  @[JSON::Field(emit_null: false)]
+  getter slots : Int32? = nil
 
   def initialize(
     @retry_ms : Int32,
@@ -87,6 +91,7 @@ pub struct SyncResponse
     @start : Array(Lease),
     @stop : Array(String),
     @update : UpdateInfo? = nil,
+    @slots : Int32? = nil,
   )
   end
 

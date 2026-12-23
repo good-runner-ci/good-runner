@@ -1,0 +1,43 @@
+<% if list.empty? && machines.empty? -%>
+<div class="head"><div><h1>Three steps to your first job</h1></div></div>
+<%= render "_alerts.eiy" %>
+<% step = 0 -%>
+<div class="start"><%= render "_steps.eiy" %><figure class="ph"><img src="/img/laptop.webp" alt="An old laptop standing unused on a cardboard box"></figure></div>
+<% elsif list.empty? -%>
+<div class="head"><div><h1>Your machines have nothing to do</h1><p class="lede">They only take jobs from repos on your list, and your list is empty.</p></div><a class="btn" href="/find">Find a repo</a></div>
+<%= render "_alerts.eiy" %>
+<% elsif machines.empty? -%>
+<div class="head"><div><h1>Now add a machine</h1><p class="lede"><%= t(list[0].name) %> has <%= list[0].waiting > 0 ? plural(list[0].waiting, "job") + " waiting" : "no jobs waiting right now" %>.</p></div></div>
+<%= render "_alerts.eiy" %>
+<% step = 1 -%>
+<div class="start"><%= render "_steps.eiy" %><figure class="ph"><img src="/img/laptop.webp" alt="An old laptop standing unused on a cardboard box"></figure></div>
+<% else -%>
+<div class="head"><div><h1><%= title %></h1><p class="lede"><%= raw(lede) %></p></div></div>
+<%= render "_alerts.eiy" %>
+<div class="split"><section><div class="sh"><h2>Your repos, in order</h2><a class="btn plain" href="/find">Add a repo</a></div>
+  <p class="soft">A free machine takes the oldest job it can run from the highest repo.</p>
+  <ol class="rank" id="ranked" data-token="<%= frame.form_token %>">
+<% list.each_with_index do |r, i| -%>
+<% on = machines.select { |m| donor.jobs(m).any? { |j| j.repo_id == r.id } } -%>
+<% odd = r.queue.keys.reject { |p| machines.any? { |m| m.platforms.includes?(p) } } -%>
+    <li data-repo="<%= r.id %>"><span class="n" aria-label="Rank <%= i + 1 %>"><%= i + 1 %></span>
+      <div class="body"><h3><a href="<%= r.path %>"><%= repo_name(r.name) %></a></h3>
+<% unless on.empty? -%>
+        <p>Running on <%= raw(sentence_list(on.map { |m| "<mark class=\"typed\">" + HTML.escape(m.name) + "</mark>" })) %></p>
+<% end -%>
+        <p><%= raw(donor.standing(r, coming)) %></p></div>
+      <div class="q"><% if r.waiting > 0 %><strong><%= plural(r.waiting, "job") %> waiting</strong><span><%= r.queue_words %></span><% unless odd.empty? %><span>You have no machine for <%= sentence_list(odd.map { |p| os_name(p) }) %></span><% end %><% end %></div>
+      <form class="move" method="post" action="/repos/order"><%= frame.token %><input type="hidden" name="repo" value="<%= r.id %>">
+        <button name="move" value="up" data-f="up-<%= r.id %>" aria-label="Move <%= r.name %> up"<%= raw(i == 0 ? " disabled" : "") %>><%= icon("up") %></button>
+        <button name="move" value="down" data-f="down-<%= r.id %>" aria-label="Move <%= r.name %> down"<%= raw(i == list.size - 1 ? " disabled" : "") %>><%= icon("down") %></button>
+        <button type="button" class="grip" data-f="grip-<%= r.id %>" aria-label="Drag <%= r.name %>, or use the arrow keys"><%= icon("grip") %></button></form></li>
+<% end -%>
+  </ol></section>
+<aside><div class="sh"><h2>Your machines</h2><a href="/machines">See all</a></div>
+  <ul class="mini">
+<% machines.each do |m| -%>
+<% s = donor.state_of(m) -%>
+    <li class="<%= s.kind %>"><a href="<%= m.path %>"><b class="typed"><%= m.name %></b><span><%= state_words(s) %></span></a><% if donor.taking?(m) || !donor.jobs(m).empty? %><%= slots(donor, m) %><% end %></li>
+<% end -%>
+  </ul></aside></div>
+<% end -%>

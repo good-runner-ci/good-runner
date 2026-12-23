@@ -1,0 +1,854 @@
+# The site: every page, and every change a page can make. A change needs a
+# session, the token its form carries, and the right to make it: a donor's own
+# list and machines, or a repo GitHub says, at that moment, the caller maintains.
+module coordinator/web/routes
+
+import std/time::{Time}
+import std/uri::{URI}
+import db/db/errors::{DBError}
+import web/iyi_web/context::{Context}
+import web/iyi_web/router::{Router}
+import coordinator/api::{Clock, SystemClock}
+import coordinator/github::{GitHubClient, GitHubError}
+import coordinator/store::{MachineRecord, PilotAllowlist, StoreError, StoreErrorKind}
+import coordinator/web/data::{Account, Kept, Maintained, PUBLIC_HELP_VERSION, WebStore}
+import coordinator/web/model::{ALL_HOURS, Donor, MachineView, NIGHT_HOURS, RepoView}
+import coordinator/web/pages::{Frame, LABEL_PLATFORMS, Pages, system_named}
+import coordinator/web/signin::{Signin, own_path}
+
+CONTENT_SECURITY_POLICY = "default-src 'none'; img-src 'self' data:; style-src 'self'; style-src-attr 'unsafe-inline'; script-src 'self'; " \
+                          "font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+# A caller who may go on: who they are and the token their forms carry.
+struct Visitor
+  getter me : Account
+  getter session : String
+
+  def initialize(@me : Account, @session : String)
+  end
+end
+
+pub class Site
+  getter web : WebStore
+  getter signin : Signin
+  getter pages : Pages
+  getter github : GitHubClient
+  getter pilot : PilotAllowlist
+  getter clock : Clock
+
+  def initialize(@web : WebStore, @signin : Signin, @pages : Pages, @github : GitHubClient, @pilot : PilotAllowlist, @clock : Clock)
+  end
+
+  pub def now : Time
+    clock.utc_now
+  end
+
+  # ---- Refusals ----
+
+  pub def refuse(env : Context, status : Int32, title : String, words : String, link : String = "/repos", go : String = "Go to my repos") : Nil
+    env.halt(status, pages.problem(title, words, link, go))
+  end
+
+  pub def missing(env : Context) : Nil
+    refuse(env, 404, "That page isn’t here", "Nothing on good-runner answers to that address, or it isn’t yours to see.")
+  end
+
+  pub def broken(env : Context, error : DBError) : Nil
+    STDERR.puts "web: #{env.request.method} #{env.request.path}: #{error.message}"
+    refuse(env, 503, "good-runner can’t reach its database", "Nothing was changed. Try again in a minute.", env.request.method == "GET" ? env.request.path : "/repos", "Try again")
+  end
+
+  # ---- Who is asking ----
+
+  private def visitor(env : Context) : Visitor? | DBError
+    session = signin.session_token(env)
+    me = web.account_for(session, now)!
+    me ? Visitor.new(me, session) : nil
+  end
+
+  # What a route sends: its page, or the page for a database that is away.
+  pub def answer(env : Context, page : String | DBError | Nil) : String
+    case page
+    in String then page
+    in Nil    then ""
+    in DBError
+      broken(env, page)
+      ""
+    end
+  end
+
+  # A page for someone signed in. Everyone else goes to GitHub and comes back.
+  pub def page(env : Context, side : String, at : String, title : String, refresh : Int32 = 0, & : (Frame, Account) -> String | Nil) : String | DBError | Nil
+    found = visitor(env)!
+    if found.nil?
+      query = env.request.query_string
+      env.redirect("/auth/github?to=" + URI.encode_www_form(env.request.path + (query.empty? ? "" : "?" + query)), 303)
+      return nil
+    end
+    pending = web.pending_count(found.me)!
+    env.response.headers["Cache-Control"] = "no-store"
+    frame = Frame.new(found.me, side, at, title, signin.form_token(found.session), signin.said(env), pending, refresh)
+    yield frame, found.me
+  end
+
+  # A change by someone signed in, from a form this site gave them. A
+  # suspended account can only write to the maintainer and sign out.
+  pub def change(env : Context, while_suspended : Bool = false, & : Account -> Nil | DBError) : Nil | DBError
+    found = visitor(env)!
+    if found.nil?
+      refuse(env, 401, "You’re signed out", "Nothing was changed. Sign in and try again.", "/auth/github", "Sign in with GitHub")
+      return nil
+    end
+    unless signin.form_token?(found.session, env.params.body["form_token"]? || "")
+      refuse(env, 403, "That form has gone stale", "It didn’t come from the page you have open, so nothing was changed. Load the page again and retry.")
+      return nil
+    end
+    if found.me.suspended? && !while_suspended
+      refuse(env, 403, "Your account is suspended", "Nothing was changed. You can still write to good-runner’s maintainer from any page.")
+      return nil
+    end
+    yield found.me
+  end
+
+  # A change to a repo by one of its maintainers. The list from sign-in only
+  # finds the repo; GitHub is asked again about the role before anything moves.
+  pub def maintain(env : Context, me : Account, full_name : String, & : Kept -> Nil | DBError) : Nil | DBError
+    k = web.kept_repo(me, full_name)!
+    if k.nil?
+      missing(env)
+      return nil
+    end
+    unless k.installed
+      refuse(env, 409, "The App isn’t installed on this repo", "Install it first. Nothing was changed.", k.path, "Back to setup")
+      return nil
+    end
+    case role = github.maintainer?(k.full_name, k.installation_id, k.github_id, me.login)
+    in GitHubError
+      STDERR.puts "web: maintainer check for repo #{k.github_id}: #{role.message}"
+      refuse(env, 502, "GitHub didn’t answer", "good-runner checks with GitHub that you maintain a repo before it changes anything. Nothing was changed. Try again in a minute.", k.path, "Back to setup")
+    in Bool
+      if role
+        return yield(k)
+      end
+      refuse(env, 403, "You don’t maintain this repo", "GitHub says your account isn’t an admin or maintainer of it now, so nothing was changed.", "/setup", "Go to your repos")
+    end
+    nil
+  end
+
+  # ---- Shared by several routes ----
+
+  pub def go(env : Context, path : String, words : String = "") : Nil
+    signin.say(env, words) unless words.empty?
+    env.redirect(path, 303)
+  end
+
+  pub def with_repo(env : Context, me : Account, & : RepoView -> Nil | DBError) : Nil | DBError
+    r = web.repo(me, repo_param(env))!
+    if r.nil?
+      missing(env)
+      return nil
+    end
+    yield r
+  end
+
+  # A step on one of the caller's machines, then back to its page.
+  pub def machine_step(env : Context, id : String, done : Bool | DBError, words : String = "") : Nil | DBError
+    changed = done!
+    changed ? go(env, "/machines/" + id, words) : missing(env)
+    nil
+  end
+end
+
+private def repo_param(env : Context) : String
+  "#{env.params.url["owner"]? || ""}/#{env.params.url["name"]? || ""}"
+end
+
+private def field(env : Context, name : String) : String
+  (env.params.body[name]? || "").strip
+end
+
+private def machine_param(env : Context) : String
+  env.params.url["id"]? || ""
+end
+
+# "kwdr7q4m" and "KWDR 7Q4M" are both KWDR-7Q4M.
+private def tidy_code(text : String) : String
+  kept = text.upcase.chars.select { |c| (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }.join("")
+  kept.bytesize == 8 ? kept[0, 4] + "-" + kept[4, 4] : kept
+end
+
+private def login?(text : String) : Bool
+  return false if text.empty? || text.bytesize > 39 || text.starts_with?("-") || text.ends_with?("-")
+  text.chars.all? { |c| c.ascii_alphanumeric? || c == '-' }
+end
+
+pub def web_routes(site : Site) : Router
+  router = Router.new
+
+  router.before do |env|
+    headers = env.response.headers
+    headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+    headers["X-Content-Type-Options"] = "nosniff"
+    headers["X-Frame-Options"] = "DENY"
+    headers["Referrer-Policy"] = "same-origin"
+    headers["Strict-Transport-Security"] = "max-age=31536000" if site.signin.config.secure?
+  end
+
+  # ---- In and out ----
+  router.get "/" { |env| site.answer(env, front_door(site, env)) }
+  router.get "/auth/github" { |env| site.answer(env, to_github(site, env)) }
+  router.get "/auth/callback" { |env| site.answer(env, from_github(site, env)) }
+  router.post "/signout" { |env| site.answer(env, sign_out(site, env)) }
+  router.post "/write" { |env| site.answer(env, write_to_maintainer(site, env)) }
+
+  # ---- Donor: repos ----
+  router.get "/repos" { |env| site.answer(env, home(site, env)) }
+  router.post "/repos/order" { |env| site.answer(env, reorder(site, env)) }
+  router.get "/find" { |env| site.answer(env, find(site, env)) }
+  router.get "/repos/:owner/:name" { |env| site.answer(env, repo(site, env)) }
+  router.get "/repos/:owner/:name/notice" { |env| site.answer(env, donor_notice(site, env)) }
+  router.post "/repos/:owner/:name/notice" { |env| site.answer(env, accept_donor_notice(site, env)) }
+  router.post "/repos/:owner/:name/add" { |env| site.answer(env, add_repo(site, env)) }
+  router.post "/repos/:owner/:name/ask" { |env| site.answer(env, add_repo(site, env)) }
+  router.post "/repos/:owner/:name/leave" { |env| site.answer(env, leave_repo(site, env)) }
+  router.post "/repos/:owner/:name/block" { |env| site.answer(env, block_repo(site, env)) }
+  router.post "/repos/:owner/:name/unblock" { |env| site.answer(env, unblock_repo(site, env)) }
+  router.post "/repos/:owner/:name/report" { |env| site.answer(env, report_repo(site, env)) }
+
+  # ---- Donor: machines ----
+  router.get "/machines" { |env| site.answer(env, machines(site, env)) }
+  router.get "/enrol" { |env| site.answer(env, enrol_link(site, env)) }
+  router.get "/machines/add" { |env| site.answer(env, add_machine(site, env)) }
+  router.post "/machines/add" { |env| site.answer(env, look_up_code(site, env)) }
+  router.post "/machines/enrol" { |env| site.answer(env, enrol(site, env)) }
+  router.get "/machines/:id/added" { |env| site.answer(env, machine_added(site, env)) }
+  router.get "/machines/:id" { |env| site.answer(env, machine(site, env)) }
+  router.get "/machines/:id/bare-metal" { |env| site.answer(env, bare_metal(site, env)) }
+  router.post "/machines/:id/bare-metal" { |env| site.answer(env, accept_bare_metal(site, env)) }
+  router.post "/machines/:id/bare-metal-off" { |env| site.answer(env, stop_bare_metal(site, env)) }
+  router.get "/machines/:id/macos-jobs" { |env| site.answer(env, apple_notice(site, env)) }
+  router.post "/machines/:id/macos-jobs" { |env| site.answer(env, accept_apple_notice(site, env)) }
+  router.post "/machines/:id/macos-off" { |env| site.answer(env, stop_macos(site, env)) }
+  router.post "/machines/:id/drain" { |env| site.answer(env, drain(site, env)) }
+  router.post "/machines/:id/pause" { |env| site.answer(env, pause(site, env)) }
+  router.post "/machines/:id/resume" { |env| site.answer(env, resume(site, env)) }
+  router.post "/machines/:id/limits" { |env| site.answer(env, step_limit(site, env)) }
+  router.post "/machines/:id/hours" { |env| site.answer(env, set_hours(site, env)) }
+  router.post "/machines/:id/revoke" { |env| site.answer(env, revoke_machine(site, env)) }
+
+  # ---- Donor: activity ----
+  router.get "/activity" { |env| site.answer(env, activity(site, env)) }
+
+  # ---- Maintainer ----
+  router.get "/setup" { |env| site.answer(env, your_repos(site, env)) }
+  router.get "/setup/install" { |env| site.answer(env, install_app(site, env)) }
+  router.get "/setup/:owner/:name" { |env| site.answer(env, setup(site, env)) }
+  router.get "/setup/:owner/:name/public-help" { |env| site.answer(env, public_help(site, env)) }
+  router.post "/setup/:owner/:name/public-help" { |env| site.answer(env, accept_public_help(site, env)) }
+  router.post "/setup/:owner/:name/public-help-off" { |env| site.answer(env, stop_public_help(site, env)) }
+  router.post "/setup/:owner/:name/public-jobs" { |env| site.answer(env, step_public_jobs(site, env)) }
+  router.post "/setup/:owner/:name/invite" { |env| site.answer(env, invite_donor(site, env)) }
+  router.get "/donors" { |env| site.answer(env, donors(site, env)) }
+  router.post "/donors/approve" { |env| site.answer(env, approve_machine(site, env)) }
+  router.post "/donors/refuse" { |env| site.answer(env, refuse_machine(site, env)) }
+  router.post "/donors/revoke" { |env| site.answer(env, revoke_approval(site, env)) }
+
+  router.get "/*rest" { |env| site.answer(env, site.missing(env)) }
+
+  router
+end
+
+# ---- In and out ----
+
+private def front_door(site : Site, env : Context) : String | DBError | Nil
+  case me = site.web.account_for(site.signin.session_token(env), site.now)
+  in Account
+    env.redirect("/repos", 303)
+    ""
+    # The front door opens without the database.
+  in DBError, Nil then site.pages.landing
+  end
+end
+
+private def to_github(site : Site, env : Context) : String | DBError | Nil
+  site.signin.leave_to_sign_in(env, env.params.query["to"]? || "/repos")
+end
+
+private def from_github(site : Site, env : Context) : String | DBError | Nil
+  departure = site.signin.returned(env)
+  code = env.params.query["code"]? || ""
+  if departure.nil?
+    # An install that began on GitHub comes back without our state.
+    if env.params.query["installation_id"]?
+      site.signin.leave_to_sign_in(env, "/setup")
+    else
+      site.refuse(env, 400, "That sign-in didn’t start here", "It may have expired, or been opened in another browser.", "/auth/github", "Sign in with GitHub")
+    end
+    return nil
+  end
+  if code.empty?
+    site.refuse(env, 400, "GitHub didn’t sign you in", "You can go back and try again whenever you like.", "/auth/github?to=" + URI.encode_www_form(departure.back), "Sign in with GitHub")
+    return nil
+  end
+  token = site.signin.exchange(code, departure.verifier)
+  user = token.is_a?(GitHubError) ? token : site.signin.user(token)
+  if token.is_a?(GitHubError) || user.is_a?(GitHubError)
+    STDERR.puts "web: sign-in: #{user.is_a?(GitHubError) ? user.message : "refused"}"
+    site.refuse(env, 502, "GitHub didn’t sign you in", "It refused, or didn’t answer. Try again in a minute.", "/auth/github?to=" + URI.encode_www_form(departure.back), "Sign in with GitHub")
+    return nil
+  end
+  session = site.web.sign_in(user.id, user.login, user.created_at, site.now)
+  if session.is_a?(DBError)
+    site.broken(env, session)
+    return nil
+  end
+  repos = site.signin.maintained(token, user.login)
+  if repos.is_a?(GitHubError)
+    STDERR.puts "web: listing repos at sign-in: #{repos.message}"
+    site.signin.say(env, "GitHub didn’t list your repos, so the maintainer side may be out of date")
+  else
+    saved = site.web.set_maintained(user.id, repos, site.now)
+    if saved.is_a?(DBError)
+      site.broken(env, saved)
+      return nil
+    end
+  end
+  site.signin.start_session(env, session)
+  env.redirect(departure.back, 303)
+end
+
+private def sign_out(site : Site, env : Context) : String | DBError | Nil
+  site.change(env, while_suspended: true) do |me|
+    site.web.sign_out(site.signin.session_token(env))!
+    site.signin.end_session(env)
+    env.redirect("/", 303)
+    nil
+  end
+end
+
+private def write_to_maintainer(site : Site, env : Context) : String | DBError | Nil
+  site.change(env, while_suspended: true) do |me|
+    message = field(env, "message")
+    unless message.empty?
+      site.web.report(me, nil, message[0, 2000], site.now)!
+    end
+    site.go(env, me.suspended? ? "/repos" : own_path(env.params.body["back"]? || "/repos"), message.empty? ? "" : "Message sent")
+  end
+end
+
+# ---- Donor: repos ----
+
+private def home(site : Site, env : Context) : String | DBError | Nil
+  site.page(env, "donor", "repos", "My repos", refresh: 15) do |frame, me|
+    site.pages.home(frame, site.web.donor(me, site.now)!, site.web.invitations(me)!)
+  end
+end
+
+private def reorder(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    list = site.web.donor(me, site.now)!.list
+    ids = list.map { |r| r.id }
+    wanted = field(env, "order").split(',').map { |id| id.to_i64? || 0_i64 }
+    moved = field(env, "repo").to_i64? || 0_i64
+    if at = ids.index(moved)
+      to = field(env, "move") == "up" ? at - 1 : at + 1
+      if to >= 0 && to < ids.size
+        ids[at] = ids[to]
+        ids[to] = moved
+      end
+      wanted = ids if field(env, "order").empty?
+    end
+    site.web.reorder(me, wanted)!
+    place = (wanted.index(moved) || 0) + 1
+    name = list.find { |r| r.id == moved }
+    site.go(env, "/repos", name ? "#{name.name} is now number #{place}" : "")
+  end
+end
+
+private def find(site : Site, env : Context) : String | DBError | Nil
+  query = (env.params.query["q"]? || "")[0, 100]
+  only_mine = env.params.query["mine"]? == "1"
+  site.page(env, "donor", "find", "Find repos") do |frame, me|
+    site.pages.find(frame, site.web.donor(me, site.now)!, site.web.search(me, query)!, site.web.invitations(me)!, query, only_mine)
+  end
+end
+
+private def repo(site : Site, env : Context) : String | DBError | Nil
+  name = repo_param(env)
+  site.page(env, "donor", "repos", name) do |frame, me|
+    r = site.web.repo(me, name)!
+    if r.nil?
+      site.missing(env)
+      next nil
+    end
+    site.pages.repo(frame, site.web.donor(me, site.now)!, r, site.web.runs(me.id, r.id, 10)!)
+  end
+end
+
+private def donor_notice(site : Site, env : Context) : String | DBError | Nil
+  name = repo_param(env)
+  site.page(env, "donor", "repos", "Before you add #{name}") do |frame, me|
+    r = site.web.repo(me, name)!
+    if r.nil? || r.state != "active"
+      site.missing(env)
+      next nil
+    end
+    site.pages.donor_notice(frame, r)
+  end
+end
+
+# Accepting the donor notice, and with it adding the repo or asking to help.
+private def accept_donor_notice(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.with_repo(env, me) do |r|
+      if field(env, "accept") != "yes"
+        site.refuse(env, 422, "The notice wasn’t accepted", "Tick the box to say you accept it. Nothing was added.", r.path + "/notice", "Back to the notice")
+        next nil
+      end
+      site.web.accept_donor_notice(me, site.now)!
+      join(site, env, me, r)!
+    end
+  end
+end
+
+private def add_repo(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.with_repo(env, me) do |r|
+      # The donor notice comes before the first commitment, whatever the page showed.
+      if !me.noticed? || r.invited
+        env.redirect(r.path + "/notice", 303)
+        next nil
+      end
+      join(site, env, me, r)!
+    end
+  end
+end
+
+private def leave_repo(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.with_repo(env, me) do |r|
+      site.web.leave_repo(me, r.id, site.now)!
+      site.go(env, "/repos", "#{r.name} is off your list")
+    end
+  end
+end
+
+private def block_repo(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.with_repo(env, me) do |r|
+      site.web.block_repo(me, r.id, site.now)!
+      site.go(env, "/repos", "#{r.name} is blocked")
+    end
+  end
+end
+
+private def unblock_repo(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.with_repo(env, me) do |r|
+      site.web.unblock_repo(me, r.id)!
+      site.go(env, r.path, "#{r.name} is unblocked")
+    end
+  end
+end
+
+private def report_repo(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.with_repo(env, me) do |r|
+      message = field(env, "message")
+      if message.empty?
+        site.refuse(env, 422, "The report was empty", "Say what the job did, so a person can act on it.", r.path, "Back to #{r.name}")
+        next nil
+      end
+      site.web.report(me, r.id, message[0, 2000], site.now)!
+      site.go(env, r.path, "Report sent")
+    end
+  end
+end
+
+# ---- Donor: machines ----
+
+private def machines(site : Site, env : Context) : String | DBError | Nil
+  site.page(env, "donor", "machines", "Machines", refresh: 15) do |frame, me|
+    site.pages.machines(frame, site.web.donor(me, site.now)!)
+  end
+end
+
+# The address good-runner prints on the machine being added.
+private def enrol_link(site : Site, env : Context) : String | DBError | Nil
+  env.redirect("/machines/add?code=" + URI.encode_www_form(tidy_code(env.params.query["code"]? || "")), 303)
+end
+
+private def add_machine(site : Site, env : Context) : String | DBError | Nil
+  system = system_named(env.params.query["on"]? || "mac")
+  code = tidy_code(env.params.query["code"]? || "")
+  site.page(env, "donor", "machines", "Add a machine") do |frame, me|
+    site.pages.add_machine(frame, system, code)
+  end
+end
+
+# Looks the code up. Nothing changes until the fingerprints are compared.
+private def look_up_code(site : Site, env : Context) : String | DBError | Nil
+  code = tidy_code(field(env, "code"))
+  allowed = false
+  site.change(env) do |me|
+    allowed = true
+    nil
+  end
+  return nil unless allowed
+  site.page(env, "donor", "machines", "Add a machine") do |frame, me|
+    if code.bytesize != 9
+      env.response.status_code = 200
+      next site.pages.add_machine(frame, system_named(field(env, "on")), code, "The code has eight letters and numbers.")
+    end
+    e = site.web.pending_enrolment(code, site.now)!
+    if e.nil?
+      next site.pages.add_machine(frame, system_named(field(env, "on")), code, "No machine is waiting with that code. Check it, or run good-runner enrol again if it’s older than 15 minutes.")
+    end
+    site.pages.match(frame, e)
+  end
+end
+
+private def enrol(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    code = tidy_code(field(env, "code"))
+    e = site.web.pending_enrolment(code, site.now)!
+    if e.nil? || e.fingerprint != field(env, "fingerprint")
+      site.go(env, "/machines/add", "That code has expired or been used. Run good-runner enrol again")
+      next nil
+    end
+    if field(env, "answer") != "match"
+      site.web.deny_enrolment(me, code, site.now)!
+      site.go(env, "/machines/add", "Refused. That machine was not added and its code no longer works")
+      next nil
+    end
+    case added = site.web.store.approve_enrolment(code, me.id, site.pilot, now: site.now)
+    in DBError then next added
+    in StoreError
+      if added.kind == StoreErrorKind::Forbidden
+        site.refuse(env, 403, "good-runner is in a closed pilot", "Your GitHub account isn’t in it yet, so the machine wasn’t added.")
+      else
+        site.go(env, "/machines/add", "That machine wasn’t added: #{added.message}")
+      end
+    in MachineRecord
+      site.web.request_for_machines(me)!
+      env.redirect("/machines/#{added.id}/added", 303)
+    end
+    nil
+  end
+end
+
+private def machine_added(site : Site, env : Context) : String | DBError | Nil
+  site.page(env, "donor", "machines", "Machine added", refresh: 4) do |frame, me|
+    donor = site.web.donor(me, site.now)!
+    m = donor.machines.find { |x| x.id == machine_param(env) }
+    if m.nil?
+      site.missing(env)
+      next nil
+    end
+    site.pages.added(frame, donor, m)
+  end
+end
+
+private def machine(site : Site, env : Context) : String | DBError | Nil
+  site.page(env, "donor", "machines", "Machine", refresh: 15) do |frame, me|
+    donor = site.web.donor(me, site.now)!
+    m = donor.machines.find { |x| x.id == machine_param(env) }
+    if m.nil?
+      site.missing(env)
+      next nil
+    end
+    site.pages.machine(frame, donor, m, site.web.repo_names(m.approved)!, site.web.repo_names(m.macos_repos)!)
+  end
+end
+
+private def bare_metal(site : Site, env : Context) : String | DBError | Nil
+  site.page(env, "donor", "machines", "Bare metal") do |frame, me|
+    m = site.web.machines(me.id, site.now)!.find { |x| x.id == machine_param(env) && !x.frozen? }
+    if m.nil?
+      site.missing(env)
+      next nil
+    end
+    site.pages.bare_metal(frame, m)
+  end
+end
+
+# The donor types the machine's name to accept the warning.
+private def accept_bare_metal(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    m = site.web.machines(me.id, site.now)!.find { |x| x.id == machine_param(env) }
+    if m.nil?
+      site.missing(env)
+      next nil
+    end
+    if field(env, "typed") != m.name
+      site.refuse(env, 422, "The name didn’t match", "Type #{m.name} exactly to accept the warning. Bare metal is still off.", m.path + "/bare-metal", "Back to the warning")
+      next nil
+    end
+    site.machine_step(env, m.id, site.web.set_bare_metal(me, m.id, true, site.now), "You accepted the bare-metal warning for #{m.name}")
+  end
+end
+
+private def stop_bare_metal(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.machine_step(env, machine_param(env), site.web.set_bare_metal(me, machine_param(env), false, site.now), "Bare metal is off")
+  end
+end
+
+private def apple_notice(site : Site, env : Context) : String | DBError | Nil
+  site.page(env, "donor", "machines", "macOS jobs") do |frame, me|
+    donor = site.web.donor(me, site.now)!
+    m = donor.machines.find { |x| x.id == machine_param(env) && x.os == "macos" && !x.frozen? }
+    if m.nil?
+      site.missing(env)
+      next nil
+    end
+    site.pages.apple_notice(frame, donor, m)
+  end
+end
+
+private def accept_apple_notice(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    donor = site.web.donor(me, site.now)!
+    m = donor.machines.find { |x| x.id == machine_param(env) && x.os == "macos" }
+    if m.nil?
+      site.missing(env)
+      next nil
+    end
+    chosen = env.params.body_all("repo").map { |id| id.to_i64? || 0_i64 }.select { |id| donor.list.any? { |r| r.id == id } }
+    if field(env, "accept") != "yes" || chosen.empty?
+      site.refuse(env, 422, "macOS jobs are still off", "Choose at least one repo and tick the box to say you accept the warning.", m.path + "/macos-jobs", "Back to the warning")
+      next nil
+    end
+    site.machine_step(env, m.id, site.web.accept_apple_notice(me, m.id, chosen, site.now), "macOS jobs are on")
+  end
+end
+
+private def stop_macos(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.machine_step(env, machine_param(env), site.web.stop_macos(me, machine_param(env), site.now), "macOS jobs are off")
+  end
+end
+
+private def drain(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.machine_step(env, machine_param(env), site.web.drain(me, machine_param(env), site.now), "It takes no more jobs")
+  end
+end
+
+private def pause(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.machine_step(env, machine_param(env), site.web.pause(me, machine_param(env), site.now), "Paused")
+  end
+end
+
+private def resume(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.machine_step(env, machine_param(env), site.web.resume(me, machine_param(env), site.now), "It is taking jobs again")
+  end
+end
+
+private def step_limit(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.machine_step(env, machine_param(env), site.web.step_limit(me, machine_param(env), field(env, "limit"), field(env, "step") == "up", site.now))
+  end
+end
+
+private def set_hours(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    m = site.web.machines(me.id, site.now)!.find { |x| x.id == machine_param(env) }
+    if m.nil?
+      site.missing(env)
+      next nil
+    end
+    hour = field(env, "hour").to_i? || -1
+    mask = case field(env, "preset")
+           when "all"    then ALL_HOURS
+           when "nights" then NIGHT_HOURS
+           else               hour >= 0 && hour < 24 ? m.hours_mask ^ (1 << hour) : m.hours_mask
+           end
+    site.machine_step(env, m.id, site.web.set_hours(me, m.id, mask, field(env, "zone"), site.now))
+  end
+end
+
+private def revoke_machine(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    revoked = site.web.revoke(me, machine_param(env), site.now)!
+    revoked ? site.go(env, "/machines", "That machine’s key is revoked") : site.missing(env)
+  end
+end
+
+# ---- Donor: activity ----
+
+private def activity(site : Site, env : Context) : String | DBError | Nil
+  chosen = env.params.query["run"]? || ""
+  all = env.params.query["all"]? == "1"
+  site.page(env, "donor", "activity", "Activity", refresh: 15) do |frame, me|
+    site.pages.activity(frame, site.web.donor(me, site.now)!, site.web.runs(me.id)!, chosen, all)
+  end
+end
+
+# ---- Maintainer ----
+
+private def your_repos(site : Site, env : Context) : String | DBError | Nil
+  site.page(env, "maint", "setup", "Your repos") do |frame, me|
+    site.pages.your_repos(frame, site.web.kept(me)!)
+  end
+end
+
+# GitHub installs the App, then sends the maintainer back through sign-in,
+# which is what refreshes the list of repos it is on.
+private def install_app(site : Site, env : Context) : String | DBError | Nil
+  site.signin.leave_to_install(env, env.params.query["to"]? || "/setup")
+end
+
+private def setup(site : Site, env : Context) : String | DBError | Nil
+  name = repo_param(env)
+  asked = env.params.query["on"]? || ""
+  platform = LABEL_PLATFORMS.includes?(asked) ? asked : LABEL_PLATFORMS[0]
+  site.page(env, "maint", "setup", name, refresh: 15) do |frame, me|
+    k = site.web.kept_repo(me, name)!
+    if k.nil?
+      site.missing(env)
+      next nil
+    end
+    site.pages.setup(frame, k, site.web.donated_jobs(k.github_id)!, site.web.invited_logins(k.github_id)!, platform, !asked.empty?)
+  end
+end
+
+private def public_help(site : Site, env : Context) : String | DBError | Nil
+  name = repo_param(env)
+  site.page(env, "maint", "setup", "Public help") do |frame, me|
+    k = site.web.kept_repo(me, name)!
+    if k.nil? || k.is_private || !k.installed || k.suspended?
+      site.missing(env)
+      next nil
+    end
+    site.pages.public_help(frame, k)
+  end
+end
+
+# The maintainer's acceptance of the risk. Every part of it is checked here:
+# the role, the three statements, the version that was read, and that the
+# repo is public at this moment.
+private def accept_public_help(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.maintain(env, me, repo_param(env)) do |k|
+      back = k.path + "/public-help"
+      if k.suspended?
+        site.refuse(env, 403, "This repo is suspended", "Public help can’t be turned on while it is.", k.path, "Back to setup")
+        next nil
+      end
+      unless ["reads", "evidence", "risk"].all? { |name| field(env, name) == "yes" }
+        site.refuse(env, 422, "Public help is still off", "All three statements have to be ticked to accept the risk.", back, "Back to the notice")
+        next nil
+      end
+      if field(env, "notice_version") != PUBLIC_HELP_VERSION.to_s
+        site.refuse(env, 409, "The notice has changed", "Read the current version before you accept it. Public help is still off.", back, "Read the notice")
+        next nil
+      end
+      open = site.github.repository_public?(k.full_name, k.installation_id, k.github_id)
+      if open.is_a?(GitHubError)
+        site.refuse(env, 502, "GitHub didn’t answer", "good-runner checks that the repo is public before it turns this on. Public help is still off.", back, "Back to the notice")
+        next nil
+      end
+      unless open
+        site.web.store.mark_repo_private(k.github_id, site.now)!
+        site.refuse(env, 403, "This repo is private", "Public help isn’t available for private repos.", k.path, "Back to setup")
+        next nil
+      end
+      case accepted = site.web.store.accept_public_help(k.github_id, me.login, PUBLIC_HELP_VERSION, site.now)
+      in DBError    then accepted
+      in StoreError then site.refuse(env, 403, "Public help is still off", accepted.message, k.path, "Back to setup")
+      in Nil
+        site.web.store.record_audit(me.login, "public_help.accepted", "repo:#{k.github_id}", %({"notice_version":#{PUBLIC_HELP_VERSION}}), site.now)!
+        site.go(env, k.path, "Public help is on")
+      end
+    end
+  end
+end
+
+private def stop_public_help(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.maintain(env, me, repo_param(env)) do |k|
+      site.web.stop_public_help(me, k.github_id, site.now)!
+      site.go(env, k.path, "Public help is off")
+    end
+  end
+end
+
+private def step_public_jobs(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.maintain(env, me, repo_param(env)) do |k|
+      site.web.step_public_jobs(k.github_id, field(env, "step") == "up")!
+      site.go(env, k.path)
+    end
+  end
+end
+
+private def invite_donor(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.maintain(env, me, repo_param(env)) do |k|
+      login = field(env, "login").lstrip('@')
+      if !k.is_private || !login?(login)
+        site.refuse(env, 422, "That invitation wasn’t sent", k.is_private ? "It needs a GitHub login." : "Only private repos invite donors by name.", k.path, "Back to setup")
+        next nil
+      end
+      site.web.invite(me, k.github_id, login, site.now)!
+      site.go(env, k.path, "#{login} is invited")
+    end
+  end
+end
+
+private def donors(site : Site, env : Context) : String | DBError | Nil
+  site.page(env, "maint", "donors", "Requests") do |frame, me|
+    site.pages.donors(frame, site.web.pending_approvals(me)!, site.web.approved_machines(me)!)
+  end
+end
+
+private def approve_machine(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.maintain(env, me, field(env, "repo")) do |k|
+      if field(env, "accept") != "yes"
+        site.refuse(env, 422, "That machine isn’t approved", "Tick the box to say you trust its owner with the repo’s code and secrets.", "/donors", "Back to requests")
+        next nil
+      end
+      done = site.web.decide(me, k.github_id, field(env, "machine"), true, site.now)!
+      site.go(env, "/donors", done ? "The machine is approved" : "That request is no longer waiting")
+    end
+  end
+end
+
+private def refuse_machine(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.maintain(env, me, field(env, "repo")) do |k|
+      done = site.web.decide(me, k.github_id, field(env, "machine"), false, site.now)!
+      site.go(env, "/donors", done ? "The machine is refused" : "That request is no longer waiting")
+    end
+  end
+end
+
+private def revoke_approval(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.maintain(env, me, field(env, "repo")) do |k|
+      done = site.web.revoke_approval(me, k.github_id, field(env, "machine"), site.now)!
+      site.go(env, "/donors", done ? "The approval is revoked" : "That approval was already gone")
+    end
+  end
+end
+
+# Puts a repo on the list where any donor may help or the donor was invited,
+# and asks its maintainer everywhere else.
+private def join(site : Site, env : Context, me : Account, r : RepoView) : Nil | DBError
+  if r.blocked || r.state != "active"
+    site.refuse(env, 409, "#{r.name} can’t be added", r.blocked ? "You blocked it. Unblock it first." : "It isn’t taking donated machines right now.", r.path, "Back to #{r.name}")
+  elsif r.listed? || r.asked
+    env.redirect("/repos", 303)
+  elsif r.open? || r.invited || r.is_private
+    place = site.web.add_repo(me, r.id, site.now)!
+    site.go(env, "/repos", "#{r.name} is number #{place} on your list")
+  else
+    site.web.ask_to_help(me, r.id, site.now)!
+    site.go(env, r.path, "The maintainer has your request")
+  end
+  nil
+end

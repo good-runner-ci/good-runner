@@ -1,0 +1,18 @@
+<div class="notice"><a class="back" href="<%= r.path %>">Back to <%= r.name %></a>
+<div class="head"><div><h1><%= r.is_private ? "Before jobs from a private repo run" : "Before your first job runs" %></h1><p class="lede">You are <%= asking ? "asking to help" : "adding" %> <%= t(r.name) %>. This is donor notice version <%= DONOR_NOTICE_VERSION %>.</p></div></div>
+<ul class="terms">
+  <li><h2>Jobs run code you haven’t read</h2><p>good-runner puts each job in a VM with no network card and destroys the VM afterwards.</p></li>
+  <li><h2>There are no guarantees</h2><p>good-runner sandboxes jobs as well as it can. There are no guarantees, for you or for the project.</p></li>
+  <li><h2>Jobs use your connection</h2><p>They can reach public addresses on ports 80 and 443, and they can see your public IP address. good-runner refuses connections to your home network. You see a link to every run and can block a repo at any time.</p></li>
+  <li><h2>You can see what the job sees</h2><p>As the machine’s owner you can read the code and secrets of the jobs it runs. <%= r.open? ? "The maintainer was told this before turning on public help." : "The maintainer is told this before approving your machine." %></p></li>
+<% if r.is_private -%>
+  <li><h2>This repo is private</h2><p><%= raw(r.invited_by.empty? ? "Its maintainer" : typed(r.invited_by)) %> approves each machine separately. good-runner’s connection to GitHub uses iyi’s own TLS, which has not been independently audited.</p></li>
+<% end -%>
+</ul>
+<form class="sign" method="post" action="<%= r.path %>/notice"><%= frame.token %>
+<% if asking -%>
+  <p>The maintainer sees your GitHub login and, for each machine, its name, size and key fingerprint.</p>
+<% end -%>
+  <label class="tick"><input type="checkbox" name="accept" value="yes" required><span>I have read this and I accept it for my machines.</span></label>
+  <p class="err" role="alert"><%= problem %></p>
+  <div class="row"><button class="btn" data-gated><%= asking ? "Ask to help #{r.name}" : "Add #{r.name} to my list" %></button><a class="link" href="<%= r.path %>">Don’t <%= asking ? "ask" : "add it" %></a></div></form></div>

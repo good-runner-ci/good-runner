@@ -36,6 +36,11 @@ def main : Int32
       b.field("name", "goodrunner-app")
       b.field("url", base)
       b.field("redirect_url", callback)
+      # Signing in, and coming back after an install, both end here.
+      b.field("callback_urls") do
+        b.array { b.string("#{base}/auth/callback") }
+      end
+      b.field("request_oauth_on_install", true)
       b.field("public", true)
       b.field("default_permissions") do
         b.object do
@@ -46,9 +51,9 @@ def main : Int32
       end
       b.field("default_events") do
         b.array do
+          # GitHub always sends installation and installation_repositories and
+          # rejects a manifest that lists them.
           b.string("workflow_job")
-          b.string("installation")
-          b.string("installation_repositories")
           b.string("repository")
         end
       end

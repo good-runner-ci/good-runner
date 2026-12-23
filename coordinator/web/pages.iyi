@@ -1,0 +1,477 @@
+# The pages. Each method gathers what one screen needs and renders its
+# template from coordinator/views, which sees the method's locals and escapes
+# what it prints unless it is passed through `raw`.
+module coordinator/web/pages
+
+import std/html::{HTML}
+import std/list::{List}
+import std/time::{Span, Time}
+import web/iyi_web/templates::{SafeHTML, raw, render}
+import wire/sign::{fingerprint_groups}
+import coordinator/web/data::{APPLE_NOTICE_VERSION, Account, Approval, DONOR_NOTICE_VERSION, DonatedJob, Kept, PUBLIC_HELP_VERSION, PendingEnrolment, Run}
+import coordinator/web/model::{Donor, MachineView, MachineState, Next, Outcome, RepoView, RunningJob, driver_name, os_name, outcome, plural, sentence_list, typed}
+
+pub GITHUB_URL = "https://github.com"
+# The same place whoever owns the repo now.
+pub SOURCE_URL = GITHUB_URL + "/jwaldrip/good-runner"
+pub SITE_URL   = "https://goodrunner.dev"
+
+pub LABEL_PLATFORMS = List.new(["linux-arm64", "linux-x64", "macos-arm64", "windows-x64"])
+
+private def icon_path(name : String) : String
+  case name
+  when "up"   then "M4 12l6-6 6 6"
+  when "down" then "M4 8l6 6 6-6"
+  when "grip" then "M3 5h14M3 10h14M3 15h14"
+  when "less" then "M4 10h12"
+  when "more" then "M4 10h12M10 4v12"
+  when "pass" then "M3 10l5 5 9-10"
+  when "fail" then "M5 5l10 10M15 5L5 15"
+  when "stop" then "M5 5h10v10H5z"
+  else             "M4 10h12"
+  end
+end
+
+# What every signed-in page carries around its own content.
+pub struct Frame
+  getter me : Account
+  # "donor" or "maint": the side of the product, and the colour of the header.
+  getter side : String
+  # The navigation entry this page belongs to.
+  property at : String
+  getter title : String
+  getter form_token : String
+  getter said : String
+  getter pending : Int32
+  # Seconds between looks at a page whose jobs are moving; 0 stands still.
+  getter refresh : Int32
+
+  def initialize(@me : Account, @side : String, @at : String, @title : String, @form_token : String, @said : String, @pending : Int32, @refresh : Int32 = 0)
+  end
+
+  pub def current(entry : String) : SafeHTML
+    raw(at == entry ? " aria-current=\"page\"" : "")
+  end
+
+  # The hidden field without which no form is accepted.
+  pub def token : SafeHTML
+    raw("<input type=\"hidden\" name=\"form_token\" value=\"#{form_token}\">")
+  end
+end
+
+pub struct Alert
+  # stop, warn or empty.
+  getter kind : String
+  getter html : String
+  getter link : String
+  getter words : String
+
+  def initialize(@kind : String, @html : String, @link : String, @words : String)
+  end
+end
+
+pub struct System
+  getter key : String
+  getter name : String
+  getter needs : String
+  getter binary : String
+  getter works : Bool
+
+  def initialize(@key : String, @name : String, @needs : String, @binary : String, @works : Bool)
+  end
+end
+
+SYSTEMS = List.new([
+  System.new("mac", "Mac", "A Mac with Apple silicon, on macOS 26 or later. Intel Macs can’t take part. It runs Linux jobs, each in its own VM.", "./good-runner", true),
+  System.new("linux", "Linux", "Any 64-bit Intel or AMD PC. To give each job its own VM it needs KVM, which most recent PCs have. Check with <code>ls /dev/kvm</code>.", "./good-runner", false),
+  System.new("windows", "Windows", "Windows 11 Pro, Enterprise or Education with Hyper-V turned on. Windows Home has no Hyper-V, so it can’t take part.", ".\\good-runner.exe", false),
+])
+
+pub def system_named(key : String) : System
+  SYSTEMS.find { |s| s.key == key } || SYSTEMS[0]
+end
+
+# ---- Markup the templates share ----
+
+def t(text : String) : SafeHTML
+  raw(typed(text))
+end
+
+# owner/name, allowed to break after the slash.
+def repo_name(name : String) : SafeHTML
+  raw(HTML.escape(name).sub("/", "/<wbr>"))
+end
+
+def t_repo(name : String) : SafeHTML
+  raw("<span class=\"typed\">" + HTML.escape(name).sub("/", "/<wbr>") + "</span>")
+end
+
+def names(items : Array(String)) : SafeHTML
+  raw(sentence_list(items.map { |i| typed(i) }))
+end
+
+def icon(name : String) : SafeHTML
+  raw("<svg width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" aria-hidden=\"true\"><path d=\"#{icon_path(name)}\"/></svg>")
+end
+
+def run_link(repo : String, run_id : Int64) : SafeHTML
+  raw("<a href=\"#{GITHUB_URL}/#{HTML.escape(repo)}/actions/runs/#{run_id}\">Open on GitHub</a>")
+end
+
+def fingerprint(value : String) : SafeHTML
+  raw("<span class=\"fp typed\">" + fingerprint_groups(value).map { |g| "<span>#{HTML.escape(g)}</span>" }.join("") + "</span>")
+end
+
+# Enough of a fingerprint to tell two machines apart in a list.
+def short_fingerprint(value : String) : SafeHTML
+  t(fingerprint_groups(value)[0, 4].join(" "))
+end
+
+MONTHS = List.new(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])
+
+def day_words(at : Time) : String
+  "#{at.day} #{MONTHS[at.month - 1]} #{at.year}"
+end
+
+def clock_words(at : Time) : String
+  "#{at.hour.to_s.rjust(2, '0')}:#{at.minute.to_s.rjust(2, '0')}"
+end
+
+# A moment. The page is written in UTC and app.js restates it in the reader's
+# own time: "clock" is 14:18, "day" is 3 Dec 2026, "recent" is Today, 14:18 or
+# the day and the time, and "inline" is the same in the middle of a sentence.
+def moment(at : Time, show : String) : SafeHTML
+  words = case show
+          when "clock" then clock_words(at) + " UTC"
+          when "day"   then day_words(at)
+          else              "#{day_words(at)}, #{clock_words(at)} UTC"
+          end
+  raw("<time datetime=\"#{at.to_rfc3339}\" data-show=\"#{show}\">#{words}</time>")
+end
+
+def state_words(s : MachineState) : SafeHTML
+  since = (at = s.since) ? " since #{moment(at, "inline")}" : ""
+  raw(HTML.escape(s.words) + since)
+end
+
+def donor_count(r : RepoView) : String
+  return "No donors yet" if r.donors == 0
+  "#{plural(r.donors, "donor")} already #{r.donors == 1 ? "helps" : "help"}"
+end
+
+def lasted(from : Time, now : Time) : String
+  minutes = ((now - from).total_seconds_i64 // 60).to_i
+  return "less than a minute" if minutes < 1
+  return plural(minutes, "minute") if minutes < 60
+  return plural(minutes // 60, "hour") if minutes < 2880
+  plural(minutes // 1440, "day")
+end
+
+def tenths(value : Float64) : String
+  whole = (value * 10 + 0.5).to_i
+  "#{whole // 10}.#{whole % 10}"
+end
+
+def percent(value : Float64) : String
+  held = value < 0.0 ? 0.0 : (value > 100.0 ? 100.0 : value)
+  hundredths = (held * 100 + 0.5).to_i
+  "#{hundredths // 100}.#{(hundredths % 100).to_s.rjust(2, '0')}%"
+end
+
+def slots(donor : Donor, m : MachineView) : SafeHTML
+  used = donor.jobs(m).size
+  shown = used > m.slots ? used : m.slots
+  boxes = (0...shown).map { |i| i < used ? "<i class=\"on\"></i>" : "<i></i>" }.join("")
+  raw("<span class=\"slots\" role=\"img\" aria-label=\"#{used} of #{m.slots} slots in use\">#{boxes}</span>")
+end
+
+def result_mark(o : Outcome) : SafeHTML
+  raw("<span class=\"res #{o.kind}\">#{icon(o.kind)}#{HTML.escape(o.words)}</span>")
+end
+
+# The button that opens the question with this id.
+def asks(id : String, words : String, css : String) : SafeHTML
+  raw("<button type=\"button\" class=\"#{css}\" command=\"show-modal\" commandfor=\"#{id}\">#{HTML.escape(words)}</button>")
+end
+
+# A question in front of a change that can't be taken back quietly. *body* is
+# markup; *need* is a box to tick that the server checks as well.
+def question(frame : Frame, id : String, title : String, body : String, action : String, yes : String, danger : Bool = false, need : String = "", fields : Hash(String, String) = {} of String => String) : SafeHTML
+  html = String.build do |s|
+    s << "<dialog id=\"" << id << "\" aria-labelledby=\"" << id << "-t\"><form method=\"post\" action=\"" << HTML.escape(action) << "\">" << frame.token
+    fields.each { |k, v| s << "<input type=\"hidden\" name=\"" << k << "\" value=\"" << HTML.escape(v) << "\">" }
+    s << "<h2 id=\"" << id << "-t\">" << HTML.escape(title) << "</h2>" << body
+    s << "<label class=\"tick\"><input type=\"checkbox\" name=\"accept\" value=\"yes\" required><span>" << HTML.escape(need) << "</span></label>" unless need.empty?
+    s << "<div class=\"row\"><button class=\"btn" << (danger ? " stop solid" : "") << "\">" << HTML.escape(yes) << "</button>"
+    s << "<button type=\"button\" class=\"link\" command=\"close\" commandfor=\"" << id << "\">Cancel</button></div></form></dialog>"
+  end
+  raw(html)
+end
+
+def report_question(frame : Frame, id : String, repo : String) : SafeHTML
+  question(frame, id, "Report #{repo}",
+    "<p>The report goes to the maintainer of good-runner, who can suspend the repo.</p>" \
+    "<label class=\"field\">What did the job do?<input type=\"text\" name=\"message\" autocomplete=\"off\" maxlength=\"2000\" required></label>",
+    "/repos/#{repo}/report", "Send report")
+end
+
+def block_question(frame : Frame, id : String, repo : String) : SafeHTML
+  question(frame, id, "Block #{repo}?",
+    "<p>It comes off your list and none of your machines takes its jobs again. The project isn’t told.</p>",
+    "/repos/#{repo}/block", "Block this repo", danger: true)
+end
+
+# What a donor can do about a repo they are looking at.
+def repo_action(frame : Frame, r : RepoView) : SafeHTML
+  return raw("") if frame.me.suspended?
+  return raw("<a class=\"btn plain\" href=\"/setup/#{r.name}\">You maintain this</a>") if r.mine
+  return raw("<span class=\"onlist\">#{icon("pass")}Number #{r.rank} on your list</span>") if r.listed?
+  return post_button(frame, r.path + "/unblock", "Unblock", "btn plain") if r.blocked
+  return raw("<span class=\"onlist\">Waiting for the maintainer</span>") if r.asked
+  return raw("<a class=\"btn\" href=\"#{r.path}/notice\">Accept the invitation</a>") if r.invited
+  return raw("") unless r.state == "active"
+  if r.open?
+    return raw("<a class=\"btn\" href=\"#{r.path}/notice\">Add to my list</a>") unless frame.me.noticed?
+    return post_button(frame, r.path + "/add", "Add to my list", "btn")
+  end
+  return raw("<a class=\"btn plain\" href=\"#{r.path}/notice\">Ask to help</a>") unless frame.me.noticed?
+  id = "ask-#{r.id}"
+  body = "<p>The maintainer sees your GitHub login and, for each machine, its name, size and key fingerprint. They are told you can read the repo’s code and secrets.</p>"
+  raw(asks(id, "Ask to help", "btn plain").to_s + question(frame, id, "Ask to help #{r.name}?", body, r.path + "/ask", "Ask to help").to_s)
+end
+
+def post_button(frame : Frame, action : String, words : String, css : String) : SafeHTML
+  raw("<form method=\"post\" action=\"#{HTML.escape(action)}\">#{frame.token}<button class=\"#{css}\">#{HTML.escape(words)}</button></form>")
+end
+
+def invitation(r : RepoView) : Alert
+  Alert.new("", "<b class=\"typed\">#{HTML.escape(r.invited_by)}</b> invited you to help #{typed(r.name)}, a private repo.", r.path, "Read the invitation")
+end
+
+def isolation_words(m : MachineView) : String
+  return "Throwaway VM per job, #{driver_name(m.vm_driver)}" unless m.vm_driver.empty?
+  return "Bare metal, no VM" if m.bare_metal?
+  "None available"
+end
+
+def platform_words(m : MachineView) : String
+  sentence_list(m.platforms.map { |p| os_name(p) })
+end
+
+pub class Pages
+  @assets : String
+  @base_url : String
+
+  def initialize(@assets : String, @base_url : String)
+  end
+
+  private def wrap(frame : Frame, content : SafeHTML) : String
+    me = frame.me
+    assets = @assets
+    render "../views/layout.eiy"
+  end
+
+  pub def landing : String
+    assets = @assets
+    render "../views/landing.eiy"
+  end
+
+  # A page for someone who may not be signed in: a refusal or a failure.
+  pub def problem(title : String, words : String, link : String = "/repos", go : String = "Go to my repos") : String
+    assets = @assets
+    render "../views/problem.eiy"
+  end
+
+  # ---- Donor ----
+
+  pub def home(frame : Frame, donor : Donor, invitations : Array(RepoView)) : String
+    now = donor.now
+    coming = donor.plan
+    list = donor.list
+    machines = donor.machines
+    jobs = machines.flat_map { |m| donor.jobs(m) }
+    busy = machines.count { |m| !donor.jobs(m).empty? }
+    ready = machines.any? { |m| donor.taking?(m) }
+    all_off = machines.all? { |m| m.offline?(now) }
+    title = if donor.suspended
+              "Nothing is running"
+            elsif !jobs.empty?
+              "#{plural(jobs.size, "job")} running on #{plural(busy, "machine")}"
+            elsif ready
+              "Your machines are ready"
+            elsif all_off
+              "All your machines are offline"
+            else
+              "None of your machines is taking jobs"
+            end
+    nexts = [] of String
+    list.each do |r|
+      takers = machines.select { |m| (n = coming[m.id]?) ? n.repo.id == r.id : false }.map { |m| typed(m.name) }
+      nexts << "#{sentence_list(takers)} #{takers.size > 1 ? "take jobs" : "takes a job"} from #{typed(r.name)}" unless takers.empty?
+    end
+    lede = if donor.suspended
+             "Your list and machines are kept as they were."
+           elsif !nexts.empty?
+             "Next: #{sentence_list(nexts)}."
+           elsif ready
+             "Nothing on your list is waiting for them."
+           elsif all_off
+             "They pick up jobs again when they are switched on and connected. Nothing is lost."
+           else
+             "Open a machine to see why."
+           end
+    alerts = [] of Alert
+    unless donor.suspended
+      machines.each do |m|
+        alerts << Alert.new("stop", "<b class=\"typed\">#{HTML.escape(m.name)}</b> is frozen because its key was copied.", m.path, "See what to do") if m.frozen?
+      end
+      machines.each do |m|
+        alerts << Alert.new("warn", "<b class=\"typed\">#{HTML.escape(m.name)}</b> was offered three jobs and started none, so it is paused.", m.path, "Check it") if m.no_show_pause? && !m.frozen?
+      end
+      invitations.each { |r| alerts << invitation(r) }
+    end
+    wrap(frame, raw(render("../views/home.eiy")))
+  end
+
+  pub def find(frame : Frame, donor : Donor, found : Array(RepoView), invitations : Array(RepoView), query : String, only_mine : Bool) : String
+    now = donor.now
+    hits = found.select { |r| !only_mine || !donor.able(r).empty? }
+    listed = hits.select { |r| r.listed? }.sorted_by { |r| r.rank }
+    # Repos these machines could help right now come first, then the longest queue.
+    others = hits.reject { |r| r.listed? }.sorted_by do |r|
+      "#{r.mine ? 1 : 0}#{donor.able(r).empty? ? 1 : 0}#{(9999999 - r.waiting).to_s.rjust(7, '0')}#{r.name}"
+    end
+    alerts = invitations.map { |r| invitation(r) }
+    wrap(frame, raw(render("../views/find.eiy")))
+  end
+
+  pub def repo(frame : Frame, donor : Donor, r : RepoView, runs : Array(Run)) : String
+    now = donor.now
+    frame.at = "find" unless r.listed?
+    running = donor.machines.flat_map { |m| donor.jobs(m).select { |j| j.repo_id == r.id } }
+    wrap(frame, raw(render("../views/repo.eiy")))
+  end
+
+  pub def donor_notice(frame : Frame, r : RepoView, problem : String = "") : String
+    asking = !r.open? && !r.invited
+    wrap(frame, raw(render("../views/donor_notice.eiy")))
+  end
+
+  pub def machines(frame : Frame, donor : Donor) : String
+    all = donor.machines
+    up = all.count { |m| donor.taking?(m) }
+    groups = [{"Needs you", ["stop", "ask"]}, {"Taking jobs", ["run", "idle"]}, {"Not taking jobs", ["off"]}]
+    wrap(frame, raw(render("../views/machines.eiy")))
+  end
+
+  pub def add_machine(frame : Frame, system : System, code : String = "", problem : String = "") : String
+    build = "git clone #{SOURCE_URL} && cd good-runner && iyi build cmd/good_runner/main.iyi -o #{system.binary.gsub(".\\", "").gsub("./", "")}"
+    enrol = system.binary + " enrol" + (@base_url == SITE_URL ? "" : " --coordinator " + @base_url)
+    base_url = @base_url
+    systems = SYSTEMS
+    wrap(frame, raw(render("../views/add_machine.eiy")))
+  end
+
+  pub def match(frame : Frame, e : PendingEnrolment) : String
+    specs = "#{os_name("#{e.os}-#{e.arch}")}, #{plural(e.cpus, "CPU")}, #{(e.memory_mb + 512) // 1024} GB"
+    wrap(frame, raw(render("../views/match.eiy")))
+  end
+
+  pub def added(frame : Frame, donor : Donor, m : MachineView) : String
+    list = donor.list
+    machines = donor.machines
+    job = donor.jobs(m)[0]?
+    binary = m.os == "windows" ? ".\\good-runner.exe" : "./good-runner"
+    only = machines.size == 1 && !list.empty?
+    title = job ? "is running its first job" : (m.synced ? "is ready" : "is on your account")
+    wrap(frame, raw(render("../views/added.eiy")))
+  end
+
+  pub def machine(frame : Frame, donor : Donor, m : MachineView, approved_by : Array(String), macos_names : Array(String)) : String
+    now = donor.now
+    state = donor.state_of(m)
+    jobs = donor.jobs(m)
+    coming = donor.plan[m.id]?
+    no_disk_limit = m.vm_driver == "applecontainer" || (m.vm_driver.empty? && m.os == "macos")
+    wrap(frame, raw(render("../views/machine.eiy")))
+  end
+
+  pub def bare_metal(frame : Frame, m : MachineView, problem : String = "") : String
+    wrap(frame, raw(render("../views/bare_metal.eiy")))
+  end
+
+  pub def apple_notice(frame : Frame, donor : Donor, m : MachineView, problem : String = "") : String
+    wrap(frame, raw(render("../views/apple_notice.eiy")))
+  end
+
+  pub def activity(frame : Frame, donor : Donor, runs : Array(Run), chosen : String, all : Bool) : String
+    now = donor.now
+    start = now - Span.seconds(86400)
+    running = donor.machines.flat_map { |m| donor.jobs(m) }
+    recent = runs.select { |r| r.ended_at > start }
+    # A revoked machine keeps its lane while its jobs are on the strip.
+    gone = [] of Run
+    recent.each { |r| gone << r unless donor.machines.any? { |m| m.id == r.machine_id } || gone.any? { |g| g.machine_id == r.machine_id } }
+    given = 0.0
+    donor.machines.each { |m| given = given + m.hours_given }
+    recent.each { |r| given = given + (r.ended_at - (r.started_at > start ? r.started_at : start)).total_hours if r.ran? && gone.any? { |g| g.machine_id == r.machine_id } }
+    finished = recent.count { |r| r.end_reason == "completed" }
+    selected = runs.find { |r| r.lease_id == chosen }
+    shown = all ? runs : runs[0, runs.size < 5 ? runs.size : 5]
+    wrap(frame, raw(render("../views/activity.eiy")))
+  end
+
+  # ---- Maintainer ----
+
+  pub def your_repos(frame : Frame, all : Array(Kept)) : String
+    waiting = frame.pending
+    ready = all.any? { |k| k.installed && !k.suspended? }
+    wrap(frame, raw(render("../views/your_repos.eiy")))
+  end
+
+  pub def setup(frame : Frame, k : Kept, jobs : Array(DonatedJob), invited : Array(String), platform : String, chosen : Bool, problem : String = "") : String
+    label = "good-runner/#{platform}/${{ github.run_id }}"
+    state = kept_state(k)
+    bad = k.bad_run
+    # The system the ignored job meant, when its label says.
+    meant = LABEL_PLATFORMS.find { |p| (k.bad_label || "").includes?(p) } || platform
+    now_at = if !k.installed
+               1
+             elsif !k.used? || bad
+               2
+             elsif !k.helped? && jobs.empty?
+               3
+             else
+               4
+             end
+    wrap(frame, raw(render("../views/setup.eiy")))
+  end
+
+  pub def public_help(frame : Frame, k : Kept, problem : String = "") : String
+    wrap(frame, raw(render("../views/public_help.eiy")))
+  end
+
+  pub def donors(frame : Frame, waiting : Array(Approval), approved : Array(Approval)) : String
+    repos = [] of Approval
+    waiting.each { |a| repos << a unless repos.any? { |r| r.repo_id == a.repo_id } }
+    wrap(frame, raw(render("../views/donors.eiy")))
+  end
+end
+
+def kept_state(k : Kept) : MachineState
+  return MachineState.new("Suspended after a report", "stop") if k.suspended?
+  return MachineState.new("Not set up", "off") unless k.installed
+  return MachineState.new("#{plural(k.running, "job")} running on #{k.running == 1 ? "a donated machine" : "donated machines"}", "run") if k.running > 0
+  return MachineState.new("A job’s label is being ignored", "ask") if k.bad_run
+  return MachineState.new("Working, nothing running now", "idle") if k.ran > 0
+  return MachineState.new("Next: change one line in a workflow", "idle") unless k.seen
+  return MachineState.new("Next: choose who may help", "idle") unless k.helped?
+  MachineState.new("Ready, waiting for its first job", "idle")
+end
+
+# "214 jobs finished for 6 repos since Mar 2026"
+def record_words(a : Approval) : String
+  return "No jobs finished yet" if a.jobs_done == 0
+  since = (at = a.first_job_at) ? " since #{MONTHS[at.month - 1]} #{at.year}" : ""
+  "#{plural(a.jobs_done, "job")} finished for #{plural(a.repos_helped, "repo")}#{since}"
+end

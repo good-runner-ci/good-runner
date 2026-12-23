@@ -1,0 +1,21 @@
+<div class="notice heed"><a class="back" href="<%= m.path %>">Back to <%= m.name %></a>
+<div class="head"><div><h1>Apple’s licence may not allow macOS jobs for other people</h1><p class="lede">This covers macOS jobs only. Linux jobs on this Mac are not affected. This is Apple licence warning version <%= APPLE_NOTICE_VERSION %>.</p></div></div>
+<p>The macOS 26 licence, section 2I, says that unless Apple permits it you agree:</p>
+<blockquote class="quote">not to use the Apple Software, or any of its functionality, in connection with service bureau, time-sharing, terminal sharing or other similar types of services, whether such services are being provided within your own organization or to third parties.</blockquote>
+<p><a href="https://www.apple.com/legal/sla/docs/macOSTahoe.pdf">Read the whole licence on apple.com</a></p>
+<ul class="terms">
+  <li><h2>good-runner can’t tell you this is allowed</h2><p>The licence is between you and Apple. If you turn macOS jobs on, the decision and the consequences are yours.</p></li>
+  <li><h2>Two at a time</h2><p>The same licence allows up to two extra copies of macOS in VMs on a Mac, for listed purposes that include software development and testing. good-runner never starts more than two.</p></li></ul>
+<form class="sign" method="post" action="<%= m.path %>/macos-jobs"><%= frame.token %><h2>Which repos may send macOS jobs?</h2>
+  <div class="picks">
+<% if donor.list.empty? -%>
+<p>Pick a repo first. Your list is empty.</p>
+<% end -%>
+<% donor.list.each do |r| -%>
+<% waiting = r.queue["macos-arm64"]? || 0 -%>
+    <label class="tick"><input type="checkbox" name="repo" value="<%= r.id %>" data-any<%= raw(m.macos_repos.includes?(r.id) ? " checked" : "") %>><span><%= t(r.name) %><% if waiting > 0 %><br><%= plural(waiting, "macOS job") %> waiting now<% end %></span></label>
+<% end -%>
+  </div>
+  <label class="tick"><input type="checkbox" name="accept" value="yes" required><span>I have read Apple’s licence and I accept responsibility for running macOS jobs on this Mac.</span></label>
+  <p class="err" role="alert"><%= problem %></p>
+  <div class="row"><button class="btn" data-gated>Turn on macOS jobs</button><a class="link" href="<%= m.path %>">Keep them off</a></div></form></div>

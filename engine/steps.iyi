@@ -14,6 +14,7 @@ import engine/expr::{EvalContext, ExprError, ExprParser, ExprValue, JobStatus}
 import engine/files::{StepCommandFiles, WorkspaceLayout, blocked_env_key?, parse_kv_file, read_path_file, read_step_summary}
 import engine/launch::{ActionDownloadInfo, ActionManifest, LaunchClient, LaunchError}
 import engine/mask::{Masker}
+import engine/platform::{runner_os, runner_arch}
 import engine/message::{AgentJobRequestMessage, JobStep, StepReference, StepSourceType, VariableValue}
 import engine/node::{NodeError, NodeResult, format_input_env_key, run_node_script}
 import engine/results::{CONCLUSION_CANCELLED, CONCLUSION_FAILURE, CONCLUSION_SKIPPED, CONCLUSION_SUCCESS, CONCLUSION_UNKNOWN, ResultsClient, STATUS_COMPLETED, STATUS_IN_PROGRESS, STATUS_PENDING, StepUpdateItem}
@@ -168,8 +169,8 @@ pub def run_job(
   end
 
   runner_ctx = ExprValue.object(false)
-  runner_ctx.set("os", ExprValue.string("Linux"))
-  runner_ctx.set("arch", ExprValue.string("ARM64"))
+  runner_ctx.set("os", ExprValue.string(runner_os))
+  runner_ctx.set("arch", ExprValue.string(runner_arch))
   runner_ctx.set("name", ExprValue.string(runner_name))
   runner_ctx.set("temp", ExprValue.string(ws.temp_dir))
   runner_ctx.set("tool_cache", ExprValue.string(ws.tools_dir))
@@ -769,10 +770,11 @@ private def build_step_env(
       rev << prepend_paths[i]
       i = i - 1
     end
-    env["PATH"] = "#{rev.join(":")}:#{base_path}"
+    separator = {% if flag?(:win32) %} ";" {% else %} ":" {% end %}
+    env["PATH"] = "#{rev.join(separator)}#{separator}#{base_path}"
   end
 
-  ["HOME", "LANG", "LC_ALL", "TERM", "USER", "SSL_CERT_FILE", "SSL_CERT_DIR"].each do |k|
+  ["HOME", "LANG", "LC_ALL", "TERM", "USER", "SSL_CERT_FILE", "SSL_CERT_DIR", "SystemRoot", "SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"].each do |k|
     if v = ENV[k]?
       env[k] = v
     end
@@ -782,8 +784,8 @@ private def build_step_env(
   env["GITHUB_ACTIONS"] = "true"
   env["GOOD_RUNNER_ENGINE_REV"] = ENGINE_REVISION
 
-  env["RUNNER_OS"] = "Linux"
-  env["RUNNER_ARCH"] = "ARM64"
+  env["RUNNER_OS"] = runner_os
+  env["RUNNER_ARCH"] = runner_arch
   env["RUNNER_NAME"] = runner_name
   env["RUNNER_TEMP"] = ws.temp_dir
   env["RUNNER_TOOL_CACHE"] = ws.tools_dir

@@ -1,0 +1,327 @@
+# The site's permission checks, against Postgres and a GitHub whose answers the
+# test sets. Every refusal is checked at the row it must not have changed.
+module coordinator/web/web_test
+
+import std/env::{ENV}
+import std/time::{Time}
+import std/uri::{URI}
+import web/iyi_web/harness::{dispatch, form_request, http_request}
+import web/iyi_web/router::{RouteHandler}
+import coordinator/api::{Clock}
+import coordinator/github::{GitHubClient, GitHubError, JitConfigResult, RemoteRunner, RemoteWorkflowJob}
+import coordinator/store::{PilotAllowlist, Store, SyncMachineContext}
+import coordinator/web/data::{Maintained, PUBLIC_HELP_VERSION, WebStore}
+import coordinator/web/pages::{Pages}
+import coordinator/web/routes::{Site, web_routes}
+import coordinator/web/signin::{Signin, WebConfig, own_path}
+
+OPEN   = 501_i64
+CLOSED = 502_i64
+OFFERS = %([{"os":"linux","arch":"x64","isolation":"vm","driver":"kvm"}])
+
+class FixedClock
+  def utc_now : Time
+    Time.utc(2026, 12, 21, 12, 30, 0)
+  end
+end
+
+impl Clock for FixedClock
+end
+
+# GitHub, reduced to the two questions the site asks it.
+class AnswerGitHub
+  property maintainers : Array(String) = [] of String
+  property public_now : Bool = true
+  property down : Bool = false
+
+  def initialize
+  end
+
+  def generate_jitconfig(repo_full_name : String, installation_id : Int64, repo_id : Int64, runner_name : String, labels : Array(String)) : JitConfigResult | GitHubError
+    GitHubError.new(500, "not used by the site")
+  end
+
+  def delete_runner(repo_full_name : String, installation_id : Int64, repo_id : Int64, runner_id : Int64) : Nil | GitHubError
+    nil
+  end
+
+  def list_runners(repo_full_name : String, installation_id : Int64, repo_id : Int64) : Array(RemoteRunner) | GitHubError
+    [] of RemoteRunner
+  end
+
+  def list_queued_jobs(repo_full_name : String, installation_id : Int64, repo_id : Int64) : Array(RemoteWorkflowJob) | GitHubError
+    [] of RemoteWorkflowJob
+  end
+
+  def list_jobs_for_run(repo_full_name : String, installation_id : Int64, repo_id : Int64, run_id : Int64) : Array(RemoteWorkflowJob) | GitHubError
+    [] of RemoteWorkflowJob
+  end
+
+  def repository_public?(repo_full_name : String, installation_id : Int64, repo_id : Int64) : Bool | GitHubError
+    down ? GitHubError.new(503, "GitHub is down") : public_now
+  end
+
+  def maintainer?(repo_full_name : String, installation_id : Int64, repo_id : Int64, login : String) : Bool | GitHubError
+    down ? GitHubError.new(503, "GitHub is down") : maintainers.includes?(login)
+  end
+end
+
+impl GitHubClient for AnswerGitHub
+end
+
+# One browser: its session cookie and the token its forms carry.
+struct Browser
+  getter session : String
+  getter token : String
+
+  def initialize(@session : String, @token : String)
+  end
+end
+
+class Rig
+  getter store : Store
+  getter web : WebStore
+  getter github : AnswerGitHub
+  getter signin : Signin
+  getter handler : RouteHandler
+  getter now : Time
+
+  def initialize(@store : Store)
+    @now = FixedClock.new.utc_now
+    @web = WebStore.new(@store)
+    @github = AnswerGitHub.new
+    @signin = Signin.new(WebConfig.new("https://goodrunner.dev", "cid", "csecret", "0123456789abcdef0123456789abcdef"))
+    @handler = RouteHandler.new(web_routes(Site.new(@web, @signin, Pages.new("v1", "https://goodrunner.dev"), @github, PilotAllowlist.from_csv("keeper,donor"), FixedClock.new)))
+  end
+
+  def sign_in(id : Int64, login : String) : Browser
+    session = web.sign_in(id, login, nil, now).or_panic
+    Browser.new(session, signin.form_token(session))
+  end
+
+  def get(who : Browser?, path : String)
+    at = path.index('?')
+    request = http_request("GET", at ? path[0, at] : path, at ? path[at + 1, path.bytesize - at - 1] : "")
+    request.headers["Cookie"] = "__Host-gr_session=" + who.session if who
+    dispatch(handler, request).response
+  end
+
+  def post(who : Browser?, path : String, fields : Hash(String, String), token : String? = nil)
+    pairs = fields.map { |name, value| name + "=" + URI.encode_www_form(value) }
+    sent = token || (who ? who.token : "")
+    pairs << "form_token=" + sent unless sent.empty?
+    request = form_request("POST", path, pairs.join("&"))
+    request.headers["Cookie"] = "__Host-gr_session=" + who.session if who
+    dispatch(handler, request).response
+  end
+
+  def yes?(sql : String) : Bool
+    store.db.query_one(sql, as: Bool).or_panic
+  end
+
+  def run(sql : String) : Nil
+    store.db.exec(sql).or_panic
+    nil
+  end
+end
+
+def open_rig : Rig?
+  url = ENV["DATABASE_URL"]? || ""
+  if url.empty?
+    assert (ENV["GOOD_RUNNER_REQUIRE_PG"]? || "") != "1", "DATABASE_URL is required when GOOD_RUNNER_REQUIRE_PG=1"
+    puts "SKIP web_test: DATABASE_URL is not set"
+    return nil
+  end
+  rig = Rig.new(Store.open_and_migrate(url).or_panic)
+  rig.run("TRUNCATE notifications, audit, webhook_deliveries, leases, jobs, approvals, commitments, enrolments, machines, repos, installations, web_sessions, accounts RESTART IDENTITY CASCADE")
+  rig
+end
+
+# keeper maintains an open repo and a private one. donor has a machine that is
+# waiting for an answer on the private one.
+def furnish(rig : Rig) : Tuple(Browser, Browser)
+  keeper = rig.sign_in(1_i64, "keeper")
+  donor = rig.sign_in(2_i64, "donor")
+  rig.web.set_maintained(1_i64, [
+    Maintained.new(OPEN, "keeper/open", false, 10_i64, "keeper", "User", "An open repo"),
+    Maintained.new(CLOSED, "keeper/closed", true, 10_i64, "keeper", "User", "A private repo"),
+  ], rig.now).or_panic
+  rig.run("INSERT INTO machines (id, account_id, name, public_key, key_fingerprint, os, arch, cpus, memory_mb, use_cpus, use_memory_mb, offers, last_seen_at) " \
+          "SELECT 'm_donor', id, 'donor-box', 'key', 'abcdef0123456789', 'linux', 'x64', 8, 16384, 4, 8192, '#{OFFERS}'::jsonb, '2026-12-21 12:29:50+00' FROM accounts WHERE login = 'donor'")
+  rig.store.set_approval(CLOSED, "m_donor", "pending", "", rig.now).or_panic
+  rig.github.maintainers = ["keeper"]
+  {keeper, donor}
+end
+
+HELP_OFF = "SELECT public_help_accepted_at IS NULL FROM repos WHERE github_id = 501"
+PENDING  = "SELECT state = 'pending' FROM approvals WHERE machine_id = 'm_donor' AND repo_id = 502"
+
+def accepted(version : String = PUBLIC_HELP_VERSION.to_s) : Hash(String, String)
+  {"reads" => "yes", "evidence" => "yes", "risk" => "yes", "notice_version" => version}
+end
+
+def approval : Hash(String, String)
+  {"repo" => "keeper/closed", "machine" => "m_donor", "accept" => "yes"}
+end
+
+def run_test_signed_out(rig : Rig) : Nil
+  away = rig.get(nil, "/machines")
+  assert away.status_code == 303
+  assert (away.headers["Location"]? || "") == "/auth/github?to=%2Fmachines"
+  assert rig.post(nil, "/setup/keeper/open/public-help", accepted, "made-up").status_code == 401
+  assert rig.yes?(HELP_OFF)
+
+  # A callback this browser didn't leave for is not a sign-in.
+  back = rig.get(nil, "/auth/callback?code=stolen&state=guess")
+  assert back.status_code >= 400
+  assert !(back.headers["Set-Cookie"]? || "").includes?("gr_session=")
+end
+
+def run_test_forms_need_their_token(rig : Rig, keeper : Browser, donor : Browser) : Nil
+  assert rig.post(keeper, "/setup/keeper/open/public-help", accepted, "").status_code == 403
+  assert rig.post(keeper, "/setup/keeper/open/public-help", accepted, donor.token).status_code == 403
+  assert rig.yes?(HELP_OFF)
+  assert rig.post(donor, "/machines/m_donor/revoke", {} of String => String, keeper.token).status_code == 403
+  assert rig.yes?("SELECT state = 'active' FROM machines WHERE id = 'm_donor'")
+end
+
+def run_test_only_maintainers_decide(rig : Rig, keeper : Browser, donor : Browser) : Nil
+  # Someone else's repo isn't there at all.
+  assert rig.post(donor, "/setup/keeper/open/public-help", accepted).status_code == 404
+  assert rig.post(donor, "/donors/approve", approval).status_code == 404
+  assert rig.get(donor, "/setup/keeper/closed").status_code == 404
+
+  # The list from sign-in says keeper maintains it. GitHub no longer does.
+  rig.github.maintainers = [] of String
+  assert rig.post(keeper, "/setup/keeper/open/public-help", accepted).status_code == 403
+  assert rig.post(keeper, "/donors/approve", approval).status_code == 403
+  assert rig.post(keeper, "/setup/keeper/closed/invite", {"login" => "friend"}).status_code == 403
+
+  # No answer is not a yes.
+  rig.github.maintainers = ["keeper"]
+  rig.github.down = true
+  assert rig.post(keeper, "/setup/keeper/open/public-help", accepted).status_code == 502
+  assert rig.post(keeper, "/donors/approve", approval).status_code == 502
+  rig.github.down = false
+
+  assert rig.yes?(HELP_OFF)
+  assert rig.yes?(PENDING)
+  assert rig.yes?("SELECT count(*) = 0 FROM invitations")
+end
+
+def run_test_public_help(rig : Rig, keeper : Browser) : Nil
+  path = "/setup/keeper/open/public-help"
+  ["reads", "evidence", "risk"].each do |left_out|
+    fields = accepted
+    fields[left_out] = ""
+    assert rig.post(keeper, path, fields).status_code == 422
+  end
+  assert rig.post(keeper, path, accepted("0")).status_code == 409
+  assert rig.yes?(HELP_OFF)
+
+  assert rig.post(keeper, path, accepted).status_code == 303
+  assert rig.yes?("SELECT public_help_accepted_by = 'keeper' AND notice_version = #{PUBLIC_HELP_VERSION} FROM repos WHERE github_id = 501")
+  assert rig.yes?("SELECT count(*) = 1 FROM audit WHERE action = 'public_help.accepted' AND subject = 'repo:501'")
+
+  assert rig.post(keeper, "/setup/keeper/open/public-help-off", {} of String => String).status_code == 303
+  assert rig.yes?(HELP_OFF)
+
+  # The repo went private on GitHub before the webhook said so.
+  rig.github.public_now = false
+  assert rig.post(keeper, path, accepted).status_code == 403
+  assert rig.yes?("SELECT private AND public_help_accepted_at IS NULL FROM repos WHERE github_id = 501")
+  rig.github.public_now = true
+  rig.run("UPDATE repos SET private = FALSE WHERE github_id = 501")
+end
+
+def run_test_private_repo_is_unseen(rig : Rig, donor : Browser) : Nil
+  me = rig.web.account_for(donor.session, rig.now).or_panic
+  assert !me.nil?
+  rig.web.accept_donor_notice(me, rig.now).or_panic if me
+  assert rig.get(donor, "/repos/keeper/closed").status_code == 404
+  assert rig.post(donor, "/repos/keeper/closed/add", {} of String => String).status_code == 404
+  assert !rig.get(donor, "/find?q=closed").body.includes?("keeper/closed")
+  assert rig.yes?("SELECT count(*) = 0 FROM commitments")
+
+  # Without public help, adding an open repo asks its maintainer instead.
+  assert rig.post(donor, "/repos/keeper/open/add", {} of String => String).status_code == 303
+  assert rig.yes?("SELECT count(*) = 0 FROM commitments")
+  assert rig.yes?("SELECT count(*) = 1 FROM asks WHERE repo_id = 501")
+end
+
+def run_test_approval(rig : Rig, keeper : Browser) : Nil
+  unticked = approval
+  unticked["accept"] = ""
+  assert rig.post(keeper, "/donors/approve", unticked).status_code == 422
+  assert rig.yes?(PENDING)
+  assert rig.post(keeper, "/donors/approve", approval).status_code == 303
+  assert rig.yes?("SELECT state = 'approved' AND decided_by = 'keeper' FROM approvals WHERE machine_id = 'm_donor' AND repo_id = 502")
+end
+
+def run_test_machines_are_their_owners(rig : Rig, keeper : Browser, donor : Browser) : Nil
+  none = {} of String => String
+  assert rig.get(keeper, "/machines/m_donor").status_code == 404
+  ["pause", "drain", "revoke"].each do |step|
+    assert rig.post(keeper, "/machines/m_donor/" + step, none).status_code == 404
+  end
+  assert rig.post(keeper, "/machines/m_donor/bare-metal", {"accept" => "yes"}).status_code == 404
+  assert rig.yes?("SELECT state = 'active' AND NOT paused AND bare_metal_accepted_at IS NULL FROM machines WHERE id = 'm_donor'")
+
+  assert rig.post(donor, "/machines/m_donor/bare-metal", none).status_code == 422
+  assert rig.yes?("SELECT bare_metal_accepted_at IS NULL FROM machines WHERE id = 'm_donor'")
+end
+
+# Slots and hours are the donor's, and the scheduler keeps to them.
+def run_test_scheduler_keeps_to_limits(rig : Rig, donor : Browser) : Nil
+  owner = rig.store.db.query_one("SELECT account_id FROM machines WHERE id = 'm_donor'", as: String).or_panic
+  rig.store.set_commitment(owner, CLOSED, 1).or_panic
+  rig.run("INSERT INTO jobs (github_job_id, repo_id, run_id, label, os, arch, status) " \
+          "SELECT n, 502, 1, 'good-runner-linux-x64', 'linux', 'x64', 'queued' FROM generate_series(1, 4) n")
+  ctx = SyncMachineContext.new("m_donor", owner, "donor", false, 4, 8192, 81920, false, 0, OFFERS, 0_i64)
+
+  # The clock says 12:30 UTC, which is 07:30 in New York.
+  assert rig.post(donor, "/machines/m_donor/hours", {"hour" => "7", "zone" => "America/New_York"}).status_code == 303
+  assert rig.store.claim_next_lease(ctx, rig.now).or_panic.nil?
+  assert rig.post(donor, "/machines/m_donor/hours", {"preset" => "all", "zone" => "America/New_York"}).status_code == 303
+
+  assert !rig.store.claim_next_lease(ctx, rig.now).or_panic.nil?
+  assert rig.store.claim_next_lease(ctx, rig.now).or_panic.nil?
+  assert rig.post(donor, "/machines/m_donor/limits", {"limit" => "slots", "step" => "up"}).status_code == 303
+  assert !rig.store.claim_next_lease(ctx, rig.now).or_panic.nil?
+  assert rig.store.claim_next_lease(ctx, rig.now).or_panic.nil?
+end
+
+def run_test_suspended(rig : Rig, donor : Browser) : Nil
+  rig.run("UPDATE accounts SET status = 'suspended', suspended_at = now(), suspended_reason = 'Test' WHERE login = 'donor'")
+  assert rig.post(donor, "/machines/m_donor/pause", {} of String => String).status_code == 403
+  assert rig.yes?("SELECT NOT paused FROM machines WHERE id = 'm_donor'")
+  assert rig.post(donor, "/write", {"message" => "Why?"}).status_code == 303
+  assert rig.yes?("SELECT count(*) = 1 FROM reports WHERE message = 'Why?'")
+end
+
+def run_test_signing_out_ends_it(rig : Rig, keeper : Browser) : Nil
+  assert rig.get(keeper, "/setup").status_code == 200
+  assert rig.post(keeper, "/signout", {} of String => String).status_code == 303
+  assert rig.get(keeper, "/setup").status_code == 303
+end
+
+test "sign-in only returns to this site" do
+  assert own_path("/machines?x=1") == "/machines?x=1"
+  ["https://evil.example", "//evil.example", "/\\evil.example", "", "/a|b", "/a\r\nSet-Cookie: x"].each do |path|
+    assert own_path(path) == "/repos"
+  end
+end
+
+if rig = open_rig
+  keeper, donor = furnish(rig)
+  run_test_signed_out(rig)
+  run_test_forms_need_their_token(rig, keeper, donor)
+  run_test_only_maintainers_decide(rig, keeper, donor)
+  run_test_private_repo_is_unseen(rig, donor)
+  run_test_public_help(rig, keeper)
+  run_test_approval(rig, keeper)
+  run_test_machines_are_their_owners(rig, keeper, donor)
+  run_test_scheduler_keeps_to_limits(rig, donor)
+  run_test_suspended(rig, donor)
+  run_test_signing_out_ends_it(rig, keeper)
+end

@@ -1,0 +1,80 @@
+<a class="back" href="/machines">Back to your machines</a>
+<div class="head"><div><h1><%= t(m.name) %></h1><p class="state big <%= state.kind %>"><%= state_words(state) %><% if !jobs.empty? && coming %>. <span>Next job from <%= t(coming.repo.name) %></span><% end %></p></div>
+<% unless m.frozen? || donor.suspended -%>
+<% if m.paused || m.draining? -%>
+<div class="acts"><%= post_button(frame, m.path + "/resume", "Resume", "btn") %></div>
+<% elsif !m.platforms.empty? -%>
+<div class="acts"><div><%= post_button(frame, m.path + "/drain", "Drain", "btn plain") %><span>Finish these jobs, then stop</span></div><div><% if jobs.empty? %><%= post_button(frame, m.path + "/pause", "Pause", "btn plain") %><% else %><%= asks("pause", "Pause", "btn plain") %><% end %><span>Stop these jobs now</span></div></div>
+<%= question(frame, "pause", "Pause #{m.name} now?", "<p>#{jobs.size == 1 ? "The job it’s running stops" : "The #{jobs.size} jobs it’s running stop"}, and the maintainers have to rerun. Drain instead if you can wait for them to finish.</p>", m.path + "/pause", "Pause now", danger: true) %>
+<% end -%>
+<% end -%>
+</div>
+<div class="why">
+<% if m.frozen? -%>
+<p><% if at = m.frozen_at %><%= moment(at, "recent") %>: a<% else %>A<% end %> request arrived carrying an older sequence number than the last one. That means two copies of this machine’s key exist, so both were frozen and any job it was running was stopped. Every maintainer who approved it has been told.</p>
+<ol class="todo"><li>Revoke this key. A frozen key can’t be used again.</li><li>Find out who copied it.</li><li><a href="/machines/add">Add the machine again</a> with a new key.</li></ol>
+<%= asks("revoke", "Revoke this key", "btn stop solid") %>
+<% elsif donor.suspended -%>
+<% elsif !m.synced -%>
+<p>good-runner hasn’t checked in from this machine. Start it there with this command, and leave it running.</p><div class="cmd run-it"><code><%= m.os == "windows" ? ".\\good-runner.exe" : "./good-runner" %> run</code></div>
+<% elsif m.offline?(now) -%>
+<p>It hasn’t checked in since <% if at = m.seen_at %><%= moment(at, "inline") %><% end %>. If it’s switched off or asleep, it picks up from the top of your list when it wakes. Nothing is waiting on it.</p>
+<% elsif m.no_show_pause? -%>
+<p>Three jobs in a row were offered to this machine and none of them started, so good-runner stopped offering. Check that it can still start a VM, then resume it.</p>
+<% elsif m.platforms.empty? && !m.bare_metal? -%>
+<p>good-runner can’t start a VM on this machine. It stays idle unless you let jobs run directly on it.</p><a class="btn plain" href="<%= m.path %>/bare-metal">Read the bare-metal warning</a>
+<% elsif !jobs.empty? -%>
+<ul class="jobs">
+<% jobs.each do |j| -%>
+  <li><mark class="typed"><%= j.repo %></mark><span><%= j.job %></span><span><%= j.minutes(now) > 0 ? plural(j.minutes(now), "minute") + " so far" : "Just started" %></span><%= run_link(j.repo, j.run_id) %></li>
+<% end -%>
+</ul>
+<% end -%>
+</div>
+<% unless m.frozen? -%>
+<section class="panel"><h2>Limits</h2><div><div class="limits">
+<% limit_action = m.path + "/limits" -%>
+<% [{"slots", "Jobs at once", m.slots.to_s}, {"cpus", "CPUs", "#{m.use_cpus} of #{m.cpus}"}, {"memory", "Memory", "#{(m.use_memory_mb + 512) // 1024} of #{m.memory_gb} GB"}, {"disk", "Disk", "#{m.use_disk_mb // 1024} GB"}].each do |limit_key, limit_label, limit_value| -%>
+<% next if limit_key == "disk" && no_disk_limit -%>
+<%= render "_limit.eiy" %>
+<% end -%>
+</div>
+<% if m.slots > 1 -%>
+<p>Jobs that run at once share the CPUs<%= no_disk_limit ? " and memory" : ", memory and disk" %>.</p>
+<% end -%>
+<% if no_disk_limit -%>
+<p>Apple container can’t limit disk space, so a job can fill this Mac’s disk while it runs.</p>
+<% end -%>
+<p class="soft">A job is stopped after 60 minutes, or 360 minutes if the repo’s maintainer approved this machine.</p></div></section>
+<section class="panel"><h2>Hours</h2><div><p>Takes jobs <%= m.hours_on == 24 ? "all day" : (m.hours_on == 0 ? "at no time" : plural(m.hours_on, "hour") + " a day, in " + m.time_zone.gsub("_", " ") + " time") %>. A job that has started is left to finish.</p>
+<form method="post" action="<%= m.path %>/hours" data-zone><%= frame.token %><input type="hidden" name="zone" value="<%= m.time_zone %>">
+  <div class="hours" role="group" aria-label="Hours">
+<% (0..23).each do |h| -%>
+<button name="hour" value="<%= h %>" data-f="h<%= h %>" aria-pressed="<%= m.hour_on?(h) %>" aria-label="<%= h %>:00 to <%= h + 1 %>:00"><%= h %></button>
+<% end -%>
+  </div>
+  <div class="row"><button class="link" name="preset" value="all" data-f="pa">All day</button><button class="link" name="preset" value="nights" data-f="pn">Nights only</button></div></form></div></section>
+<section class="panel"><h2>How jobs run</h2><div>
+<p><strong><%= isolation_words(m) %>.</strong> <% if !m.vm_driver.empty? %>The VM has no network card and none of your folders. It is destroyed when the job ends.<% elsif m.bare_metal? %>Jobs can read your files and reach your home network.<% end %><% if at = m.bare_metal_at %> You accepted bare metal on <%= moment(at, "day") %>.<% unless m.offers_host? %> This version of good-runner can’t run jobs without a VM yet, so nothing changes until it can.<% end %><% end %></p>
+<% if m.bare_metal? -%>
+<%= post_button(frame, m.path + "/bare-metal-off", "Stop running jobs on bare metal", "btn plain") %>
+<% elsif !m.vm_driver.empty? -%>
+<a class="link" href="<%= m.path %>/bare-metal">Run jobs without a VM</a>
+<% end -%>
+<% if m.os == "macos" -%>
+<% if m.apple_notice > 0 && !macos_names.empty? -%>
+<p><strong>macOS jobs are on</strong> for <%= names(macos_names) %>. You accepted Apple licence warning version <%= m.apple_notice %>.<% unless m.offers.any? { |o| o.os == "macos" } %> This version of good-runner can’t run macOS jobs yet, so none arrive until it can.<% end %></p>
+<%= post_button(frame, m.path + "/macos-off", "Turn off macOS jobs", "btn plain") %>
+<% else -%>
+<p><strong>macOS jobs are off.</strong> Apple’s licence may not allow them.</p>
+<a class="link" href="<%= m.path %>/macos-jobs">Read the Apple licence warning</a>
+<% end -%>
+<% end -%>
+</div></section>
+<% end -%>
+<section class="panel"><h2>Identity</h2><div><dl class="facts"><dt>System</dt><dd><%= m.specs %></dd><dt>Runs</dt><dd><%= m.platforms.empty? ? "Nothing yet" : platform_words(m) %></dd><dt>Approved by</dt><dd><% if approved_by.empty? %>No maintainer yet<% else %><% approved_by.each do |name| %><%= t(name) %><br><% end %><% end %></dd><dt>Fingerprint</dt><dd><%= fingerprint(m.fingerprint) %></dd></dl>
+<% unless m.frozen? || donor.suspended -%>
+<p class="soft">Revoking ends this machine’s key for good. To use the machine again you add it again.</p><%= asks("revoke", "Revoke", "btn stop") %>
+<% end -%>
+</div></section>
+<%= question(frame, "revoke", "Revoke #{m.name}?", "<p>Its key stops working for good and any job it’s running stops. Maintainers who approved it have to approve the new key if you add it again.</p>", m.path + "/revoke", "Revoke", danger: true) %>

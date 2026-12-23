@@ -1,0 +1,15 @@
+<% if all.empty? -%>
+<div class="head"><div><h1>You don’t maintain a repo here</h1><p class="lede">good-runner lists the public repos your GitHub account owns, and every repo you administer once the App is installed on it.</p></div><a class="btn" href="/setup/install">Install the GitHub App</a></div>
+<% else -%>
+<div class="head"><div><h1><%= waiting > 0 ? "#{plural(waiting, "machine")} waiting for your answer" : (ready ? "Your repos" : "Get donated machines for a repo") %></h1><p class="lede"><%= waiting > 0 ? "Each one can run your jobs once you approve it." : (ready ? "" : "Pick a repo to set up. It takes three steps: install the App, change one line in a workflow, and choose who may help.") %></p></div><% if waiting > 0 %><a class="btn" href="/donors">Answer them</a><% end %></div>
+<section class="group"><% if waiting > 0 %><h2>Your repos</h2><% end %><ul class="wall repos">
+<% all.each do |k| -%>
+<% s = kept_state(k) -%>
+  <li class="<%= s.kind %>"><div><h3><a href="<%= k.path %>"><%= repo_name(k.full_name) %></a></h3><p><%= k.is_private ? "Private" : "Public" %><%= k.installed ? (k.open? ? ", any donor may help" : ", only machines you approve") : "" %></p></div><div><p class="state"><%= s.words %></p><% if k.pending > 0 %><p><a href="/donors"><%= plural(k.pending, "machine") %> waiting for your answer</a></p><% end %></div><div class="go"><a class="btn <%= k.suspended? ? "stop" : "plain" %>" href="<%= k.path %>"><%= k.suspended? ? "See why" : (!k.installed ? "Set up" : (k.bad_run ? "Fix it" : (k.seen && k.helped? ? "Open" : "Continue"))) %></a></div></li>
+<% end -%>
+</ul></section>
+<p class="soft">A private repo, or one in an organization, appears here once the App is installed on it. <a href="/setup/install">Install the App on another repo</a></p>
+<% unless ready -%>
+<figure class="ph wide"><img src="/img/bench.webp" alt="A person working at a laptop on a kitchen table beside a rainy window"></figure>
+<% end -%>
+<% end -%>

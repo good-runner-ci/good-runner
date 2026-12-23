@@ -9,8 +9,10 @@ import std/process::{ChildProcess, Process, ProcessStatus, Redirect}
 import std/tls::{TlsConfig, TlsVersion}
 import engine/broker::{BrokerClient, BrokerError, BrokerErrorKind, TaskAgentMessage, TaskAgentSession}
 import engine/jit::{JitConfig, JitError}
+import engine/host_control::{run_host_control}
 import engine/message::{RunnerJobRequestRef}
 import engine/oauth::{OAuthError, TokenClient}
+import engine/platform::{runner_os, runner_arch}
 import engine/runservice::{RunServiceClient, RunServiceError}
 import engine/steps::{ENGINE_REVISION, StepsError, run_job}
 import guest/shim::{GuestShim, ListenSpec}
@@ -33,6 +35,12 @@ def main : Int32
   sub = args[0]
   if sub == "guest"
     return run_guest_mode(args)
+  elsif sub == "host"
+    if args.size != 7 || args[1] != "--listen" || args[3] != "--work" || args[5] != "--tools"
+      print_err("usage: gr-engine host --listen SOCKET --work DIR --tools DIR")
+      return EXIT_PROTOCOL_ERROR
+    end
+    return run_host_control(args[2], args[4], args[6])
   elsif sub != "run"
     print_err("unknown subcommand #{sub.inspect}; expected 'run' or 'guest'")
     return EXIT_PROTOCOL_ERROR
@@ -97,9 +105,9 @@ def main : Int32
 
   runner_version = ENV["GOOD_RUNNER_VERSION"]? || DEFAULT_RUNNER_VERSION
   broker = BrokerClient.new(cfg.runner.server_url_v2, oauth)
-  os_desc = "Linux"
-  runner_os = "Linux"
-  runner_arch = "ARM64"
+  os_desc = runner_os
+  platform_os = runner_os
+  platform_arch = runner_arch
 
   sess_res = broker.create_session(
     "#{cfg.runner.agent_name} (#{ENGINE_REVISION})",
@@ -129,8 +137,8 @@ def main : Int32
       session_id,
       poll_status,
       runner_version,
-      runner_os,
-      runner_arch,
+      platform_os,
+      platform_arch,
       cfg.runner.disable_update
     )
     case msg_res
@@ -167,8 +175,8 @@ def main : Int32
             req_ref.runner_request_id,
             "Busy",
             runner_version,
-            runner_os,
-            runner_arch
+            platform_os,
+            platform_arch
           )
           if ack_res.is_a?(BrokerError)
             broker.delete_session(session_id)
@@ -269,13 +277,7 @@ def main : Int32
 end
 
 private def print_err(msg : String) : Nil
-  f = File.open?("/dev/stderr", "w")
-  if f.is_a?(Std::File::FileIO)
-    _ = f.write?("#{msg}\n")
-    _ = f.close?
-  else
-    puts msg
-  end
+  STDERR.puts msg
 end
 
 private def run_guest_mode(args : Array(String)) : Int32

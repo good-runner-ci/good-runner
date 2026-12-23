@@ -1,0 +1,28 @@
+# Native platform values exposed to GitHub jobs.
+module engine/platform
+
+pub def runner_os : String
+  {% if flag?(:win32) %}
+    "Windows"
+  {% elsif flag?(:darwin) %}
+    "macOS"
+  {% else %}
+    "Linux"
+  {% end %}
+end
+
+pub def runner_arch : String
+  {% if flag?(:aarch64) %}
+    "ARM64"
+  {% else %}
+    "X64"
+  {% end %}
+end
+
+pub def path_separator : String
+  {% if flag?(:win32) %}
+    ";"
+  {% else %}
+    ":"
+  {% end %}
+end
