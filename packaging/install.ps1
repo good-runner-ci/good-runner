@@ -22,6 +22,11 @@ if (-not (Test-Path -LiteralPath $state)) {
 }
 & $exe status --state $state
 if ($LASTEXITCODE -ne 0) { throw 'Cannot load enrolled state.' }
+# Windows container jobs need Docker in Windows containers mode and the signed job image.
+if ((Get-Command docker -ErrorAction SilentlyContinue) -and (docker info --format '{{.OSType}}' 2>$null) -eq 'windows') {
+    & $exe windows-image pull
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Windows job image not pulled. Windows container jobs stay off until this works: good-runner windows-image pull' }
+}
 $action = New-ScheduledTaskAction -Execute $exe -Argument ('run --state "{0}"' -f $state)
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType S4U -RunLevel Limited

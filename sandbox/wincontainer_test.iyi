@@ -5,7 +5,7 @@ import sandbox/wincontainer::{WinContainerDriver}
 import wire/lease::{Limits}
 
 test "the container gets Hyper-V isolation, no network and no mounts" do
-  spec = Spec.new("lease_1", "windows", "x64", "vm", "ghcr.io/x/y-job-windows@sha256:abc", Limits.new(2, 4096, 20480, 600))
+  spec = Spec.new("lease_1", "windows", "x64", "vm", "ghcr.io/x/y-job:windows@sha256:abc", Limits.new(2, 4096, 20480, 600))
   args = WinContainerDriver.build_run_args(spec, "grwc-lease_1-aaaaaa")
   line = args.join(" ")
   assert line.includes?("--isolation hyperv --network none")
@@ -25,7 +25,7 @@ test "reaps only its own containers whose lease is gone" do
 end
 
 test "takes the Windows job image from the manifest" do
-  manifest = "ghcr.io/o/r-job@sha256:1\nghcr.io/o/r-job-windows@sha256:2\ngoodrunner.dev/macos-arm64@sha256:3\n"
-  assert WinContainerDriver.image_from_manifest(manifest) == "ghcr.io/o/r-job-windows@sha256:2"
+  manifest = "ghcr.io/o/r-job@sha256:1\nghcr.io/o/r-job:windows@sha256:2\ngoodrunner.dev/macos-arm64@sha256:3\n"
+  assert WinContainerDriver.image_from_manifest(manifest) == "ghcr.io/o/r-job:windows@sha256:2"
   assert WinContainerDriver.image_from_manifest("ghcr.io/o/r-job@sha256:1\n") == ""
 end

@@ -121,7 +121,7 @@ def main : Nil
 
   signer = CloudKmsSigner.new(kms_key_version, endpoint: kms_endpoint)
   github = GitHubApiClient.new(app_id, signer, api_url: github_api_url)
-  sched_cfg = SchedulerConfig.new(runner_version, linux_arm64_image, linux_x64_image, first_env(["GOOD_RUNNER_MACOS_ARM64_IMAGE"]))
+  sched_cfg = SchedulerConfig.new(runner_version, linux_arm64_image, linux_x64_image, first_env(["GOOD_RUNNER_MACOS_ARM64_IMAGE"]), first_env(["GOOD_RUNNER_WINDOWS_X64_IMAGE"]))
   scheduler = Scheduler.new(store, github, sched_cfg)
 
   pilot = PilotAllowlist.from_csv(pilot_csv)

@@ -148,6 +148,7 @@ jobs:
           REGION: ${{ vars.GCP_REGION }}
           ARM64_IMAGE: ${{ vars.LINUX_ARM64_IMAGE }}
           X64_IMAGE: ${{ vars.LINUX_X64_IMAGE }}
+          WINDOWS_IMAGE: ${{ vars.WINDOWS_X64_IMAGE }}
         run: |
           set -euo pipefail
           : "${PROJECT:?GCP_PROJECT_ID is required}" "${REGION:?GCP_REGION is required}"
@@ -160,6 +161,10 @@ jobs:
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             printf '%s\n' "$ref" >> out/images.manifest
           done
+          if [ -n "${WINDOWS_IMAGE:-}" ]; then
+            [[ "$WINDOWS_IMAGE" =~ ^"$image":windows@sha256:[0-9a-f]{64}$ ]]
+            printf '%s\n' "$WINDOWS_IMAGE" >> out/images.manifest
+          fi
           recipe_sha=$(sha256sum out/macos-recipe.json | cut -d ' ' -f 1)
           printf 'goodrunner.dev/macos-arm64@sha256:%s\n' "$recipe_sha" >> out/images.manifest
           printf 'macOS VM image: `goodrunner.dev/macos-arm64@sha256:%s`\n' "$recipe_sha" >> "$GITHUB_STEP_SUMMARY"

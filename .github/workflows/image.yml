@@ -3,6 +3,7 @@ name: Linux guest image
 on:
   pull_request:
     paths:
+      - 'images/windows/**'
       - 'images/linux/**'
       - 'guest/**'
       - 'engine/**'
@@ -17,6 +18,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'images/windows/**'
       - 'images/linux/**'
       - 'guest/**'
       - 'engine/**'
@@ -39,6 +41,60 @@ permissions:
   packages: write
 
 jobs:
+  windows-image:
+    name: Build Windows job image
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $prefix = Join-Path $env:RUNNER_TEMP 'iyi'
+          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iyilang/iyi/v$($env:IYI_VERSION)/install.ps1" -OutFile $script
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      # stoop: unwrapped -- stoop does not run on this runner, and the image needs the binary here
+      - name: Build guest engine
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force images\windows\.build | Out-Null
+          iyi build cmd/gr_engine/main.iyi -o images\windows\.build\gr-engine.exe --no-color
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item C:\Windows\System32\vcruntime140.dll, C:\Windows\System32\vcruntime140_1.dll images\windows\.build\
+      - name: Build job image
+        shell: pwsh
+        run: |
+          docker build -t good-runner-win images\windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          docker run --rm --isolation=hyperv --network none good-runner-win cmd /c "pwsh -v && git --version && node -v && bash --version && C:\gr\gr-engine.exe relay"
+          if ($LASTEXITCODE -ne 3) { throw "engine did not print its relay usage (exit $LASTEXITCODE)" }
+          exit 0
+      - name: Publish job image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $image = "ghcr.io/$($env:GITHUB_REPOSITORY.ToLower())-job"
+          $env:GHCR_TOKEN | docker login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          docker tag good-runner-win "${image}:windows-$env:GITHUB_SHA"
+          docker push "${image}:windows-$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pushed = docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${image}:windows-$env:GITHUB_SHA" | Where-Object { $_.StartsWith("$image@") } | Select-Object -First 1
+          if (-not $pushed) { throw 'no digest for the pushed image' }
+          $ref = "${image}:windows@$($pushed.Split('@')[1])"
+          "Windows job image: ``$ref``" >> $env:GITHUB_STEP_SUMMARY
+          # Donors pull this exact reference, so prove it resolves.
+          docker pull $ref
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   engine:
     name: Build guest engine (${{ matrix.arch }})
     runs-on: ubuntu-24.04

@@ -18,8 +18,9 @@ import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 pub WIN_LEASE_LABEL = "good-runner.lease"
 pub WIN_GUEST_PORT  = 7777
 pub WIN_ENGINE_PATH = "C:\\gr\\gr-engine.exe"
-# The manifest line naming the Windows job image.
-pub WIN_IMAGE_MARKER = "-job-windows@sha256:"
+# The manifest line naming the Windows job image. It shares the public job package
+# with Linux, so the tag is what tells them apart; pulls go by digest.
+pub WIN_IMAGE_MARKER = "-job:windows@sha256:"
 # Docker's Go templates, kept outside macro blocks, which would read their braces.
 private OS_TYPE_FORMAT   = "{{.OSType}}"
 private REAP_LIST_FORMAT = "{{.Names}} {{.Label \"good-runner.lease\"}}"
