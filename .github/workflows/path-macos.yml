@@ -1,0 +1,34 @@
+name: macOS VM canary
+run-name: Canary ${{ inputs.nonce }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      nonce:
+        description: Fresh nonce echoed to the job log
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ${{ format('good-runner/macos-arm64/{0}', github.run_id) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check macOS VM execution
+        shell: bash
+        env:
+          NONCE: ${{ inputs.nonce }}
+        run: |
+          set -eu
+          test "$(uname -s)" = Darwin
+          echo "good-runner-canary nonce=${NONCE}"
+          echo "commit=$(git rev-parse HEAD)"
+          echo "runner_name=${RUNNER_NAME}"
+          echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"
+          sw_vers
+          node --version
+          git ls-remote https://github.com/good-runner-ci/good-runner.git HEAD >/dev/null

@@ -8,6 +8,7 @@ private struct Recipe: Decodable {
     let restore_url: URL
     let restore_sha256: String
     let restore_build: String
+    let xcode_build: String
     let disk_bytes: UInt64
     let tools_sha256: String
     let helper_sha256: String
@@ -129,7 +130,8 @@ private let provisionScript = #"""
     mv /Users/runner/gr-base/CommandLineTools /Library/Developer/CommandLineTools
     xcode-select --switch /Applications/Xcode.app/Contents/Developer
     xcodebuild -license accept
-    xcodebuild -version
+    xcodebuild -version | tee /var/log/gr-xcode-version
+    grep -Fx 'Build version __GR_XCODE_BUILD__' /var/log/gr-xcode-version
     rm -rf /Users/runner/gr-base /Users/runner/.ssh
     # Disable the launchd socket persistently before closing this SSH session.
     # systemsetup -setremotelogin requires Full Disk Access on current macOS;
@@ -151,7 +153,9 @@ struct BuildBase {
         let output = URL(fileURLWithPath: args[5], isDirectory: true)
         let recipe = try JSONDecoder().decode(Recipe.self, from: Data(contentsOf: recipeURL))
         try require(
-            !recipe.base_key.isEmpty && !recipe.base_key.contains("/") && recipe.disk_bytes > 0,
+            !recipe.base_key.isEmpty && !recipe.base_key.contains("/") && recipe.disk_bytes > 0
+                && !recipe.xcode_build.isEmpty
+                && recipe.xcode_build.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
             "invalid recipe")
         var filesystem = statfs()
         let parent = output.deletingLastPathComponent().path
@@ -280,7 +284,10 @@ struct BuildBase {
             try Data(guestLauncher.utf8).write(to: staging.appendingPathComponent("gr-tools-start"))
             try Data(guestPlist.utf8).write(
                 to: staging.appendingPathComponent("com.good-runner.tools.plist"))
-            try Data(provisionScript.utf8).write(to: staging.appendingPathComponent("provision.sh"))
+            let configuredProvision = provisionScript.replacingOccurrences(
+                of: "__GR_XCODE_BUILD__", with: recipe.xcode_build)
+            try Data(configuredProvision.utf8).write(
+                to: staging.appendingPathComponent("provision.sh"))
             try Data(expectScript.utf8).write(to: staging.appendingPathComponent("provision.exp"))
             let env = [
                 "GR_PASSWORD": password, "GR_HOST": ip,
@@ -302,7 +309,7 @@ struct BuildBase {
         try fm.removeItem(at: staging)
         let metadata: [String: Any] = [
             "base_key": recipe.base_key, "disk_bytes": recipe.disk_bytes,
-            "restore_build": recipe.restore_build,
+            "restore_build": recipe.restore_build, "xcode_build": recipe.xcode_build,
         ]
         try JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys]).write(
             to: output.appendingPathComponent("base.json"), options: .atomic)

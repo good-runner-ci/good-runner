@@ -98,7 +98,7 @@ jobs:
           cp "$RUNNER_TEMP/vz/gr-vz" out/gr-vz-macos-arm64
           export HELPER_SHA=$(shasum -a 256 out/gr-vz-macos-arm64 | cut -d' ' -f1)
           export TOOLS_SHA=$(shasum -a 256 out/macos-tools.img | cut -d' ' -f1)
-          node -e 'const fs=require("fs"); fs.writeFileSync("out/macos-recipe.json",JSON.stringify({base_key:"macos-27.3.1-xcode-27.3",restore_url:"https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw",restore_sha256:"92b0957141a4685d6beed7c9b8c58b2384ca18c28c3bac627b0aa9e0c45845e8",restore_build:"26C91",disk_bytes:85899345920,tools_sha256:process.env.TOOLS_SHA,helper_sha256:process.env.HELPER_SHA})+"\n")'
+          node -e 'const fs=require("fs"); fs.writeFileSync("out/macos-recipe.json",JSON.stringify({base_key:"macos-27.3.1-xcode-27.3",restore_url:"https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw",restore_sha256:"92b0957141a4685d6beed7c9b8c58b2384ca18c28c3bac627b0aa9e0c45845e8",restore_build:"26C91",xcode_build:"27C47",disk_bytes:85899345920,tools_sha256:process.env.TOOLS_SHA,helper_sha256:process.env.HELPER_SHA})+"\n")'
       - uses: actions/upload-artifact@v4
         if: ${{ matrix.platform == 'macos-arm64' }}
         with:
@@ -161,6 +161,7 @@ jobs:
           done
           recipe_sha=$(sha256sum out/macos-recipe.json | cut -d ' ' -f 1)
           printf 'goodrunner.dev/macos-arm64@sha256:%s\n' "$recipe_sha" >> out/images.manifest
+          printf 'macOS VM image: `goodrunner.dev/macos-arm64@sha256:%s`\n' "$recipe_sha" >> "$GITHUB_STEP_SUMMARY"
           # KMS writes the raw 64-byte Ed25519 signature. The agent reads signatures as base64 text,
           # so encode it here; anything else makes every machine refuse the image.
           sign() {

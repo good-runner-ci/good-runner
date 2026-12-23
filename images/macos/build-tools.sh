@@ -34,9 +34,17 @@ mountpoint="$tmp/mount"
 image="$tmp/tools.dmg"
 mkdir "$mountpoint"
 mounted=0
+detach_image() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if hdiutil detach "$mountpoint" -quiet; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
 cleanup() {
   if [ "$mounted" = 1 ]; then
-    if ! hdiutil detach "$mountpoint" -quiet; then
+    if ! detach_image; then
       echo "could not detach $mountpoint; leaving $tmp intact" >&2
       return
     fi
@@ -51,6 +59,6 @@ install -m 755 "$engine" "$mountpoint/gr-engine"
 install -m 755 "$bridge" "$mountpoint/gr-vsock-bridge"
 install -m 755 "$pf" "$mountpoint/gr-pf-natlook"
 ditto "$node" "$mountpoint/node"
-hdiutil detach "$mountpoint" -quiet
+detach_image
 mounted=0
 mv "$image" "$output"
