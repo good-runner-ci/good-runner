@@ -16,13 +16,15 @@ cat >"$tmp/bin/gh" <<'EOF'
 case "$1 $2" in
   'variable list')
     if [[ "${FAKE_PARTIAL:-}" == 1 ]]; then
-      printf '%s\n' '[{"name":"GITHUB_APP_ID","value":"123"}]'
+      printf '%s\n' '[{"name":"GH_APP_ID","value":"123"}]'
     elif [[ "${FAKE_EXISTING:-}" == 1 ]]; then
-      printf '%s\n' '[{"name":"GITHUB_APP_ID","value":"123"},{"name":"GITHUB_APP_CLIENT_ID","value":"client-id"},{"name":"LINUX_ARM64_IMAGE","value":"arm-image"},{"name":"LINUX_X64_IMAGE","value":"x64-image"}]'
+      printf '%s\n' '[{"name":"GH_APP_ID","value":"123"},{"name":"GH_APP_CLIENT_ID","value":"client-id"},{"name":"LINUX_ARM64_IMAGE","value":"arm-image"},{"name":"LINUX_X64_IMAGE","value":"x64-image"}]'
     else
       printf '%s\n' '[{"name":"LINUX_ARM64_IMAGE","value":"arm-image"},{"name":"LINUX_X64_IMAGE","value":"x64-image"}]'
     fi ;;
-  'variable set') printf '%s\n' "$3" >>"$FAKE_ACTIONS" ;;
+  'variable set')
+    if [[ "$3" == GITHUB_* ]]; then echo 'HTTP 422: Variable names must not start with GITHUB_.' >&2; exit 1; fi
+    printf '%s\n' "$3" >>"$FAKE_ACTIONS" ;;
   'api /apps/goodrunner-app')
     if [[ "${FAKE_EXISTING:-}" == 1 ]]; then echo '{"id":123,"owner":{"login":"good-runner-ci"}}'; else echo 'HTTP 404' >&2; exit 1; fi ;;
   *) exit 1 ;;
@@ -102,8 +104,8 @@ state="$(printf '%s' "$page" | sed 's/.*state=\([a-f0-9]*\).*/\1/')"
 curl -fsS "$callback?code=abc123&state=$state" >/dev/null
 wait "$register_pid"
 register_pid=
-grep -qx GITHUB_APP_ID "$tmp/actions"
-grep -qx GITHUB_APP_CLIENT_ID "$tmp/actions"
+grep -qx GH_APP_ID "$tmp/actions"
+grep -qx GH_APP_CLIENT_ID "$tmp/actions"
 grep -qx ENABLE_COORDINATOR "$tmp/actions"
 grep -qx sql-create "$tmp/actions"
 if grep -Eq 'fake-(client-secret|webhook-secret|private-key|db-password)-value' "$tmp/out" "$tmp/err"; then
