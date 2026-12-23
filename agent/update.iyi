@@ -119,8 +119,8 @@ pub def parse_update_metadata(raw : String) : UpdateInfo | ReleaseError
   UpdateInfo.new(v, u, d, s)
 end
 
-private def download(url : String) : String | ReleaseError
-  response = HTTP.request("GET", url, timeout_ms: 30000)
+private def download(url : String, timeout_ms : Int32 = 30000) : String | ReleaseError
+  response = HTTP.request("GET", url, timeout_ms: timeout_ms)
   case response
   in Cancelled
     ReleaseError.new("update download cancelled")
@@ -140,6 +140,44 @@ private def install_file(path : String, content : String, mode : Int32) : Nil | 
   return ReleaseError.new("cannot write update: #{wrote.message}") if wrote.is_a?(IOError)
   File.chmod(tmp, mode)
   File.rename(tmp, path)
+  nil
+end
+
+pub def release_file_sha256(path : String) : String | ReleaseError
+  io = File.open?(path)
+  return ReleaseError.new("cannot open release artifact: #{io.message}") if io.is_a?(IOError)
+  defer io.close
+  digest = SHA256.new
+  loop do
+    chunk = io.read_bytes(65536)
+    break if chunk.empty?
+    digest.update(chunk)
+  end
+  if error = io.read_error
+    return ReleaseError.new("cannot read release artifact: #{error.message}")
+  end
+  digest.hexfinal
+end
+
+# A signed manifest authenticates the recipe, which in turn pins the helper
+# and tools disk. Verify all three before installing or executing them.
+pub def validate_macos_artifact_hashes(key : String, manifest : String, signature : String, recipe : String, helper_hash : String, tools_hash : String) : Nil | ReleaseError
+  signed = verify_release_signature(key, "good-runner-images-v1\n#{manifest}", signature.strip)
+  return signed if signed.is_a?(ReleaseError)
+  reference = "goodrunner.dev/macos-arm64@sha256:#{SHA256.hexdigest(recipe)}"
+  approved = false
+  manifest.each_line { |line| approved = true if line == reference }
+  return ReleaseError.new("macOS recipe not in signed image manifest") unless approved
+  parsed = JSON.parse?(recipe)
+  obj = parsed ? parsed.as_h? : nil
+  return ReleaseError.new("invalid macOS recipe") if obj.nil?
+  helper_value = obj["helper_sha256"]?
+  tools_value = obj["tools_sha256"]?
+  expected_helper = helper_value ? helper_value.as_s? : nil
+  expected_tools = tools_value ? tools_value.as_s? : nil
+  if expected_helper.nil? || expected_tools.nil? || helper_hash != expected_helper || tools_hash != expected_tools
+    return ReleaseError.new("macOS helper or tools digest mismatch")
+  end
   nil
 end
 
@@ -177,6 +215,22 @@ pub def apply_update(update : UpdateInfo, current_version : String) : Nil | Rele
   return signature if signature.is_a?(ReleaseError)
   signed = verify_release_signature(key, "good-runner-images-v1\n#{manifest}", signature.strip)
   return signed if signed.is_a?(ReleaseError)
+  mac_recipe = ""
+  mac_helper = ""
+  mac_tools = ""
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    recipe_result = download("#{base}/macos-recipe.json")
+    return recipe_result if recipe_result.is_a?(ReleaseError)
+    helper_result = download("#{base}/gr-vz-macos-arm64")
+    return helper_result if helper_result.is_a?(ReleaseError)
+    tools_result = download("#{base}/macos-tools.img", 180000)
+    return tools_result if tools_result.is_a?(ReleaseError)
+    mac_recipe = recipe_result
+    mac_helper = helper_result
+    mac_tools = tools_result
+    mac_checked = validate_macos_artifact_hashes(key, manifest, signature, mac_recipe, SHA256.hexdigest(mac_helper), SHA256.hexdigest(mac_tools))
+    return mac_checked if mac_checked.is_a?(ReleaseError)
+  {% end %}
   executable = Process.executable
   return ReleaseError.new("cannot resolve agent executable") if executable.nil?
   dir = Path[executable].parent
@@ -187,5 +241,13 @@ pub def apply_update(update : UpdateInfo, current_version : String) : Nil | Rele
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
   err = install_file(Path[dir, engine_name].to_s, engine, 0o755)
   return err if err.is_a?(ReleaseError)
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    err = install_file(Path[dir, "macos-recipe.json"].to_s, mac_recipe, 0o644)
+    return err if err.is_a?(ReleaseError)
+    err = install_file(Path[dir, "gr-vz"].to_s, mac_helper, 0o755)
+    return err if err.is_a?(ReleaseError)
+    err = install_file(Path[dir, "macos-tools.img"].to_s, mac_tools, 0o644)
+    return err if err.is_a?(ReleaseError)
+  {% end %}
   install_file(executable, binary, 0o755)
 end

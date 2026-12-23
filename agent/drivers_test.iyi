@@ -68,16 +68,21 @@ test "probes offers, enforces bare-metal opt-in, and selects drivers by priority
   FileUtils.rm_rf(tmp)
 end
 
-test "recovery skips unavailable drivers and preserves errors from available drivers" do
+test "recovery reaps unavailable drivers and preserves driver errors" do
   tmp = make_temp_dir("drv_unavailable")
   defer FileUtils.rm_rf(tmp)
   unavailable = FakeDriver.new(Path[tmp, "unavailable"].to_s, "unavailable", [] of String)
-  unavailable.fail_reap = true
   available = FakeDriver.new(Path[tmp, "available"].to_s, "available", ["linux-arm64"])
   reg = DriverRegistry.new
   reg.register(unavailable)
   reg.register(available)
-  assert reg.reap_all([] of String) == 0
+  Dir.mkdir_p(Path[tmp, "unavailable"].to_s)
+  _ = File.write?(Path[tmp, "unavailable", "orphan.sandbox"].to_s, "1")
+  assert reg.reap_all([] of String) == 1
+  assert !unavailable.marker_exists?("orphan")
+  unavailable.fail_reap = true
+  assert reg.reap_all([] of String).is_a?(SandboxError)
+  unavailable.fail_reap = false
   available.fail_reap = true
   assert reg.reap_all([] of String).is_a?(SandboxError)
   store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, "http://127.0.0.1:1", "test").or_panic

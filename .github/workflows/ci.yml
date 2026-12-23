@@ -6,6 +6,8 @@ on:
       - 'iyi.mod'
       - 'iyi.sum'
       - '**/*.iyi'
+      - 'vz/**'
+      - 'images/macos/**'
       - 'coordinator/Dockerfile'
       - 'coordinator/views/**'
       - 'coordinator/public/**'
@@ -19,6 +21,8 @@ on:
       - 'iyi.mod'
       - 'iyi.sum'
       - '**/*.iyi'
+      - 'vz/**'
+      - 'images/macos/**'
       - 'coordinator/Dockerfile'
       - 'coordinator/views/**'
       - 'coordinator/public/**'
@@ -35,6 +39,44 @@ permissions:
   contents: read
 
 jobs:
+  vz-build:
+    name: Build macOS VM helper
+    runs-on: xcode-27
+    env:
+      STOOP_ENV: |
+        GITHUB_RUN_ID
+        GITHUB_RUN_ATTEMPT
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: macos-vz-build
+      - name: Build VM helpers
+        run: sh vz/build.sh "$RUNNER_TEMP/vz"
+
+  vz-disk-test:
+    name: Test macOS VM disk budget
+    runs-on: xcode-27
+    env:
+      STOOP_ENV: |
+        GITHUB_RUN_ID
+        GITHUB_RUN_ATTEMPT
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: macos-vz-disk-test
+      - name: Run disk policy tests
+        run: |
+          swiftc -parse-as-library vz/gr-vz-disk-policy.swift vz/tests/disk-policy.swift -o "$RUNNER_TEMP/vz-disk-tests"
+          "$RUNNER_TEMP/vz-disk-tests"
+
   fmt:
     name: Format
     runs-on: ubuntu-24.04

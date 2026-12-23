@@ -3,10 +3,24 @@ module agent/update_test
 import std/base64::{Base64}
 import std/curve25519::{Ed25519}
 import std/digest::{SHA256}
-import agent/update::{ReleaseError, parse_update_metadata, update_signed_bytes, verify_update}
+import agent/update::{ReleaseError, parse_update_metadata, update_signed_bytes, validate_macos_artifact_hashes, verify_update}
 import wire/sync::{UpdateInfo}
 
 SEED = "0123456789abcdef0123456789abcdef"
+
+test "macOS recipe binds signed manifest, helper and tools" do
+  helper = SHA256.hexdigest("helper")
+  tools = SHA256.hexdigest("tools")
+  recipe = %({"helper_sha256":"#{helper}","tools_sha256":"#{tools}"})
+  manifest = "goodrunner.dev/macos-arm64@sha256:#{SHA256.hexdigest(recipe)}\n"
+  key = Ed25519.public_key(SEED)
+  signature = Base64.encode(Ed25519.sign(SEED, "good-runner-images-v1\n#{manifest}"))
+  assert validate_macos_artifact_hashes(key, manifest, signature, recipe, helper, tools).nil?
+  assert validate_macos_artifact_hashes(key, manifest, signature, recipe, SHA256.hexdigest("other"), tools).is_a?(ReleaseError)
+  assert validate_macos_artifact_hashes(key, manifest, signature, recipe, helper, SHA256.hexdigest("other")).is_a?(ReleaseError)
+  assert validate_macos_artifact_hashes(key, manifest, signature, recipe + " ", helper, tools).is_a?(ReleaseError)
+  assert validate_macos_artifact_hashes(key, manifest + "other\n", signature, recipe, helper, tools).is_a?(ReleaseError)
+end
 
 test "signed update rejects tampered bytes, metadata and downgrade" do
   artifact = "trusted binary"

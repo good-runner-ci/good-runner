@@ -6,7 +6,7 @@ import std/env::{ENV}
 import std/file::{File, IOError}
 import std/http::{HTTP}
 import std/path::{Path}
-import std/process::{Process}
+import std/process::{ChildProcess, Process, ProcessStatus, Redirect}
 import std/signal::{Signal}
 import std/tls::{TlsConfig, TlsVersion}
 import agent/drivers::{DriverRegistry}
@@ -16,9 +16,12 @@ import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
 import agent/policy::{valid_policy}
 import agent/state::{StateError, StateStore}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
+import agent/update::{ReleaseError, release_file_sha256, release_public_key, validate_macos_artifact_hashes}
 import sandbox/applecontainer::{AppleContainerDriver}
+import sandbox/driver::{SandboxError}
 import sandbox/egress::{HostEgress}
 import sandbox/host::{HostDriver}
+import sandbox/vz::{VzDriver}
 import wire/sign::{fingerprint_groups}
 
 DEFAULT_COORDINATOR_URL = "https://goodrunner.dev"
@@ -55,6 +58,8 @@ def main : Int32
     cmd_status(args)
   when "policy"
     cmd_policy(args)
+  when "macos"
+    cmd_macos(args)
   else
     print_err("unknown command #{cmd.inspect}")
     print_usage
@@ -339,11 +344,90 @@ private def cmd_status(args : Array(String)) : Int32
   0
 end
 
+private def macos_state_dir : String
+  Path[Path[StateStore.default_path].parent, "vz"].to_s
+end
+
+private def verify_macos_install(bin : String) : Nil | ReleaseError
+  key = release_public_key
+  return key if key.is_a?(ReleaseError)
+  manifest = File.read?(Path[bin, "images.manifest"].to_s)
+  signature = File.read?(Path[bin, "images.manifest.sig"].to_s)
+  recipe = File.read?(Path[bin, "macos-recipe.json"].to_s)
+  return ReleaseError.new("macOS release metadata is missing") unless manifest.is_a?(String) && signature.is_a?(String) && recipe.is_a?(String)
+  helper_hash = release_file_sha256(Path[bin, "gr-vz"].to_s)
+  return helper_hash if helper_hash.is_a?(ReleaseError)
+  tools_hash = release_file_sha256(Path[bin, "macos-tools.img"].to_s)
+  return tools_hash if tools_hash.is_a?(ReleaseError)
+  validate_macos_artifact_hashes(key, manifest, signature, recipe, helper_hash, tools_hash)
+end
+
+private def cmd_macos(args : Array(String)) : Int32
+  {% unless flag?(:darwin) && flag?(:aarch64) %}
+    print_err("macOS VM setup requires Apple Silicon macOS")
+    return 1
+  {% else %}
+    unless args.size == 2 && (args[1] == "setup" || args[1] == "verify")
+      print_err("usage: good-runner macos <setup|verify>")
+      return 2
+    end
+    executable = Process.executable
+    if executable.nil?
+      print_err("cannot locate good-runner executable")
+      return 1
+    end
+    bin = Path[executable].parent.to_s
+    checked = verify_macos_install(bin)
+    if checked.is_a?(ReleaseError)
+      print_err("macOS release verification failed: #{checked.message}")
+      return 1
+    end
+    return 0 if args[1] == "verify"
+    helper = Path[bin, "gr-vz"].to_s
+    recipe = Path[bin, "macos-recipe.json"].to_s
+    tools = Path[bin, "macos-tools.img"].to_s
+    state = macos_state_dir
+    driver = VzDriver.new(helper, recipe, tools, state)
+    base = driver.base_dir
+    if base.is_a?(SandboxError)
+      print_err(base.message)
+      return 1
+    end
+    if Dir.exists?(base)
+      print_err("macOS base already exists: #{base}")
+      return 1
+    end
+    Dir.mkdir_p(Path[base].parent.to_s)
+    child = Process.spawn(helper, ["build-base", "--recipe", recipe, "--tools", tools, "--out", base], input: Redirect::Inherit, output: Redirect::Inherit, error: Redirect::Inherit)
+    unless child.is_a?(ChildProcess)
+      print_err("could not start macOS base setup")
+      return 1
+    end
+    result = child.wait
+    unless result.is_a?(ProcessStatus) && result.exit_code == 0
+      print_err("macOS base setup failed")
+      return 1
+    end
+    puts "macOS base installed: #{base}"
+    0
+  {% end %}
+end
+
 # Only cmd/* wires concrete sandbox drivers together (section 4.1).
 private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
   registry = DriverRegistry.new
   registry.register_with_policy(AppleContainerDriver.new)
   executable = Process.executable || ""
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    bin = Path[executable].parent.to_s
+    verified = verify_macos_install(bin)
+    if verified.nil?
+      raw_growth = ENV["GOOD_RUNNER_VZ_GROWTH_MB"]?
+      growth = raw_growth ? (parse_positive_int(raw_growth) || 0) : 20480
+      driver = VzDriver.new(Path[bin, "gr-vz"].to_s, Path[bin, "macos-recipe.json"].to_s, Path[bin, "macos-tools.img"].to_s, macos_state_dir, growth)
+      registry.register_with_policy(driver)
+    end
+  {% end %}
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
   engine_path = ENV["GOOD_RUNNER_ENGINE"]? || Path[Path[executable].parent, engine_name].to_s
   root = Path[Path[StateStore.default_path].parent, "host"].to_s
@@ -367,7 +451,8 @@ private def parse_positive_int(text : String) : Int32?
 end
 
 private def print_usage : Nil
-  puts "usage: good-runner <enrol|run|reap|status|policy|version> [options]"
+  puts "usage: good-runner <enrol|run|reap|status|policy|macos|version> [options]"
+  puts "macos: setup or verify"
   puts "policy: pause, drain, run, or run START END (UTC hours 0 through 23)"
 end
 

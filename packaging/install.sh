@@ -20,11 +20,22 @@ state="$HOME/.local/state/good-runner/state.json"
 for file in good-runner gr-engine images.manifest images.manifest.sig; do
   [ -f "$here/$file" ] || { echo "Missing release file: $file" >&2; exit 1; }
 done
+if [ "$(uname -s)" = Darwin ]; then
+  for file in gr-vz macos-recipe.json macos-tools.img; do
+    [ -f "$here/$file" ] || { echo "Missing release file: $file" >&2; exit 1; }
+  done
+  "$here/good-runner" macos verify
+fi
 mkdir -p "$bin" "$(dirname "$state")"
 install -m 755 "$here/good-runner" "$bin/good-runner"
 install -m 755 "$here/gr-engine" "$bin/gr-engine"
 install -m 644 "$here/images.manifest" "$bin/images.manifest"
 install -m 644 "$here/images.manifest.sig" "$bin/images.manifest.sig"
+if [ "$(uname -s)" = Darwin ]; then
+  install -m 755 "$here/gr-vz" "$bin/gr-vz"
+  install -m 644 "$here/macos-recipe.json" "$bin/macos-recipe.json"
+  install -m 644 "$here/macos-tools.img" "$bin/macos-tools.img"
+fi
 if [ ! -f "$state" ]; then
   "$bin/good-runner" enrol --state "$state"
 fi

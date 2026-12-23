@@ -20,7 +20,7 @@ jobs:
         include:
           - { platform: linux-x64, runner: ubuntu-24.04, windows: false }
           - { platform: linux-arm64, runner: ubuntu-24.04, windows: false }
-          - { platform: macos-arm64, runner: macos-15, windows: false }
+          - { platform: macos-arm64, runner: xcode-27, windows: false }
           - { platform: windows-x64, runner: windows-2022, windows: true }
     runs-on: ${{ matrix.runner }}
     env:
@@ -83,6 +83,31 @@ jobs:
                 ;;
             esac
           done
+      - uses: actions/setup-node@v4
+        if: ${{ matrix.platform == 'macos-arm64' }}
+        with:
+          node-version: '24'
+      - name: Build macOS VM tools and recipe
+        if: ${{ matrix.platform == 'macos-arm64' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh vz/build.sh "$RUNNER_TEMP/vz"
+          node_dir=$(dirname "$(dirname "$(command -v node)")")
+          images/macos/build-tools.sh out/gr-engine-macos-arm64 "$RUNNER_TEMP/vz/gr-vsock-bridge" "$RUNNER_TEMP/vz/gr-pf-natlook" "$node_dir" out/macos-tools.img
+          cp "$RUNNER_TEMP/vz/gr-vz" out/gr-vz-macos-arm64
+          export HELPER_SHA=$(shasum -a 256 out/gr-vz-macos-arm64 | cut -d' ' -f1)
+          export TOOLS_SHA=$(shasum -a 256 out/macos-tools.img | cut -d' ' -f1)
+          node -e 'const fs=require("fs"); fs.writeFileSync("out/macos-recipe.json",JSON.stringify({base_key:"macos-27.3.1-xcode-27.3",restore_url:"https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw",restore_sha256:"92b0957141a4685d6beed7c9b8c58b2384ca18c28c3bac627b0aa9e0c45845e8",restore_build:"26C91",disk_bytes:85899345920,tools_sha256:process.env.TOOLS_SHA,helper_sha256:process.env.HELPER_SHA})+"\n")'
+      - uses: actions/upload-artifact@v4
+        if: ${{ matrix.platform == 'macos-arm64' }}
+        with:
+          name: release-macos-vz
+          path: |
+            out/gr-vz-macos-arm64
+            out/macos-tools.img
+            out/macos-recipe.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
@@ -134,6 +159,8 @@ jobs:
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             printf '%s\n' "$ref" >> out/images.manifest
           done
+          recipe_sha=$(sha256sum out/macos-recipe.json | cut -d ' ' -f 1)
+          printf 'goodrunner.dev/macos-arm64@sha256:%s\n' "$recipe_sha" >> out/images.manifest
           # KMS writes the raw 64-byte Ed25519 signature. The agent reads signatures as base64 text,
           # so encode it here; anything else makes every machine refuse the image.
           sign() {
@@ -162,6 +189,11 @@ jobs:
             cp "out/good-runner-$platform" "$dir/good-runner"
             cp "out/gr-engine-$platform" "$dir/gr-engine"
             cp out/images.manifest out/images.manifest.sig packaging/install.sh "$dir/"
+            if [ "$platform" = macos-arm64 ]; then
+              cp out/gr-vz-macos-arm64 "$dir/gr-vz"
+              cp out/macos-recipe.json out/macos-tools.img "$dir/"
+              chmod 755 "$dir/gr-vz"
+            fi
             chmod 755 "$dir/good-runner" "$dir/gr-engine" "$dir/install.sh"
             tar -C "$dir" -czf "out/good-runner-$platform.tar.gz" .
           done
