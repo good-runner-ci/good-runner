@@ -110,7 +110,7 @@ test "reap_all removes non-live sandbox markers across drivers and validates ima
   assert d1.marker_exists?("live_1")
   assert !d2.marker_exists?("orphan_2")
 
-  assert validate_lease_image(ISOLATION_VM, "ghcr.io/jwaldrip/good-runner@sha256:deadbeef").nil?
+  assert validate_lease_image(ISOLATION_VM, "ghcr.io/good-runner-ci/good-runner@sha256:deadbeef").nil?
   assert validate_lease_image(ISOLATION_VM, "ubuntu:24.04").is_a?(ImageError)
   assert validate_lease_image(ISOLATION_VM, "").is_a?(ImageError)
   assert validate_lease_image(ISOLATION_HOST, "").nil?

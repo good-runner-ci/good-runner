@@ -81,6 +81,7 @@ pub class CommandProcessor
   getter echo_commands : Bool
   @stop_token : String
   @allow_unsecure : Bool
+  @log_sink : Proc(String, Nil)?
 
   def initialize(@masker : Masker, @allow_unsecure : Bool = false)
     @annotations = [] of AnnotationRecord
@@ -91,6 +92,17 @@ pub class CommandProcessor
     @errors = [] of String
     @echo_commands = false
     @stop_token = ""
+    @log_sink = nil
+  end
+
+  pub def set_log_sink(sink : Proc(String, Nil)) : Nil
+    @log_sink = sink
+  end
+
+  pub def emit_log_line(line : String) : Nil
+    if sink = @log_sink
+      sink.call(line)
+    end
   end
 
   # Processes one line of stdout/stderr. Returns masked text to log, or nil if

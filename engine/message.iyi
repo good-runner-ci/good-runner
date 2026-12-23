@@ -166,6 +166,7 @@ pub struct AgentJobRequestMessage
   getter defaults : Array(TemplateToken)
   getter context_data : Hash(String, ExprValue)
   getter steps : Array(JobStep)
+  getter job_outputs : TemplateToken?
 
   def initialize(
     @message_type : String,
@@ -186,6 +187,7 @@ pub struct AgentJobRequestMessage
     @defaults : Array(TemplateToken),
     @context_data : Hash(String, ExprValue),
     @steps : Array(JobStep),
+    @job_outputs : TemplateToken?,
   )
   end
 
@@ -260,6 +262,12 @@ pub struct AgentJobRequestMessage
     defaults_tokens = parse_token_array(root, "defaults")!
     context_data = parse_context_data(root)
     steps = parse_steps(root)!
+    job_outputs = nil.as(TemplateToken?)
+    if output_any = any_ci(root, "jobOutputs")
+      unless output_any.raw.nil?
+        job_outputs = TemplateToken.from_any(output_any)!
+      end
+    end
 
     if job_id.empty? || plan_id.empty?
       return MessageError.new("AgentJobRequestMessage missing planId or jobId")
@@ -283,7 +291,8 @@ pub struct AgentJobRequestMessage
       env_tokens,
       defaults_tokens,
       context_data,
-      steps
+      steps,
+      job_outputs
     )
   end
 end

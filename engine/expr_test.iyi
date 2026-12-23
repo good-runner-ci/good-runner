@@ -69,7 +69,7 @@ test "evaluates operators, truthiness, case-insensitive lookup, and wildcards" d
   assert parsed.as(ExprValue).bool_val == true
 end
 
-test "evaluates status functions and rejects unsupported functions by name" do
+test "evaluates status functions and requires a workspace for hashFiles" do
   assert ExprParser.eval_bool("success()", EvalContext.new(JobStatus::Succeeded)) == true
   assert ExprParser.eval_bool("failure()", EvalContext.new(JobStatus::Succeeded)) == false
   assert ExprParser.eval_bool("failure()", EvalContext.new(JobStatus::Failed)) == true

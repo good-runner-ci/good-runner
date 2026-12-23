@@ -83,11 +83,11 @@ A machine only runs jobs without a sandbox if its owner turns that on.
 
 | Works | Not yet |
 |---|---|
-| JavaScript actions, such as `actions/checkout`, with their pre and post steps | Composite and local actions, `hashFiles()` |
-| `run` steps in `bash`, `sh`, `pwsh`, `powershell` and `cmd` | Caches, artifacts and OIDC tokens |
-| Expressions, step outputs, environment files, secret masking | Job containers, service containers and Docker actions |
+| JavaScript actions, such as `actions/checkout`, with their pre and post steps; composite and local actions | Job containers, service containers and Docker actions |
+| `run` steps in `bash`, `sh`, `pwsh`, `powershell` and `cmd`; caches, artifacts and OIDC tokens | |
+| Expressions, `hashFiles()`, step outputs, environment files, secret masking | |
 
-[#34](https://github.com/good-runner-ci/good-runner/pull/34), now in review, adds composite and local actions, `hashFiles()`, caches, artifacts and OIDC tokens. When a job needs something the engine doesn't support, the step fails and says what is missing. It is never skipped quietly.
+When a job needs something the engine doesn't support, the step fails and says what is missing. It is never skipped quietly.
 
 ## Who can see what
 

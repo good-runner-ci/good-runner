@@ -2,7 +2,7 @@
 set +x
 set -euo pipefail
 
-REPO="${GITHUB_REPOSITORY:-jwaldrip/good-runner}"
+REPO="${GITHUB_REPOSITORY:-good-runner-ci/good-runner}"
 REGION="${GCP_REGION:-us-central1}"
 PROJECT_ID="${GCP_PROJECT_ID:-good-runner-prod}"
 BILLING_ACCOUNT="${GCP_BILLING_ACCOUNT:-}"
@@ -157,6 +157,14 @@ if ! gcloud iam workload-identity-pools providers describe "github" \
     --attribute-mapping="$MAPPING" \
     --attribute-condition="$CONDITION" \
     --quiet
+else
+  gcloud iam workload-identity-pools providers update-oidc "github" \
+    --project="$PROJECT_ID" \
+    --location="global" \
+    --workload-identity-pool="github" \
+    --attribute-mapping="$MAPPING" \
+    --attribute-condition="$CONDITION" \
+    --quiet
 fi
 
 # Release signing uses a separate pool so the ordinary push identity cannot
@@ -223,6 +231,20 @@ gcloud iam service-accounts add-iam-policy-binding "$PLANNER_SA" \
   --role="roles/iam.workloadIdentityUser" \
   --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github/attribute.repo_event/${REPO}:pull_request" \
   --quiet >/dev/null
+
+# Remove the pre-transfer principals after adding their replacements.
+OLD_REPO="jwaldrip/good-runner"
+for binding in "$DEPLOYER_SA:push" "$PLANNER_SA:pull_request"; do
+  account="${binding%:*}"
+  event="${binding##*:}"
+  member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github/attribute.repo_event/${OLD_REPO}:${event}"
+  if gcloud iam service-accounts get-iam-policy "$account" --project="$PROJECT_ID" --format=json |
+    jq -e --arg member "$member" '.bindings[]? | select(.role == "roles/iam.workloadIdentityUser" and ((.members // []) | index($member)))' >/dev/null; then
+    gcloud iam service-accounts remove-iam-policy-binding "$account" \
+      --project="$PROJECT_ID" --role="roles/iam.workloadIdentityUser" \
+      --member="$member" --quiet >/dev/null
+  fi
+done
 
 # 10. Create KMS key ring, keys, and coordinator bindings (deployer never gets KMS IAM/signing)
 if ! gcloud kms keyrings describe "good-runner" --project="$PROJECT_ID" --location="$REGION" >/dev/null 2>&1; then

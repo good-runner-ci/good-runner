@@ -4,6 +4,12 @@ run-name: Canary ${{ inputs.nonce }}
 on:
   workflow_dispatch:
     inputs:
+      feature:
+        description: Feature canary to run
+        required: false
+        type: choice
+        default: path
+        options: [path, local-action, live-console, timeout, annotations, expressions, composite, hashfiles, e3]
       label:
         description: JIT runner label (defaults to good-runner/linux-arm64/<run_id>)
         required: false
@@ -45,8 +51,82 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
+  local-action-canary:
+    permissions:
+      contents: read
+    if: ${{ inputs.feature == 'local-action' }}
+    uses: ./.github/workflows/path-local-action.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  live-console-canary:
+    permissions:
+      contents: read
+    if: ${{ inputs.feature == 'live-console' }}
+    uses: ./.github/workflows/path-live-console.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  timeout-canary:
+    permissions:
+      contents: read
+    if: ${{ inputs.feature == 'timeout' }}
+    uses: ./.github/workflows/path-timeout.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  annotations-canary:
+    permissions:
+      contents: read
+    if: ${{ inputs.feature == 'annotations' }}
+    uses: ./.github/workflows/path-annotations.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  expressions-canary:
+    permissions:
+      contents: read
+    if: ${{ inputs.feature == 'expressions' }}
+    uses: ./.github/workflows/path-expressions.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  composite-canary:
+    permissions:
+      contents: read
+    if: ${{ inputs.feature == 'composite' }}
+    uses: ./.github/workflows/path-composite.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  hashfiles-canary:
+    permissions:
+      contents: read
+    if: ${{ inputs.feature == 'hashfiles' }}
+    uses: ./.github/workflows/path-hashfiles.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+
+  e3-canary:
+    if: ${{ inputs.feature == 'e3' }}
+    uses: ./.github/workflows/path-e3.yml
+    with:
+      label: ${{ inputs.label }}
+      nonce: ${{ inputs.nonce }}
+    permissions:
+      contents: read
+      id-token: write
+
   native-engine:
     if: ${{ inputs.native_platform != 'none' && startsWith(inputs.jit_secret, 'GR_JIT_') }}
     runs-on: ${{ inputs.native_platform }}
@@ -123,9 +203,20 @@ jobs:
           fi
 
   canary:
+    permissions:
+      contents: read
+    if: ${{ inputs.feature == 'path' }}
     runs-on: ${{ inputs.label != '' && startsWith(inputs.label, 'good-runner/') && inputs.label || format('good-runner/linux-arm64/{0}', github.run_id) }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/local-canary
+        id: local_canary
+        with:
+          value: local-action-ok
+      - name: Check local action output
+        env:
+          RESULT: ${{ steps.local_canary.outputs.result }}
+        run: test "$RESULT" = local-action-ok
       - name: Report canary
         run: |
           echo "good-runner-canary nonce=${{ inputs.nonce }}"

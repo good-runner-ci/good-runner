@@ -31,11 +31,8 @@ test "loads node action.yml and rejects unsupported runtimes by name" do
   end
 
   File.write?(Path[tmp, "action.yml"].to_s, "name: CompTest\nruns:\n  using: composite\n  steps: []\n").or_panic
-  comp_err = ActionManifest.load_from_dir(tmp)
-  assert comp_err.is_a?(LaunchError)
-  if comp_err.is_a?(LaunchError)
-    assert comp_err.message.includes?("composite")
-  end
+  composite = ActionManifest.load_from_dir(tmp).or_panic
+  assert composite.using == "composite"
 
   FileUtils.rm_rf(tmp)
 end

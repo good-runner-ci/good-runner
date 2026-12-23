@@ -40,7 +40,7 @@ end
 test "WorkspaceLayout prepares repo, temp, actions, and tools dirs" do
   tmp = Path["/tmp", "gr_ws_test_1"].to_s
   tools = Path[tmp, "tools"].to_s
-  ws = WorkspaceLayout.prepare(tmp, tools, "jwaldrip/good-runner")
+  ws = WorkspaceLayout.prepare(tmp, tools, "good-runner-ci/good-runner")
   assert ws.repo_work == Path[tmp, "good-runner", "good-runner"].to_s
   assert Dir.exists?(ws.repo_work)
   assert Dir.exists?(ws.temp_dir)

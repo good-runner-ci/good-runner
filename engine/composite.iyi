@@ -1,0 +1,147 @@
+# Composite action metadata and embedded step definitions.
+module engine/composite
+
+import std/file::{File, IOError}
+import std/path::{Path}
+import std/yaml::{YAML}
+
+pub struct CompositeError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+
+  def to_s : String
+    @message
+  end
+end
+
+impl Error for CompositeError
+  def message : String
+    @message
+  end
+end
+
+pub struct CompositeStep
+  getter id : String
+  getter name : String
+  getter condition : String
+  getter run : String
+  getter shell : String
+  getter working_directory : String
+  getter uses : String
+  getter inputs : Hash(String, String)
+  getter environment : Hash(String, String)
+  getter continue_on_error : String
+
+  def initialize(@id : String, @name : String, @condition : String, @run : String,
+                 @shell : String, @working_directory : String, @uses : String,
+                 @inputs : Hash(String, String), @environment : Hash(String, String),
+                 @continue_on_error : String)
+  end
+end
+
+pub struct CompositeManifest
+  getter steps : Array(CompositeStep)
+  getter outputs : Hash(String, String)
+
+  def initialize(@steps : Array(CompositeStep), @outputs : Hash(String, String))
+  end
+
+  pub def self.load_from_dir(dir : String) : CompositeManifest | CompositeError | IOError
+    yml = Path[dir, "action.yml"].to_s
+    yaml = Path[dir, "action.yaml"].to_s
+    path = File.exists?(yml) ? yml : yaml
+    text = File.read?(path)!
+    document = YAML.parse?(text)
+    return CompositeError.new("invalid composite action metadata in #{path}") if document.nil?
+    root = document.as_h?
+    return CompositeError.new("composite action metadata must be a mapping in #{path}") if root.nil?
+    runs = field(root, "runs")
+    run_map = runs ? runs.as_h? : nil
+    return CompositeError.new("composite action missing runs mapping in #{path}") if run_map.nil?
+    steps_val = field(run_map, "steps")
+    steps_arr = steps_val ? steps_val.as_a? : nil
+    return CompositeError.new("composite action missing runs.steps in #{path}") if steps_arr.nil?
+    steps = [] of CompositeStep
+    steps_arr.each do |item|
+      step = item.as_h?
+      return CompositeError.new("composite action step must be a mapping in #{path}") if step.nil?
+      step.each do |k, _|
+        key = k.as_s? || ""
+        unless ["id", "name", "if", "run", "shell", "working-directory", "uses", "with", "env", "continue-on-error"].includes?(key)
+          return CompositeError.new("unsupported composite step field '#{key}' in #{path}")
+        end
+      end
+      run = scalar_field(step, "run")
+      uses = scalar_field(step, "uses")
+      if run.empty? == uses.empty?
+        return CompositeError.new("composite step must have exactly one of run or uses in #{path}")
+      end
+      shell = scalar_field(step, "shell")
+      if !run.empty? && shell.empty?
+        return CompositeError.new("composite run step requires shell in #{path}")
+      end
+      inputs = scalar_map(field(step, "with"), "with", path)!
+      environment = scalar_map(field(step, "env"), "env", path)!
+      steps << CompositeStep.new(scalar_field(step, "id"), scalar_field(step, "name"),
+        scalar_field(step, "if"), run, shell, scalar_field(step, "working-directory"),
+        uses, inputs, environment, scalar_field(step, "continue-on-error"))
+    end
+    outputs = {} of String => String
+    if val = field(root, "outputs")
+      map = val.as_h?
+      return CompositeError.new("composite outputs must be a mapping in #{path}") if map.nil?
+      map.each do |key, definition|
+        name = key.as_s?
+        detail = definition.as_h?
+        return CompositeError.new("invalid composite output in #{path}") if name.nil? || detail.nil?
+        value = field(detail, "value")
+        return CompositeError.new("composite output #{name} missing value in #{path}") if value.nil?
+        output = scalar(value)
+        return CompositeError.new("composite output #{name} is not scalar in #{path}") if output.nil?
+        outputs[name] = output
+      end
+    end
+    CompositeManifest.new(steps, outputs)
+  end
+end
+
+private def field(map : Hash(Std::Yaml::Any, Std::Yaml::Any), name : String) : Std::Yaml::Any?
+  map.each do |key, value|
+    return value if key.as_s? == name
+  end
+  nil
+end
+
+private def scalar(value : Std::Yaml::Any) : String?
+  return value.as_s? if value.as_s?
+  b = value.as_bool?
+  return b ? "true" : "false" unless b.nil?
+  if n = value.as_i?
+    return n.to_s
+  end
+  if n = value.as_f?
+    return n.to_s
+  end
+  nil
+end
+
+private def scalar_field(map : Hash(Std::Yaml::Any, Std::Yaml::Any), name : String) : String
+  value = field(map, name)
+  value ? (scalar(value) || "") : ""
+end
+
+private def scalar_map(value : Std::Yaml::Any?, label : String, path : String) : Hash(String, String) | CompositeError
+  result = {} of String => String
+  return result if value.nil?
+  map = value.as_h?
+  return CompositeError.new("composite #{label} must be a mapping in #{path}") if map.nil?
+  map.each do |key, item|
+    name = key.as_s?
+    text = scalar(item)
+    return CompositeError.new("composite #{label} entries must be scalar in #{path}") if name.nil? || text.nil?
+    result[name] = text
+  end
+  result
+end

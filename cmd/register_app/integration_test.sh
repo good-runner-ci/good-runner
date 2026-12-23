@@ -24,7 +24,7 @@ case "$1 $2" in
     fi ;;
   'variable set') printf '%s\n' "$3" >>"$FAKE_ACTIONS" ;;
   'api /apps/goodrunner-app')
-    if [[ "${FAKE_EXISTING:-}" == 1 ]]; then echo 123; else echo 'HTTP 404' >&2; exit 1; fi ;;
+    if [[ "${FAKE_EXISTING:-}" == 1 ]]; then echo '{"id":123,"owner":{"login":"good-runner-ci"}}'; else echo 'HTTP 404' >&2; exit 1; fi ;;
   *) exit 1 ;;
 esac
 EOF
