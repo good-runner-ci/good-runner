@@ -209,6 +209,7 @@ pub class FakeDriver
   getter reaped_ids : Array(String)
   property fail_probe : Bool
   property fail_start : Bool
+  property fail_reap : Bool = false
   property behavior : FakeGuestBehavior
   property job_delay_ms : Int32
   @group : IyiGroup?
@@ -264,6 +265,7 @@ impl Driver for FakeDriver
   end
 
   def reap(live : Array(String)) : Int32 | SandboxError
+    return SandboxError.new("fake reap failed") if @fail_reap
     return 0 unless Dir.exists?(@state_dir)
     live_set = {} of String => Bool
     live.each { |id| live_set[id] = true }
