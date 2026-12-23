@@ -38,6 +38,8 @@ def watch_logs(g : IyiGroup, logs : ChildProcess) : Nil
         progress("guest log: network setup failed")
       elsif line.includes?("panic:")
         progress("guest log: runtime panic")
+      elsif line.starts_with?("diag-proxy:")
+        progress(line.strip)
       elsif line.starts_with?("job log upload failed:")
         progress("guest log: #{line.strip}")
       end
