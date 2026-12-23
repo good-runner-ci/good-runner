@@ -10,7 +10,7 @@
 <p class="note caution">good-runner can’t start VMs on <%= system.name %> yet. You can add the machine now, but it gets no jobs until it can.</p>
 <% end -%>
 <ol class="do">
-  <li><div><h2>Run these on the new machine</h2><p>There is no installer yet, so this builds good-runner from source with <a href="https://github.com/iyilang/iyi/releases/tag/v0.22.0">iyi 0.22.0</a>.</p>
+  <li><div><h2>Run these on the new machine</h2><p>These commands build good-runner from source with <a href="https://github.com/iyilang/iyi/releases/tag/v0.22.0">iyi 0.22.0</a>. <a href="https://github.com/good-runner-ci/good-runner/releases">Release packages</a> are also available.</p>
     <div class="cmd"><code><%= build %></code></div><div class="cmd"><code><%= enrol %></code></div>
     <button type="button" class="btn plain" data-copy="<%= build %>&#10;<%= enrol %>" data-said="Both commands copied">Copy both</button></div>
     <div class="screen"><p>$ <%= system.binary %> enrol</p><p>Open: <%= base_url %>/enrol?code=KWDR-7Q4M</p><p>User code:</p><b>KWDR-7Q4M</b><p>Key fingerprint: 2c97 f06b 8e14 d3a5 610f</p><small>Example of what it prints</small></div></li>
