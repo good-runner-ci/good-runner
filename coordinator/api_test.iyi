@@ -8,8 +8,23 @@ import std/socket::{IyiSocket}
 import std/time::{Time}
 import web/iyi_web/context::{Context}
 import web/iyi_web/harness::{http_request}
-import coordinator/api::{GoogleOidcTickVerifier}
+import coordinator/api::{GoogleOidcTickVerifier, release_for_platform}
 import coordinator/test_kms::{LocalRsaSigner}
+
+test "release metadata is selected by machine platform and absent when unset" do
+  assert release_for_platform("", "linux", "x64").nil?
+  raw = %({"linux-x64":{"version":"1.2.3","url":"https://example.test/bin","sha256":"abc","signature":"sig"}})
+  update = release_for_platform(raw, "linux", "x64")
+  assert !update.nil?
+  if update
+    assert update.version == "1.2.3"
+    assert update.url == "https://example.test/bin"
+    assert update.sha256 == "abc"
+    assert update.signature == "sig"
+  end
+  assert release_for_platform(raw, "macos", "arm64").nil?
+  assert release_for_platform(%({"linux-x64":{"version":"1"}}), "linux", "x64").nil?
+end
 
 def b64url(text : String) : String
   encoded = Base64.urlsafe_encode(text)

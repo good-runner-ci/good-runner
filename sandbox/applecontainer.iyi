@@ -5,7 +5,7 @@ import std/dir::{Dir}
 import std/file_utils::{FileUtils}
 import std/json::{Any, JSON}
 import std/path::{Path}
-import std/process::{Process, ProcessResult}
+import std/process::{Process, ProcessError, ProcessResult}
 import std/random::{Random}
 import std/socket::{IyiSocket, SocketError}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
@@ -245,7 +245,8 @@ impl Driver for AppleContainerDriver
         SandboxError.new("apple container not running: #{msg}")
       in Cancelled
         SandboxError.new("apple container probe cancelled")
-      in Error
+      in ProcessError
+        return [] of String if res.not_found?
         SandboxError.new("apple container unavailable: #{res.message}")
       end
     {% end %}

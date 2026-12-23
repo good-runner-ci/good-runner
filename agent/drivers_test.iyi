@@ -4,9 +4,11 @@ import std/dir::{Dir}
 import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
-import sandbox/driver::{Driver}
-import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease, Limits}
+import sandbox/driver::{Driver, SandboxError}
+import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease, LeaseState, Limits}
 import agent/drivers::{DriverPolicyError, DriverRegistry}
+import agent/loop::{AgentError, RunnerAgent}
+import agent/state::{PersistedLease, StateStore}
 import agent/image::{ImageError, validate_lease_image}
 import agent/stub::{FakeDriver, make_temp_dir}
 
@@ -64,6 +66,26 @@ test "probes offers, enforces bare-metal opt-in, and selects drivers by priority
   assert picked_host.is_a?(Driver)
 
   FileUtils.rm_rf(tmp)
+end
+
+test "recovery skips unavailable drivers and preserves errors from available drivers" do
+  tmp = make_temp_dir("drv_unavailable")
+  defer FileUtils.rm_rf(tmp)
+  unavailable = FakeDriver.new(Path[tmp, "unavailable"].to_s, "unavailable", [] of String)
+  unavailable.fail_reap = true
+  available = FakeDriver.new(Path[tmp, "available"].to_s, "available", ["linux-arm64"])
+  reg = DriverRegistry.new
+  reg.register(unavailable)
+  reg.register(available)
+  assert reg.reap_all([] of String) == 0
+  available.fail_reap = true
+  assert reg.reap_all([] of String).is_a?(SandboxError)
+  store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, "http://127.0.0.1:1", "test").or_panic
+  _ = store.upsert_active_lease(PersistedLease.new("lease", "available", "linux", "arm64", "vm", LeaseState::Running, 1_i64))
+  agent = RunnerAgent.new(store, reg)
+  assert agent.startup_recover.is_a?(AgentError)
+  assert store.state.active_leases.size == 1
+  assert store.state.pending_reports.empty?
 end
 
 test "reap_all removes non-live sandbox markers across drivers and validates image digest" do

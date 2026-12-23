@@ -113,6 +113,8 @@ pub struct SyncMachineContext
   getter offers_json : String
   getter seq : Int64
   getter slots : Int32
+  getter host_os : String
+  getter host_arch : String
 
   def initialize(
     @machine_id : String,
@@ -127,6 +129,8 @@ pub struct SyncMachineContext
     @offers_json : String,
     @seq : Int64,
     @slots : Int32 = 1,
+    @host_os : String = "",
+    @host_arch : String = "",
   )
   end
 end
@@ -494,18 +498,18 @@ pub class Store
       row = conn.query_one?(
         "SELECT m.id, m.account_id, m.public_key, m.last_seq, m.state, m.paused, " \
         "GREATEST(1, m.use_cpus / m.slots), GREATEST(1, m.use_memory_mb / m.slots), GREATEST(1, m.use_disk_mb / m.slots), " \
-        "m.bare_metal_accepted_at, m.apple_notice_version, a.login, a.status, m.slots " \
+        "m.bare_metal_accepted_at, m.apple_notice_version, a.login, a.status, m.slots, m.os, m.arch " \
         "FROM machines m JOIN accounts a ON a.id = m.account_id " \
         "WHERE m.id = $1 FOR UPDATE OF m",
         header.machine_id,
-        as: Tuple(String, String, String, Int64, String, Bool, Int32, Int32, Int32, Time?, Int32, String, String, Int32)
+        as: Tuple(String, String, String, Int64, String, Bool, Int32, Int32, Int32, Time?, Int32, String, String, Int32, String, String)
       )!
       if row.nil?
         outcome = SyncAuthFailure.new(SyncAuthKind::Unauthorized, "unknown machine")
         next
       end
 
-      mach_id, acc_id, pub_b64, last_seq, mach_state, paused, cpus, mem_mb, disk_mb, bare_metal_at, apple_ver, acc_login, acc_status, slots = row
+      mach_id, acc_id, pub_b64, last_seq, mach_state, paused, cpus, mem_mb, disk_mb, bare_metal_at, apple_ver, acc_login, acc_status, slots, host_os, host_arch = row
       raw_key = decode_public_key(pub_b64)
       if raw_key.is_a?(SignError)
         outcome = SyncAuthFailure.new(SyncAuthKind::Unauthorized, "invalid stored public key")
@@ -598,7 +602,9 @@ pub class Store
         apple_ver,
         offers_json,
         header.seq,
-        slots
+        slots,
+        host_os,
+        host_arch
       )
     end
     if tx_err.is_a?(DBError)
