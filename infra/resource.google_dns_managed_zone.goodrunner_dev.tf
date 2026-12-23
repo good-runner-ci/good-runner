@@ -1,6 +1,6 @@
 resource "google_dns_managed_zone" "goodrunner_dev" {
   project     = var.project_id
-  name        = "good-runner-ci"
+  name        = "goodrunner-dev"
   dns_name    = "goodrunner.dev."
   description = "Public DNS zone for goodrunner.dev."
   visibility  = "public"
