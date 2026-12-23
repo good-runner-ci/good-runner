@@ -278,8 +278,11 @@ struct GoodRunnerVZ {
             {
                 throw fail("helper did not stop")
             }
-        } else if kill(pid, 0) == 0 || errno != ESRCH {
-            throw fail("cannot verify helper process identity")
+        } else {
+            let inspectionError = errno
+            if inspectionError != ESRCH && (kill(pid, 0) == 0 || errno != ESRCH) {
+                throw fail("cannot verify helper process identity")
+            }
         }
         if fm.fileExists(atPath: sockets.path) { try fm.removeItem(at: sockets) }
         if fm.fileExists(atPath: run.path) { try fm.removeItem(at: run) }

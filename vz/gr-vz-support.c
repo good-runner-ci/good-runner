@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/proc.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -34,6 +35,10 @@ int gr_process_started(int pid, uint64_t *seconds, uint64_t *microseconds) {
   int n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info));
   if (n != (int)sizeof(info))
     return -1;
+  if (info.pbi_status == SZOMB) {
+    errno = ESRCH;
+    return -1;
+  }
   *seconds = info.pbi_start_tvsec;
   *microseconds = info.pbi_start_tvusec;
   return 0;
