@@ -168,6 +168,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           docker run --rm --isolation=hyperv --network none good-runner-win:canary cmd /c "pwsh -v && git --version && node -v && bash --version && C:\gr\gr-engine.exe relay"
           if ($LASTEXITCODE -ne 3) { throw "engine did not print its relay usage (exit $LASTEXITCODE)" }
+          exit 0
       - name: Serve one job in the sandbox
         shell: bash
         env:
