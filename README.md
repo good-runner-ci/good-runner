@@ -77,6 +77,8 @@ The aim is for every kind of machine to run jobs for its own system, and Linux j
 | `macos-arm64` | Planned | Mac with Apple silicon | macOS VM |
 | `windows-x64` | Planned | Windows Pro PC | Windows container, isolated by Hyper-V |
 
+Intel Macs are not supported yet. The Mac release requires Apple silicon.
+
 A machine only runs jobs without a sandbox if its owner turns that on.
 
 ### What the engine can run
@@ -131,7 +133,7 @@ iyi build cmd/gr_engine/main.iyi -o /tmp/gr-engine       # the engine that runs 
 iyi build cmd/coordinator/main.iyi -o /tmp/coordinator   # the hosted service
 ```
 
-`/tmp/good-runner --help` lists the agent's commands. It has no service to enrol with yet.
+`/tmp/good-runner --help` lists the agent's commands. To run jobs in a VM, the agent also needs the signed `images.manifest` and `images.manifest.sig` from a release beside its executable. The manifest contains the immutable guest image digests configured by the repository's `LINUX_ARM64_IMAGE` and `LINUX_X64_IMAGE` variables. Changing either variable requires a new release and updated agent manifests before machines can accept the new image.
 
 Before sending a change, check its formatting:
 

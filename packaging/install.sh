@@ -3,6 +3,10 @@
 set -eu
 
 if [ "$(id -u)" -eq 0 ]; then echo 'Run as the donating user, not root.' >&2; exit 1; fi
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" != arm64 ]; then
+  echo 'Intel Macs are not supported yet. An Apple silicon Mac is required.' >&2
+  exit 1
+fi
 : "${HOME:?HOME is required}"
 user=$(id -un)
 case "$user" in *[!a-zA-Z0-9_.-]*|'') echo 'Unsupported account name.' >&2; exit 1;; esac
