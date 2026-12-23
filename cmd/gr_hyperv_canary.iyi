@@ -1,84 +1,165 @@
 # Boots the Hyper-V Linux guest through the donor driver, connects the pool of
-# hvsock connections a job uses, and checks reap and destroy. CI only.
+# hvsock connections a job uses, and checks reap and destroy. Given a JIT
+# configuration on stdin it runs that one GitHub job through the production
+# egress relay instead. CI only.
+@[Unsafe("copies the guest's greeting bytes into a string")]
 module cmd/gr_hyperv_canary
 
 import std/env::{ENV}
-import std/file::{File}
+import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
-import sandbox/driver::{Driver, SandboxError, Spec}
+import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import sandbox/egress::{HostEgress}
 import sandbox/hyperv::{HyperVDriver}
-import wire/lease::{Limits}
+import wire/lease::{Lease, Limits}
 
 def progress(message : String) : Nil
-  out = File.open?("CON", "a")
-  if out.is_a?(Std::File::FileIO)
-    _ = out.write?("#{message}\n")
-    _ = out.close?
-  else
-    puts message
-  end
+  STDERR.puts(message)
 end
 
-state = ENV["GR_HV_STATE"]? || ""
-if state.empty?
-  progress("missing GR_HV_STATE")
-  exit 1
+def required(name : String) : String
+  value = ENV[name]? || ""
+  if value.empty?
+    progress("missing #{name}")
+    exit 1
+  end
+  value
 end
+
+# Dials until the guest is up; hvsock refuses until the engine listens.
+def connect(sandbox : Sandbox) : IyiSocket?
+  attempts = 0
+  last = ""
+  while attempts < 600
+    dialed = sandbox.dial
+    case dialed
+    in IyiSocket
+      return dialed
+    in SocketError
+      last = dialed.message
+      attempts = attempts + 1
+      _ = sleep(200)
+    in Cancelled
+      break
+    end
+  end
+  progress("no connection to the guest; last error: #{last}")
+  nil
+end
+
+# The guest greets one pool connection first; it must arrive over hvsock.
+def greeted?(sockets : Array(IyiSocket)) : Bool
+  buf = Bytes.new(4096)
+  30.times do
+    sockets.each do |sock|
+      sock.read_timeout_ms = 100
+      n = sock.read(buf)
+      next unless n.is_a?(Int32) && n > 0
+      line = String.new(n) { |dst| dst.copy_from(buf.to_unsafe, n) }
+      progress("guest said: #{line.strip}")
+      return line.includes?("hello")
+    end
+  end
+  false
+end
+
+def pool_checks(driver : Driver, lease : String) : Int32
+  sandbox = driver.start(Spec.new(lease, "linux", "x64", "vm", "canary@sha256:0", Limits.new(2, 4096, 20480, 1200)))
+  if sandbox.is_a?(SandboxError)
+    progress("start failed: #{sandbox.message}")
+    return 1
+  end
+  sockets = [] of IyiSocket
+  while sockets.size < 8
+    sock = connect(sandbox)
+    break unless sock
+    sockets << sock
+    progress("guest pool connection #{sockets.size}/8")
+  end
+  failures = 0
+  failures = failures + 1 if sockets.size != 8
+  unless greeted?(sockets)
+    progress("the guest's greeting did not arrive")
+    failures = failures + 1
+  end
+  sockets.each { |socket| socket.close }
+  reaped = driver.reap([lease])
+  if reaped.is_a?(SandboxError) || !sandbox.running?
+    progress("reap removed or lost the live VM: #{reaped.is_a?(SandboxError) ? reaped.message : "not running"}")
+    failures = failures + 1
+  end
+  destroyed = sandbox.destroy
+  if destroyed.is_a?(SandboxError)
+    progress("destroy failed: #{destroyed.message}")
+    failures = failures + 1
+  end
+  orphan = driver.start(Spec.new("canary-orphan", "linux", "x64", "vm", "canary@sha256:0", Limits.new(2, 2048, 20480, 1200)))
+  if orphan.is_a?(SandboxError)
+    progress("orphan start failed: #{orphan.message}")
+    failures = failures + 1
+  else
+    removed = driver.reap([] of String)
+    if removed.is_a?(SandboxError) || removed != 1 || orphan.running?
+      progress("reap did not remove the orphan")
+      failures = failures + 1
+    end
+  end
+  failures
+end
+
+def run_job(driver : Driver, lease_id : String, jit : String) : Int32
+  observed = required("GR_HV_OBSERVED_IP")
+  test_host = required("GR_HV_TEST_HOST")
+  test_lan = required("GR_HV_TEST_LAN")
+  repo = required("GR_HV_REPO")
+  egress = HostEgress.new(->(ip : String, port : Int32, reason : String) do
+    if port == 80 && ip == test_host && (reason.includes?("non-global") || reason.includes?("inside host interface subnet"))
+      progress("egress denied host: #{reason}")
+    end
+    if port == 80 && ip == test_lan && (reason.includes?("non-global") || reason.includes?("inside host interface subnet"))
+      progress("egress denied lan: #{reason}")
+    end
+    if port == 80 && ip == "169.254.169.254" && reason.includes?("non-global")
+      progress("egress denied metadata: #{reason}")
+    end
+    if port == 25 && ip == "1.1.1.1" && reason.includes?("only TCP 80 and 443")
+      progress("egress denied port25: #{reason}")
+    end
+  end)
+  unless egress.update_observed_ip(observed)
+    progress("unable to establish a safe egress policy")
+    return 1
+  end
+  limits = Limits.new(2, 4096, 20480, 1200)
+  lease = Lease.new(lease_id, repo, "linux", "x64", "vm", "canary@sha256:0", jit, "2.339.0", 0_i64, limits)
+  sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))
+  if sandbox.is_a?(SandboxError)
+    progress("sandbox start failed: #{sandbox.message}")
+    return 1
+  end
+  stop_ch = Channel(Bool).new(1)
+  outcome = run_guest_session(lease, sandbox, stop_ch, egress) do |event|
+    progress("guest event: #{event.ev}")
+  end
+  progress("guest session ended: #{outcome.kind}, #{outcome.detail || ""}")
+  destroyed = sandbox.destroy
+  if destroyed.is_a?(SandboxError)
+    progress("sandbox cleanup failed: #{destroyed.message}")
+    return 1
+  end
+  outcome.kind == GuestSessionOutcomeKind::Completed ? 0 : 1
+end
+
+state = required("GR_HV_STATE")
 driver = HyperVDriver.new(state, "canary")
 offered = driver.probe
 if offered.is_a?(SandboxError) || !offered.includes?("linux-x64")
   progress("the driver offers no linux-x64: #{offered.is_a?(SandboxError) ? offered.message : "nothing"}")
   exit 1
 end
-lease = "canary-#{ENV["GITHUB_RUN_ID"]? || "local"}"
-sandbox = driver.start(Spec.new(lease, "linux", "x64", "vm", "canary@sha256:0", Limits.new(2, 4096, 20480, 1200)))
-if sandbox.is_a?(SandboxError)
-  progress("start failed: #{sandbox.message}")
-  exit 1
-end
-sockets = [] of IyiSocket
-last = ""
-attempts = 0
-while sockets.size < 8 && attempts < 600
-  dialed = sandbox.dial
-  case dialed
-  in IyiSocket
-    sockets << dialed
-    progress("guest pool connection #{sockets.size}/8")
-  in SocketError
-    last = dialed.message
-    attempts = attempts + 1
-    _ = sleep(200)
-  in Cancelled
-    break
-  end
-end
-sockets.each { |socket| socket.close }
-failures = 0
-if sockets.size != 8
-  progress("only #{sockets.size} connections; last error: #{last}")
-  failures = failures + 1
-end
-reaped = driver.reap([lease])
-if reaped.is_a?(SandboxError) || !sandbox.running?
-  progress("reap removed or lost the live VM: #{reaped.is_a?(SandboxError) ? reaped.message : "not running"}")
-  failures = failures + 1
-end
-destroyed = sandbox.destroy
-if destroyed.is_a?(SandboxError)
-  progress("destroy failed: #{destroyed.message}")
-  failures = failures + 1
-end
-orphan = driver.start(Spec.new("canary-orphan", "linux", "x64", "vm", "canary@sha256:0", Limits.new(2, 2048, 20480, 1200)))
-if orphan.is_a?(SandboxError)
-  progress("orphan start failed: #{orphan.message}")
-  failures = failures + 1
-else
-  removed = driver.reap([] of String)
-  if removed.is_a?(SandboxError) || removed != 1 || orphan.running?
-    progress("reap did not remove the orphan")
-    failures = failures + 1
-  end
-end
+jit = (ENV["GR_HV_JIT"]? || "").strip
+lease = "canary-#{ENV["GITHUB_RUN_ID"]? || "local"}-#{ENV["GITHUB_RUN_ATTEMPT"]? || "1"}"
+failures = jit.empty? ? pool_checks(driver, lease) : run_job(driver, lease, jit)
 progress(failures == 0 ? "Hyper-V canary passed" : "Hyper-V canary failed")
 exit(failures == 0 ? 0 : 1)

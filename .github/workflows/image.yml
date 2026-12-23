@@ -273,9 +273,12 @@ jobs:
   hyperv-canary:
     name: Hyper-V Linux guest canary
     if: github.event_name == 'pull_request'
-    needs: [image, hyperv-kernel]
+    needs: [image, hyperv-kernel, canary-config]
     runs-on: windows-2022
     timeout-minutes: 30
+    permissions:
+      actions: write
+      contents: read
     env:
       IYI_VERSION: 0.22.0
     steps:
@@ -324,6 +327,18 @@ jobs:
           $left = @(Get-VM | Where-Object { $_.Name.StartsWith('grhv-') })
           if ($left.Count -ne 0) { Write-Error "VMs remain: $($left.Name -join ', ')"; exit 1 }
           exit $code
+      - name: Run a real job
+        if: needs.canary-config.outputs.hyperv == 'true'
+        shell: pwsh
+        env:
+          GR_HV_STATE: ${{ runner.temp }}\hv
+          GR_HV_JIT: ${{ secrets.GR_HV_JIT }}
+          GR_HV_LABEL: ${{ secrets.GR_HV_LABEL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/hyperv-hosted.ps1
+          $left = @(Get-VM | Where-Object { $_.Name.StartsWith('grhv-') })
+          if ($left.Count -ne 0) { Write-Error "VMs remain: $($left.Name -join ', ')"; exit 1 }
 
   canary-config:
     name: Check Firecracker canary configuration
@@ -331,6 +346,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       enabled: ${{ steps.config.outputs.enabled }}
+      hyperv: ${{ steps.config.outputs.hyperv }}
     steps:
       - name: Check canary configuration
         id: config
@@ -338,12 +354,19 @@ jobs:
         env:
           GR_FC_JIT: ${{ secrets.GR_FC_JIT }}
           GR_FC_LABEL: ${{ secrets.GR_FC_LABEL }}
+          GR_HV_JIT: ${{ secrets.GR_HV_JIT }}
+          GR_HV_LABEL: ${{ secrets.GR_HV_LABEL }}
         run: |
           if [ -n "$GR_FC_JIT" ] && [ -n "$GR_FC_LABEL" ]; then
             echo 'enabled=true' >> "$GITHUB_OUTPUT"
           else
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
-            echo 'Canary not configured for this run.'
+            echo 'Firecracker canary not configured for this run.'
+          fi
+          if [ -n "$GR_HV_JIT" ] && [ -n "$GR_HV_LABEL" ]; then
+            echo 'hyperv=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'hyperv=false' >> "$GITHUB_OUTPUT"
           fi
 
   canary-build:
