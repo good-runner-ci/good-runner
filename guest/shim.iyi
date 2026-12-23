@@ -568,7 +568,6 @@ pub class GuestShim
     end
     ip = ipv4_literal?(target.host) ? target.host : resolve_a(target.host)
     host_sock = ip ? claim_and_open_tcp(ip, target.port) : nil
-    STDERR.puts("diag-proxy: #{head.split(' ')[0]} #{target.host}:#{target.port} #{ip || "unresolved"} #{host_sock ? "ok" : "failed"}")
     if host_sock.nil?
       _ = client.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
       return

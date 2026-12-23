@@ -19,8 +19,11 @@ RUN function Get-Pinned($url, $sha, $out) { Invoke-WebRequest -UseBasicParsing -
 RUN certutil -generateSSTFromWU C:\roots.sst; if ($LASTEXITCODE) { throw 'cannot fetch roots' }; `
     certutil -addstore -f Root C:\roots.sst | Out-Null; if ($LASTEXITCODE) { throw 'cannot add roots' }; `
     Remove-Item C:\roots.sst
-# Schannel (curl.exe, git) checks revocation over WinHTTP, which ignores the proxy
-# environment variables. Point it at the guest's proxy.
-RUN netsh winhttp set proxy proxy-server='127.0.0.1:3128' bypass-list='localhost;127.0.0.1'
+# Schannel cannot check revocation with no network card: Windows reports the server
+# offline without trying. Use OpenSSL for git, as the Linux image does, and tell the
+# system curl.exe to skip the check it cannot perform.
+RUN git config --system http.sslBackend openssl; if ($LASTEXITCODE) { throw 'cannot configure git' }; `
+    New-Item -ItemType Directory C:\gr\etc | Out-Null; Set-Content -Path C:\gr\etc\.curlrc -Value 'ssl-no-revoke'; `
+    [Environment]::SetEnvironmentVariable('CURL_HOME', 'C:\gr\etc', 'Machine')
 
 COPY .build/ C:/gr/
