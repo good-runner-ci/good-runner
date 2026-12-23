@@ -719,6 +719,7 @@ pub def run_job(
         completed_at = Time.utc.to_rfc3339(3)
         conc = post_failed ? "failed" : "succeeded"
         twirp_c = post_failed ? CONCLUSION_FAILURE : CONCLUSION_SUCCESS
+        job_status = JobStatus::Failed if post_failed && job_status == JobStatus::Succeeded
         record_step_completion(results, msg, post_id, step_num, pe.display_name, "repository", pe.action_name, pe.ref, "completed", conc, twirp_c, started_at, completed_at, post_lines, post_anns, step_results, job_log_lines, masker)
         step_num = step_num + 1
       end
@@ -726,6 +727,28 @@ pub def run_job(
 
     _ = stop_renew_ch.send(true)
     _ = stop_renew_ch.close
+  end
+
+  outputs = {} of String => VariableValue
+  if output_token = msg.job_outputs
+    output_ctx = rebuild_eval_status(eval_ctx, job_status)
+    evaluated = output_token.eval_string_map(output_ctx, case_sensitive: true)
+    if evaluated.is_a?(Error)
+      message = "failed to evaluate job outputs: #{evaluated.message}"
+      job_log_lines << message
+      job_annotations << AnnotationRecord.new("failure", message)
+      job_status = JobStatus::Failed if job_status == JobStatus::Succeeded
+    else
+      evaluated.each do |name, value|
+        if value.empty?
+          job_log_lines << "Skip output '#{name}' since it is empty"
+        elsif masker.mask(value) != value
+          job_log_lines << "Skip output '#{name}' since it may contain a secret"
+        else
+          outputs[name] = VariableValue.new(value, false)
+        end
+      end
+    end
   end
 
   if rc = results
@@ -739,7 +762,6 @@ pub def run_job(
                      in .failed?    then "failed"
                      in .cancelled? then "canceled"
                      end
-  outputs = {} of String => VariableValue
   comp = RunServiceClient.complete_job(
     vss_url,
     job_token,
@@ -905,6 +927,9 @@ private def build_step_env(
       end
       if msg.var_bool?("actions_uses_cache_service_v2")
         env["ACTIONS_CACHE_SERVICE_V2"] = "True"
+      end
+      if cache_mode = msg.var("actions_cache_mode")
+        env["ACTIONS_CACHE_MODE"] = cache_mode unless cache_mode.empty?
       end
     end
   end
