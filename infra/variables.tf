@@ -83,6 +83,12 @@ variable "linux_x64_image" {
   default     = ""
 }
 
+variable "windows_x64_image" {
+  description = "Digest-pinned Windows x64 job image; empty disables Windows container leases."
+  type        = string
+  default     = ""
+}
+
 variable "macos_arm64_image" {
   description = "Digest-pinned macOS arm64 recipe; empty disables macOS leases."
   type        = string

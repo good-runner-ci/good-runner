@@ -15,12 +15,14 @@ pub struct SchedulerConfig
   getter linux_arm64_image : String
   getter linux_x64_image : String
   getter macos_arm64_image : String
+  getter windows_x64_image : String
 
   def initialize(
     @runner_version : String,
     @linux_arm64_image : String,
     @linux_x64_image : String,
     @macos_arm64_image : String = "",
+    @windows_x64_image : String = "",
   )
   end
 
@@ -31,6 +33,9 @@ pub struct SchedulerConfig
     end
     if os == "linux" && arch == "x64"
       return @linux_x64_image
+    end
+    if os == "windows" && arch == "x64"
+      return @windows_x64_image
     end
     if os == "macos" && arch == "arm64"
       return @macos_arm64_image
@@ -89,7 +94,7 @@ pub class Scheduler
     attempts = 0
     while leases.size < limit && attempts < limit + 2
       attempts = attempts + 1
-      claimed = @store.claim_next_lease(ctx, now, !@config.macos_arm64_image.empty?)!
+      claimed = @store.claim_next_lease(ctx, now, !@config.macos_arm64_image.empty?, !@config.windows_x64_image.empty?)!
       break if claimed.nil?
 
       unless claimed.approved_lease

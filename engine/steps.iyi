@@ -753,7 +753,11 @@ pub def run_job(
 
   if rc = results
     lines_to_upload = job_log_lines.empty? ? ["Job completed."] : job_log_lines
-    _ = rc.upload_job_logs(msg.plan_id, msg.job_id, lines_to_upload)
+    uploaded = rc.upload_job_logs(msg.plan_id, msg.job_id, lines_to_upload)
+    if uploaded.is_a?(Error)
+      # Cut at the query: a signed blob URL carries its credential there.
+      STDERR.puts("job log upload failed: #{uploaded.message.split('?')[0]}")
+    end
     rc.close_feed
   end
 

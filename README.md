@@ -75,7 +75,9 @@ The aim is for every kind of machine to run jobs for its own system, and Linux j
 | `linux-x64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51253716417) | Linux PC with KVM | Linux VM, through Firecracker |
 | `linux-x64` | Planned | Windows Pro PC | Linux VM, through Hyper-V |
 | `macos-arm64` | **Built.** One [hosted VM job](https://github.com/good-runner-ci/good-runner/actions/runs/51401199473) has passed | Mac with Apple silicon, macOS 27 or later | Donor-built macOS VM, after accepting the Apple license warning and choosing repos |
-| `windows-x64` | Planned | Windows Pro PC | Windows container, isolated by Hyper-V |
+| `windows-x64` | **Built, not yet released.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51442091404) on a hosted runner | Windows 10 or 11 Pro, Enterprise or Education, with Docker in Windows containers mode | Windows Server Core container, isolated by Hyper-V, with no network card |
+
+A Windows container job reaches the network only through an HTTP proxy inside the container, set in `HTTP_PROXY` and `HTTPS_PROXY`. git, curl, Node and PowerShell use it. A tool that ignores those variables gets no network. Certificate revocation isn't checked there, as it isn't in the Linux sandboxes. Microsoft licenses these containers on desktop Windows for test and development only, so they are for builds and tests, not releases.
 
 Intel Macs are not supported yet. The Mac release requires Apple silicon.
 

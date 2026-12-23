@@ -239,7 +239,7 @@ Jobs also see the donor's public IP address. The donor UI states this.
 | 3 | `host` (bare metal, opt-in) | macOS, Windows, Linux | Native | GitHub-hosted macOS, Windows and Linux runners |
 | 4 | `hyperv` (HCS, hvsock) | Windows Pro+ | Linux x64 | Hosted Windows runner. Nested Hyper-V there is [INFERENCE]; spike it first |
 | 5 | `vz` macOS guest | Apple silicon | macOS | Needs a rented or donated Mac. Hosted arm64 Macs have no hypervisor |
-| 6 | `wincontainer` (Hyper-V-isolated Windows container) | Windows Pro, Enterprise, Education | Windows x64 | Hosted Windows runner can build the image; Hyper-V isolation there is [INFERENCE] |
+| 6 | `wincontainer` (Hyper-V-isolated Windows container) | Windows Pro, Enterprise, Education | Windows x64 | Hosted `windows-2022` runner: a real job in a Hyper-V container (`scripts/path-windows.sh`) |
 
 No gVisor or QEMU fallback in this plan.
 
@@ -250,6 +250,8 @@ No gVisor or QEMU fallback in this plan.
 | Linux | Linux, `firecracker` | the same |
 | macOS | macOS VM, `vz` | Linux container, `applecontainer` |
 | Windows | Windows container, `wincontainer` | Linux VM, `hyperv` |
+
+`wincontainer` has no network card, so its transport differs from the VM drivers. The host runs one bridge per job that pipes each `dial` through `docker exec -i` into `gr-engine relay`, and the guest serves `gr-guest/1` on loopback. There is no packet redirect: the guest runs an HTTP CONNECT proxy, set in `HTTP_PROXY`/`HTTPS_PROXY`, that resolves names through the host, so the host's egress policy decides every dial and tools that ignore the proxy get no network. Windows cannot check certificate revocation without a network card, so the image uses OpenSSL for git and `ssl-no-revoke` for the system curl, matching what the Linux guest does.
 
 `wincontainer` replaces Windows Sandbox, which runs only one instance. Microsoft's container base image terms allow these containers on a client edition of Windows "for test or development purposes only", so donated client machines run builds and tests, not production deploys or releases. A container has no desktop or GUI, and the build tools are part of the image. Windows Home cannot run it.
 

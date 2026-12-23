@@ -85,6 +85,11 @@ resource "google_cloud_run_v2_service" "coordinator" {
       }
 
       env {
+        name  = "GOOD_RUNNER_WINDOWS_X64_IMAGE"
+        value = var.windows_x64_image
+      }
+
+      env {
         name  = "CLOUD_SQL_CONNECTION_NAME"
         value = google_sql_database_instance.postgres.connection_name
       }

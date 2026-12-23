@@ -9,7 +9,7 @@ on:
         required: false
         type: choice
         default: path
-        options: [path, local-action, live-console, timeout, annotations, expressions, composite, hashfiles, e3, macos]
+        options: [path, local-action, live-console, timeout, annotations, expressions, composite, hashfiles, e3, macos, wincontainer]
       label:
         description: JIT runner label (defaults to good-runner/linux-arm64/<run_id>)
         required: false
@@ -126,6 +126,128 @@ jobs:
     permissions:
       contents: read
       id-token: write
+
+  # The host half of the Hyper-V sandbox canary: a hosted runner plays the donor,
+  # starts a no-network container and relays only public 80/443 traffic for it.
+  # stoop: unwrapped -- every step is a live run whose result must not be replayed
+  wincontainer-host:
+    if: ${{ inputs.feature == 'wincontainer' && startsWith(inputs.jit_secret, 'GR_JIT_') }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $prefix = Join-Path $env:RUNNER_TEMP 'iyi'
+          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iyilang/iyi/v$($env:IYI_VERSION)/install.ps1" -OutFile $script
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      - name: Build agent, engine and canary host
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force images\windows\.build | Out-Null
+          iyi build cmd/gr_engine/main.iyi -o images\windows\.build\gr-engine.exe --no-color
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          iyi build cmd/good_runner/main.iyi -o "$env:RUNNER_TEMP\good-runner.exe" --no-color
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          iyi build cmd/gr_engine/path_guest.iyi -o "$env:RUNNER_TEMP\path-guest.exe" --no-color
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item C:\Windows\System32\vcruntime140.dll, C:\Windows\System32\vcruntime140_1.dll images\windows\.build\
+      - name: Build job image
+        shell: pwsh
+        run: |
+          docker build -t good-runner-win:canary images\windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          docker run --rm --isolation=hyperv --network none good-runner-win:canary cmd /c "pwsh -v && git --version && node -v && bash --version && C:\gr\gr-engine.exe relay"
+          if ($LASTEXITCODE -ne 3) { throw "engine did not print its relay usage (exit $LASTEXITCODE)" }
+          exit 0
+      - name: Serve one job in the sandbox
+        shell: bash
+        env:
+          JIT_CONFIG: ${{ secrets[inputs.jit_secret] }}
+          LEASE_ID: ${{ inputs.nonce }}
+        run: |
+          set -u
+          (for _ in $(seq 1 1800); do
+             c="$(docker ps -q --filter label=good-runner.lease)"
+             if [ -n "$c" ]; then
+               docker inspect "$c" --format 'container: isolation={{.HostConfig.Isolation}} network={{.HostConfig.NetworkMode}} mounts={{len .Mounts}}'
+               break
+             fi
+             sleep 1
+           done) &
+          printf '%s' "$JIT_CONFIG" | env -u JIT_CONFIG \
+            GOOD_RUNNER_PATH_WINDOWS=1 GOOD_RUNNER_GUEST_IMAGE=good-runner-win:canary \
+            GOOD_RUNNER_BRIDGE="$(cygpath -w "$RUNNER_TEMP/good-runner.exe")" \
+            GOOD_RUNNER_WINCONTAINER_STATE="$(cygpath -w "$RUNNER_TEMP/wc")" \
+            GOOD_RUNNER_PATH_LEASE="$LEASE_ID" GOOD_RUNNER_OBSERVED_IP=93.184.216.34 \
+            GOOD_RUNNER_TEST_HOST=10.0.0.1 GOOD_RUNNER_TEST_LAN=192.168.1.1 \
+            "$RUNNER_TEMP/path-guest.exe" 2>&1 | tee "$RUNNER_TEMP/host.log"
+          status=${PIPESTATUS[1]}
+          wait
+          test "$status" = 0 || exit "$status"
+          for denial in host lan metadata port25; do
+            grep -F "egress denied ${denial}: " "$RUNNER_TEMP/host.log" || { echo "no ${denial} denial recorded"; exit 1; }
+          done
+          grep -F 'Windows container removed; bridge stopped' "$RUNNER_TEMP/host.log"
+          test -z "$(docker ps -aq --filter label=good-runner.lease)"
+
+  # stoop: unwrapped -- the job under test, which must really run in the sandbox
+  wincontainer-canary:
+    if: ${{ inputs.feature == 'wincontainer' && startsWith(inputs.label, 'good-runner/') }}
+    runs-on: ${{ inputs.label }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the job ran in the sandbox
+        shell: pwsh
+        env:
+          NONCE: ${{ inputs.nonce }}
+        run: |
+          "good-runner-canary nonce=$env:NONCE"
+          "runner_name=$env:RUNNER_NAME"
+          "user=$(whoami) engine_rev=$env:GOOD_RUNNER_ENGINE_REV"
+          "commit=$(git rev-parse HEAD)"
+          git ls-remote https://github.com/good-runner-ci/good-runner.git HEAD
+          node -e "fetch('https://api.github.com/zen').then(r=>console.log('node_fetch_status='+r.status))"
+          curl.exe -sS -o NUL -w "proxied_https=%{http_code}`n" https://github.com/
+          exit $LASTEXITCODE
+      - name: Check there is no path around the host
+        shell: pwsh
+        run: |
+          "nonloopback_ipv4=$(@(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object IPAddress -ne '127.0.0.1').Count)"
+          curl.exe --noproxy '*' -s --max-time 10 -o NUL https://1.1.1.1/
+          if ($LASTEXITCODE -eq 0) { throw 'direct egress worked' }
+          foreach ($url in 'http://10.0.0.1/', 'http://192.168.1.1/', 'http://169.254.169.254/', 'http://1.1.1.1:25/') {
+            curl.exe -s --fail --max-time 30 -o NUL $url
+            if ($LASTEXITCODE -eq 0) { throw "reached $url" }
+          }
+          'sandbox network checks passed'
+          exit 0
+      - name: Check bash steps
+        shell: bash
+        env:
+          NONCE: ${{ inputs.nonce }}
+        run: echo "bash-canary nonce=$NONCE $(uname -s)"
+      - uses: ./.github/actions/local-canary
+        id: local_canary
+        with:
+          value: local-action-ok
+      - name: Check the local action output
+        shell: bash
+        env:
+          RESULT: ${{ steps.local_canary.outputs.result }}
+        run: test "$RESULT" = local-action-ok
 
   native-engine:
     if: ${{ inputs.native_platform != 'none' && startsWith(inputs.jit_secret, 'GR_JIT_') }}

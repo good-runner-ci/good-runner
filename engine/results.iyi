@@ -2,6 +2,7 @@
 module engine/results
 
 import std/http::{HTTP, HTTPError}
+import std/http_proxy::{HTTPProxy}
 import std/json::{JSON}
 import std/socket::{SocketError}
 import std/time::{Time}
@@ -83,7 +84,7 @@ pub class ResultsClient
       "Authorization" => "Bearer #{@token}",
       "User-Agent"    => "good-runner/0.1.0",
     }
-    res = WebSocket.connect(ws_url, headers: headers)
+    res = WebSocket.connect(ws_url, headers: headers, proxy: HTTPProxy.from_env(ws_url))
     if res.is_a?(WebSocket)
       @ws = res
     end
@@ -284,7 +285,7 @@ pub class ResultsClient
     if blob_type == "BLOB_STORAGE_TYPE_AZURE"
       put_headers["x-ms-blob-type"] = "BlockBlob"
     end
-    put_resp = HTTP.request("PUT", summary_url, headers: put_headers, body: masked, timeout_ms: 30000)!
+    put_resp = HTTP.request("PUT", summary_url, headers: put_headers, body: masked, timeout_ms: 30000, proxy: HTTPProxy.from_env(summary_url))!
     if err = check_http(put_resp.status, put_resp.body, "UploadStepSummary")
       return err
     end
@@ -312,7 +313,7 @@ pub class ResultsClient
     if azure
       create_headers["x-ms-blob-type"] = "AppendBlob"
     end
-    create_resp = HTTP.request("PUT", url, headers: create_headers, body: "", timeout_ms: 30000)!
+    create_resp = HTTP.request("PUT", url, headers: create_headers, body: "", timeout_ms: 30000, proxy: HTTPProxy.from_env(url))!
     if err = check_http(create_resp.status, create_resp.body, "CreateAppendBlob")
       return err
     end
@@ -322,7 +323,7 @@ pub class ResultsClient
       append_headers["x-ms-blob-sealed"] = "true"
     end
     sep = url.includes?("?") ? "&" : "?"
-    append_resp = HTTP.request("PUT", "#{url}#{sep}comp=appendblock&seal=true", headers: append_headers, body: content, timeout_ms: 30000)!
+    append_resp = HTTP.request("PUT", "#{url}#{sep}comp=appendblock&seal=true", headers: append_headers, body: content, timeout_ms: 30000, proxy: HTTPProxy.from_env("#{url}#{sep}comp=appendblock&seal=true"))!
     if err = check_http(append_resp.status, append_resp.body, "AppendBlockSeal")
       return err
     end
@@ -336,7 +337,7 @@ pub class ResultsClient
       "Accept"        => "application/json",
       "User-Agent"    => "good-runner/0.1.0",
     }
-    HTTP.request("POST", url, headers: headers, body: body, timeout_ms: 30000)
+    HTTP.request("POST", url, headers: headers, body: body, timeout_ms: 30000, proxy: HTTPProxy.from_env(url))
   end
 end
 

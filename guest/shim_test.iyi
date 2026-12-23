@@ -76,7 +76,13 @@ test "parses valid and invalid listen specs" do
   assert ListenSpec.parse("unix:").is_a?(GuestError)
   assert ListenSpec.parse("vsock:0").is_a?(GuestError)
   assert ListenSpec.parse("vsock:70000").is_a?(GuestError)
-  assert ListenSpec.parse("tcp:8080").is_a?(GuestError)
+  t = ListenSpec.parse("tcp:8080")
+  assert t.is_a?(ListenSpec)
+  if t.is_a?(ListenSpec)
+    assert t.kind == ListenKind::Tcp
+    assert t.port == 8080
+  end
+  assert ListenSpec.parse("tcp:0").is_a?(GuestError)
   assert ListenSpec.parse("").is_a?(GuestError)
 end
 

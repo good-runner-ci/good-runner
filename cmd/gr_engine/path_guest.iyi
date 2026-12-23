@@ -9,15 +9,20 @@ import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
 import sandbox/applecontainer::{AppleContainerDriver, AppleContainerSandbox}
 import sandbox/driver::{Driver, SandboxError, Spec}
 import sandbox/vz::{VzDriver, VzSandbox}
+import sandbox/wincontainer::{WinContainerDriver, WinContainerSandbox}
 import sandbox/egress::{HostEgress}
 import wire/lease::{Lease, Limits}
 
 def progress(message : String) : Nil
-  out = File.open?("/dev/stderr", "w")
-  if out.is_a?(Std::File::FileIO)
-    _ = out.write?("#{message}\n")
-    _ = out.close?
-  end
+  {% if flag?(:win32) %}
+    STDERR.puts(message)
+  {% else %}
+    out = File.open?("/dev/stderr", "w")
+    if out.is_a?(Std::File::FileIO)
+      _ = out.write?("#{message}\n")
+      _ = out.close?
+    end
+  {% end %}
 end
 
 def watch_logs(g : IyiGroup, logs : ChildProcess) : Nil
@@ -33,6 +38,8 @@ def watch_logs(g : IyiGroup, logs : ChildProcess) : Nil
         progress("guest log: network setup failed")
       elsif line.includes?("panic:")
         progress("guest log: runtime panic")
+      elsif line.starts_with?("job log upload failed:")
+        progress("guest log: #{line.strip}")
       end
     end
     0
@@ -72,13 +79,15 @@ unless egress.update_observed_ip(observed)
   exit 1
 end
 macos = ENV["GOOD_RUNNER_PATH_MACOS"]? == "1"
-limits = macos ? Limits.new(4, 8192, 81920, 600) : Limits.new(2, 4096, 20480, 600)
+windows = ENV["GOOD_RUNNER_PATH_WINDOWS"]? == "1"
+limits = macos ? Limits.new(4, 8192, 81920, 600) : Limits.new(2, 4096, 20480, 900)
 lease_id = ENV["GOOD_RUNNER_PATH_LEASE"]? || ""
 if lease_id.empty?
   puts "canary lease ID is required"
   exit 1
 end
-lease = Lease.new(lease_id, "good-runner-ci/good-runner", macos ? "macos" : "linux", "arm64", "vm", image, jit, "2.339.0", 0_i64, limits)
+os_name = macos ? "macos" : (windows ? "windows" : "linux")
+lease = Lease.new(lease_id, "good-runner-ci/good-runner", os_name, windows ? "x64" : "arm64", "vm", image, jit, "2.339.0", 0_i64, limits)
 progress("starting guest sandbox")
 spec = Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits)
 sandbox = if macos
@@ -88,6 +97,14 @@ sandbox = if macos
             state = ENV["GOOD_RUNNER_VZ_STATE"]? || ""
             growth = (ENV["GOOD_RUNNER_VZ_GROWTH_MB"]? || "20480").to_i? || 0
             VzDriver.new(helper, recipe, tools, state, growth).start(spec)
+          elsif windows
+            bridge = ENV["GOOD_RUNNER_BRIDGE"]? || ""
+            state = ENV["GOOD_RUNNER_WINCONTAINER_STATE"]? || ""
+            if bridge.empty? || state.empty?
+              puts "windows canary requires the bridge executable and a state directory"
+              exit 1
+            end
+            WinContainerDriver.new(bridge, state, image).start(spec)
           else
             AppleContainerDriver.new.start(spec)
           end
@@ -101,6 +118,12 @@ result = group do |g|
   log_process = nil.as(ChildProcess?)
   if sandbox.is_a?(AppleContainerSandbox)
     logs = Process.spawn("container", args: ["logs", "--follow", sandbox.container_id], input: Redirect::Null, output: Redirect::Pipe, error: Redirect::Null)
+    if logs.is_a?(ChildProcess)
+      log_process = logs
+      watch_logs(g, logs)
+    end
+  elsif sandbox.is_a?(WinContainerSandbox)
+    logs = Process.spawn("docker", args: ["logs", "--follow", sandbox.container_id], input: Redirect::Null, output: Redirect::Pipe, error: Redirect::Inherit)
     if logs.is_a?(ChildProcess)
       log_process = logs
       watch_logs(g, logs)
@@ -134,5 +157,12 @@ if sandbox.is_a?(VzSandbox)
     exit 1
   end
   progress("macOS VM stopped; clone and sockets removed")
+end
+if sandbox.is_a?(WinContainerSandbox)
+  if File.exists?(sandbox.socket_path)
+    puts "Windows bridge socket remains"
+    exit 1
+  end
+  progress("Windows container removed; bridge stopped")
 end
 exit(result.kind == GuestSessionOutcomeKind::Completed ? 0 : 1)

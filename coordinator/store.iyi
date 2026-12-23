@@ -906,7 +906,7 @@ pub class Store
 
   # ---- Scheduler & Lease Lifecycle ----
 
-  pub def claim_next_lease(ctx : SyncMachineContext, now : Time = Time.utc, macos_enabled : Bool = true) : ClaimedLease? | DBError
+  pub def claim_next_lease(ctx : SyncMachineContext, now : Time = Time.utc, macos_enabled : Bool = true, windows_vm_enabled : Bool = true) : ClaimedLease? | DBError
     return nil if ctx.paused
 
     claimed = nil.as(ClaimedLease?)
@@ -951,7 +951,7 @@ pub class Store
         "AND EXISTS ( " \
         "  SELECT 1 FROM jsonb_array_elements($4::jsonb) AS o " \
         "  WHERE o->>'os' = j.os AND o->>'arch' = j.arch " \
-        "    AND (o->>'isolation' = 'vm' OR (o->>'isolation' = 'host' AND $5 = TRUE)) " \
+        "    AND ((o->>'isolation' = 'vm' AND (j.os <> 'windows' OR $10)) OR (o->>'isolation' = 'host' AND $5 = TRUE)) " \
         ") " \
         "AND ((NOT r.private AND r.public_help_accepted_at IS NOT NULL) OR a.state = 'approved') " \
         "AND ( " \
@@ -961,7 +961,7 @@ pub class Store
         "ORDER BY c.rank ASC, j.queued_at ASC " \
         "LIMIT 1 " \
         "FOR UPDATE OF j SKIP LOCKED",
-        ctx.account_id, ctx.machine_id, now, ctx.offers_json, ctx.bare_metal_accepted, APPLE_NOTICE_VERSION, macos_enabled, MACOS_LEASE_DISK_MB, disk_val,
+        ctx.account_id, ctx.machine_id, now, ctx.offers_json, ctx.bare_metal_accepted, APPLE_NOTICE_VERSION, macos_enabled, MACOS_LEASE_DISK_MB, disk_val, windows_vm_enabled,
         as: Tuple(Int64, Int64, Int64, String, String, String, String, Int64, Bool)
       )!
       next if row.nil?

@@ -2,6 +2,7 @@
 module engine/runservice
 
 import std/http::{HTTP, HTTPError}
+import std/http_proxy::{HTTPProxy}
 import std/json::{JSON}
 import std/socket::{SocketError}
 import engine/commands::{AnnotationRecord}
@@ -79,7 +80,7 @@ pub struct RunServiceClient
       "Accept"        => "application/json",
       "User-Agent"    => "good-runner/0.1.0",
     }
-    resp = HTTP.request("POST", "#{base}/acquirejob", headers: headers, body: payload, timeout_ms: 30000)!
+    resp = HTTP.request("POST", "#{base}/acquirejob", headers: headers, body: payload, timeout_ms: 30000, proxy: HTTPProxy.from_env("#{base}/acquirejob"))!
     if resp.status < 200 || resp.status >= 300
       return RunServiceError.new(resp.status, "acquirejob failed with HTTP #{resp.status}: #{truncate(resp.body)}")
     end
@@ -105,7 +106,7 @@ pub struct RunServiceClient
       "Accept"        => "application/json",
       "User-Agent"    => "good-runner/0.1.0",
     }
-    resp = HTTP.request("POST", "#{base}/renewjob", headers: headers, body: payload, timeout_ms: 15000)!
+    resp = HTTP.request("POST", "#{base}/renewjob", headers: headers, body: payload, timeout_ms: 15000, proxy: HTTPProxy.from_env("#{base}/renewjob"))!
     if resp.status < 200 || resp.status >= 300
       return RunServiceError.new(resp.status, "renewjob failed with HTTP #{resp.status}: #{truncate(resp.body)}")
     end
@@ -189,7 +190,7 @@ pub struct RunServiceClient
       "Accept"        => "application/json",
       "User-Agent"    => "good-runner/0.1.0",
     }
-    resp = HTTP.request("POST", "#{base}/completejob", headers: headers, body: payload, timeout_ms: 30000)!
+    resp = HTTP.request("POST", "#{base}/completejob", headers: headers, body: payload, timeout_ms: 30000, proxy: HTTPProxy.from_env("#{base}/completejob"))!
     if resp.status < 200 || resp.status >= 300
       return RunServiceError.new(resp.status, "completejob failed with HTTP #{resp.status}: #{truncate(resp.body)}")
     end

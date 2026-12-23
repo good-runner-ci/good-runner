@@ -1,0 +1,138 @@
+@[Unsafe("copies socket bytes into strings and builds DNS packets in byte buffers")]
+module guest/proxy_test
+
+import std/socket::{IyiSocket, SocketError}
+import std/slice::{Bytes}
+import guest/proxy::{parse_proxy_head, ipv4_literal?, dns_a_query, dns_first_a}
+import guest/shim::{GuestShim, ListenKind, ListenSpec}
+import wire/guest::{GuestError, GuestOp, GuestRequest, HelloReply, TcpReply}
+
+test "parses CONNECT and absolute-form proxy requests" do
+  c = parse_proxy_head("CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+  assert !c.nil?
+  if c
+    assert c.connect
+    assert c.host == "github.com"
+    assert c.port == 443
+  end
+  g = parse_proxy_head("GET http://example.com/a?b=1 HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\nAccept: */*\r\n\r\n")
+  assert !g.nil?
+  if g
+    assert !g.connect
+    assert g.port == 80
+    assert g.head == "GET /a?b=1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+  end
+  assert parse_proxy_head("CONNECT github.com HTTP/1.1\r\n\r\n").nil?
+  assert parse_proxy_head("CONNECT user@github.com:443 HTTP/1.1\r\n\r\n").nil?
+  assert parse_proxy_head("CONNECT [::1]:443 HTTP/1.1\r\n\r\n").nil?
+  assert parse_proxy_head("GET /relative HTTP/1.1\r\n\r\n").nil?
+  assert ipv4_literal?("10.0.0.1")
+  assert !ipv4_literal?("10.0.0.256")
+  assert !ipv4_literal?("a.b.c.d")
+end
+
+test "builds an A query and reads the first A answer past a CNAME" do
+  q = dns_a_query("api.github.com", 0x1234)
+  assert !q.nil?
+  if q
+    assert q.size == 12 + 1 + 3 + 1 + 6 + 1 + 3 + 1 + 4
+  end
+  assert dns_a_query("bad..name", 1).nil?
+
+  # header, question example.com, a CNAME answer, then an A answer
+  bytes = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0,
+           7, 101, 120, 97, 109, 112, 108, 101, 3, 99, 111, 109, 0, 0, 1, 0, 1,
+           0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 12,
+           0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]
+  reply = Bytes.new(bytes.size)
+  bytes.each_with_index { |b, i| reply[i] = b.to_u8 }
+  assert dns_first_a(reply, 0x1234) == "93.184.216.34"
+  assert dns_first_a(reply, 0x9999).nil?
+  assert dns_first_a(reply[0, reply.size - 2], 0x1234).nil?
+end
+
+# A minimal host: answers hello, resolves every name to 93.184.216.34, allows only
+# port 443 and echoes what it receives on an allowed connection.
+private def fake_host_stream(port : Int32, seen : Channel(String), done : Channel(Bool)) : Nil
+  sock = IyiSocket.connect("127.0.0.1", port, 2000)
+  return unless sock.is_a?(IyiSocket)
+  defer sock.close
+  line = GuestShim.read_line_limited(sock)
+  return if line.nil?
+  req = GuestRequest.parse_line(line)
+  return if req.is_a?(GuestError)
+  case req.op
+  when GuestOp::Hello
+    _ = sock.write(HelloReply.new("lease_p", "jit", "2.339.0", 0_i64).to_json + "\n")
+    _ = done.receive
+  when GuestOp::Dns
+    len = GuestShim.read_exact_socket(sock, 2)
+    return if len.nil?
+    q = GuestShim.read_exact_socket(sock, (len[0].to_i32 << 8) | len[1].to_i32)
+    return if q.nil?
+    answer = [0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]
+    reply = Bytes.new(q.size + answer.size)
+    i = 0
+    while i < q.size
+      reply[i] = q[i]
+      i = i + 1
+    end
+    answer.each_with_index { |b, n| reply[q.size + n] = b.to_u8 }
+    reply[2] = 0x81_u8
+    reply[3] = 0x80_u8
+    reply[7] = 1_u8
+    _ = sock.write(GuestShim.length_prefix(reply))
+  else
+    _ = seen.send("#{req.ip}:#{req.port}")
+    if req.port == 443
+      _ = sock.write(TcpReply.new(true).to_json + "\n")
+      buf = Bytes.new(1024)
+      got = sock.read(buf)
+      _ = sock.write(buf[0, got]) if got.is_a?(Int32) && got > 0
+    else
+      _ = sock.write(TcpReply.new(false, "port denied").to_json + "\n")
+    end
+  end
+end
+
+private def proxy_exchange(port : Int32, request : String, expect : Int32) : String
+  client = IyiSocket.connect("127.0.0.1", port, 2000)
+  return "connect failed" unless client.is_a?(IyiSocket)
+  defer client.close
+  client.read_timeout_ms = 10000
+  return "write failed" unless client.write(request).is_a?(Int32)
+  got = GuestShim.read_exact_socket(client, expect)
+  got ? String.new(got.size) { |dst| dst.copy_from(got.to_unsafe, got.size) } : "no reply"
+end
+
+test "a tcp: guest tunnels CONNECT through a host that resolves and decides" do
+  shim = GuestShim.bind(ListenSpec.new(ListenKind::Tcp, "", 0), tcp_port: 0, dns_port: 0, bind_host: "127.0.0.1").or_panic
+  defer shim.stop
+  shim.use_proxy
+  control = shim.control_listener.local_port
+  seen = Channel(String).new(8)
+  done = Channel(Bool).new(8)
+  group do |g|
+    i = 0
+    while i < 4
+      g.spawn(unit: :same) do
+        fake_host_stream(control, seen, done)
+        0
+      end
+      i = i + 1
+    end
+    code = shim.serve_with_hello do |reply, ctrl|
+      established = "HTTP/1.1 200 Connection Established\r\n\r\n"
+      ok = proxy_exchange(shim.tcp_port, "CONNECT example.com:443 HTTP/1.1\r\n\r\n", established.bytesize)
+      assert ok == established
+      assert seen.receive == "93.184.216.34:443"
+      denied = proxy_exchange(shim.tcp_port, "CONNECT 10.1.2.3:22 HTTP/1.1\r\n\r\n", 12)
+      assert denied == "HTTP/1.1 502"
+      assert seen.receive == "10.1.2.3:22"
+      7
+    end
+    assert code == 7
+    4.times { _ = done.send(true) }
+    g.cancel_children
+  end
+end

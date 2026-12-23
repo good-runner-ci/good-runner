@@ -9,6 +9,7 @@ import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
 import std/udp::{UdpSocket}
 import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
+import guest/proxy::{ProxyTarget, parse_proxy_head, ipv4_literal?, dns_a_query, dns_first_a, MAX_PROXY_HEAD}
 
 {% if flag?(:linux) %}
   lib LibVsock
@@ -34,6 +35,8 @@ pub GUEST_SOURCE_IP = "192.0.2.1"
 pub enum ListenKind
   Unix
   Vsock
+  # Loopback TCP, for guests reached only by piping through `gr-engine relay`.
+  Tcp
 end
 
 pub struct ListenSpec
@@ -56,8 +59,14 @@ pub struct ListenSpec
         return GuestError.new("vsock: listener requires a valid port (1..65535)")
       end
       return ListenSpec.new(ListenKind::Vsock, "", port)
+    elsif raw.starts_with?("tcp:")
+      port = raw[4, raw.bytesize - 4].to_i?
+      if port.nil? || port <= 0 || port > 65535
+        return GuestError.new("tcp: listener requires a valid port (1..65535)")
+      end
+      return ListenSpec.new(ListenKind::Tcp, "", port)
     end
-    GuestError.new("invalid --listen #{raw.inspect}; expected unix:PATH or vsock:PORT")
+    GuestError.new("invalid --listen #{raw.inspect}; expected unix:PATH, vsock:PORT or tcp:PORT")
   end
 end
 
@@ -92,6 +101,13 @@ pub class GuestShim
   @pool_ch : Channel(Tuple(Int32, Int32))
   @dns_ch : Channel(Tuple(Int32, Int32))
   @stop_ch : Channel(Bool)
+  @proxy_mode : Bool
+  @dns_id : Int32
+
+  # Serve the TCP listener as an HTTP proxy instead of a transparent redirect.
+  pub def use_proxy : Nil
+    @proxy_mode = true
+  end
 
   def initialize(
     @control_listener : IyiSocket,
@@ -104,6 +120,8 @@ pub class GuestShim
     @pool_ch = Channel(Tuple(Int32, Int32)).new(32)
     @dns_ch = Channel(Tuple(Int32, Int32)).new(8)
     @stop_ch = Channel(Bool).new(1)
+    @proxy_mode = false
+    @dns_id = 0
   end
 
   # Firecracker forwards host connections to the guest's AF_VSOCK listener.
@@ -146,6 +164,8 @@ pub class GuestShim
                File.delete(listen_spec.path)
              end
              IyiSocket.listen_unix(listen_spec.path)
+           elsif listen_spec.kind == ListenKind::Tcp
+             IyiSocket.listen("127.0.0.1", listen_spec.port)
            else
              vsock = listen_vsock(listen_spec.port)
              return vsock if vsock.is_a?(GuestError)
@@ -158,7 +178,9 @@ pub class GuestShim
       tcp.close
       return GuestError.new("bind guest UDP DNS stub: #{udp_res.message}")
     end
-    actual_dns_port = dns_port == 0 ? udp_res.local_port : dns_port
+    # A redirect needs UDP and TCP DNS on one port. A proxied guest uses neither,
+    # and Windows may reserve for TCP the very port it just handed out for UDP.
+    actual_dns_port = dns_port == 0 && listen_spec.kind != ListenKind::Tcp ? udp_res.local_port : dns_port
     dns_tcp = IyiSocket.listen(bind_host, actual_dns_port)
     GuestShim.new(ctrl, tcp, udp_res, dns_tcp)
   end
@@ -475,7 +497,11 @@ pub class GuestShim
     dst_resolver : Proc(IyiSocket, Tuple(String, Int32)?),
   ) : Nil
     g.spawn(unit: :same) do
-      handle_tcp_client(client, dst_resolver)
+      if @proxy_mode
+        handle_proxy_client(client)
+      else
+        handle_tcp_client(client, dst_resolver)
+      end
       0
     end
   end
@@ -502,6 +528,84 @@ pub class GuestShim
     defer host_sock.close
 
     GuestShim.pipe_bidirectional(client, host_sock)
+  end
+
+  # `gr-engine relay PORT`: this process's stdin and stdout become one connection to the shim.
+  pub def self.relay_stdio(port : Int32) : Bool
+    sock = IyiSocket.connect("127.0.0.1", port, 10000)
+    return false unless sock.is_a?(IyiSocket)
+    group do |g|
+      g.spawn(unit: :same) do
+        buf = Bytes.new(32768)
+        while true
+          got = iyi_read(0, buf.to_unsafe.as(Void*), 32768_u64)
+          break unless got.is_a?(Int64) && got > 0
+          break unless sock.write(buf[0, got.to_i32]).is_a?(Int32)
+        end
+        _ = sock.close_write unless sock.closed?
+        0
+      end
+      buf = Bytes.new(32768)
+      while true
+        got = sock.read(buf)
+        break unless got.is_a?(Int32) && got > 0
+        STDOUT.write(buf.to_unsafe, got)
+      end
+      g.cancel_children
+    end
+    sock.close unless sock.closed?
+    true
+  end
+
+  private def handle_proxy_client(client : IyiSocket) : Nil
+    defer client.close
+    head = GuestShim.read_head(client)
+    return if head.nil?
+    target = parse_proxy_head(head)
+    if target.nil?
+      _ = client.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+      return
+    end
+    ip = ipv4_literal?(target.host) ? target.host : resolve_a(target.host)
+    host_sock = ip ? claim_and_open_tcp(ip, target.port) : nil
+    if host_sock.nil?
+      _ = client.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+      return
+    end
+    defer host_sock.close
+    if target.connect
+      return unless client.write("HTTP/1.1 200 Connection Established\r\n\r\n").is_a?(Int32)
+    else
+      return unless host_sock.write(target.head).is_a?(Int32)
+    end
+    GuestShim.pipe_bidirectional(client, host_sock)
+  end
+
+  # Resolves through the host, which answers with public addresses only.
+  private def resolve_a(name : String) : String?
+    @dns_id = (@dns_id + 1) & 65535
+    id = @dns_id
+    query = dns_a_query(name, id)
+    return nil if query.nil?
+    reply = exchange_dns(query)
+    reply ? dns_first_a(reply, id) : nil
+  end
+
+  # Reads one request head, byte by byte so no body byte is consumed.
+  pub def self.read_head(sock : IyiSocket) : String?
+    buf = Bytes.new(MAX_PROXY_HEAD)
+    used = 0
+    one = Bytes.new(1)
+    while used < MAX_PROXY_HEAD
+      n = sock.read(one)
+      return nil unless n.is_a?(Int32) && n > 0
+      buf[used] = one[0]
+      used = used + 1
+      if used >= 4 && buf[used - 4] == 13_u8 && buf[used - 3] == 10_u8 && buf[used - 2] == 13_u8 && buf[used - 1] == 10_u8
+        return String.new(used) { |dst| dst.copy_from(buf.to_unsafe, used) }
+      end
+    end
+    nil
   end
 
   private def claim_and_open_tcp(orig_ip : String, orig_port : Int32) : IyiSocket?
