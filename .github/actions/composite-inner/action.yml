@@ -1,0 +1,15 @@
+name: Inner composite canary
+inputs:
+  value:
+    required: true
+outputs:
+  result:
+    value: ${{ steps.inner.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - id: inner
+      shell: bash
+      env:
+        VALUE: ${{ inputs.value }}
+      run: echo "result=$VALUE" >> "$GITHUB_OUTPUT"

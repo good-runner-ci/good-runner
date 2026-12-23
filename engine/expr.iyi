@@ -5,6 +5,7 @@ import std/float
 import std/json::{Any, JSON}
 import std/text
 import std/traits
+import engine/hashfiles::{hash_files}
 
 pub enum JobStatus
   Succeeded
@@ -542,6 +543,18 @@ pub struct ExprParser
     when "tojson"
       return ExprError.new("toJSON() requires 1 argument") unless args.size == 1
       ExprValue.string(args[0].to_json_pretty(0))
+    when "hashfiles"
+      return ExprError.new("hashFiles() requires 1 to 255 arguments") if args.empty? || args.size > 255
+      github = ctx.get_context("github")
+      workspace = github.get("workspace")
+      if workspace.nil? || workspace.to_str.empty?
+        return ExprError.new("hashFiles() requires github.workspace")
+      end
+      result = hash_files(workspace.to_str, args.map { |arg| arg.to_str })
+      if result.is_a?(Error)
+        return ExprError.new("hashFiles(): #{result.message}")
+      end
+      ExprValue.string(result)
     when "fromjson"
       return ExprError.new("fromJSON() requires 1 argument") unless args.size == 1
       parsed = JSON.parse?(args[0].to_str)
@@ -741,7 +754,7 @@ end
 
 private def known_function?(name : String) : Bool
   case name.downcase
-  when "contains", "startswith", "endswith", "format", "join", "tojson", "fromjson", "case", "success", "failure", "always", "cancelled"
+  when "contains", "startswith", "endswith", "format", "join", "tojson", "fromjson", "hashfiles", "case", "success", "failure", "always", "cancelled"
     true
   else
     false

@@ -1,0 +1,89 @@
+name: Canary Cache Artifact Outputs
+
+on:
+  workflow_call:
+    inputs:
+      label:
+        required: true
+        type: string
+      nonce:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      label:
+        description: JIT runner label
+        required: true
+        type: string
+      nonce:
+        description: Fresh nonce echoed to the job log
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  producer:
+    runs-on: ${{ inputs.label }}
+    outputs:
+      result: ${{ steps.output.outputs.result }}
+    steps:
+      - name: Create cache key and data
+        env:
+          NONCE: ${{ inputs.nonce }}
+        run: |
+          printf '{"name":"canary-%s","version":"1.0.0","lockfileVersion":3,"packages":{}}\n' "$NONCE" > package-lock.json
+          mkdir -p "$HOME/.npm"
+          printf '%s\n' "$NONCE" > "$HOME/.npm/good-runner-canary"
+          printf '%s\n' "$NONCE" > artifact.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Request OIDC token
+        run: |
+          node -e 'const u=process.env.ACTIONS_ID_TOKEN_REQUEST_URL,t=process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;if(!u||!t)process.exit(1);fetch(u+"&audience=good-runner-canary",{headers:{Authorization:"Bearer "+t}}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: good-runner-${{ inputs.nonce }}
+          path: artifact.txt
+          if-no-files-found: error
+      - name: Set job output
+        id: output
+        env:
+          NONCE: ${{ inputs.nonce }}
+        run: |
+          echo "result=$NONCE" >> "$GITHUB_OUTPUT"
+          echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"
+  consumer:
+    needs: producer
+    runs-on: ${{ inputs.label }}
+    steps:
+      - name: Recreate cache key
+        env:
+          NONCE: ${{ inputs.nonce }}
+        run: printf '{"name":"canary-%s","version":"1.0.0","lockfileVersion":3,"packages":{}}\n' "$NONCE" > package-lock.json
+      - uses: actions/setup-node@v4
+        id: node
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: good-runner-${{ inputs.nonce }}
+      - name: Verify output, cache, and artifact
+        env:
+          NONCE: ${{ inputs.nonce }}
+          JOB_OUTPUT: ${{ needs.producer.outputs.result }}
+          CACHE_HIT: ${{ steps.node.outputs.cache-hit }}
+        run: |
+          test "$JOB_OUTPUT" = "$NONCE"
+          test "$CACHE_HIT" = true
+          test "$(cat "$HOME/.npm/good-runner-canary")" = "$NONCE"
+          test "$(cat artifact.txt)" = "$NONCE"
+          echo "e3-canary nonce=$NONCE"
+          echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"

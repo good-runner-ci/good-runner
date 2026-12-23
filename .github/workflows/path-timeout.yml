@@ -1,0 +1,46 @@
+name: Canary Step Timeout
+
+on:
+  workflow_call:
+    inputs:
+      label:
+        required: true
+        type: string
+      nonce:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      label:
+        description: JIT runner label
+        required: true
+        type: string
+      nonce:
+        description: Fresh nonce echoed to the job log
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ${{ inputs.label }}
+    steps:
+      - name: Time out
+        id: timed
+        timeout-minutes: 1
+        continue-on-error: true
+        run: |
+          echo "TIMEOUT_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+          sleep 90
+          echo timeout-did-not-stop-step
+      - name: Check timeout outcome
+        env:
+          OUTCOME: ${{ steps.timed.outcome }}
+          NONCE: ${{ inputs.nonce }}
+        run: |
+          test "$OUTCOME" = failure
+          test $(( $(date +%s) - TIMEOUT_STARTED )) -lt 80
+          echo "timeout-canary nonce=$NONCE"
+          echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown}"

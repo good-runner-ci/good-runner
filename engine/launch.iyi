@@ -108,7 +108,7 @@ pub struct ActionManifest
     end
 
     runtime = yaml_str(runs_map, "using", "")
-    unless supported_node_using?(runtime)
+    unless supported_node_using?(runtime) || runtime.downcase == "composite"
       return LaunchError.new("unsupported action runtime runs.using=#{runtime.inspect} in #{name.empty? ? chosen : name}")
     end
 
@@ -117,7 +117,7 @@ pub struct ActionManifest
     main = yaml_str(runs_map, "main", "")
     post = yaml_str(runs_map, "post", "")
     post_if = yaml_str(runs_map, "post-if", "always()")
-    if main.empty?
+    if main.empty? && runtime.downcase != "composite"
       return LaunchError.new("action manifest #{chosen} missing runs.main")
     end
 

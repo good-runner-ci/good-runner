@@ -8,8 +8,24 @@ if [ "${1:-}" = "--hosted" ]; then
 elif [ "${1:-}" = "--secret" ]; then
   mode="secret"
   workflow_file="path-secret.yml"
+elif [ "${1:-}" = "--local-action" ]; then
+  mode="local-action"
+elif [ "${1:-}" = "--live-console" ]; then
+  mode="live-console"
+elif [ "${1:-}" = "--timeout" ]; then
+  mode="timeout"
+elif [ "${1:-}" = "--annotations" ]; then
+  mode="annotations"
+elif [ "${1:-}" = "--expressions" ]; then
+  mode="expressions"
+elif [ "${1:-}" = "--composite" ]; then
+  mode="composite"
+elif [ "${1:-}" = "--hashfiles" ]; then
+  mode="hashfiles"
+elif [ "${1:-}" = "--e3" ]; then
+  mode="e3"
 elif [ "$#" -gt 0 ]; then
-  echo "usage: bash scripts/path.sh [--hosted|--secret]" >&2
+  echo "usage: bash scripts/path.sh [--hosted|--secret|--local-action|--live-console|--timeout|--annotations|--expressions|--composite|--hashfiles|--e3]" >&2
   exit 2
 fi
 
@@ -23,19 +39,27 @@ path_miss="${PATH_MISS:-0}"
 run_id_num="$(date +%s)$$"
 nonce="gr-${run_id_num}-${RANDOM}"
 runner_name="gr-${nonce}"
+runner_name2="${runner_name}-second"
 label="good-runner/linux-arm64/${run_id_num}/${nonce}"
 
 runner_id=""
+runner_id2=""
 run_id=""
 engine_pid=""
+engine_pid2=""
 tmp_dir="$(mktemp -d)"
 guest_image="good-runner-path-${run_id_num}:local"
 guest_lease="path-${nonce}"
+guest_lease2="path-${nonce}-second"
 
 cleanup() {
   if [ -n "$engine_pid" ] && kill -0 "$engine_pid" 2>/dev/null; then
     kill "$engine_pid" 2>/dev/null || true
     wait "$engine_pid" 2>/dev/null || true
+  fi
+  if [ -n "$engine_pid2" ] && kill -0 "$engine_pid2" 2>/dev/null; then
+    kill "$engine_pid2" 2>/dev/null || true
+    wait "$engine_pid2" 2>/dev/null || true
   fi
   if [ -n "$run_id" ]; then
     status_now="$(gh api "repos/${repo}/actions/runs/${run_id}" --jq .status 2>/dev/null || echo "")"
@@ -46,8 +70,11 @@ cleanup() {
   if [ -n "$runner_id" ]; then
     gh api -X DELETE "repos/${repo}/actions/runners/${runner_id}" >/dev/null 2>&1 || true
   fi
+  if [ -n "$runner_id2" ]; then
+    gh api -X DELETE "repos/${repo}/actions/runners/${runner_id2}" >/dev/null 2>&1 || true
+  fi
   if [ "$mode" != "hosted" ] && [ "$path_miss" != "1" ]; then
-    container ls --all --format json 2>/dev/null | jq -r --arg lease "$guest_lease" '.[] | select(.configuration.labels["good-runner.lease"] == $lease) | .id' | while IFS= read -r id; do
+    container ls --all --format json 2>/dev/null | jq -r --arg lease "$guest_lease" --arg lease2 "$guest_lease2" '.[] | select(.configuration.labels["good-runner.lease"] == $lease or .configuration.labels["good-runner.lease"] == $lease2) | .id' | while IFS= read -r id; do
       container delete --force "$id" >/dev/null 2>&1 || true
     done
     container image delete "$guest_image" >/dev/null 2>&1 || true
@@ -128,6 +155,16 @@ if [ "$mode" != "hosted" ]; then
     echo "failed to obtain encoded_jit_config" >&2
     exit 1
   fi
+  if [ "$mode" = "e3" ]; then
+    jit_json2="$(gh api -X POST "repos/${repo}/actions/runners/generate-jitconfig" \
+      -f "name=${runner_name2}" -F "runner_group_id=1" -f "labels[]=${label}")"
+    runner_id2="$(printf '%s' "$jit_json2" | jq -r '.runner.id')"
+    jit_config2="$(printf '%s' "$jit_json2" | jq -r '.encoded_jit_config')"
+    if [ -z "$jit_config2" ] || [ "$jit_config2" = "null" ]; then
+      echo "failed to obtain second encoded_jit_config" >&2
+      exit 1
+    fi
+  fi
 fi
 
 before_id="$(gh api "repos/${repo}/actions/workflows/${workflow_file}/runs?per_page=1" --jq '.workflow_runs[0].id // 0')"
@@ -142,6 +179,8 @@ if [ "$mode" = "engine" ] && [ "$path_miss" != "1" ]; then
     exit 1
   fi
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f sandbox_checks=true -f "test_host=${host_ip}" -f "test_lan=${lan_ip}"
+elif [ "$mode" = "local-action" ] || [ "$mode" = "live-console" ] || [ "$mode" = "timeout" ] || [ "$mode" = "annotations" ] || [ "$mode" = "expressions" ] || [ "$mode" = "composite" ] || [ "$mode" = "hashfiles" ] || [ "$mode" = "e3" ]; then
+  gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}" -f "feature=${mode}"
 elif [ "$mode" != "hosted" ]; then
   gh workflow run "$workflow_file" --repo "$repo" --ref "$ref" -f "label=${label}" -f "nonce=${nonce}"
 else
@@ -150,7 +189,7 @@ fi
 
 for _ in $(seq 1 30); do
   run_id="$(gh api "repos/${repo}/actions/workflows/${workflow_file}/runs?event=workflow_dispatch&per_page=10" \
-    --jq ".workflow_runs | map(select(.id > ${before_id})) | .[0].id // empty")"
+    --jq ".workflow_runs | map(select(.id > ${before_id} and .display_title == \"Canary ${nonce}\")) | .[0].id // empty")"
   if [ -n "$run_id" ]; then
     break
   fi
@@ -169,12 +208,17 @@ if [ "$mode" != "hosted" ] && [ "$has_engine" = "1" ] && [ "$path_miss" != "1" ]
   echo "Starting gr-engine in an isolated guest..."
   observed_ip="${GOOD_RUNNER_OBSERVED_IP:-}"
   if [ -z "$observed_ip" ]; then
-    observed_ip="203.0.113.1"
+    observed_ip="93.184.216.34"
     echo "No observed public IP supplied; this run does not exercise router-hairpin refusal."
   fi
   GOOD_RUNNER_GUEST_IMAGE="$guest_image" GOOD_RUNNER_PATH_LEASE="$guest_lease" GOOD_RUNNER_OBSERVED_IP="$observed_ip" GOOD_RUNNER_TEST_HOST="${host_ip:-}" GOOD_RUNNER_TEST_LAN="${lan_ip:-}" \
     "${tmp_dir}/path-guest" <<<"$jit_config" >"${tmp_dir}/engine.log" 2>&1 &
   engine_pid="$!"
+  if [ "$mode" = "e3" ]; then
+    GOOD_RUNNER_GUEST_IMAGE="$guest_image" GOOD_RUNNER_PATH_LEASE="$guest_lease2" GOOD_RUNNER_OBSERVED_IP="$observed_ip" \
+      "${tmp_dir}/path-guest" <<<"$jit_config2" >"${tmp_dir}/engine2.log" 2>&1 &
+    engine_pid2="$!"
+  fi
 fi
 
 default_wait=300
@@ -203,6 +247,16 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     fi
     engine_pid=""
   fi
+  if [ -n "$engine_pid2" ] && ! kill -0 "$engine_pid2" 2>/dev/null; then
+    engine_status=0
+    wait "$engine_pid2" || engine_status=$?
+    if [ "$engine_status" != "0" ]; then
+      echo "second gr-engine exited early (status ${engine_status}); container output:" >&2
+      cat "${tmp_dir}/engine2.log" >&2 || true
+      exit 1
+    fi
+    engine_pid2=""
+  fi
   sleep 2
 done
 
@@ -222,8 +276,14 @@ if [ "$conclusion" != "success" ]; then
 fi
 
 jobs_json="$(gh api "repos/${repo}/actions/runs/${run_id}/jobs")"
-actual_runner="$(printf '%s' "$jobs_json" | jq -r '.jobs[0].runner_name // ""')"
-if [ "$mode" != "hosted" ] && [ "$actual_runner" != "$runner_name" ]; then
+actual_runner="$(printf '%s' "$jobs_json" | jq -r '[.jobs[] | select(.runner_name != null and .runner_name != "")][0].runner_name // ""')"
+if [ "$mode" = "e3" ]; then
+  if ! printf '%s' "$jobs_json" | jq -e --arg first "$runner_name" --arg second "$runner_name2" \
+    '[.jobs[] | select(.runner_name == $first or .runner_name == $second) | .runner_name] | unique | length == 2' >/dev/null; then
+    echo "both canary jobs did not run on the two JIT engines" >&2
+    exit 1
+  fi
+elif [ "$mode" != "hosted" ] && [ "$actual_runner" != "$runner_name" ]; then
   echo "runner_name mismatch: expected ${runner_name}, got ${actual_runner}" >&2
   exit 1
 fi
@@ -236,6 +296,44 @@ if [ "$mode" = "secret" ]; then
   fi
   if ! printf '%s' "$log_text" | grep -Fq "secret_check=***"; then
     echo "masked secret (secret_check=***) missing from GitHub log" >&2
+    exit 1
+  fi
+elif [ "$mode" = "expressions" ] || [ "$mode" = "composite" ] || [ "$mode" = "hashfiles" ] || [ "$mode" = "e3" ]; then
+  if ! printf '%s' "$log_text" | grep -Fq "${mode}-canary nonce=${nonce}"; then
+    echo "${mode} canary nonce missing from GitHub log" >&2
+    exit 1
+  fi
+elif [ "$mode" = "annotations" ]; then
+  if ! printf '%s' "$log_text" | grep -Fq "annotation-canary nonce=${nonce}"; then
+    echo "annotation canary nonce missing from GitHub log" >&2
+    exit 1
+  fi
+  job_id="$(printf '%s' "$jobs_json" | jq -r '[.jobs[] | select(.runner_name != null and .runner_name != "")][0].id')"
+  annotations="$(gh api "repos/${repo}/check-runs/${job_id}/annotations")"
+  if ! printf '%s' "$annotations" | jq -e --arg message "annotation-${nonce}" \
+    'any(.[]; .annotation_level == "warning" and .message == $message and .path == "README.md" and .start_line == 1)' >/dev/null; then
+    echo "expected warning annotation missing from GitHub check run" >&2
+    exit 1
+  fi
+elif [ "$mode" = "timeout" ]; then
+  if ! printf '%s' "$log_text" | grep -Fq "timeout-canary nonce=${nonce}" ||
+     printf '%s' "$log_text" | grep -Fq "timeout-did-not-stop-step"; then
+    echo "timeout canary failed its log checks" >&2
+    exit 1
+  fi
+elif [ "$mode" = "live-console" ]; then
+  if ! printf '%s' "$log_text" | grep -Fq "live-console-canary nonce=${nonce}" ||
+     ! printf '%s' "$log_text" | grep -Fq "live-console-end=${nonce}"; then
+    echo "live console canary output missing from GitHub log" >&2
+    exit 1
+  fi
+elif [ "$mode" = "local-action" ]; then
+  if ! printf '%s' "$log_text" | grep -Fq "local-action-canary nonce=${nonce}"; then
+    echo "local action canary nonce missing from GitHub log" >&2
+    exit 1
+  fi
+  if ! printf '%s' "$log_text" | grep -Fq "local-action-output=local-action-ok"; then
+    echo "local action output missing from GitHub log" >&2
     exit 1
   fi
 else
@@ -266,6 +364,14 @@ if [ -n "$engine_pid" ]; then
   fi
   engine_pid=""
 fi
+if [ -n "$engine_pid2" ]; then
+  if ! wait "$engine_pid2"; then
+    echo "second isolated guest did not finish cleanly:" >&2
+    cat "${tmp_dir}/engine2.log" >&2
+    exit 1
+  fi
+  engine_pid2=""
+fi
 if [ "$mode" = "engine" ]; then
   for denial in host lan metadata port25; do
     if ! grep -Fq "egress denied ${denial}: " "${tmp_dir}/engine.log"; then
@@ -275,7 +381,7 @@ if [ "$mode" = "engine" ]; then
   done
 fi
 if [ "$mode" != "hosted" ]; then
-  remaining="$(container ls --all --format json | jq --arg lease "$guest_lease" '[.[] | select(.configuration.labels["good-runner.lease"] == $lease)] | length')"
+  remaining="$(container ls --all --format json | jq --arg lease "$guest_lease" --arg lease2 "$guest_lease2" '[.[] | select(.configuration.labels["good-runner.lease"] == $lease or .configuration.labels["good-runner.lease"] == $lease2)] | length')"
   if [ "$remaining" != "0" ]; then
     echo "canary sandbox remains after completion" >&2
     exit 1

@@ -15,7 +15,7 @@ Proves `gr-engine` executes a real GitHub Actions job end to end.
    - Job `runner_name` matches the generated JIT runner name.
    - The GitHub job log contains the nonce, checked-out commit SHA, and engine revision.
 
-Set `GOOD_RUNNER_OBSERVED_IP` to the donor's observed public IPv4 address to exercise router-hairpin protection. If unset, the canary uses the TEST-NET address `203.0.113.1` and reports that the live router-hairpin check was not exercised. The agent itself refuses leases if the coordinator does not supply an observed address.
+Set `GOOD_RUNNER_OBSERVED_IP` to the donor's observed public IPv4 address to exercise router-hairpin protection. If unset, the canary uses `93.184.216.34` as a deny entry without sending traffic to it and reports that the live router-hairpin check was not exercised. The agent itself refuses leases if the coordinator does not supply an observed address.
 
 The guest retains Apple's default read-only system paths. Docker jobs requiring the default bridge are not yet verified with that protection; Docker host-network mode avoids creating a guest bridge.
 

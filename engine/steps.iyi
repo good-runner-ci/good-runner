@@ -10,6 +10,7 @@ import std/path::{Path}
 import std/time::{Time}
 import std/uuid::{UUID}
 import engine/commands::{AnnotationRecord, CommandProcessor}
+import engine/composite::{CompositeError, CompositeManifest}
 import engine/expr::{EvalContext, ExprError, ExprParser, ExprValue, JobStatus}
 import engine/files::{StepCommandFiles, WorkspaceLayout, blocked_env_key?, parse_kv_file, read_path_file, read_step_summary}
 import engine/launch::{ActionDownloadInfo, ActionManifest, LaunchClient, LaunchError}
@@ -46,6 +47,18 @@ struct PreparedAction
   getter manifest : ActionManifest
 
   def initialize(@action_dir : String, @manifest : ActionManifest)
+  end
+end
+
+struct CompositeResult
+  getter lines : Array(String)
+  getter annotations : Array(AnnotationRecord)
+  getter outputs : Hash(String, String)
+  getter failed : Bool
+  getter cancelled : Bool
+
+  def initialize(@lines : Array(String), @annotations : Array(AnnotationRecord),
+                 @outputs : Hash(String, String), @failed : Bool, @cancelled : Bool)
   end
 end
 
@@ -138,6 +151,7 @@ pub def run_job(
     gh_ctx = ExprValue.object(false)
     eval_ctx.set_context("github", gh_ctx)
   end
+  gh_ctx.set("workspace", ExprValue.string(ws.repo_work))
   secrets_ctx = eval_ctx.get_context("secrets")
   unless secrets_ctx.kind.object?
     secrets_ctx = ExprValue.object(false)
@@ -363,6 +377,15 @@ pub def run_job(
         continue_on_error = eval_bool_token(st.continue_on_error, eval_ctx)
         allow_unsecure = (step_env["ACTIONS_ALLOW_UNSECURE_COMMANDS"]? || "").downcase == "true"
         cp = CommandProcessor.new(masker, allow_unsecure)
+        streamed_lines = 0
+        if feed_client = results
+          cp.set_log_sink(->(line : String) do
+            streamed_lines = streamed_lines + 1
+            if client = feed_client
+              client.send_feed_lines(st.id, [line], streamed_lines.to_i64)
+            end
+          end)
+        end
 
         step_failed = false
         step_cancelled = false
@@ -386,100 +409,120 @@ pub def run_job(
           step_type_str = "repository"
           action_name_str = st.reference.name
           action_ref_str = st.reference.ref
-          if st.reference.repository_type.downcase == "self"
-            step_lines << "unsupported local repository action '#{st.reference.path}' in step #{dname} (E2)"
-            step_failed = true
-          elsif !resolve_err_msg.empty?
+          local_action = st.reference.repository_type.downcase == "self"
+          key = local_action ? st.reference.path : action_key(st.reference)
+          cache_key = "#{key}:#{st.reference.path}"
+          if !local_action && !resolve_err_msg.empty?
             step_lines << resolve_err_msg
             step_failed = true
           else
-            key = action_key(st.reference)
-            prep = prepared_actions[key]?
+            prep = local_action ? nil : prepared_actions[cache_key]?
             if prep.nil?
-              dl_info = download_map[key]?
-              if dl_info.nil?
-                step_lines << "action #{key} missing from LaunchService resolution response"
-                step_failed = true
+              action_dir = ""
+              if local_action
+                action_dir = resolve_workdir(ws.repo_work, st.reference.path)
               else
-                dest = Path[ws.actions_dir, sanitize_path(st.reference.name), sanitize_path(st.reference.ref)].to_s
-                gh_tok = extract_github_str(msg, "token")
-                extracted = LaunchClient.download_and_extract(dl_info, gh_tok, dest, st.reference.path)
-                if extracted.is_a?(Error)
-                  step_lines << "failed to download action #{key}: #{extracted.message}"
+                dl_info = download_map[key]?
+                if dl_info.nil?
+                  step_lines << "action #{key} missing from LaunchService resolution response"
                   step_failed = true
                 else
-                  manifest = ActionManifest.load_from_dir(extracted)
-                  if manifest.is_a?(Error)
-                    step_lines << "unsupported or invalid action #{key}: #{manifest.message}"
+                  dest = Path[ws.actions_dir, sanitize_path(st.reference.name), sanitize_path(st.reference.ref)].to_s
+                  gh_tok = extract_github_str(msg, "token")
+                  extracted = LaunchClient.download_and_extract(dl_info, gh_tok, dest, st.reference.path)
+                  if extracted.is_a?(Error)
+                    step_lines << "failed to download action #{key}: #{extracted.message}"
                     step_failed = true
                   else
-                    prep = PreparedAction.new(extracted, manifest)
-                    prepared_actions[key] = prep
+                    action_dir = extracted
                   end
+                end
+              end
+              unless step_failed
+                manifest = ActionManifest.load_from_dir(action_dir)
+                if manifest.is_a?(Error)
+                  step_lines << "unsupported or invalid action #{key}: #{manifest.message}"
+                  step_failed = true
+                else
+                  prep = PreparedAction.new(action_dir, manifest)
+                  prepared_actions[cache_key] = prep unless local_action
                 end
               end
             end
 
             if prep && !step_failed
               inputs_map = eval_action_inputs(st.inputs, prep.manifest, eval_ctx)
-              inputs_map.each do |ik, iv|
-                step_env[format_input_env_key(ik)] = iv
+              if prep.manifest.using.downcase != "composite"
+                inputs_map.each do |ik, iv|
+                  step_env[format_input_env_key(ik)] = iv
+                end
               end
               step_env["GITHUB_ACTION"] = st.context_name.empty? ? st.id : st.context_name
               step_env["GITHUB_ACTION_PATH"] = prep.action_dir
               step_env["GITHUB_ACTION_REF"] = st.reference.ref
               step_env["GITHUB_ACTION_REPOSITORY"] = st.reference.name
 
-              # Run pre step if present and pre-if holds.
-              if !prep.manifest.pre.empty?
-                pre_cond = interpolate_string(prep.manifest.pre_if, eval_ctx)
-                run_pre = true
-                if pre_cond.is_a?(String)
-                  pc_eval = ExprParser.eval_bool(pre_cond, eval_ctx)
-                  run_pre = pc_eval.is_a?(Bool) ? pc_eval : true
+              if prep.manifest.using.downcase == "composite"
+                composite = run_composite_action(prep.action_dir, inputs_map, eval_ctx, step_env, cp,
+                  msg, ws, job_env, env_ctx, prepend_paths, prepared_actions, post_queue,
+                  masker, launch_url, job_token, timeout_ms, cancel_ch, 1)
+                composite.lines.each { |line| step_lines << line }
+                composite.annotations.each { |item| step_annotations << item }
+                composite.outputs.each { |key, value| step_outputs[key] = value }
+                step_failed = composite.failed
+                step_cancelled = composite.cancelled
+              else
+                # Run pre step if present and pre-if holds.
+                if !prep.manifest.pre.empty?
+                  pre_cond = interpolate_string(prep.manifest.pre_if, eval_ctx)
+                  run_pre = true
+                  if pre_cond.is_a?(String)
+                    pc_eval = ExprParser.eval_bool(pre_cond, eval_ctx)
+                    run_pre = pc_eval.is_a?(Bool) ? pc_eval : true
+                  end
+                  if run_pre
+                    pre_res = run_node_script(prep.action_dir, prep.manifest.pre, ws.repo_work, step_env, cp, timeout_ms, cancel_ch)
+                    case pre_res
+                    in NodeResult
+                      pre_res.lines.each { |l| step_lines << l }
+                      step_cancelled = true if pre_res.cancelled
+                      step_failed = true if pre_res.exit_code != 0 || pre_res.timed_out
+                    in Error
+                      step_lines << "pre step failed for #{key}: #{pre_res.message}"
+                      step_failed = true
+                    end
+                  end
                 end
-                if run_pre
-                  pre_res = run_node_script(prep.action_dir, prep.manifest.pre, ws.repo_work, step_env, cp, timeout_ms, cancel_ch)
-                  case pre_res
+
+                # Run main step unless pre failed/cancelled.
+                unless step_failed || step_cancelled
+                  main_res = run_node_script(prep.action_dir, prep.manifest.main, ws.repo_work, step_env, cp, timeout_ms, cancel_ch)
+                  case main_res
                   in NodeResult
-                    pre_res.lines.each { |l| step_lines << l }
-                    step_cancelled = true if pre_res.cancelled
-                    step_failed = true if pre_res.exit_code != 0 || pre_res.timed_out
+                    main_res.lines.each { |l| step_lines << l }
+                    step_cancelled = true if main_res.cancelled
+                    step_failed = true if main_res.exit_code != 0 || main_res.timed_out
                   in Error
-                    step_lines << "pre step failed for #{key}: #{pre_res.message}"
+                    step_lines << "action #{key} failed: #{main_res.message}"
                     step_failed = true
                   end
                 end
-              end
 
-              # Run main step unless pre failed/cancelled.
-              unless step_failed || step_cancelled
-                main_res = run_node_script(prep.action_dir, prep.manifest.main, ws.repo_work, step_env, cp, timeout_ms, cancel_ch)
-                case main_res
-                in NodeResult
-                  main_res.lines.each { |l| step_lines << l }
-                  step_cancelled = true if main_res.cancelled
-                  step_failed = true if main_res.exit_code != 0 || main_res.timed_out
-                in Error
-                  step_lines << "action #{key} failed: #{main_res.message}"
-                  step_failed = true
+                # Queue post step even if main failed (post-if decides later).
+                unless prep.manifest.post.empty?
+                  pe_new = PostEntry.new(
+                    "Post #{dname}",
+                    st.reference.name,
+                    st.reference.ref,
+                    prep.action_dir,
+                    prep.manifest,
+                    inputs_map,
+                    step_states,
+                    step_env
+                  )
+                  post_queue << pe_new
+                  queued_post = pe_new
                 end
-              end
-
-              # Queue post step even if main failed (post-if decides later).
-              unless prep.manifest.post.empty?
-                pe_new = PostEntry.new(
-                  "Post #{dname}",
-                  st.reference.name,
-                  st.reference.ref,
-                  prep.action_dir,
-                  prep.manifest,
-                  inputs_map,
-                  step_states,
-                  step_env
-                )
-                post_queue << pe_new
-                queued_post = pe_new
               end
             end
           end
@@ -537,7 +580,9 @@ pub def run_job(
         end
 
         if rc = results
-          rc.send_feed_lines(st.id, step_lines, 1_i64)
+          if streamed_lines < step_lines.size
+            rc.send_feed_lines(st.id, step_lines[streamed_lines, step_lines.size - streamed_lines], streamed_lines.to_i64 + 1_i64)
+          end
           sum_text = read_step_summary(step_files.summary_path)
           if sum_text.is_a?(String) && !sum_text.empty?
             _ = rc.upload_step_summary(msg.plan_id, msg.job_id, st.id, sum_text)
@@ -644,6 +689,15 @@ pub def run_job(
         pe.states.each { |sk, sv| post_env["STATE_#{sk}"] = sv }
 
         cp = CommandProcessor.new(masker, false)
+        streamed_post_lines = 0
+        if post_feed_client = results
+          cp.set_log_sink(->(line : String) do
+            streamed_post_lines = streamed_post_lines + 1
+            if client = post_feed_client
+              client.send_feed_lines(post_id, [line], streamed_post_lines.to_i64)
+            end
+          end)
+        end
         post_failed = false
         post_res = run_node_script(pe.action_dir, pe.manifest.post, ws.repo_work, post_env, cp, 0_i64, nil)
         case post_res
@@ -657,12 +711,15 @@ pub def run_job(
 
         cp.annotations.each { |a| post_anns << a }
         if rc = results
-          rc.send_feed_lines(post_id, post_lines, 1_i64)
+          if streamed_post_lines < post_lines.size
+            rc.send_feed_lines(post_id, post_lines[streamed_post_lines, post_lines.size - streamed_post_lines], streamed_post_lines.to_i64 + 1_i64)
+          end
         end
 
         completed_at = Time.utc.to_rfc3339(3)
         conc = post_failed ? "failed" : "succeeded"
         twirp_c = post_failed ? CONCLUSION_FAILURE : CONCLUSION_SUCCESS
+        job_status = JobStatus::Failed if post_failed && job_status == JobStatus::Succeeded
         record_step_completion(results, msg, post_id, step_num, pe.display_name, "repository", pe.action_name, pe.ref, "completed", conc, twirp_c, started_at, completed_at, post_lines, post_anns, step_results, job_log_lines, masker)
         step_num = step_num + 1
       end
@@ -670,6 +727,28 @@ pub def run_job(
 
     _ = stop_renew_ch.send(true)
     _ = stop_renew_ch.close
+  end
+
+  outputs = {} of String => VariableValue
+  if output_token = msg.job_outputs
+    output_ctx = rebuild_eval_status(eval_ctx, job_status)
+    evaluated = output_token.eval_string_map(output_ctx, case_sensitive: true)
+    if evaluated.is_a?(Error)
+      message = "failed to evaluate job outputs: #{evaluated.message}"
+      job_log_lines << message
+      job_annotations << AnnotationRecord.new("failure", message)
+      job_status = JobStatus::Failed if job_status == JobStatus::Succeeded
+    else
+      evaluated.each do |name, value|
+        if value.empty?
+          job_log_lines << "Skip output '#{name}' since it is empty"
+        elsif masker.mask(value) != value
+          job_log_lines << "Skip output '#{name}' since it may contain a secret"
+        else
+          outputs[name] = VariableValue.new(value, false)
+        end
+      end
+    end
   end
 
   if rc = results
@@ -683,7 +762,6 @@ pub def run_job(
                      in .failed?    then "failed"
                      in .cancelled? then "canceled"
                      end
-  outputs = {} of String => VariableValue
   comp = RunServiceClient.complete_job(
     vss_url,
     job_token,
@@ -849,6 +927,9 @@ private def build_step_env(
       end
       if msg.var_bool?("actions_uses_cache_service_v2")
         env["ACTIONS_CACHE_SERVICE_V2"] = "True"
+      end
+      if cache_mode = msg.var("actions_cache_mode")
+        env["ACTIONS_CACHE_MODE"] = cache_mode unless cache_mode.empty?
       end
     end
   end
@@ -1063,4 +1144,338 @@ private def resolve_workdir(base : String, rel : String) : String
   return base if rel.empty?
   p = Path[rel]
   p.absolute? ? rel : Path[base, rel].to_s
+end
+
+private def run_composite_action(
+  action_dir : String,
+  action_inputs : Hash(String, String),
+  parent_ctx : EvalContext,
+  parent_env : Hash(String, String),
+  parent_commands : CommandProcessor,
+  msg : AgentJobRequestMessage,
+  ws : WorkspaceLayout,
+  job_env : Hash(String, String),
+  env_ctx : ExprValue,
+  prepend_paths : Array(String),
+  prepared_actions : Hash(String, PreparedAction),
+  post_queue : Array(PostEntry),
+  masker : Masker,
+  launch_url : String,
+  job_token : String,
+  timeout_ms : Int64,
+  cancel_ch : Channel(Bool)?,
+  depth : Int32,
+) : CompositeResult
+  lines = [] of String
+  annotations = [] of AnnotationRecord
+  outputs = {} of String => String
+  if depth > 20
+    lines << "composite action nesting exceeds 20 levels"
+    return CompositeResult.new(lines, annotations, outputs, true, false)
+  end
+  manifest = CompositeManifest.load_from_dir(action_dir)
+  if manifest.is_a?(Error)
+    lines << "invalid composite action #{action_dir}: #{manifest.message}"
+    return CompositeResult.new(lines, annotations, outputs, true, false)
+  end
+
+  ctx = EvalContext.new(JobStatus::Succeeded)
+  parent_ctx.values.each { |key, value| ctx.set_context(key, value) }
+  input_ctx = ExprValue.object(false)
+  action_inputs.each { |key, value| input_ctx.set(key, ExprValue.string(value)) }
+  ctx.set_context("inputs", input_ctx)
+  inner_steps = ExprValue.object(false)
+  ctx.set_context("steps", inner_steps)
+  parent_github = parent_ctx.get_context("github")
+  github = ExprValue.object(false)
+  if parent_github.kind.object?
+    parent_github.obj_order.each do |key|
+      if value = parent_github.get(key)
+        github.set(key, value)
+      end
+    end
+  end
+  github.set("action_path", ExprValue.string(action_dir))
+  ctx.set_context("github", github)
+
+  status = JobStatus::Succeeded
+  was_cancelled = false
+  deadline = timeout_ms > 0_i64 ? Time.utc.to_unix * 1000_i64 + timeout_ms : 0_i64
+  index = 0
+  manifest.steps.each do |step|
+    index = index + 1
+    ctx = rebuild_eval_status(ctx, status)
+    condition = step.condition.strip
+    condition = "success()" if condition.empty?
+    if condition.starts_with?("${{") && condition.ends_with?("}}")
+      condition = condition[3, condition.bytesize - 5].strip
+    end
+    low_condition = condition.downcase
+    unless low_condition.includes?("success(") || low_condition.includes?("failure(") ||
+           low_condition.includes?("always(") || low_condition.includes?("cancelled(")
+      condition = "success() && (#{condition})"
+    end
+    condition_result = ExprParser.eval_bool(condition, ctx)
+    if condition_result.is_a?(Error)
+      lines << "composite step condition failed: #{condition_result.message}"
+      status = JobStatus::Failed
+      next
+    end
+    unless condition_result
+      update_steps_context(inner_steps, step.id, "skipped", "skipped", {} of String => String) unless step.id.empty?
+      next
+    end
+
+    remaining = 0_i64
+    if deadline > 0_i64
+      remaining = deadline - Time.utc.to_unix * 1000_i64
+      if remaining <= 0_i64
+        lines << "composite action timed out"
+        status = JobStatus::Failed
+        break
+      end
+    end
+
+    files = StepCommandFiles.create(ws.file_commands_dir, "composite_#{UUID.v4}")
+    if files.is_a?(Error)
+      lines << "failed to create composite command files: #{files.message}"
+      status = JobStatus::Failed
+      break
+    end
+    env = {} of String => String
+    parent_env.each { |key, value| env[key] = value }
+    job_env.each { |key, value| env[key] = value }
+    base_path = ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    unless prepend_paths.empty?
+      separator = {% if flag?(:win32) %} ";" {% else %} ":" {% end %}
+      env["PATH"] = "#{prepend_paths.reversed.join(separator)}#{separator}#{base_path}"
+    end
+    env["GITHUB_ENV"] = files.env_path
+    env["GITHUB_PATH"] = files.path_path
+    env["GITHUB_OUTPUT"] = files.output_path
+    env["GITHUB_STATE"] = files.state_path
+    env["GITHUB_STEP_SUMMARY"] = files.summary_path
+    env["GITHUB_ACTION_PATH"] = action_dir
+    step_failed = false
+    step_cancelled = false
+    step.environment.each do |key, value|
+      evaluated = interpolate_string(value, ctx)
+      if evaluated.is_a?(Error)
+        lines << "composite environment #{key}: #{evaluated.message}"
+        step_failed = true
+      else
+        env[key] = evaluated
+      end
+    end
+
+    commands = CommandProcessor.new(masker, (env["ACTIONS_ALLOW_UNSECURE_COMMANDS"]? || "").downcase == "true")
+    commands.set_log_sink(->(line : String) { parent_commands.emit_log_line(line) })
+    child_outputs = {} of String => String
+    child_states = {} of String => String
+    nested_post = nil.as(PostEntry?)
+    unless step_failed
+      if !step.run.empty?
+        script = interpolate_string(step.run, ctx)
+        shell = interpolate_string(step.shell, ctx)
+        workdir = interpolate_string(step.working_directory, ctx)
+        if script.is_a?(Error) || shell.is_a?(Error) || workdir.is_a?(Error)
+          lines << "failed to evaluate composite run step"
+          step_failed = true
+        else
+          dir = workdir.empty? ? ws.repo_work : resolve_workdir(ws.repo_work, workdir)
+          result = run_script(script, shell, dir, ws.temp_dir, UUID.v4.to_s, env, commands, remaining, cancel_ch)
+          if result.is_a?(Error)
+            lines << "composite run step failed: #{result.message}"
+            step_failed = true
+          else
+            result.lines.each { |line| lines << line }
+            step_failed = result.exit_code != 0 || result.timed_out
+            step_cancelled = result.cancelled
+          end
+        end
+      else
+        ref = composite_reference(step.uses)
+        if ref.is_a?(Error)
+          lines << ref.message
+          step_failed = true
+        else
+          local = ref.repository_type == "self"
+          key = local ? ref.path : action_key(ref)
+          cache_key = "#{key}:#{ref.path}"
+          prep = local ? nil : prepared_actions[cache_key]?
+          if prep.nil?
+            nested_dir = ""
+            if local
+              nested_dir = resolve_workdir(ws.repo_work, ref.path)
+            elsif launch_url.empty?
+              lines << "missing launch endpoint for composite action #{key}"
+              step_failed = true
+            else
+              resolved = LaunchClient.resolve_actions(launch_url, job_token, msg.plan_id, msg.job_id, [ref])
+              if resolved.is_a?(Error)
+                lines << "failed to resolve composite action #{key}: #{resolved.message}"
+                step_failed = true
+              elsif info = resolved[key]?
+                dest = Path[ws.actions_dir, sanitize_path(ref.name), sanitize_path(ref.ref)].to_s
+                extracted = LaunchClient.download_and_extract(info, extract_github_str(msg, "token"), dest, ref.path)
+                if extracted.is_a?(Error)
+                  lines << "failed to download composite action #{key}: #{extracted.message}"
+                  step_failed = true
+                else
+                  nested_dir = extracted
+                end
+              else
+                lines << "composite action #{key} missing from resolution response"
+                step_failed = true
+              end
+            end
+            unless step_failed
+              nested_manifest = ActionManifest.load_from_dir(nested_dir)
+              if nested_manifest.is_a?(Error)
+                lines << "invalid composite action #{key}: #{nested_manifest.message}"
+                step_failed = true
+              else
+                prep = PreparedAction.new(nested_dir, nested_manifest)
+                prepared_actions[cache_key] = prep unless local
+              end
+            end
+          end
+
+          if prep && !step_failed
+            nested_inputs = {} of String => String
+            prep.manifest.inputs.each do |definition|
+              if default = definition.default_val
+                value = interpolate_string(default, ctx)
+                if value.is_a?(Error)
+                  lines << "composite input #{definition.name}: #{value.message}"
+                  step_failed = true
+                else
+                  nested_inputs[definition.name] = value
+                end
+              end
+            end
+            step.inputs.each do |input_name, input_value|
+              value = interpolate_string(input_value, ctx)
+              if value.is_a?(Error)
+                lines << "composite input #{input_name}: #{value.message}"
+                step_failed = true
+              else
+                matched_name = input_name
+                prep.manifest.inputs.each do |definition|
+                  matched_name = definition.name if definition.name.downcase == input_name.downcase
+                end
+                nested_inputs[matched_name] = value
+              end
+            end
+            unless step_failed
+              env["GITHUB_ACTION_PATH"] = prep.action_dir
+              env["GITHUB_ACTION_REF"] = ref.ref
+              env["GITHUB_ACTION_REPOSITORY"] = ref.name
+              if prep.manifest.using.downcase == "composite"
+                child = run_composite_action(prep.action_dir, nested_inputs, ctx, env, commands, msg, ws,
+                  job_env, env_ctx, prepend_paths, prepared_actions, post_queue, masker, launch_url,
+                  job_token, remaining, cancel_ch, depth + 1)
+                child.lines.each { |line| lines << line }
+                child.annotations.each { |item| annotations << item }
+                child.outputs.each { |key2, value| child_outputs[key2] = value }
+                step_failed = child.failed
+                step_cancelled = child.cancelled
+              else
+                nested_inputs.each { |input_name, value| env[format_input_env_key(input_name)] = value }
+                unless prep.manifest.pre.empty?
+                  pre_condition = ExprParser.eval_bool(prep.manifest.pre_if, ctx)
+                  if pre_condition.is_a?(Error)
+                    lines << "composite action pre-if failed: #{pre_condition.message}"
+                    step_failed = true
+                  elsif pre_condition
+                    pre = run_node_script(prep.action_dir, prep.manifest.pre, ws.repo_work, env, commands, remaining, cancel_ch)
+                    if pre.is_a?(Error)
+                      lines << "composite action pre failed: #{pre.message}"
+                      step_failed = true
+                    else
+                      pre.lines.each { |line| lines << line }
+                      step_failed = pre.exit_code != 0 || pre.timed_out
+                      step_cancelled = pre.cancelled
+                    end
+                  end
+                end
+                unless step_failed || step_cancelled
+                  main = run_node_script(prep.action_dir, prep.manifest.main, ws.repo_work, env, commands, remaining, cancel_ch)
+                  if main.is_a?(Error)
+                    lines << "composite action failed: #{main.message}"
+                    step_failed = true
+                  else
+                    main.lines.each { |line| lines << line }
+                    step_failed = main.exit_code != 0 || main.timed_out
+                    step_cancelled = main.cancelled
+                  end
+                end
+                unless prep.manifest.post.empty?
+                  nested_post = PostEntry.new("Post #{step.name.empty? ? key : step.name}", ref.name,
+                    ref.ref, prep.action_dir, prep.manifest, nested_inputs, child_states, env)
+                  post_queue << nested_post
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    apply_step_command_results(files, commands, job_env, env_ctx, prepend_paths,
+      child_outputs, child_states, lines, annotations, masker)
+    unless commands.errors.empty?
+      commands.errors.each { |error| lines << error }
+      step_failed = true
+    end
+    if post = nested_post
+      child_states.each { |key, value| post.states[key] = value }
+    end
+    continue_on_error = false
+    unless step.continue_on_error.empty?
+      value = interpolate_string(step.continue_on_error, ctx)
+      if value.is_a?(Error)
+        lines << "composite continue-on-error: #{value.message}"
+        step_failed = true
+      else
+        continue_on_error = value.downcase == "true"
+      end
+    end
+    outcome = step_cancelled ? "cancelled" : (step_failed ? "failure" : "success")
+    conclusion = step_failed && continue_on_error ? "success" : outcome
+    update_steps_context(inner_steps, step.id, outcome, conclusion, child_outputs) unless step.id.empty?
+    if step_cancelled
+      was_cancelled = true
+      status = JobStatus::Cancelled
+    elsif step_failed && !continue_on_error
+      status = JobStatus::Failed
+    end
+  end
+
+  manifest.outputs.each do |name, value|
+    evaluated = interpolate_string(value, ctx)
+    if evaluated.is_a?(Error)
+      lines << "composite output #{name}: #{evaluated.message}"
+      status = JobStatus::Failed
+    else
+      outputs[name] = evaluated
+    end
+  end
+  CompositeResult.new(lines, annotations, outputs, status == JobStatus::Failed, was_cancelled)
+end
+
+private def composite_reference(uses : String) : StepReference | StepsError
+  if uses.starts_with?("./")
+    return StepReference.new(StepSourceType::Repository, "repository", path: uses, repository_type: "self")
+  end
+  if uses.starts_with?("docker://")
+    return StepsError.new("unsupported composite Docker action '#{uses}' (E4)")
+  end
+  at = uses.byte_index("@", 0)
+  return StepsError.new("invalid composite action reference '#{uses}'") if at.nil? || at == 0 || at + 1 >= uses.bytesize
+  segments = uses[0, at].split('/')
+  return StepsError.new("invalid composite action reference '#{uses}'") if segments.size < 2
+  name = "#{segments[0]}/#{segments[1]}"
+  path = segments.size > 2 ? segments[2, segments.size - 2].join("/") : ""
+  StepReference.new(StepSourceType::Repository, "repository", name: name,
+    ref: uses[at + 1, uses.bytesize - at - 1], path: path, repository_type: "github")
 end
