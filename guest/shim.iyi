@@ -207,14 +207,18 @@ pub class GuestShim
     {% end %}
   end
 
-  # The guest has no network device. PF redirects its loopback-detoured traffic;
-  # the host egress policy, not PF, is the isolation boundary.
+  # The VM's network device is attached only to an unread, unforwarded socket.
+  # PF redirects TCP through the host egress policy, which is the boundary.
   pub def self.setup_macos_network(tcp_port : Int32, dns_port : Int32) : Nil | GuestError
     {% unless flag?(:darwin) %}
       return GuestError.new("setup_macos_network is only supported on macOS")
     {% else %}
       run_net_cmd("/sbin/ifconfig", ["lo0", "alias", GUEST_SOURCE_IP, "255.255.255.255"])!
-      run_net_cmd("/sbin/route", ["-n", "add", "default", "-interface", "lo0"])!
+      probe = Process.run("/bin/sh", ["-c", "for i in $(/sbin/ifconfig -l); do /sbin/ifconfig \"$i\" | /usr/bin/grep -qi 'ether 02:47:52:00:00:01' && { printf '%s\\n' \"$i\"; exit 0; }; done; exit 1"])
+      return GuestError.new("isolated network interface not found") unless probe.is_a?(ProcessResult) && probe.success?
+      interface = probe.stdout.strip
+      run_net_cmd("/sbin/ifconfig", [interface, "inet", "198.18.0.2", "netmask", "255.255.255.252", "up"])!
+      run_net_cmd("/sbin/route", ["-n", "add", "default", "198.18.0.1"])!
       # Native macOS clients use the dynamic DNS store rather than resolv.conf.
       dns_script = "d.init\nd.add ServerAddresses * 127.0.0.1\nd.add SupplementalMatchDomains * \"\"\nset State:/Network/Service/good-runner/DNS\nset State:/Network/Global/DNS\nquit\n"
       written = File.write?("/var/run/gr-dns.scutil", dns_script)
