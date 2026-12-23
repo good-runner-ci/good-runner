@@ -39,7 +39,7 @@ import engine/hashfiles::{hash_files}
   end
 
   test "hashFiles treats metacharacters in the workspace as literal" do
-    root = "/private/tmp/gr_hashfiles_[workspace]"
+    root = Path[File.real_path("/tmp"), "gr_hashfiles_[workspace]"].to_s
     FileUtils.rm_rf(root)
     Dir.mkdir_p(root)
     File.write?(Path[root, "alpha.txt"].to_s, "alpha").or_panic
