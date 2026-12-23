@@ -125,7 +125,7 @@ def main : Nil
   scheduler = Scheduler.new(store, github, sched_cfg)
 
   pilot = PilotAllowlist.from_csv(pilot_csv)
-  coord_cfg = CoordinatorConfig.new(base_url, webhook_secret, pilot)
+  coord_cfg = CoordinatorConfig.new(base_url, webhook_secret, pilot, releases_json: ENV["GOOD_RUNNER_RELEASES_JSON"]? || "")
   tick_auth = GoogleOidcTickVerifier.new(scheduler_audience, scheduler_email)
 
   site_url = base_url.rstrip('/')

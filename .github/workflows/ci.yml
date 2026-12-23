@@ -334,6 +334,40 @@ jobs:
           scope: test-agent-windows
       - name: Run agent tests
         run: iyi test -v agent cmd/good_runner
+  test-hashfiles-windows:
+    name: Test hashFiles (windows)
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $prefix = Join-Path $env:RUNNER_TEMP 'iyi'
+          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iyilang/iyi/v$($env:IYI_VERSION)/install.ps1" -OutFile $script
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before iyi test (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: test-hashfiles-windows
+      - name: Run hashFiles tests
+        run: iyi test -v engine/hashfiles_test.iyi
+
   register-app-test:
     name: GitHub App registration integration
     runs-on: ubuntu-24.04

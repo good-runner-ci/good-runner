@@ -1,6 +1,9 @@
 module agent/loop_test
 
+import std/base64::{Base64}
+import std/curve25519::{Ed25519}
 import std/dir::{Dir}
+import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
 import std/socket::{IPv4Address, IPv6Address, IPAddress, IyiSocket}
@@ -13,6 +16,28 @@ import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, ipv4_h
 import agent/lock::{AgentLockError, acquire_agent_lock}
 import agent/state::{StateStore}
 import agent/stub::{CoordinatorStub, FakeDriver, FakeGuestBehavior, make_temp_dir}
+
+private def signed_test_config(max_slots : Int32 = 1, default_retry_ms : Int32 = 1000, dial_retry_ms : Int32 = 50) : AgentConfig
+  seed = "0123456789abcdef0123456789abcdef"
+  manifest = "ghcr.io/example/job@sha256:abc123\nimg@sha256:x\n"
+  sig = Base64.encode(Ed25519.sign(seed, "good-runner-images-v1\n#{manifest}"))
+  AgentConfig.new(max_slots: max_slots, default_retry_ms: default_retry_ms, dial_retry_ms: dial_retry_ms,
+    image_manifest: manifest, image_signature: sig, image_public_key: Ed25519.public_key(seed))
+end
+
+test "slot availability follows policy changes without restarting the agent" do
+  tmp = make_temp_dir("loop_policy")
+  defer FileUtils.rm_rf(tmp)
+  store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, "http://127.0.0.1:1", "policy-runner").or_panic
+  agent = RunnerAgent.new(store, DriverRegistry.new)
+  assert agent.slots_free == 1
+  _ = File.write?(Path[tmp, "policy"].to_s, "pause\n")
+  assert agent.slots_free == 0
+  _ = File.write?(Path[tmp, "policy"].to_s, "drain\n")
+  assert agent.slots_free == 0
+  _ = File.write?(Path[tmp, "policy"].to_s, "run\n")
+  assert agent.slots_free == 1
+end
 
 class RecordingEgress
   property observed : String
@@ -98,7 +123,7 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
       agent = RunnerAgent.new(
         store,
         reg,
-        AgentConfig.new(max_slots: 1, default_retry_ms: 15, dial_retry_ms: 5)
+        signed_test_config(max_slots: 1, default_retry_ms: 15, dial_retry_ms: 5)
       )
       stop_ch = Channel(Bool).new(1)
 
@@ -110,7 +135,7 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
         "linux",
         "arm64",
         ISOLATION_VM,
-        "ghcr.io/jwaldrip/good-runner-linux@sha256:abc123",
+        "ghcr.io/example/job@sha256:abc123",
         "secret_jit_blob_1",
         "2.339.0",
         now + 60_i64,
@@ -144,7 +169,7 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
           "linux",
           "arm64",
           ISOLATION_VM,
-          "ghcr.io/jwaldrip/good-runner-linux@sha256:abc123",
+          "ghcr.io/example/job@sha256:abc123",
           "secret_jit_blob_2",
           "2.339.0",
           Time.utc.to_unix + 60_i64,
@@ -209,6 +234,28 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
   FileUtils.rm_rf(tmp)
 end
 
+test "sync refuses a VM image not on the signed release manifest" do
+  tmp = make_temp_dir("loop_image_rejected")
+  defer FileUtils.rm_rf(tmp)
+  stub = CoordinatorStub.new(auto_approve: true, observed_ip: "8.8.4.4")
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "image-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "image-runner", poll_interval_ms: 10))
+    drv = FakeDriver.new(Path[tmp, "sandboxes"].to_s, "fake", ["linux-arm64"], behavior: FakeGuestBehavior::NoJob, group: g)
+    reg = DriverRegistry.new
+    reg.register(drv)
+    agent = RunnerAgent.new(store, reg, signed_test_config, RecordingEgress.new)
+    limits = Limits.new(2, 2048, 8192, 60)
+    stub.queue_start(Lease.new("unlisted", "o/r", "linux", "arm64", ISOLATION_VM, "img@sha256:unlisted", "jit", "2.339.0", Time.utc.to_unix + 60_i64, limits))
+    result = agent.sync_once(g).or_panic
+    assert result.started_count == 0
+    assert drv.sandboxes.empty?
+    stub.close
+    g.cancel_children
+  end
+end
+
 test "sync refuses leases without an observed IP and refreshes it before starting" do
   tmp = make_temp_dir("loop_egress")
   defer FileUtils.rm_rf(tmp)
@@ -222,7 +269,7 @@ test "sync refuses leases without an observed IP and refreshes it before startin
     reg.register(drv)
     reg.register(drv, ISOLATION_HOST)
     egress = RecordingEgress.new
-    agent = RunnerAgent.new(store, reg, AgentConfig.new, egress)
+    agent = RunnerAgent.new(store, reg, signed_test_config, egress)
     limits = Limits.new(2, 2048, 8192, 60)
     stub.queue_start(Lease.new("denied", "o/r", "linux", "arm64", ISOLATION_VM, "img@sha256:x", "jit", "2.339.0", Time.utc.to_unix + 60_i64, limits))
     _ = agent.sync_once(g).or_panic
@@ -283,7 +330,7 @@ test "handles refused version, no_job, and rejects seq replay with Frozen" do
       reg = DriverRegistry.new
       reg.register(drv)
 
-      agent = RunnerAgent.new(store, reg, AgentConfig.new(max_slots: 1, default_retry_ms: 20, dial_retry_ms: 10))
+      agent = RunnerAgent.new(store, reg, signed_test_config(max_slots: 1, default_retry_ms: 20, dial_retry_ms: 10))
       stop_ch = Channel(Bool).new(1)
       limits = Limits.new(2, 2048, 8192, 60)
 
