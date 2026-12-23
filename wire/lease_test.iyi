@@ -7,11 +7,11 @@ test "round-trips lease and limits and ignores unknown keys" do
   limits = Limits.new(4, 8192, 20480, 3600)
   lease = Lease.new(
     "lease_1",
-    "jwaldrip/good-runner",
+    "good-runner-ci/good-runner",
     "linux",
     "arm64",
     ISOLATION_VM,
-    "ghcr.io/jwaldrip/good-runner-linux@sha256:abc",
+    "ghcr.io/good-runner-ci/good-runner-linux@sha256:abc",
     "jit_blob",
     "2.321.0",
     1700000060_i64,
