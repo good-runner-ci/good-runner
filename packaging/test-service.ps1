@@ -31,6 +31,14 @@ try {
     if ($task.State -ne 'Running') {
         $info = Get-ScheduledTaskInfo -TaskName 'good-runner'
         Write-Host ("Task state={0} lastResult=0x{1:X8} lastRun={2}" -f $task.State, ([uint32]$info.LastTaskResult), $info.LastRunTime)
+        $log = Join-Path $work 'scheduled-output.txt'
+        $agentExe = Join-Path $env:LOCALAPPDATA 'good-runner\bin\good-runner.exe'
+        $stateFile = Join-Path $env:LOCALAPPDATA 'good-runner\state.json'
+        $diagnostic = New-ScheduledTaskAction -Execute $env:ComSpec -Argument ('/c ""{0}" run --state "{1}" > "{2}" 2>&1"' -f $agentExe, $stateFile, $log)
+        Set-ScheduledTask -TaskName 'good-runner' -Action $diagnostic | Out-Null
+        Start-ScheduledTask -TaskName 'good-runner'
+        Start-Sleep -Seconds 5
+        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
         Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational'; StartTime=(Get-Date).AddMinutes(-5)} -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -like '*good-runner*' } | Select-Object -First 10 TimeCreated, Id, Message | Format-List
         throw 'Scheduled agent did not start.'
