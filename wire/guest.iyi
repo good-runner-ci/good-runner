@@ -113,8 +113,10 @@ pub struct HelloReply
   getter lease_id : String
   getter jit_config : String
   getter runner_version : String
+  @[JSON::Field(emit_null: false)]
+  getter host_unix : Int64? = nil
 
-  def initialize(@lease_id : String, @jit_config : String, @runner_version : String)
+  def initialize(@lease_id : String, @jit_config : String, @runner_version : String, @host_unix : Int64? = nil)
   end
 
   derive serializable

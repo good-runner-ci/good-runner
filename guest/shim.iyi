@@ -8,8 +8,8 @@ import std/process::{Process, ProcessResult}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
 import std/udp::{UdpSocket}
- import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
- 
+import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
+
 {% if flag?(:linux) %}
   lib LibVsock
     fun socket(domain : Int32, kind : Int32, protocol : Int32) : Int32
@@ -18,7 +18,13 @@ import std/udp::{UdpSocket}
     fun close(fd : Int32) : Int32
   end
 {% end %}
- pub DEFAULT_PROXY_PORT    =     0
+{% if flag?(:darwin) %}
+  lib LibGuestAddress
+    fun getpeername(fd : Int32, address : Pointer(Void), size : Pointer(UInt32)) : Int32
+    fun getsockname(fd : Int32, address : Pointer(Void), size : Pointer(UInt32)) : Int32
+  end
+{% end %}
+pub DEFAULT_PROXY_PORT    =     0
 pub DEFAULT_DNS_PORT      =    53
 pub MAX_DNS_PACKET        =  4096
 pub MAX_HELLO_REPLY_BYTES = 65536
@@ -197,6 +203,60 @@ pub class GuestShim
 
       run_net_cmd("iptables-legacy", ["-t", "filter", "-F", "OUTPUT"])!
       run_net_cmd("iptables-legacy", ["-t", "filter", "-A", "OUTPUT", "-p", "udp", "!", "--dport", "53", "!", "-d", "127.0.0.0/8", "-j", "REJECT"])!
+      nil
+    {% end %}
+  end
+
+  # The VM's network device is attached only to an unread, unforwarded socket.
+  # PF redirects TCP through the host egress policy, which is the boundary.
+  pub def self.setup_macos_network(tcp_port : Int32, dns_port : Int32) : Nil | GuestError
+    {% unless flag?(:darwin) %}
+      return GuestError.new("setup_macos_network is only supported on macOS")
+    {% else %}
+      run_net_cmd("/sbin/ifconfig", ["lo0", "alias", GUEST_SOURCE_IP, "255.255.255.255"])!
+      probe = Process.run("/bin/sh", ["-c", "for i in $(/sbin/ifconfig -l); do /sbin/ifconfig \"$i\" | /usr/bin/grep -qi 'ether 02:47:52:00:00:01' && { printf '%s\\n' \"$i\"; exit 0; }; done; exit 1"])
+      return GuestError.new("isolated network interface not found") unless probe.is_a?(ProcessResult) && probe.success?
+      interface = probe.stdout.strip
+      run_net_cmd("/sbin/ifconfig", [interface, "inet", "198.18.0.2", "netmask", "255.255.255.252", "up"])!
+      run_net_cmd("/sbin/route", ["-n", "add", "default", "198.18.0.1"])!
+      # Native macOS clients use the dynamic DNS store rather than resolv.conf.
+      dns_script = "d.init\nd.add ServerAddresses * 127.0.0.1\nd.add SupplementalMatchDomains * \"\"\nset State:/Network/Service/good-runner/DNS\nset State:/Network/Global/DNS\nquit\n"
+      written = File.write?("/var/run/gr-dns.scutil", dns_script)
+      return GuestError.new("write DNS configuration: #{written.message}") if written.is_a?(Error)
+      run_net_cmd("/bin/sh", ["-c", "/usr/sbin/scutil < /var/run/gr-dns.scutil"])!
+      if dns_port != 53
+        return GuestError.new("macOS guest DNS requires port 53")
+      end
+      rules = "rdr pass on lo0 inet proto tcp from any to ! 127.0.0.0/8 -> 127.0.0.1 port #{tcp_port}\n" +
+              "pass out route-to lo0 inet proto tcp from any to ! 127.0.0.0/8 keep state\n" +
+              "block drop out inet6 all\n"
+      written = File.write?("/var/run/gr-pf.conf", rules)
+      return GuestError.new("write PF configuration: #{written.message}") if written.is_a?(Error)
+      run_net_cmd("/sbin/pfctl", ["-f", "/var/run/gr-pf.conf"])!
+      run_net_cmd("/sbin/pfctl", ["-e"])!
+      nil
+    {% end %}
+  end
+
+  pub def self.macos_clock_epoch(host_unix : Int64?) : String | GuestError
+    return GuestError.new("macOS guest requires a valid host clock in hello") if host_unix.nil? || host_unix <= 0_i64
+    host_unix.to_s
+  end
+
+  pub def self.sync_macos_clock(host_unix : Int64?) : Nil | GuestError
+    {% unless flag?(:darwin) %}
+      GuestError.new("macOS guest clock setup requires Darwin")
+    {% else %}
+      epoch = macos_clock_epoch(host_unix)
+      return epoch if epoch.is_a?(GuestError)
+      formatted = Process.run("/bin/date", ["-u", "-r", epoch, "+%m%d%H%M%Y.%S"])
+      unless formatted.is_a?(ProcessResult) && formatted.success? && !formatted.stdout.strip.empty?
+        return GuestError.new("cannot format host clock for macOS guest")
+      end
+      set = Process.run("/bin/date", ["-u", formatted.stdout.strip])
+      unless set.is_a?(ProcessResult) && set.success?
+        return GuestError.new("cannot set macOS guest clock")
+      end
       nil
     {% end %}
   end
@@ -706,6 +766,25 @@ pub class GuestShim
       port = (addr[2].to_i32 << 8) | addr[3].to_i32
       ip = "#{addr[4]}.#{addr[5]}.#{addr[6]}.#{addr[7]}"
       {ip, port}
+    {% elsif flag?(:darwin) %}
+      peer = Pointer(UInt8).malloc(16_u64)
+      local = Pointer(UInt8).malloc(16_u64)
+      peer_len = 16_u32
+      local_len = 16_u32
+      return nil unless LibGuestAddress.getpeername(sock.fd, peer.as(Pointer(Void)), pointerof(peer_len)) == 0
+      return nil unless LibGuestAddress.getsockname(sock.fd, local.as(Pointer(Void)), pointerof(local_len)) == 0
+      return nil unless peer_len >= 8 && local_len >= 8 && peer[1] == 2_u8 && local[1] == 2_u8
+      peer_ip = "#{peer[4]}.#{peer[5]}.#{peer[6]}.#{peer[7]}"
+      local_ip = "#{local[4]}.#{local[5]}.#{local[6]}.#{local[7]}"
+      peer_port = (peer[2].to_i32 << 8) | peer[3].to_i32
+      local_port = (local[2].to_i32 << 8) | local[3].to_i32
+      lookup = Process.run("/Volumes/GRTOOLS/gr-pf-natlook", [peer_ip, peer_port.to_s, local_ip, local_port.to_s])
+      return nil unless lookup.is_a?(ProcessResult) && lookup.success?
+      fields = lookup.stdout.strip.split(' ')
+      return nil unless fields.size == 2
+      port = fields[1].to_i?
+      return nil unless port && port > 0 && port <= 65535
+      {fields[0], port}
     {% else %}
       nil
     {% end %}

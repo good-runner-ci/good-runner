@@ -248,7 +248,7 @@ private def spawn_hello(g : IyiGroup, sock : IyiSocket, sid : Int32, open_socket
 end
 
 private def read_hello_session(sock : IyiSocket, lease : Lease, on_event : Proc(GuestEvent, Nil)) : GuestSessionOutcome
-  reply = HelloReply.new(lease.id, lease.jit_config, lease.runner_version).to_json + "\n"
+  reply = HelloReply.new(lease.id, lease.jit_config, lease.runner_version, Time.utc.to_unix).to_json + "\n"
   wrote = sock.write(reply)
   if wrote.is_a?(Cancelled) || wrote.is_a?(SocketError)
     return GuestSessionOutcome.new(GuestSessionOutcomeKind::DriverError, "hello reply failed")
