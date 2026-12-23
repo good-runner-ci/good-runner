@@ -1021,7 +1021,47 @@ def run_test_concurrent_public_cap(store : Store) : Nil
   assert must_machine(store, machine_id).state == "frozen"
 end
 
+def run_test_macos_notice_and_capacity(store : Store) : Nil
+  reset_db(store)
+  now = Time.utc
+  pilot = PilotAllowlist.from_csv("donor")
+  offers = [Offer.new("macos", "arm64", "vm", "vz")]
+  offers_json = JSON.to_json(offers)
+  store.upsert_installation(13001_i64, "owner", "User", "active", now).or_panic
+  store.upsert_repo(13002_i64, 13001_i64, "owner/macos", "", false, "active", now).or_panic
+  store.accept_public_help(13002_i64, "owner", 1, now).or_panic
+  store.set_max_public_jobs(13002_i64, 4, now).or_panic
+  (1..3).each do |n|
+    store.upsert_job(13010_i64 + n.to_i64, 13002_i64, 13020_i64 + n.to_i64, "test", "macos", "good-runner/macos-arm64/13020", "macos", "arm64", "queued", nil, nil, now).or_panic
+  end
+  account = store.upsert_account(13003_i64, "donor", now).or_panic
+  seed = "cccccccccccccccccccccccccccccccc"
+  key = encode_public_key(Ed25519.public_key(seed)).or_panic
+  enrol = store.create_enrolment(EnrolRequest.new(key, "mac", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", now).or_panic
+  machine = store.approve_enrolment(enrol.user_code, account.id, pilot, offers, now).or_panic
+  store.set_commitment(account.id, 13002_i64, 1).or_panic
+  store.db.exec("UPDATE machines SET slots = 4, apple_notice_version = 1 WHERE id = $1", machine.id).or_panic
+  store.db.exec("INSERT INTO machine_macos_repos (machine_id, repo_id) VALUES ($1, $2)", machine.id, 13002_i64).or_panic
+  ctx = SyncMachineContext.new(machine.id, account.id, "donor", false, 8, 16384, 65536, false, 1, offers_json, 0_i64)
+
+  assert store.claim_next_lease(ctx, now).or_panic.nil?
+  store.db.exec("UPDATE machines SET apple_notice_version = 2 WHERE id = $1", machine.id).or_panic
+  assert store.claim_next_lease(ctx, now, false).or_panic.nil?
+  assert !store.claim_next_lease(ctx, now).or_panic.nil?
+  assert !store.claim_next_lease(ctx, now).or_panic.nil?
+  assert store.claim_next_lease(ctx, now).or_panic.nil?
+  assert store.db.query_one("SELECT count(*) FROM leases WHERE machine_id = $1 AND state <> 'ended'", machine.id, as: Int64).or_panic == 2_i64
+  assert store.db.query_one("SELECT backoff_until IS NULL FROM repos WHERE github_id = 13002", as: Bool).or_panic
+  assert store.db.query_one("SELECT count(*) FROM jobs j WHERE j.repo_id = 13002 AND j.status = 'queued' AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.hinted_job_id = j.github_job_id AND l.state <> 'ended')", as: Int64).or_panic == 1_i64
+
+  config = SchedulerConfig.new("runner", "linux-arm", "linux-x64", "mac-recipe")
+  assert config.image_for("macos", "arm64", "vm") == "mac-recipe"
+  assert config.image_for("macos", "arm64", "host") == ""
+  assert SchedulerConfig.new("runner", "linux-arm", "linux-x64").image_for("macos", "arm64", "vm") == ""
+end
+
 if store = setup_pg_store
+  run_test_macos_notice_and_capacity(store)
   run_test_webhook_to_lease(store)
   run_test_private_repo_and_gates(store)
   run_test_replay_freeze(store)

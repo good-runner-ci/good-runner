@@ -80,6 +80,11 @@ resource "google_cloud_run_v2_service" "coordinator" {
       }
 
       env {
+        name  = "GOOD_RUNNER_MACOS_ARM64_IMAGE"
+        value = var.macos_arm64_image
+      }
+
+      env {
         name  = "CLOUD_SQL_CONNECTION_NAME"
         value = google_sql_database_instance.postgres.connection_name
       }

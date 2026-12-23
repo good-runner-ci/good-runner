@@ -89,6 +89,7 @@ jobs:
       TF_VAR_enable_coordinator: ${{ vars.ENABLE_COORDINATOR || 'false' }}
       TF_VAR_linux_arm64_image: ${{ vars.LINUX_ARM64_IMAGE || '' }}
       TF_VAR_linux_x64_image: ${{ vars.LINUX_X64_IMAGE || '' }}
+      TF_VAR_macos_arm64_image: ${{ vars.MACOS_ARM64_IMAGE || '' }}
       TF_VAR_pilot_logins: ${{ vars.PILOT_LOGINS || '' }}
       TF_VAR_releases_json: ${{ vars.GOOD_RUNNER_RELEASES_JSON || '' }}
     steps:
@@ -133,6 +134,7 @@ jobs:
       TF_VAR_enable_coordinator: ${{ vars.ENABLE_COORDINATOR || 'false' }}
       TF_VAR_linux_arm64_image: ${{ vars.LINUX_ARM64_IMAGE || '' }}
       TF_VAR_linux_x64_image: ${{ vars.LINUX_X64_IMAGE || '' }}
+      TF_VAR_macos_arm64_image: ${{ vars.MACOS_ARM64_IMAGE || '' }}
       TF_VAR_pilot_logins: ${{ vars.PILOT_LOGINS || '' }}
       TF_VAR_releases_json: ${{ vars.GOOD_RUNNER_RELEASES_JSON || '' }}
     steps:

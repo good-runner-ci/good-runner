@@ -62,7 +62,7 @@
 <a class="link" href="<%= m.path %>/bare-metal">Run jobs without a VM</a>
 <% end -%>
 <% if m.os == "macos" -%>
-<% if m.apple_notice > 0 && !macos_names.empty? -%>
+<% if m.apple_notice == APPLE_NOTICE_VERSION && !macos_names.empty? -%>
 <p><strong>macOS jobs are on</strong> for <%= names(macos_names) %>. You accepted Apple licence warning version <%= m.apple_notice %>.<% unless m.offers.any? { |o| o.os == "macos" } %> This version of good-runner can’t run macOS jobs yet, so none arrive until it can.<% end %></p>
 <%= post_button(frame, m.path + "/macos-off", "Turn off macOS jobs", "btn plain") %>
 <% else -%>
