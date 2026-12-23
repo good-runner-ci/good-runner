@@ -178,7 +178,9 @@ pub class GuestShim
       tcp.close
       return GuestError.new("bind guest UDP DNS stub: #{udp_res.message}")
     end
-    actual_dns_port = dns_port == 0 ? udp_res.local_port : dns_port
+    # A redirect needs UDP and TCP DNS on one port. A proxied guest uses neither,
+    # and Windows may reserve for TCP the very port it just handed out for UDP.
+    actual_dns_port = dns_port == 0 && listen_spec.kind != ListenKind::Tcp ? udp_res.local_port : dns_port
     dns_tcp = IyiSocket.listen(bind_host, actual_dns_port)
     GuestShim.new(ctrl, tcp, udp_res, dns_tcp)
   end
