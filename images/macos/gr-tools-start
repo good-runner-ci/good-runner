@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+# The volume is attached read-only by the host. Disk Arbitration may not have
+# mounted it yet when launchd first runs this job.
+for attempt in $(jot 120); do
+  if [ -x /Volumes/GRTOOLS/gr-engine ] && [ -x /Volumes/GRTOOLS/gr-vsock-bridge ]; then
+    export PATH="/Volumes/GRTOOLS/node/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    /Volumes/GRTOOLS/gr-engine guest --listen unix:/var/run/gr-guest.sock --run-as runner &
+    engine=$!
+    trap 'kill "$engine" 2>/dev/null || :; wait "$engine" 2>/dev/null || :' EXIT HUP INT TERM
+    /Volumes/GRTOOLS/gr-vsock-bridge
+    exit $?
+  fi
+  sleep 1
+done
+exit 1
