@@ -12,7 +12,7 @@
 A good computer can spend most of its day doing nothing, while an open-source project waits in a queue for a runner. good-runner connects the two. A donor picks the repos their machine helps. A maintainer changes one line in a workflow. The job runs on the donor's machine, by default in a VM that is thrown away afterwards, and GitHub shows it like any other run.
 
 > [!IMPORTANT]
-> [goodrunner.dev](https://goodrunner.dev) is live, with sign-ups currently limited to jwaldrip. [v0.0.10](https://github.com/good-runner-ci/good-runner/releases/tag/v0.0.10) is a pre-release. A [hosted Linux job](https://github.com/good-runner-ci/good-runner/actions/runs/51402810469) has run on an enrolled donor machine.
+> [goodrunner.dev](https://goodrunner.dev) is live, with sign-ups currently limited to jwaldrip. [Releases](https://github.com/good-runner-ci/good-runner/releases) are pre-releases. A [hosted Linux job](https://github.com/good-runner-ci/good-runner/actions/runs/51402810469) has run on an enrolled donor machine.
 
 ## How a job travels
 
@@ -73,9 +73,9 @@ The aim is for every kind of machine to run jobs for its own system, and Linux j
 | `macos-arm64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159680772) | Mac with Apple silicon | Directly on the Mac, with no sandbox |
 | `windows-x64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159898705) | Windows PC | Directly on Windows, with no sandbox |
 | `linux-x64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51253716417) | Linux PC with KVM | Linux VM, through Firecracker |
-| `linux-x64` | Planned | Windows Pro PC | Linux VM, through Hyper-V |
+| `linux-x64` | **Built.** CI boots the guest and connects to it on a hosted Windows runner; no real GitHub job yet | Windows 10 or 11 Pro, Enterprise or Education, with Hyper-V | Linux VM, through Hyper-V, with no network card |
 | `macos-arm64` | **Built.** One [hosted VM job](https://github.com/good-runner-ci/good-runner/actions/runs/51401199473) has passed | Mac with Apple silicon, macOS 27 or later | Donor-built macOS VM, after accepting the Apple license warning and choosing repos |
-| `windows-x64` | **Built, not yet released.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51442091404) on a hosted runner | Windows 10 or 11 Pro, Enterprise or Education, with Docker in Windows containers mode | Windows Server Core container, isolated by Hyper-V, with no network card |
+| `windows-x64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51442091404) on a hosted runner | Windows 10 or 11 Pro, Enterprise or Education, with Docker in Windows containers mode | Windows Server Core container, isolated by Hyper-V, with no network card |
 
 A Windows container job reaches the network only through an HTTP proxy inside the container, set in `HTTP_PROXY` and `HTTPS_PROXY`. git, curl, Node and PowerShell use it. A tool that ignores those variables gets no network. Certificate revocation isn't checked there, as it isn't in the Linux sandboxes. Microsoft licenses these containers on desktop Windows for test and development only, so they are for builds and tests, not releases.
 

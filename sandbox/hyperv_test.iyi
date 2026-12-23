@@ -1,0 +1,28 @@
+module sandbox/hyperv_test
+
+import sandbox/hyperv::{guid_bytes, hyperv_digest, hyperv_reap_targets, vm_name}
+
+test "a VM id is written in Windows struct order" do
+  bytes = guid_bytes("00112233-4455-6677-8899-aabbccddeeff")
+  if bytes
+    expected = [0x33_u8, 0x22_u8, 0x11_u8, 0x00_u8, 0x55_u8, 0x44_u8, 0x77_u8, 0x66_u8, 0x88_u8, 0x99_u8, 0xaa_u8, 0xbb_u8, 0xcc_u8, 0xdd_u8, 0xee_u8, 0xff_u8]
+    assert bytes == expected
+  else
+    assert false, "a well-formed GUID was refused"
+  end
+  assert guid_bytes("00112233-4455-6677-8899-aabbccddee").nil?
+  assert guid_bytes("zz112233-4455-6677-8899-aabbccddeeff").nil?
+end
+
+test "the manifest names a Hyper-V disk only with a full digest" do
+  sha = "0f" * 32
+  assert hyperv_digest("goodrunner.dev/linux-x64-hyperv@sha256:#{sha}\n") == sha
+  assert hyperv_digest("goodrunner.dev/linux-x64-hyperv@sha256:abc\n") == ""
+  assert hyperv_digest("ghcr.io/example/job@sha256:#{sha}\n") == ""
+end
+
+test "reap takes only this driver's VMs with no live lease" do
+  listing = "grhv-a-111 a\ngrhv-b-222 b\nmy-own-vm a\ngrhv-c-333 \n"
+  assert hyperv_reap_targets(listing, ["a"]) == ["grhv-b-222"]
+  assert vm_name("a b/../c", "f0") == "grhv-a-b----c-f0"
+end

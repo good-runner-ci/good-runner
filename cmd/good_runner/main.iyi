@@ -20,8 +20,9 @@ import agent/update::{ReleaseError, release_public_key, stage_macos_bundle, veri
 import sandbox/applecontainer::{AppleContainerDriver}
 import sandbox/driver::{SandboxError}
 import sandbox/egress::{HostEgress}
-import sandbox/fchelper::{FC_GUEST_DIR, FC_HELPER_SOCKET, FC_JAIL_DIR, FC_LIB_DIR, FcHelperDriver, expected_guest, pull_linux_guest, run_firecracker_helper}
+import sandbox/fchelper::{FC_GUEST_DIR, FC_HELPER_SOCKET, FC_JAIL_DIR, FC_LIB_DIR, FcHelperDriver, RELEASE_BASE, expected_guest, pull_linux_guest, run_firecracker_helper}
 import sandbox/firecracker::{FirecrackerDriver}
+import sandbox/hyperv::{HyperVDriver, hyperv_digest, pull_hyperv_image}
 import sandbox/host::{HostDriver}
 import sandbox/vz::{VzDriver}
 import sandbox/wincontainer::{WinContainerDriver, run_wincontainer_bridge}
@@ -68,6 +69,8 @@ def main : Int32
     cmd_windows_image(args)
   when "linux-image"
     cmd_linux_image(args)
+  when "hyperv-image"
+    cmd_hyperv_image(args)
   when "firecracker-helper"
     # Run as root by the good-runner-firecracker service; not for direct use.
     cmd_firecracker_helper(args)
@@ -211,6 +214,8 @@ private def cmd_run(args : Array(String)) : Int32
   # A new release names a new Linux guest; fetch it before offering Linux work.
   refreshed = refresh_linux_guest(state_path)
   print_err("linux guest not updated: #{refreshed.message}") if refreshed.is_a?(SandboxError)
+  refreshed = refresh_hyperv_image
+  print_err("Hyper-V guest not updated: #{refreshed.message}") if refreshed.is_a?(SandboxError)
 
   drivers = build_drivers(allow_bare_metal)
   cfg = AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms)
@@ -502,6 +507,45 @@ private def refresh_linux_guest(state_path : String) : Nil | SandboxError
   {% end %}
 end
 
+private def hyperv_state_dir : String
+  Path[Path[StateStore.default_path].parent, "hyperv"].to_s
+end
+
+# Does nothing until a Hyper-V guest has been installed once by the installer.
+private def refresh_hyperv_image : Nil | SandboxError
+  {% if flag?(:win32) %}
+    return nil unless File.exists?("#{hyperv_state_dir}/base.vhdx")
+    pull_hyperv_image_now
+  {% else %}
+    nil
+  {% end %}
+end
+
+private def pull_hyperv_image_now : Nil | SandboxError
+  key = release_public_key
+  return SandboxError.new(key.message) if key.is_a?(ReleaseError)
+  pull_hyperv_image(key, agent_directory, "#{RELEASE_BASE}/v#{AGENT_VERSION}", hyperv_state_dir)
+end
+
+private def cmd_hyperv_image(args : Array(String)) : Int32
+  unless args.size == 2 && args[1] == "pull"
+    print_err("usage: good-runner hyperv-image pull")
+    return 2
+  end
+  {% if flag?(:win32) %}
+    failed = pull_hyperv_image_now
+    if failed.is_a?(SandboxError)
+      print_err(failed.message)
+      return 1
+    end
+    puts "Linux guest for Hyper-V installed"
+    0
+  {% else %}
+    print_err("Hyper-V guests need a Windows host")
+    2
+  {% end %}
+end
+
 private def cmd_linux_image(args : Array(String)) : Int32
   unless args.size == 2 && args[1] == "pull"
     print_err("usage: good-runner linux-image pull")
@@ -579,6 +623,8 @@ private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
   {% if flag?(:win32) %}
     state_dir = Path[Path[StateStore.default_path].parent, "wincontainer"].to_s
     registry.register_with_policy(WinContainerDriver.new(executable, state_dir, windows_job_image(executable)))
+    manifest = File.read?(Path[agent_directory, "images.manifest"].to_s)
+    registry.register_with_policy(HyperVDriver.new(hyperv_state_dir, manifest.is_a?(String) ? hyperv_digest(manifest) : ""))
   {% end %}
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
   engine_path = ENV["GOOD_RUNNER_ENGINE"]? || Path[Path[executable].parent, engine_name].to_s
@@ -603,9 +649,10 @@ private def parse_positive_int(text : String) : Int32?
 end
 
 private def print_usage : Nil
-  puts "usage: good-runner <enrol|run|reap|status|policy|macos|linux-image|windows-image|version> [options]"
+  puts "usage: good-runner <enrol|run|reap|status|policy|macos|linux-image|hyperv-image|windows-image|version> [options]"
   puts "macos: setup or verify"
   puts "linux-image: pull the guest for Firecracker jobs (Linux x64)"
+  puts "hyperv-image: pull the guest for Hyper-V Linux jobs (Windows)"
   puts "policy: pause, drain, run, or run START END (UTC hours 0 through 23)"
 end
 

@@ -142,22 +142,63 @@ jobs:
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           mkdir -p out
           images/linux/build-kernel.sh out/linux-x64-vmlinux
+          images/linux/build-kernel.sh "$RUNNER_TEMP/BOOTX64.EFI" hyperv
           docker pull "$X64_IMAGE"
           images/linux/build-ext4.sh "$X64_IMAGE" "$RUNNER_TEMP/rootfs.ext4" 8192
           kernel=$(sha256sum out/linux-x64-vmlinux | cut -d ' ' -f 1)
           rootfs=$(sha256sum "$RUNNER_TEMP/rootfs.ext4" | cut -d ' ' -f 1)
           printf 'goodrunner.dev/linux-x64-kernel@sha256:%s\ngoodrunner.dev/linux-x64-rootfs@sha256:%s\n' "$kernel" "$rootfs" > out/linux-x64-guest.manifest
           gzip -c "$RUNNER_TEMP/rootfs.ext4" > out/linux-x64-rootfs.ext4.gz
+          cp "$RUNNER_TEMP/BOOTX64.EFI" out/BOOTX64.EFI
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-guest
           path: out/linux-x64-*
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hyperv-inputs
+          path: |
+            out/BOOTX64.EFI
+            out/linux-x64-rootfs.ext4.gz
+          if-no-files-found: error
+
+  # The boot disk a Windows donor runs Linux jobs from, built from the same files.
+  hyperv-disk:
+    name: Build Hyper-V Linux disk
+    needs: linux-guest
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: hyperv-inputs
+          path: inputs
+      - name: Build the disk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force out | Out-Null
+          $disk = "$env:RUNNER_TEMP\linux-x64-hyperv.vhdx"
+          images/linux/build-hyperv-vhdx.ps1 -Kernel inputs\BOOTX64.EFI -RootfsGz inputs\linux-x64-rootfs.ext4.gz -Output $disk
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $disk).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD\out\linux-x64-hyperv.manifest", "goodrunner.dev/linux-x64-hyperv@sha256:$hash`n")
+          $in = [IO.File]::OpenRead($disk)
+          $file = [IO.File]::Create("$PWD\out\linux-x64-hyperv.vhdx.gz")
+          $gz = [IO.Compression.GZipStream]::new($file, [IO.Compression.CompressionLevel]::Optimal)
+          $in.CopyTo($gz, 4MB); $gz.Close(); $file.Close(); $in.Close()
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-hyperv
+          path: out/linux-x64-hyperv.*
+          if-no-files-found: error
 
   sign-and-publish:
     name: Sign and publish
     if: ${{ startsWith(github.ref, 'refs/tags/') }}
-    needs: [build, linux-guest]
+    needs: [build, linux-guest, hyperv-disk]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -205,7 +246,7 @@ jobs:
           recipe_sha=$(sha256sum out/macos-recipe.json | cut -d ' ' -f 1)
           printf 'goodrunner.dev/macos-arm64@sha256:%s\n' "$recipe_sha" >> out/images.manifest
           printf 'macOS VM image: `goodrunner.dev/macos-arm64@sha256:%s`\n' "$recipe_sha" >> "$GITHUB_STEP_SUMMARY"
-          cat out/linux-x64-guest.manifest >> out/images.manifest
+          cat out/linux-x64-guest.manifest out/linux-x64-hyperv.manifest >> out/images.manifest
           # KMS writes the raw 64-byte Ed25519 signature. The agent reads signatures as base64 text,
           # so encode it here; anything else makes every machine refuse the image.
           sign() {

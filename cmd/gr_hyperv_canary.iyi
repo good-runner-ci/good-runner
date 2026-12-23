@@ -1,0 +1,84 @@
+# Boots the Hyper-V Linux guest through the donor driver, connects the pool of
+# hvsock connections a job uses, and checks reap and destroy. CI only.
+module cmd/gr_hyperv_canary
+
+import std/env::{ENV}
+import std/file::{File}
+import std/socket::{IyiSocket, SocketError}
+import sandbox/driver::{Driver, SandboxError, Spec}
+import sandbox/hyperv::{HyperVDriver}
+import wire/lease::{Limits}
+
+def progress(message : String) : Nil
+  out = File.open?("CON", "a")
+  if out.is_a?(Std::File::FileIO)
+    _ = out.write?("#{message}\n")
+    _ = out.close?
+  else
+    puts message
+  end
+end
+
+state = ENV["GR_HV_STATE"]? || ""
+if state.empty?
+  progress("missing GR_HV_STATE")
+  exit 1
+end
+driver = HyperVDriver.new(state, "canary")
+offered = driver.probe
+if offered.is_a?(SandboxError) || !offered.includes?("linux-x64")
+  progress("the driver offers no linux-x64: #{offered.is_a?(SandboxError) ? offered.message : "nothing"}")
+  exit 1
+end
+lease = "canary-#{ENV["GITHUB_RUN_ID"]? || "local"}"
+sandbox = driver.start(Spec.new(lease, "linux", "x64", "vm", "canary@sha256:0", Limits.new(2, 4096, 20480, 1200)))
+if sandbox.is_a?(SandboxError)
+  progress("start failed: #{sandbox.message}")
+  exit 1
+end
+sockets = [] of IyiSocket
+last = ""
+attempts = 0
+while sockets.size < 8 && attempts < 600
+  dialed = sandbox.dial
+  case dialed
+  in IyiSocket
+    sockets << dialed
+    progress("guest pool connection #{sockets.size}/8")
+  in SocketError
+    last = dialed.message
+    attempts = attempts + 1
+    _ = sleep(200)
+  in Cancelled
+    break
+  end
+end
+sockets.each { |socket| socket.close }
+failures = 0
+if sockets.size != 8
+  progress("only #{sockets.size} connections; last error: #{last}")
+  failures = failures + 1
+end
+reaped = driver.reap([lease])
+if reaped.is_a?(SandboxError) || !sandbox.running?
+  progress("reap removed or lost the live VM: #{reaped.is_a?(SandboxError) ? reaped.message : "not running"}")
+  failures = failures + 1
+end
+destroyed = sandbox.destroy
+if destroyed.is_a?(SandboxError)
+  progress("destroy failed: #{destroyed.message}")
+  failures = failures + 1
+end
+orphan = driver.start(Spec.new("canary-orphan", "linux", "x64", "vm", "canary@sha256:0", Limits.new(2, 2048, 20480, 1200)))
+if orphan.is_a?(SandboxError)
+  progress("orphan start failed: #{orphan.message}")
+  failures = failures + 1
+else
+  removed = driver.reap([] of String)
+  if removed.is_a?(SandboxError) || removed != 1 || orphan.running?
+    progress("reap did not remove the orphan")
+    failures = failures + 1
+  end
+end
+progress(failures == 0 ? "Hyper-V canary passed" : "Hyper-V canary failed")
+exit(failures == 0 ? 0 : 1)
