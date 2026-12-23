@@ -7,7 +7,8 @@ import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
 import std/socket::{IPv4Address, IPv6Address, IPAddress, IyiSocket}
-import agent/guest::{GuestEgress}
+import agent/guest::{GuestEgress, GuestSessionOutcomeKind, run_guest_session}
+import sandbox/driver::{Spec}
 import std/time::{Time}
 import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease, LeaseState, Limits}
 import agent/drivers::{DriverRegistry}
@@ -15,7 +16,7 @@ import agent/enrol::{EnrolConfig, EnrolResult, enrol}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, ipv4_hosts}
 import agent/lock::{AgentLockError, acquire_agent_lock}
 import agent/state::{StateStore}
-import agent/stub::{CoordinatorStub, FakeDriver, FakeGuestBehavior, make_temp_dir}
+import agent/stub::{CoordinatorStub, FakeDriver, FakeGuestBehavior, FakeSandbox, make_temp_dir}
 
 private def signed_test_config(max_slots : Int32 = 1, default_retry_ms : Int32 = 1000, dial_retry_ms : Int32 = 50) : AgentConfig
   seed = "0123456789abcdef0123456789abcdef"
@@ -186,6 +187,7 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
         assert drv.marker_exists?("lease_stop_2")
 
         drv.sandboxes[1].destroy_failures = 1000
+        drv.sandboxes[1].destroy_delay_ms = 100
         stub.queue_stop("lease_stop_2")
         waited = 0
         while drv.sandboxes[1].destroy_count == 0 && waited < 5000
@@ -193,6 +195,8 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
           waited = waited + 20
         end
         assert drv.sandboxes[1].destroy_count > 0
+        _ = sleep(150)
+        assert !drv.sandboxes[1].overlapping_destroy
         assert agent.active_lease_ids.includes?("lease_stop_2")
         assert agent.slots_free == 0
         assert !stub.has_report?("lease_stop_2", LeaseState::Ended, "stopped")
@@ -208,6 +212,7 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
         assert !drv.marker_exists?("lease_stop_2")
         assert drv.sandboxes[1].destroyed
         assert drv.sandboxes[1].destroy_count >= 2
+        assert !drv.sandboxes[1].overlapping_destroy
 
         _ = stop_ch.send(true)
         0
@@ -232,6 +237,38 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
   end
 
   FileUtils.rm_rf(tmp)
+end
+
+test "macOS VM hello gets the started lease window while Linux keeps the offer deadline" do
+  tmp = make_temp_dir("loop_ready_deadline")
+  defer FileUtils.rm_rf(tmp)
+  limits = Limits.new(2, 2048, 8192, 0)
+  ["linux", "macos"].each do |os|
+    ready_by = Time.utc.to_unix - 1_i64
+    lease = Lease.new("ready_#{os}", "example/repo", os, "arm64", ISOLATION_VM,
+      "img@sha256:x", "jit", "2.339.0", ready_by, limits)
+    spec = Spec.new(lease.id, os, "arm64", ISOLATION_VM, lease.image, limits)
+    sandbox = FakeSandbox.new(lease.id, Path[tmp, "#{os}.sandbox"].to_s, spec)
+    stop_ch = Channel(Bool).new(1)
+    group do |g|
+      g.spawn(unit: :same) do
+        _ = sleep(100)
+        send_stop(stop_ch)
+        0
+      end
+      result = run_guest_session(lease, sandbox, stop_ch, nil, 5) do |_ev|
+        nil
+      end
+      if os == "linux"
+        assert result.kind == GuestSessionOutcomeKind::Expired
+        assert result.detail == "ready_by expired"
+      else
+        assert result.kind == GuestSessionOutcomeKind::Stopped
+      end
+      _ = sandbox.destroy
+      g.cancel_children
+    end
+  end
 end
 
 test "sync refuses a VM image not on the signed release manifest" do

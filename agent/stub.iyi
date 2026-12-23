@@ -47,6 +47,9 @@ pub class FakeSandbox
   property destroyed : Bool
   property destroy_count : Int32
   property destroy_failures : Int32
+  property destroy_delay_ms : Int32
+  property destroy_in_progress : Bool
+  property overlapping_destroy : Bool
 
   @listener : IyiSocket?
   @accepted : Array(IyiSocket)
@@ -66,6 +69,9 @@ pub class FakeSandbox
     @destroyed = false
     @destroy_count = 0
     @destroy_failures = 0
+    @destroy_delay_ms = 0
+    @destroy_in_progress = false
+    @overlapping_destroy = false
     @accepted = [] of IyiSocket
     @running = true
 
@@ -180,9 +186,13 @@ impl Sandbox for FakeSandbox
   end
 
   def destroy : Nil | SandboxError
+    @overlapping_destroy = true if @destroy_in_progress
+    @destroy_in_progress = true
     @destroy_count = @destroy_count + 1
+    _ = sleep(@destroy_delay_ms) if @destroy_delay_ms > 0
     if @destroy_failures > 0
       @destroy_failures = @destroy_failures - 1
+      @destroy_in_progress = false
       return SandboxError.new("simulated deletion failure")
     end
     @running = false
@@ -196,6 +206,7 @@ impl Sandbox for FakeSandbox
     if File.exists?(@marker_path)
       File.delete(@marker_path)
     end
+    @destroy_in_progress = false
     nil
   end
 end

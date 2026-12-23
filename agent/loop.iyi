@@ -171,6 +171,8 @@ pub class ActiveLease
   property detail : String?
   getter stop_ch : Channel(Bool)
   property cleanup_reason : EndReason?
+  property cleanup_detail : String?
+  property cleanup_in_progress : Bool
 
   def initialize(
     @lease : Lease,
@@ -181,6 +183,8 @@ pub class ActiveLease
     @stop_ch : Channel(Bool),
   )
     @cleanup_reason = nil
+    @cleanup_detail = nil
+    @cleanup_in_progress = false
   end
 end
 
@@ -406,21 +410,29 @@ pub class RunnerAgent
     al = @active[lease_id]?
     return false if al.nil?
 
+    return false if al.cleanup_in_progress
     final_reason = al.cleanup_reason || reason
-    al.cleanup_reason = final_reason
+    if al.cleanup_reason.nil?
+      al.cleanup_reason = reason
+      al.cleanup_detail = detail
+    end
+    al.cleanup_in_progress = true
     if !al.stop_ch.closed? && al.stop_ch.send_ready?
       _ = al.stop_ch.send(true)
     end
     deleted = al.sandbox.destroy
     if deleted.is_a?(SandboxError)
-      al.detail = "sandbox cleanup failed: #{deleted.message}"
+      failure = "sandbox cleanup failed: #{deleted.message}"
+      STDERR.puts "lease #{lease_id}: #{failure}" if al.detail != failure
+      al.detail = failure
+      al.cleanup_in_progress = false
       return false
     end
     @active.delete(lease_id)
     _ = @store.remove_active_lease(lease_id)
     report = end_reason_wire(final_reason)
     if final_reason == EndReason::DriverError
-      if cause = detail
+      if cause = al.cleanup_detail
         cause = cause[0, 300] if cause.bytesize > 300
         STDERR.puts "lease #{lease_id} ended: driver_error: #{cause}" unless cause.empty?
         report = "#{report}: #{cause}" unless cause.empty?
