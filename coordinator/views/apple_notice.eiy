@@ -1,8 +1,8 @@
 <div class="notice heed"><a class="back" href="<%= m.path %>">Back to <%= m.name %></a>
 <div class="head"><div><h1>Apple’s licence may not allow macOS jobs for other people</h1><p class="lede">This covers macOS jobs only. Linux jobs on this Mac are not affected. This is Apple licence warning version <%= APPLE_NOTICE_VERSION %>.</p></div></div>
-<p>The macOS 26 licence, section 2I, says that unless Apple permits it you agree:</p>
-<blockquote class="quote">not to use the Apple Software, or any of its functionality, in connection with service bureau, time-sharing, terminal sharing or other similar types of services, whether such services are being provided within your own organization or to third parties.</blockquote>
-<p><a href="https://www.apple.com/legal/sla/docs/macOSTahoe.pdf">Read the whole licence on apple.com</a></p>
+<p>The macOS 27 licence, section 2B, says:</p>
+<blockquote class="quote">Except as expressly permitted in Section 3, the grant set forth in Section 2B(iii) above does not permit you to use the virtualized copies or instances of the Apple Software in connection with service bureau, time-sharing, terminal sharing, relay service or other similar types of services.</blockquote>
+<p><a href="https://www.apple.com/legal/sla/docs/macOS27.pdf">Read the whole licence on apple.com</a></p>
 <ul class="terms">
   <li><h2>good-runner can’t tell you this is allowed</h2><p>The licence is between you and Apple. If you turn macOS jobs on, the decision and the consequences are yours.</p></li>
   <li><h2>Two at a time</h2><p>The same licence allows up to two extra copies of macOS in VMs on a Mac, for listed purposes that include software development and testing. good-runner never starts more than two.</p></li></ul>

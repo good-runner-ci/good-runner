@@ -17,6 +17,10 @@ import wire/enrol::{EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
 import wire/lease::{EndReason, ISOLATION_HOST, ISOLATION_VM, LeaseState}
 import wire/sign::{AuthHeader, SignError, SignFailureKind, decode_public_key, encode_public_key, key_fingerprint, verify_request}
 import wire/sync::{LeaseReport, Offer, SyncRequest}
+import coordinator/notice::{APPLE_NOTICE_VERSION}
+
+# The macOS recipe provisions an 80 GiB root disk.
+MACOS_LEASE_DISK_MB = 81920
 
 pub enum StoreErrorKind
   InvalidInput
@@ -902,7 +906,7 @@ pub class Store
 
   # ---- Scheduler & Lease Lifecycle ----
 
-  pub def claim_next_lease(ctx : SyncMachineContext, now : Time = Time.utc) : ClaimedLease? | DBError
+  pub def claim_next_lease(ctx : SyncMachineContext, now : Time = Time.utc, macos_enabled : Bool = true) : ClaimedLease? | DBError
     return nil if ctx.paused
 
     claimed = nil.as(ClaimedLease?)
@@ -918,6 +922,7 @@ pub class Store
         ctx.machine_id, ctx.account_id, ctx.seq, now, as: String
       )!
       next if eligible.nil?
+      disk_val = ctx.disk_mb > 0 ? ctx.disk_mb : 20480
       row = conn.query_one?(
         "SELECT j.github_job_id, j.repo_id, j.run_id, j.label, j.os, j.arch, " \
         "r.full_name, r.installation_id, " \
@@ -931,7 +936,13 @@ pub class Store
         "AND r.state = 'active' " \
         "AND inst.state = 'active' " \
         "AND (r.backoff_until IS NULL OR r.backoff_until <= $3) " \
-        "AND (j.os <> 'macos' OR ($6 > 0 AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $2 AND mr.repo_id = j.repo_id))) " \
+        "AND (j.os <> 'macos' OR ($7 AND j.arch = 'arm64' AND EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $2 AND nm.apple_notice_version = $6) " \
+        "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $2 AND mr.repo_id = j.repo_id) " \
+        "AND (SELECT count(*) FROM leases ml WHERE ml.machine_id = $2 AND ml.os = 'macos' AND ml.state <> 'ended') < 2)) " \
+        "AND (j.os <> 'macos' AND NOT EXISTS (SELECT 1 FROM leases ml WHERE ml.machine_id = $2 AND ml.os = 'macos' AND ml.state <> 'ended') " \
+        "OR EXISTS (SELECT 1 FROM machines dm WHERE dm.id = $2 AND dm.use_disk_mb >= " \
+        "  (SELECT COALESCE(sum(COALESCE(dl.disk_limit_mb, dm.use_disk_mb)::bigint), 0) FROM leases dl WHERE dl.machine_id = $2 AND dl.state <> 'ended') " \
+        "  + CASE WHEN j.os = 'macos' THEN $8::bigint ELSE $9::bigint END)) " \
         "AND NOT EXISTS ( " \
         "  SELECT 1 FROM leases l " \
         "  WHERE l.state <> 'ended' " \
@@ -950,7 +961,7 @@ pub class Store
         "ORDER BY c.rank ASC, j.queued_at ASC " \
         "LIMIT 1 " \
         "FOR UPDATE OF j SKIP LOCKED",
-        ctx.account_id, ctx.machine_id, now, ctx.offers_json, ctx.bare_metal_accepted, ctx.apple_notice_version,
+        ctx.account_id, ctx.machine_id, now, ctx.offers_json, ctx.bare_metal_accepted, APPLE_NOTICE_VERSION, macos_enabled, MACOS_LEASE_DISK_MB, disk_val,
         as: Tuple(Int64, Int64, Int64, String, String, String, String, Int64, Bool)
       )!
       next if row.nil?
@@ -972,13 +983,12 @@ pub class Store
 
       lease_id = "l_" + Random::Secure.hex(12)
       ready_by = now + Span.seconds(60)
+      lease_disk = os == "macos" ? MACOS_LEASE_DISK_MB : disk_val
       _ = conn.exec(
-        "INSERT INTO leases (id, machine_id, repo_id, hinted_job_id, os, arch, isolation, approved_lease, state, ready_by, created_at, updated_at) " \
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'offered', $9, $10, $10)",
-        lease_id, ctx.machine_id, repo_id, job_id, os, arch, isolation, is_approved, ready_by, now
+        "INSERT INTO leases (id, machine_id, repo_id, hinted_job_id, os, arch, isolation, approved_lease, state, ready_by, created_at, updated_at, disk_limit_mb) " \
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'offered', $9, $10, $10, $11)",
+        lease_id, ctx.machine_id, repo_id, job_id, os, arch, isolation, is_approved, ready_by, now, lease_disk
       )!
-
-      disk_val = ctx.disk_mb > 0 ? ctx.disk_mb : 20480
       claimed = ClaimedLease.new(
         lease_id,
         repo_id,
@@ -994,7 +1004,7 @@ pub class Store
         ready_by.to_unix,
         ctx.cpus,
         ctx.memory_mb,
-        disk_val
+        lease_disk
       )
     end
     if tx_err.is_a?(DBError)
@@ -1021,10 +1031,12 @@ pub class Store
           "LEFT JOIN approvals a ON a.repo_id = r.github_id AND a.machine_id = l.machine_id " \
           "WHERE l.id = $2 AND l.machine_id = $3 AND l.state = 'offered' " \
           "AND r.github_id = $4 AND r.state = 'active' AND i.state = 'active' " \
+          "AND (l.os <> 'macos' OR (EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $3 AND nm.apple_notice_version = $5) " \
+          "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $3 AND mr.repo_id = l.repo_id))) " \
           "AND ((l.approved_lease AND a.state = 'approved') OR " \
           "(NOT l.approved_lease AND NOT r.private AND r.public_help_accepted_at IS NOT NULL)) " \
           "FOR UPDATE OF l, r",
-          ctx.account_id, lease_id, ctx.machine_id, repo_id, as: String
+          ctx.account_id, lease_id, ctx.machine_id, repo_id, APPLE_NOTICE_VERSION, as: String
         )!
         unless permitted.nil?
           _ = conn.exec("UPDATE leases SET github_runner_id = $1, updated_at = $2 WHERE id = $3", runner_id, now, lease_id)!
@@ -1064,10 +1076,12 @@ pub class Store
             "LEFT JOIN approvals a ON a.repo_id = r.github_id AND a.machine_id = l.machine_id " \
             "WHERE l.id = $2 AND l.machine_id = $3 AND l.state = 'offered' " \
             "AND r.state = 'active' AND i.state = 'active' " \
+            "AND (l.os <> 'macos' OR (EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $3 AND nm.apple_notice_version = $4) " \
+            "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $3 AND mr.repo_id = l.repo_id))) " \
             "AND ((l.approved_lease AND a.state = 'approved') OR " \
             "(NOT l.approved_lease AND NOT r.private AND r.public_help_accepted_at IS NOT NULL)) " \
             "FOR UPDATE OF l, r",
-            ctx.account_id, id, ctx.machine_id, as: String
+            ctx.account_id, id, ctx.machine_id, APPLE_NOTICE_VERSION, as: String
           )!
         end
         if allowed.nil?

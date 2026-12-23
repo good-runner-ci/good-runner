@@ -7,6 +7,7 @@ import std/html::{HTML}
 import std/time::{Span, Time}
 import wire/lease::{ISOLATION_HOST, ISOLATION_VM}
 import wire/sync::{Offer}
+import coordinator/notice::{APPLE_NOTICE_VERSION}
 
 pub ALL_HOURS = 16777215
 # 19:00 to 07:00.
@@ -269,7 +270,7 @@ pub class MachineView
       name = "#{o.os}-#{o.arch}"
       next if found.includes?(name)
       next if o.isolation == ISOLATION_HOST && !bare_metal?
-      next if o.os == "macos" && (apple_notice <= 0 || macos_repos.empty?)
+      next if o.os == "macos" && (apple_notice != APPLE_NOTICE_VERSION || macos_repos.empty?)
       found << name
     end
     found
