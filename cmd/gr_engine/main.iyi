@@ -332,6 +332,7 @@ private def run_guest_mode(args : Array(String)) : Int32
   end
   defer shim.stop
 
+  network_error = nil.as(String?)
   {% if flag?(:linux) %}
     if ENV["GOOD_RUNNER_SKIP_NET_SETUP"]? != "1"
       net_res = GuestShim.setup_linux_network(shim.tcp_port, shim.dns_port)
@@ -345,7 +346,7 @@ private def run_guest_mode(args : Array(String)) : Int32
       net_res = GuestShim.setup_macos_network(shim.tcp_port, shim.dns_port)
       if net_res.is_a?(GuestError)
         print_err("failed to configure guest network redirect: #{net_res.message}")
-        return EXIT_PROTOCOL_ERROR
+        network_error = net_res.message
       end
     end
   {% end %}
@@ -354,12 +355,16 @@ private def run_guest_mode(args : Array(String)) : Int32
 
   res = shim.serve_with_hello do |reply, ctrl|
     ctrl.send_event(GuestEventKind::Listening, reply.lease_id)
+    if error = network_error
+      ctrl.send_event(GuestEventKind::JobFinished, "error:guest_network: #{error}")
+      next EXIT_PROTOCOL_ERROR
+    end
     {% if flag?(:darwin) %}
       unless run_as.empty?
         clock = GuestShim.sync_macos_clock(reply.host_unix)
         if clock.is_a?(GuestError)
           print_err(clock.message)
-          ctrl.send_event(GuestEventKind::JobFinished, "clock_error")
+          ctrl.send_event(GuestEventKind::JobFinished, "error:clock")
           next EXIT_PROTOCOL_ERROR
         end
       end

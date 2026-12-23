@@ -66,6 +66,14 @@ cleanup() {
     kill "$engine_pid2" 2>/dev/null || true
     wait "$engine_pid2" 2>/dev/null || true
   fi
+  if [ "$mode" = "macos" ] && [ -n "${GOOD_RUNNER_VZ_STATE:-}" ] && [ -n "${GOOD_RUNNER_VZ_HELPER:-}" ]; then
+    for dir in "$GOOD_RUNNER_VZ_STATE"/run/gr-*; do
+      [ -f "$dir/lease.json" ] || continue
+      if jq -e --arg lease "$guest_lease" '.lease_id == $lease' "$dir/lease.json" >/dev/null; then
+        "$GOOD_RUNNER_VZ_HELPER" cleanup --run "$dir" --sock "/tmp/gr-vz-$(basename "$dir")" || true
+      fi
+    done
+  fi
   if [ -n "$run_id" ]; then
     status_now="$(gh api "repos/${repo}/actions/runs/${run_id}" --jq .status 2>/dev/null || echo "")"
     if [ "$status_now" = "queued" ] || [ "$status_now" = "in_progress" ] || [ "$status_now" = "waiting" ]; then
@@ -276,6 +284,9 @@ done
 
 if [ "$status" != "completed" ]; then
   echo "no runner picked up the job (run_id=${run_id}, status=${status}, url=${run_url})" >&2
+  if [ -f "${tmp_dir}/engine.log" ]; then
+    cat "${tmp_dir}/engine.log" >&2
+  fi
   exit 1
 fi
 
