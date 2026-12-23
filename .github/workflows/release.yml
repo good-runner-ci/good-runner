@@ -17,7 +17,6 @@ jobs:
           - { platform: linux-x64, runner: ubuntu-24.04, windows: false }
           - { platform: linux-arm64, runner: ubuntu-24.04, windows: false }
           - { platform: macos-arm64, runner: macos-15, windows: false }
-          - { platform: macos-x64, runner: macos-15, windows: false }
           - { platform: windows-x64, runner: windows-2022, windows: true }
     runs-on: ${{ matrix.runner }}
     env:
@@ -72,10 +71,6 @@ jobs:
               linux-arm64)
                 iyi build --cross-compile --target aarch64-linux-gnu "cmd/$program/main.iyi" -o "$output" --no-color
                 aarch64-linux-gnu-gcc "$output.o" -o "$output" -lm -lpthread -ldl
-                ;;
-              macos-x64)
-                iyi build --cross-compile --target x86_64-apple-darwin "cmd/$program/main.iyi" -o "$output" --no-color
-                clang -target x86_64-apple-darwin "$output.o" -o "$output" -lm -lpthread
                 ;;
               *)
                 iyi build "cmd/$program/main.iyi" -o "$output" --no-color
@@ -145,8 +140,8 @@ jobs:
             signature=$(tr -d '\r\n' < "$RUNNER_TEMP/update.sig")
             jq -n --arg version "$version" --arg url "$url" --arg sha256 "$sha" --arg signature "$signature" '{version:$version,url:$url,sha256:$sha256,signature:$signature}' > "$artifact.update.json"
           done
-          node -e 'const fs=require("fs"), p="out/", x={}; for(const n of fs.readdirSync(p)){if(!n.startsWith("good-runner-")||!n.endsWith(".update.json")) continue; const platform=n.slice(12,-12).replace(/\.exe$/,""); x[platform]=JSON.parse(fs.readFileSync(p+n,"utf8"));} if(Object.keys(x).length!==5) throw Error("missing platform update metadata"); fs.writeFileSync(p+"releases.json",JSON.stringify(x))'
-          for platform in linux-x64 linux-arm64 macos-arm64 macos-x64; do
+          node -e 'const fs=require("fs"), p="out/", x={}; for(const n of fs.readdirSync(p)){if(!n.startsWith("good-runner-")||!n.endsWith(".update.json")) continue; const platform=n.slice(12,-12).replace(/\.exe$/,""); x[platform]=JSON.parse(fs.readFileSync(p+n,"utf8"));} if(Object.keys(x).length!==4) throw Error("missing platform update metadata"); fs.writeFileSync(p+"releases.json",JSON.stringify(x))'
+          for platform in linux-x64 linux-arm64 macos-arm64; do
             dir="$RUNNER_TEMP/package-$platform"
             mkdir -p "$dir"
             cp "out/good-runner-$platform" "$dir/good-runner"
