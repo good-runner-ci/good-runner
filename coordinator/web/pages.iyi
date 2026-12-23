@@ -8,7 +8,8 @@ import std/list::{List}
 import std/time::{Span, Time}
 import web/iyi_web/templates::{SafeHTML, raw, render}
 import wire/sign::{fingerprint_groups}
-import coordinator/web/data::{APPLE_NOTICE_VERSION, Account, Approval, DONOR_NOTICE_VERSION, DonatedJob, Kept, PUBLIC_HELP_VERSION, PendingEnrolment, Run}
+import coordinator/notice::{APPLE_NOTICE_VERSION}
+import coordinator/web/data::{Account, Approval, DONOR_NOTICE_VERSION, DonatedJob, Kept, PUBLIC_HELP_VERSION, PendingEnrolment, Run}
 import coordinator/web/model::{Donor, MachineView, MachineState, Next, Outcome, RepoView, RunningJob, driver_name, os_name, outcome, plural, sentence_list, typed}
 
 pub GITHUB_URL = "https://github.com"

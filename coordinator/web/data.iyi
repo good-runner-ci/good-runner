@@ -12,11 +12,11 @@ import db/db/errors::{DBError}
 import db/db/serializable::{db_serializable}
 import wire/sync::{Offer}
 import coordinator/store::{Store}
+import coordinator/notice::{APPLE_NOTICE_VERSION}
 import coordinator/web/model::{ALL_HOURS, Donor, MachineView, RepoView, RunningJob}
 
 pub DONOR_NOTICE_VERSION =          1
 pub PUBLIC_HELP_VERSION  =          1
-pub APPLE_NOTICE_VERSION =          1
 pub SESSION_SECONDS      = 604800_i64
 
 pub struct Account

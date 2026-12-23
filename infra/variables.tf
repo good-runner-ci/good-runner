@@ -83,6 +83,12 @@ variable "linux_x64_image" {
   default     = ""
 }
 
+variable "macos_arm64_image" {
+  description = "Digest-pinned macOS arm64 recipe; empty disables macOS leases."
+  type        = string
+  default     = ""
+}
+
 variable "db_deletion_protection" {
   description = "Whether Cloud SQL deletion protection is enabled."
   type        = bool

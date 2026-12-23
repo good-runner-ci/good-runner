@@ -17,6 +17,7 @@ import wire/enrol::{EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
 import wire/lease::{EndReason, ISOLATION_HOST, ISOLATION_VM, LeaseState}
 import wire/sign::{AuthHeader, SignError, SignFailureKind, decode_public_key, encode_public_key, key_fingerprint, verify_request}
 import wire/sync::{LeaseReport, Offer, SyncRequest}
+import coordinator/notice::{APPLE_NOTICE_VERSION}
 
 pub enum StoreErrorKind
   InvalidInput
@@ -902,7 +903,7 @@ pub class Store
 
   # ---- Scheduler & Lease Lifecycle ----
 
-  pub def claim_next_lease(ctx : SyncMachineContext, now : Time = Time.utc) : ClaimedLease? | DBError
+  pub def claim_next_lease(ctx : SyncMachineContext, now : Time = Time.utc, macos_enabled : Bool = true) : ClaimedLease? | DBError
     return nil if ctx.paused
 
     claimed = nil.as(ClaimedLease?)
@@ -931,7 +932,9 @@ pub class Store
         "AND r.state = 'active' " \
         "AND inst.state = 'active' " \
         "AND (r.backoff_until IS NULL OR r.backoff_until <= $3) " \
-        "AND (j.os <> 'macos' OR ($6 > 0 AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $2 AND mr.repo_id = j.repo_id))) " \
+        "AND (j.os <> 'macos' OR ($7 AND j.arch = 'arm64' AND EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $2 AND nm.apple_notice_version = $6) " \
+        "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $2 AND mr.repo_id = j.repo_id) " \
+        "AND (SELECT count(*) FROM leases ml WHERE ml.machine_id = $2 AND ml.os = 'macos' AND ml.state <> 'ended') < 2)) " \
         "AND NOT EXISTS ( " \
         "  SELECT 1 FROM leases l " \
         "  WHERE l.state <> 'ended' " \
@@ -950,7 +953,7 @@ pub class Store
         "ORDER BY c.rank ASC, j.queued_at ASC " \
         "LIMIT 1 " \
         "FOR UPDATE OF j SKIP LOCKED",
-        ctx.account_id, ctx.machine_id, now, ctx.offers_json, ctx.bare_metal_accepted, ctx.apple_notice_version,
+        ctx.account_id, ctx.machine_id, now, ctx.offers_json, ctx.bare_metal_accepted, APPLE_NOTICE_VERSION, macos_enabled,
         as: Tuple(Int64, Int64, Int64, String, String, String, String, Int64, Bool)
       )!
       next if row.nil?
@@ -1021,10 +1024,12 @@ pub class Store
           "LEFT JOIN approvals a ON a.repo_id = r.github_id AND a.machine_id = l.machine_id " \
           "WHERE l.id = $2 AND l.machine_id = $3 AND l.state = 'offered' " \
           "AND r.github_id = $4 AND r.state = 'active' AND i.state = 'active' " \
+          "AND (l.os <> 'macos' OR (EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $3 AND nm.apple_notice_version = $5) " \
+          "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $3 AND mr.repo_id = l.repo_id))) " \
           "AND ((l.approved_lease AND a.state = 'approved') OR " \
           "(NOT l.approved_lease AND NOT r.private AND r.public_help_accepted_at IS NOT NULL)) " \
           "FOR UPDATE OF l, r",
-          ctx.account_id, lease_id, ctx.machine_id, repo_id, as: String
+          ctx.account_id, lease_id, ctx.machine_id, repo_id, APPLE_NOTICE_VERSION, as: String
         )!
         unless permitted.nil?
           _ = conn.exec("UPDATE leases SET github_runner_id = $1, updated_at = $2 WHERE id = $3", runner_id, now, lease_id)!
@@ -1064,10 +1069,12 @@ pub class Store
             "LEFT JOIN approvals a ON a.repo_id = r.github_id AND a.machine_id = l.machine_id " \
             "WHERE l.id = $2 AND l.machine_id = $3 AND l.state = 'offered' " \
             "AND r.state = 'active' AND i.state = 'active' " \
+            "AND (l.os <> 'macos' OR (EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $3 AND nm.apple_notice_version = $4) " \
+            "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $3 AND mr.repo_id = l.repo_id))) " \
             "AND ((l.approved_lease AND a.state = 'approved') OR " \
             "(NOT l.approved_lease AND NOT r.private AND r.public_help_accepted_at IS NOT NULL)) " \
             "FOR UPDATE OF l, r",
-            ctx.account_id, id, ctx.machine_id, as: String
+            ctx.account_id, id, ctx.machine_id, APPLE_NOTICE_VERSION, as: String
           )!
         end
         if allowed.nil?
