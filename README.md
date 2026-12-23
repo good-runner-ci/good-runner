@@ -12,7 +12,7 @@
 A good computer can spend most of its day doing nothing, while an open-source project waits in a queue for a runner. good-runner connects the two. A donor picks the repos their machine helps. A maintainer changes one line in a workflow. The job runs on the donor's machine, by default in a VM that is thrown away afterwards, and GitHub shows it like any other run.
 
 > [!IMPORTANT]
-> [goodrunner.dev](https://goodrunner.dev) is live, with sign-ups currently limited to jwaldrip. [v0.0.7](https://github.com/good-runner-ci/good-runner/releases/tag/v0.0.7) is a pre-release. A [hosted Linux job](https://github.com/good-runner-ci/good-runner/actions/runs/51327889461) has run on an enrolled donor machine.
+> [goodrunner.dev](https://goodrunner.dev) is live, with sign-ups currently limited to jwaldrip. [v0.0.10](https://github.com/good-runner-ci/good-runner/releases/tag/v0.0.10) is a pre-release. A [hosted Linux job](https://github.com/good-runner-ci/good-runner/actions/runs/51402810469) has run on an enrolled donor machine.
 
 ## How a job travels
 
@@ -74,7 +74,7 @@ The aim is for every kind of machine to run jobs for its own system, and Linux j
 | `windows-x64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159898705) | Windows PC | Directly on Windows, with no sandbox |
 | `linux-x64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51253716417) | Linux PC with KVM | Linux VM, through Firecracker |
 | `linux-x64` | Planned | Windows Pro PC | Linux VM, through Hyper-V |
-| `macos-arm64` | Planned | Mac with Apple silicon | macOS VM |
+| `macos-arm64` | **Built.** One [hosted VM job](https://github.com/good-runner-ci/good-runner/actions/runs/51401199473) has passed | Mac with Apple silicon, macOS 27 or later | Donor-built macOS VM, after accepting the Apple license warning and choosing repos |
 | `windows-x64` | Planned | Windows Pro PC | Windows container, isolated by Hyper-V |
 
 Intel Macs are not supported yet. The Mac release requires Apple silicon.
