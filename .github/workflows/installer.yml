@@ -1,0 +1,91 @@
+name: Installer
+
+on:
+  pull_request:
+    paths:
+      - 'agent/**'
+      - 'cmd/good_runner/**'
+      - 'cmd/gr_engine/**'
+      - 'sandbox/**'
+      - 'wire/**'
+      - 'packaging/**'
+      - 'iyi.mod'
+      - 'iyi.sum'
+      - '.github/workflows/installer.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'agent/**'
+      - 'cmd/good_runner/**'
+      - 'cmd/gr_engine/**'
+      - 'sandbox/**'
+      - 'wire/**'
+      - 'packaging/**'
+      - 'iyi.mod'
+      - 'iyi.sum'
+      - '.github/workflows/installer.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  service:
+    name: Install and register (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    env:
+      IYI_VERSION: 0.22.0
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch dependencies
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: installer-${{ matrix.os }}
+      - name: Install and register service
+        # Service registration requires sudo, which Stoop's sandbox prevents.
+        shell: bash
+        run: packaging/test-service.sh
+
+  service-windows:
+    name: Install and register (windows-2022)
+    runs-on: windows-2022
+    env:
+      IYI_VERSION: 0.22.0
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $prefix = Join-Path $env:RUNNER_TEMP 'iyi'
+          $script = Join-Path $env:RUNNER_TEMP 'install-iyi.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iyilang/iyi/v$($env:IYI_VERSION)/install.ps1" -OutFile $script
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      - name: Fetch dependencies
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: installer-windows
+      - name: Install and register startup task
+        # Task Scheduler registration needs the runner's elevated context.
+        shell: pwsh
+        run: ./packaging/test-service.ps1

@@ -1,0 +1,296 @@
+module engine/hashfiles
+
+import std/dir::{Dir}
+import std/file::{File, IOError}
+import std/path::{Path}
+import std/digest::{SHA256}
+import std/text
+
+pub struct HashFilesError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+impl Error for HashFilesError
+  def message : String
+    @message
+  end
+end
+
+private struct HashPattern
+  getter segments : Array(String)
+  getter exclude : Bool
+  getter directory_only : Bool
+  getter root : String
+
+  def initialize(@segments : Array(String), @exclude : Bool, @directory_only : Bool, @root : String)
+  end
+end
+
+private def next_character(text : String, at : Int32) : Int32
+  next_at = at + 1
+  while next_at < text.bytesize && (text.byte_at(next_at) & 0xc0_u8) == 0x80_u8
+    next_at += 1
+  end
+  next_at
+end
+
+private def character_value(text : String, at : Int32) : Int32
+  first = text.byte_at(at).to_i32
+  return first if first < 128
+  finish = next_character(text, at)
+  mask = finish - at == 2 ? 31 : (finish - at == 3 ? 15 : 7)
+  value = first & mask
+  pos = at + 1
+  while pos < finish
+    value = (value << 6) | (text.byte_at(pos).to_i32 & 63)
+    pos += 1
+  end
+  value
+end
+
+# Match a single path segment. Globstar is handled by match_segments.
+private def match_segment(name : String, pattern : String, ni : Int32 = 0, pi : Int32 = 0) : Bool
+  return ni == name.bytesize if pi == pattern.bytesize
+  c = pattern.byte_at(pi)
+  if c == 42_u8
+    next_pi = pi + 1
+    while next_pi < pattern.bytesize && pattern.byte_at(next_pi) == 42_u8
+      next_pi += 1
+    end
+    return true if next_pi == pattern.bytesize
+    at = ni
+    while at <= name.bytesize
+      return true if match_segment(name, pattern, at, next_pi)
+      break if at == name.bytesize
+      at = next_character(name, at)
+    end
+    return false
+  end
+  return false if ni == name.bytesize
+  if c == 63_u8
+    return match_segment(name, pattern, next_character(name, ni), pi + 1)
+  end
+  if c == 91_u8
+    j = pi + 1
+    negate = false
+    if j < pattern.bytesize && (pattern.byte_at(j) == 33_u8 || pattern.byte_at(j) == 94_u8)
+      negate = true
+      j += 1
+    end
+    matched = false
+    start = j
+    while j < pattern.bytesize && pattern.byte_at(j) != 93_u8
+      first = character_value(pattern, j)
+      after_first = next_character(pattern, j)
+      if after_first + 1 < pattern.bytesize && pattern.byte_at(after_first) == 45_u8 && pattern.byte_at(after_first + 1) != 93_u8
+        last_at = after_first + 1
+        last = character_value(pattern, last_at)
+        matched = true if character_value(name, ni) >= first && character_value(name, ni) <= last
+        j = next_character(pattern, last_at)
+      else
+        matched = true if character_value(name, ni) == first
+        j = after_first
+      end
+    end
+    if j < pattern.bytesize && j > start
+      return false if matched == negate
+      return match_segment(name, pattern, next_character(name, ni), j + 1)
+    end
+  end
+  if c == 92_u8 && pi + 1 < pattern.bytesize
+    return name.byte_at(ni) == pattern.byte_at(pi + 1) && match_segment(name, pattern, ni + 1, pi + 2)
+  end
+  c == name.byte_at(ni) && match_segment(name, pattern, ni + 1, pi + 1)
+end
+
+private def slash_path(path : String) : String
+  {% if flag?(:win32) %}
+    path.gsub("\\", "/")
+  {% else %}
+    path
+  {% end %}
+end
+
+private def comparable_path(path : String) : String
+  {% if flag?(:win32) %}
+    path.downcase
+  {% else %}
+    path
+  {% end %}
+end
+
+private def segment_matches(name : String, pattern : String) : Bool
+  {% if flag?(:win32) %}
+    match_segment(name.downcase, pattern.downcase)
+  {% else %}
+    match_segment(name, pattern)
+  {% end %}
+end
+
+private def match_segments(path : Array(String), pattern : Array(String), i : Int32 = 0, j : Int32 = 0) : Bool
+  return i == path.size if j == pattern.size
+  if pattern[j] == "**"
+    return true if match_segments(path, pattern, i, j + 1)
+    return i < path.size && match_segments(path, pattern, i + 1, j)
+  end
+  return false if i == path.size
+  segment_matches(path[i], pattern[j]) && match_segments(path, pattern, i + 1, j + 1)
+end
+
+private def glob_segment?(segment : String) : Bool
+  segment.includes?("*") || segment.includes?("?") || segment.includes?("[")
+end
+
+private def parse_patterns(workspace : String, inputs : Array(String)) : Array(HashPattern) | HashFilesError
+  result = [] of HashPattern
+  inputs.each do |input|
+    input.split('\n').each do |line|
+      text = slash_path(line.strip)
+      next if text.empty? || text.starts_with?("#")
+      exclude = false
+      while text.starts_with?("!")
+        exclude = !exclude
+        text = text[1, text.bytesize - 1].strip
+      end
+      next if text.empty?
+      parts = text.split('/')
+      index = 0
+      parts.each do |part|
+        if part == ".." || (part == "." && index != 0)
+          return HashFilesError.new("invalid glob pattern #{text}: relative path segments are not allowed")
+        end
+        index += 1
+      end
+      directory_only = text.ends_with?("/")
+      escaped_workspace = workspace.gsub("[", "[[]").gsub("*", "[*]").gsub("?", "[?]")
+      path = if text == "~" || text.starts_with?("~/")
+               home = ENV["HOME"]? || ENV["USERPROFILE"]?
+               return HashFilesError.new("cannot determine HOME for glob pattern #{text}") unless home && Path[home].absolute?
+               escaped_home = slash_path(home).gsub("[", "[[]").gsub("*", "[*]").gsub("?", "[?]")
+               escaped_home + text[1, text.bytesize - 1]
+             elsif Path[text].absolute?
+               text
+             else
+               Path[escaped_workspace, text].to_s
+             end
+      path = slash_path(Path[path].normalize.to_s)
+      segments = path.split('/').reject { |s| s.empty? }
+      root_parts = [] of String
+      segments.each do |segment|
+        break if glob_segment?(segment)
+        root_parts << segment
+      end
+      root = if path.starts_with?("//")
+               "//" + root_parts.join("/")
+             elsif root_parts.size > 0 && root_parts[0].ends_with?(":")
+               root_parts.size == 1 ? root_parts[0] + "/" : root_parts.join("/")
+             else
+               "/" + root_parts.join("/")
+             end
+      result << HashPattern.new(segments, exclude, directory_only, root)
+      unless segments.size > 0 && segments.last == "**"
+        result << HashPattern.new(segments + ["**"], exclude, true, root)
+      end
+    end
+  end
+  result
+end
+
+private def pattern_matches?(path : String, is_dir : Bool, patterns : Array(HashPattern)) : Bool
+  segments = path.split('/').reject { |s| s.empty? }
+  matched = false
+  patterns.each do |pattern|
+    # Implicit descendants are marked directory_only, but their globstar
+    # matches files below the original directory as well.
+    if match_segments(segments, pattern.segments)
+      if !pattern.directory_only || is_dir || (pattern.segments.size > 0 && pattern.segments.last == "**")
+        matched = !pattern.exclude
+      end
+    end
+  end
+  matched
+end
+
+private def partial_match?(path : Array(String), pattern : Array(String), i : Int32 = 0, j : Int32 = 0) : Bool
+  return true if i == path.size
+  return false if j == pattern.size
+  if pattern[j] == "**"
+    return partial_match?(path, pattern, i, j + 1) || partial_match?(path, pattern, i + 1, j)
+  end
+  segment_matches(path[i], pattern[j]) && partial_match?(path, pattern, i + 1, j + 1)
+end
+
+private def visit_hash_path(path : String, workspace : String, patterns : Array(HashPattern), follow : Bool, ancestors : Array(String), seen : Hash(String, Bool), digest : SHA256) : Int32 | HashFilesError
+  key = comparable_path(path)
+  return 0 if seen.has_key?(key)
+  seen[key] = true
+  return 0 unless File.exists?(path) || File.symlink?(path)
+  link = File.symlink?(path)
+  is_dir = Dir.exists?(path) && (!link || follow)
+  if is_dir
+    segments = path.split('/').reject { |s| s.empty? }
+    return 0 unless patterns.any? { |p| !p.exclude && partial_match?(segments, p.segments) }
+    real = comparable_path(slash_path(File.real_path(path)))
+    return 0 if ancestors.includes?(real)
+    ancestors << real
+    count = 0
+    Dir.each_child(path) do |name|
+      child = slash_path(Path[path, name].to_s)
+      found = visit_hash_path(child, workspace, patterns, follow, ancestors, seen, digest)
+      return found if found.is_a?(HashFilesError)
+      count += found
+    end
+    ancestors.pop
+    return count
+  end
+  return 0 unless comparable_path(path).starts_with?(comparable_path(workspace + "/")) && pattern_matches?(path, false, patterns)
+  return 0 if Dir.exists?(path)
+  io = File.open?(path)
+  return HashFilesError.new(io.message) if io.is_a?(IOError)
+  defer io.close
+  file_digest = SHA256.new
+  loop do
+    chunk = io.read_bytes(65536)
+    break if chunk.empty?
+    file_digest.update(chunk)
+  end
+  if error = io.read_error
+    return HashFilesError.new(error.message)
+  end
+  digest.update(file_digest.final)
+  1
+end
+
+pub def hash_files(workspace : String, patterns : Array(String)) : String | HashFilesError
+  root = slash_path(Path[workspace].expand.to_s)
+  follow = false
+  args = patterns
+  if patterns.size > 0 && patterns[0].starts_with?("--")
+    return HashFilesError.new("invalid glob option #{patterns[0]}") unless patterns[0].downcase == "--follow-symbolic-links"
+    follow = true
+    args = patterns[1, patterns.size - 1]
+  end
+  parsed = parse_patterns(root, args)
+  return parsed if parsed.is_a?(HashFilesError)
+  roots = [] of String
+  parsed.each do |pattern|
+    next if pattern.exclude
+    candidate = pattern.root
+    candidate_key = comparable_path(candidate)
+    next if roots.any? { |existing| candidate_key == comparable_path(existing) || candidate_key.starts_with?(comparable_path(existing) + "/") }
+    roots = roots.reject { |existing| comparable_path(existing).starts_with?(candidate_key + "/") }
+    roots << candidate
+  end
+  digest = SHA256.new
+  count = 0
+  seen = {} of String => Bool
+  roots.each do |search_root|
+    found = visit_hash_path(search_root, root, parsed, follow, [] of String, seen, digest)
+    return found if found.is_a?(HashFilesError)
+    count += found
+  end
+  count == 0 ? "" : digest.hexfinal
+end

@@ -1,0 +1,191 @@
+# Verification of release metadata and its associated bytes.
+module agent/update
+
+import std/base64::{Base64, Base64Error}
+import std/curve25519::{Ed25519PublicKey, CurveError}
+import std/digest::{SHA256}
+import std/file::{File, IOError}
+import std/http::{HTTP, HTTPError, Response}
+import std/json::{JSON}
+import std/path::{Path}
+import std/process::{Process}
+import std/socket::{SocketError}
+import wire/sync::{UpdateInfo}
+
+# Public half of KMS release-ed25519 version 1. The private key stays in KMS.
+pub RELEASE_KEY_BASE64 = "bHKEQGGad41twtKOE494ZCBDSuP8z96jUi+iFfCo72A="
+
+pub def release_public_key : String | ReleaseError
+  key = Base64.decode?(RELEASE_KEY_BASE64)
+  return ReleaseError.new("invalid embedded release key") if key.is_a?(Base64Error)
+  key
+end
+
+pub struct ReleaseError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+impl Error for ReleaseError
+  def message : String
+    @message
+  end
+end
+
+# Domain separation prevents a signed image manifest from being used as an update.
+pub def update_signed_bytes(update : UpdateInfo) : String
+  "good-runner-update-v1\n#{update.version}\n#{update.url}\n#{update.sha256}"
+end
+
+pub def verify_release_signature(public_key : String, payload : String, encoded_signature : String) : Nil | ReleaseError
+  signature = Base64.decode?(encoded_signature)
+  if signature.is_a?(Base64Error)
+    return ReleaseError.new("invalid release signature encoding")
+  end
+  key = Ed25519PublicKey.from_bytes(public_key)
+  if key.is_a?(CurveError)
+    return ReleaseError.new("invalid release public key")
+  end
+  if !key.verify(payload, signature)
+    return ReleaseError.new("release signature verification failed")
+  end
+  nil
+end
+
+# Numeric three-component versions have an unambiguous ordering. Prereleases and
+# noncanonical components are refused rather than accidentally treated as newer.
+private def version_parts(version : String) : Array(Int32)?
+  parts = version.split('.')
+  return nil unless parts.size == 3
+  numbers = [] of Int32
+  parts.each do |part|
+    return nil if part.empty? || (part.bytesize > 1 && part.byte_at(0) == 48_u8)
+    value = 0
+    i = 0
+    while i < part.bytesize
+      b = part.byte_at(i)
+      return nil if b < 48_u8 || b > 57_u8
+      digit = (b - 48_u8).to_i32
+      return nil if value > 214748364 || (value == 214748364 && digit > 7)
+      value = value * 10 + digit
+      i = i + 1
+    end
+    numbers << value
+  end
+  numbers
+end
+
+pub def verify_update_metadata(public_key : String, current_version : String, update : UpdateInfo) : Nil | ReleaseError
+  current = version_parts(current_version)
+  proposed = version_parts(update.version)
+  return ReleaseError.new("invalid update version") if current.nil? || proposed.nil?
+  newer = false
+  i = 0
+  while i < 3
+    if proposed[i] != current[i]
+      newer = proposed[i] > current[i]
+      break
+    end
+    i = i + 1
+  end
+  return ReleaseError.new("update is not newer") unless newer
+  return ReleaseError.new("update URL must use HTTPS") unless update.url.starts_with?("https://")
+  verify_release_signature(public_key, update_signed_bytes(update), update.signature)
+end
+
+pub def verify_update(public_key : String, current_version : String, update : UpdateInfo, artifact : String) : Nil | ReleaseError
+  metadata = verify_update_metadata(public_key, current_version, update)
+  return metadata if metadata.is_a?(ReleaseError)
+  return ReleaseError.new("update digest does not match") unless SHA256.hexdigest(artifact) == update.sha256
+  nil
+end
+
+pub def parse_update_metadata(raw : String) : UpdateInfo | ReleaseError
+  parsed = JSON.parse?(raw)
+  fields = parsed ? parsed.as_h? : nil
+  return ReleaseError.new("invalid update metadata") if fields.nil?
+  version = fields["version"]?
+  url = fields["url"]?
+  digest = fields["sha256"]?
+  signature = fields["signature"]?
+  return ReleaseError.new("incomplete update metadata") if version.nil? || url.nil? || digest.nil? || signature.nil?
+  v = version.as_s? || ""
+  u = url.as_s? || ""
+  d = digest.as_s? || ""
+  s = signature.as_s? || ""
+  return ReleaseError.new("incomplete update metadata") if v.empty? || u.empty? || d.empty? || s.empty?
+  UpdateInfo.new(v, u, d, s)
+end
+
+private def download(url : String) : String | ReleaseError
+  response = HTTP.request("GET", url, timeout_ms: 30000)
+  case response
+  in Cancelled
+    ReleaseError.new("update download cancelled")
+  in SocketError
+    ReleaseError.new("update download failed: #{response.message}")
+  in HTTPError
+    ReleaseError.new("update download failed: #{response.message}")
+  in Response
+    return ReleaseError.new("update download returned HTTP #{response.status}") unless response.status == 200
+    response.body
+  end
+end
+
+private def install_file(path : String, content : String, mode : Int32) : Nil | ReleaseError
+  tmp = "#{path}.tmp.#{Process.pid}"
+  wrote = File.write?(tmp, content)
+  return ReleaseError.new("cannot write update: #{wrote.message}") if wrote.is_a?(IOError)
+  File.chmod(tmp, mode)
+  File.rename(tmp, path)
+  nil
+end
+
+# Download and verify everything before changing files. After this succeeds the
+# service manager restarts the idle agent so it runs the replacement binary.
+pub def apply_update(update : UpdateInfo, current_version : String) : Nil | ReleaseError
+  key = release_public_key
+  return key if key.is_a?(ReleaseError)
+  metadata = verify_update_metadata(key, current_version, update)
+  return metadata if metadata.is_a?(ReleaseError)
+  binary = download(update.url)
+  return binary if binary.is_a?(ReleaseError)
+  checked = verify_update(key, current_version, update, binary)
+  return checked if checked.is_a?(ReleaseError)
+  slash = update.url.rindex('/')
+  return ReleaseError.new("update URL has no directory") if slash.nil?
+  base = update.url[0, slash]
+  filename = update.url[slash + 1, update.url.bytesize - slash - 1]
+  return ReleaseError.new("unexpected update filename") unless filename.starts_with?("good-runner-")
+  engine_url = "#{base}/gr-engine-#{filename[12, filename.bytesize - 12]}"
+  engine_metadata_raw = download("#{engine_url}.update.json")
+  return engine_metadata_raw if engine_metadata_raw.is_a?(ReleaseError)
+  engine_metadata = parse_update_metadata(engine_metadata_raw)
+  return engine_metadata if engine_metadata.is_a?(ReleaseError)
+  return ReleaseError.new("engine release mismatch") unless engine_metadata.version == update.version && engine_metadata.url == engine_url
+  checked_engine_metadata = verify_update_metadata(key, current_version, engine_metadata)
+  return checked_engine_metadata if checked_engine_metadata.is_a?(ReleaseError)
+  engine = download(engine_url)
+  return engine if engine.is_a?(ReleaseError)
+  checked_engine = verify_update(key, current_version, engine_metadata, engine)
+  return checked_engine if checked_engine.is_a?(ReleaseError)
+  manifest = download("#{base}/images.manifest")
+  return manifest if manifest.is_a?(ReleaseError)
+  signature = download("#{base}/images.manifest.sig")
+  return signature if signature.is_a?(ReleaseError)
+  signed = verify_release_signature(key, "good-runner-images-v1\n#{manifest}", signature.strip)
+  return signed if signed.is_a?(ReleaseError)
+  executable = Process.executable
+  return ReleaseError.new("cannot resolve agent executable") if executable.nil?
+  dir = Path[executable].parent
+  err = install_file(Path[dir, "images.manifest"].to_s, manifest, 0o644)
+  return err if err.is_a?(ReleaseError)
+  err = install_file(Path[dir, "images.manifest.sig"].to_s, signature, 0o644)
+  return err if err.is_a?(ReleaseError)
+  engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
+  err = install_file(Path[dir, engine_name].to_s, engine, 0o755)
+  return err if err.is_a?(ReleaseError)
+  install_file(executable, binary, 0o755)
+end

@@ -1,8 +1,9 @@
 # good-runner agent CLI entrypoint: enrol, run, reap, status, version.
 module cmd/good_runner/main
 
+import std/dir::{Dir}
 import std/env::{ENV}
-import std/file::{File}
+import std/file::{File, IOError}
 import std/http::{HTTP}
 import std/path::{Path}
 import std/process::{Process}
@@ -10,8 +11,9 @@ import std/signal::{Signal}
 import std/tls::{TlsConfig, TlsVersion}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, enrol}
-import agent/loop::{AgentConfig, AgentError, RunnerAgent, StartupRecovery}
+import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, StartupRecovery}
 import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
+import agent/policy::{valid_policy}
 import agent/state::{StateError, StateStore}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import sandbox/applecontainer::{AppleContainerDriver}
@@ -51,6 +53,8 @@ def main : Int32
     cmd_reap(args)
   when "status"
     cmd_status(args)
+  when "policy"
+    cmd_policy(args)
   else
     print_err("unknown command #{cmd.inspect}")
     print_usage
@@ -202,12 +206,49 @@ private def cmd_run(args : Array(String)) : Int32
     res = agent.run(stop_ch)
     g.cancel_children
     if res.is_a?(AgentError)
-      print_err("agent stopped: #{res.message}")
+      if res.kind == AgentErrorKind::Updated
+        puts res.message
+      else
+        print_err("agent stopped: #{res.message}")
+      end
       return 1
     end
     return 0
   end
 
+  0
+end
+
+private def cmd_policy(args : Array(String)) : Int32
+  state_path = ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+  words = [] of String
+  i = 1
+  while i < args.size
+    if args[i] == "--state" && i + 1 < args.size
+      state_path = args[i + 1]
+      i = i + 2
+    else
+      words << args[i]
+      i = i + 1
+    end
+  end
+  policy = words.join(" ")
+  unless valid_policy(policy)
+    print_err("usage: good-runner policy <pause|drain|run [UTC_START_HOUR UTC_END_HOUR]> [--state PATH]")
+    return 2
+  end
+  dir = Path[state_path].parent
+  Dir.mkdir_p(dir.to_s)
+  path = Path[dir, "policy"].to_s
+  tmp = "#{path}.tmp.#{Process.pid}"
+  result = File.write?(tmp, "#{policy}\n")
+  if result.is_a?(IOError)
+    print_err("cannot write policy: #{result.message}")
+    return 1
+  end
+  File.chmod(tmp, 0o600)
+  File.rename(tmp, path)
+  puts "Policy set: #{policy}"
   0
 end
 
@@ -326,7 +367,8 @@ private def parse_positive_int(text : String) : Int32?
 end
 
 private def print_usage : Nil
-  puts "usage: good-runner <enrol|run|reap|status|version> [options]"
+  puts "usage: good-runner <enrol|run|reap|status|policy|version> [options]"
+  puts "policy: pause, drain, run, or run START END (UTC hours 0 through 23)"
 end
 
 private def print_err(msg : String) : Nil

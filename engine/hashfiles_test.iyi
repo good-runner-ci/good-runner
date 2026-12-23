@@ -1,0 +1,70 @@
+module engine/hashfiles_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import engine/hashfiles::{hash_files}
+
+{% if !flag?(:win32) %}
+  test "hashFiles hashes file contents and excludes ordered patterns" do
+    root = "/tmp/gr_hashfiles_test"
+    FileUtils.rm_rf(root)
+    Dir.mkdir_p(Path[root, "nested"].to_s)
+    File.write?(Path[root, "alpha.txt"].to_s, "alpha").or_panic
+    File.write?(Path[root, "nested", "beta.txt"].to_s, "beta").or_panic
+    assert hash_files(root, ["alpha.txt"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+    assert hash_files(root, ["alpha.txt", "nested/beta.txt"]) == "8450e9a90d144185def662fffc477da5e0325d80be5de388ec20d9c58d6c72d0"
+    assert hash_files(root, ["**/*.txt", "!nested/**"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+    assert hash_files(root, ["nested"]) == "05e3bc756e005c1bc5e4daf8a3da95d435af52476b0a0e6d52e719a2b1e3434a"
+    assert hash_files(root, ["none"]) == ""
+    File.write?("/tmp/gr_hashfiles_outside", "alpha").or_panic
+    assert hash_files(root, ["/tmp/gr_hashfiles_outside"]) == ""
+    File.delete("/tmp/gr_hashfiles_outside")
+    assert hash_files(root, ["../outside"]).is_a?(Error)
+    assert hash_files(root, ["**/*.txt", "!**/*.txt", "nested/beta.txt"]) == "05e3bc756e005c1bc5e4daf8a3da95d435af52476b0a0e6d52e719a2b1e3434a"
+    assert hash_files(root, ["a?ph[ab].txt"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+    File.write?(Path[root, ".hidden"].to_s, "alpha").or_panic
+    File.write?(Path[root, "ü"].to_s, "alpha").or_panic
+    assert hash_files(root, ["?"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+    assert hash_files(root, ["[à-ÿ]"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+    assert hash_files(root, [".hidd?n"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+    assert hash_files(root, ["*", "!*.txt", "!nested", "!ü"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+    File.symlink(Path[root, "nested"].to_s, Path[root, "alias"].to_s)
+    assert hash_files(root, ["alias/*.txt"]) == ""
+    assert hash_files(root, ["alias/beta.txt"]) == "05e3bc756e005c1bc5e4daf8a3da95d435af52476b0a0e6d52e719a2b1e3434a"
+    assert hash_files(root, ["a*/beta.txt"]) == ""
+    assert hash_files(root, ["--follow-symbolic-links", "a*/beta.txt"]) == "05e3bc756e005c1bc5e4daf8a3da95d435af52476b0a0e6d52e719a2b1e3434a"
+    FileUtils.rm_rf(root)
+  end
+
+  test "hashFiles treats metacharacters in the workspace as literal" do
+    root = Path[File.real_path("/tmp"), "gr_hashfiles_[workspace]"].to_s
+    FileUtils.rm_rf(root)
+    Dir.mkdir_p(root)
+    File.write?(Path[root, "alpha.txt"].to_s, "alpha").or_panic
+    assert hash_files(root, ["*.txt"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+    FileUtils.rm_rf(root)
+  end
+{% else %}
+  test "hashFiles handles Windows paths and case-insensitive patterns" do
+    root = Path[ENV["RUNNER_TEMP"]? || ENV["TEMP"]? || ".", "gr_hashfiles_windows"].to_s
+    FileUtils.rm_rf(root)
+    Dir.mkdir_p(Path[root, "Nested"].to_s)
+    File.write?(Path[root, "Nested", "Alpha.TXT"].to_s, "alpha").or_panic
+    expected = "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+    assert hash_files(root, ["nested\\*.txt"]) == expected
+    assert hash_files(root, ["NESTED/alpha.txt"]) == expected
+    assert hash_files(root, ["**\\*.TXT", "!nested\\*.txt"]) == ""
+    FileUtils.rm_rf(root)
+  end
+{% end %}
+
+test "hashFiles streams files larger than a chunk" do
+  root = Path[ENV["RUNNER_TEMP"]? || "/tmp", "gr_hashfiles_stream"].to_s
+  FileUtils.rm_rf(root)
+  Dir.mkdir_p(root)
+  File.write?(Path[root, "large"].to_s, "a" * 65537).or_panic
+  assert hash_files(root, ["large"]) == "58c24db99ab4c8d8527f665a8610fd3122bdc0b4b8a30973f24e7812b0500413"
+  FileUtils.rm_rf(root)
+end

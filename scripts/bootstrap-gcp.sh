@@ -167,6 +167,36 @@ else
     --quiet
 fi
 
+# Release signing uses a separate pool so the ordinary push identity cannot
+# impersonate the signer. Only the release workflow on a version tag enters it.
+if ! gcloud iam workload-identity-pools describe "github-release" --project="$PROJECT_ID" --location="global" >/dev/null 2>&1; then
+  gcloud iam workload-identity-pools create "github-release" --project="$PROJECT_ID" --location="global" \
+    --display-name="GitHub release signing" --quiet
+fi
+RELEASE_CONDITION="assertion.repository == '${REPO}' && assertion.event_name == 'push' && assertion.ref.matches('^refs/tags/v[0-9]+[.][0-9]+[.][0-9]+$') && assertion.workflow_ref == '${REPO}/.github/workflows/release.yml@' + assertion.ref"
+if ! gcloud iam workload-identity-pools providers describe "github-release" \
+  --project="$PROJECT_ID" --location="global" --workload-identity-pool="github-release" >/dev/null 2>&1; then
+  gcloud iam workload-identity-pools providers create-oidc "github-release" \
+    --project="$PROJECT_ID" --location="global" --workload-identity-pool="github-release" \
+    --issuer-uri="https://token.actions.githubusercontent.com" \
+    --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
+    --attribute-condition="$RELEASE_CONDITION" --quiet
+else
+  gcloud iam workload-identity-pools providers update-oidc "github-release" \
+    --project="$PROJECT_ID" --location="global" --workload-identity-pool="github-release" \
+    --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
+    --attribute-condition="$RELEASE_CONDITION" --quiet
+fi
+RELEASE_SA="good-runner-release@${PROJECT_ID}.iam.gserviceaccount.com"
+if ! gcloud iam service-accounts describe "$RELEASE_SA" --project="$PROJECT_ID" >/dev/null 2>&1; then
+  gcloud iam service-accounts create "good-runner-release" --project="$PROJECT_ID" \
+    --display-name="GitHub release signer" --quiet
+fi
+gcloud iam service-accounts add-iam-policy-binding "$RELEASE_SA" --project="$PROJECT_ID" \
+  --role="roles/iam.workloadIdentityUser" \
+  --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-release/attribute.repository/${REPO}" \
+  --quiet >/dev/null
+
 # 8. Create coordinator, deployer, and planner service accounts (idempotent)
 if ! gcloud iam service-accounts describe "$COORDINATOR_SA" --project="$PROJECT_ID" >/dev/null 2>&1; then
   gcloud iam service-accounts create "good-runner-coordinator" \
@@ -259,6 +289,11 @@ gcloud kms keys add-iam-policy-binding "release-ed25519" \
   --keyring="good-runner" \
   --member="serviceAccount:${COORDINATOR_SA}" \
   --role="roles/cloudkms.publicKeyViewer" \
+  --quiet >/dev/null
+
+gcloud kms keys add-iam-policy-binding "release-ed25519" \
+  --project="$PROJECT_ID" --location="$REGION" --keyring="good-runner" \
+  --member="serviceAccount:${RELEASE_SA}" --role="roles/cloudkms.signerVerifier" \
   --quiet >/dev/null
 
 # 11. Create Secret Manager containers and coordinator accessors (deployer never gets secret read/IAM)
@@ -376,6 +411,8 @@ gh variable set GCP_TFSTATE_BUCKET --repo "$REPO" --body "$STATE_BUCKET"
 gh variable set GCP_WIF_PROVIDER --repo "$REPO" --body "$WIF_PROVIDER"
 gh variable set GCP_DEPLOY_SERVICE_ACCOUNT --repo "$REPO" --body "$DEPLOYER_SA"
 gh variable set GCP_PLAN_SERVICE_ACCOUNT --repo "$REPO" --body "$PLANNER_SA"
+gh variable set GCP_RELEASE_WIF_PROVIDER --repo "$REPO" --body "projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-release/providers/github-release"
+gh variable set GCP_RELEASE_SERVICE_ACCOUNT --repo "$REPO" --body "$RELEASE_SA"
 
 echo ""
 echo "Bootstrap complete for ${PROJECT_ID}."

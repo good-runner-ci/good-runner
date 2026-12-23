@@ -59,6 +59,12 @@ variable "pilot_logins" {
   default     = ""
 }
 
+variable "releases_json" {
+  description = "Platform-keyed signed agent update metadata."
+  type        = string
+  default     = ""
+}
+
 variable "runner_version" {
   description = "GitHub runner version offered to machines; update when GitHub raises its minimum accepted version."
   type        = string

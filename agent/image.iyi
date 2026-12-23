@@ -1,7 +1,9 @@
 # Image digest reference checks for VM leases.
 module agent/image
 
+import std/text
 import wire/lease::{ISOLATION_VM}
+import agent/update::{ReleaseError, verify_release_signature}
 
 pub struct ImageError
   getter message : String
@@ -40,4 +42,17 @@ pub def validate_lease_image(isolation : String, image : String) : Nil | ImageEr
     return ImageError.new("vm lease image #{trimmed.inspect} has empty sha256 digest")
   end
   nil
+end
+
+# A manifest is UTF-8 text containing one exact image reference per line.
+# The signature authenticates the bytes, including line endings.
+pub def validate_approved_image(public_key : String, manifest : String, signature : String, image : String) : Nil | ImageError
+  err = verify_release_signature(public_key, "good-runner-images-v1\n#{manifest}", signature)
+  if err.is_a?(ReleaseError)
+    return ImageError.new(err.message)
+  end
+  manifest.each_line do |line|
+    return nil if line == image
+  end
+  ImageError.new("image is not listed in the release manifest")
 end
