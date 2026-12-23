@@ -86,7 +86,7 @@ while true {
         perror("vsock accept")
         exit(1)
     }
-    DispatchQueue.global(qos: .utility).async {
+    Thread.detachNewThread {
         let engine = connectEngine()
         guard engine >= 0 else {
             close(client)
@@ -94,7 +94,7 @@ while true {
         }
         let group = DispatchGroup()
         group.enter()
-        DispatchQueue.global(qos: .utility).async {
+        Thread.detachNewThread {
             copyStream(client, engine)
             group.leave()
         }

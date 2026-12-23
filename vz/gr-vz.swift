@@ -92,7 +92,7 @@ private func relay(_ client: Int32, _ connection: Connection) {
     let remote = connection.value.fileDescriptor
     let group = DispatchGroup()
     group.enter()
-    DispatchQueue.global(qos: .utility).async {
+    Thread.detachNewThread {
         pipe(client, remote)
         group.leave()
     }
@@ -435,7 +435,7 @@ struct GoodRunnerVZ {
                 while vm.state == .running {
                     do {
                         let connection = Connection(try await socket.connect(toPort: 1024))
-                        DispatchQueue.global(qos: .utility).async { relay(client, connection) }
+                        Thread.detachNewThread { relay(client, connection) }
                         return
                     } catch { try? await Task.sleep(nanoseconds: 250_000_000) }
                 }
