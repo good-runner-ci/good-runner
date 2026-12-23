@@ -941,7 +941,7 @@ pub class Store
         "AND (SELECT count(*) FROM leases ml WHERE ml.machine_id = $2 AND ml.os = 'macos' AND ml.state <> 'ended') < 2)) " \
         "AND (j.os <> 'macos' AND NOT EXISTS (SELECT 1 FROM leases ml WHERE ml.machine_id = $2 AND ml.os = 'macos' AND ml.state <> 'ended') " \
         "OR EXISTS (SELECT 1 FROM machines dm WHERE dm.id = $2 AND dm.use_disk_mb >= " \
-        "  (SELECT COALESCE(sum(CASE WHEN dl.os = 'macos' THEN $8::bigint ELSE $9::bigint END), 0) FROM leases dl WHERE dl.machine_id = $2 AND dl.state <> 'ended') " \
+        "  (SELECT COALESCE(sum(COALESCE(dl.disk_limit_mb, dm.use_disk_mb)::bigint), 0) FROM leases dl WHERE dl.machine_id = $2 AND dl.state <> 'ended') " \
         "  + CASE WHEN j.os = 'macos' THEN $8::bigint ELSE $9::bigint END)) " \
         "AND NOT EXISTS ( " \
         "  SELECT 1 FROM leases l " \
@@ -983,13 +983,12 @@ pub class Store
 
       lease_id = "l_" + Random::Secure.hex(12)
       ready_by = now + Span.seconds(60)
-      _ = conn.exec(
-        "INSERT INTO leases (id, machine_id, repo_id, hinted_job_id, os, arch, isolation, approved_lease, state, ready_by, created_at, updated_at) " \
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'offered', $9, $10, $10)",
-        lease_id, ctx.machine_id, repo_id, job_id, os, arch, isolation, is_approved, ready_by, now
-      )!
-
       lease_disk = os == "macos" ? MACOS_LEASE_DISK_MB : disk_val
+      _ = conn.exec(
+        "INSERT INTO leases (id, machine_id, repo_id, hinted_job_id, os, arch, isolation, approved_lease, state, ready_by, created_at, updated_at, disk_limit_mb) " \
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'offered', $9, $10, $10, $11)",
+        lease_id, ctx.machine_id, repo_id, job_id, os, arch, isolation, is_approved, ready_by, now, lease_disk
+      )!
       claimed = ClaimedLease.new(
         lease_id,
         repo_id,
