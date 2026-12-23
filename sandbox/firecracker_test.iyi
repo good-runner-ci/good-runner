@@ -57,6 +57,16 @@ test "probe invokes fake Firecracker and jailer" do
   {% end %}
 end
 
+test "probe skips an absent Firecracker installation" do
+  dir = "/tmp/gr-absent-#{Random::Secure.hex(8)}"
+  driver = FirecrackerDriver.new("#{dir}/kernel", "#{dir}/firecracker", "#{dir}/jailer", dir, 1000, 1000, "#{dir}/kvm")
+  result = driver.probe
+  assert result.is_a?(Array(String))
+  if result.is_a?(Array(String))
+    assert result.empty?
+  end
+end
+
 test "reap keeps a live lease and ignores foreign record names" do
   {% if flag?(:linux) && flag?(:x86_64) %}
     dir = "/tmp/gr-reap-#{Random::Secure.hex(8)}"
