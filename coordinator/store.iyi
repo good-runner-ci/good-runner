@@ -932,7 +932,7 @@ pub class Store
         "AND r.state = 'active' " \
         "AND inst.state = 'active' " \
         "AND (r.backoff_until IS NULL OR r.backoff_until <= $3) " \
-        "AND (j.os <> 'macos' OR ($7 AND EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $2 AND nm.apple_notice_version = $6) " \
+        "AND (j.os <> 'macos' OR ($7 AND j.arch = 'arm64' AND EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $2 AND nm.apple_notice_version = $6) " \
         "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $2 AND mr.repo_id = j.repo_id) " \
         "AND (SELECT count(*) FROM leases ml WHERE ml.machine_id = $2 AND ml.os = 'macos' AND ml.state <> 'ended') < 2)) " \
         "AND NOT EXISTS ( " \
