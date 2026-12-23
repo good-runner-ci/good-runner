@@ -1,0 +1,197 @@
+# macOS VM driver. The helper owns the VM and APFS clone; closing control stops it.
+module sandbox/vz
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{JSON}
+import std/process::{ChildProcess, Process, ProcessResult, Redirect}
+import std/random::{Random}
+import std/socket::{IyiSocket, SocketError}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+
+pub class VzSandbox
+  @destroyed : Bool
+
+  def initialize(@helper : String, @run_dir : String, @sock_dir : String, @control : IyiSocket, @child : ChildProcess)
+    @destroyed = false
+  end
+end
+
+impl Sandbox for VzSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    return SocketError.new("sandbox destroyed", 2) if @destroyed
+    IyiSocket.connect_unix("#{@sock_dir}/guest.sock")
+  end
+
+  def running? : Bool
+    return false if @destroyed
+    result = Process.run(@helper, ["alive", "--run", @run_dir])
+    result.is_a?(ProcessResult) && result.success?
+  end
+
+  def destroy : Nil | SandboxError
+    return nil if @destroyed
+    _ = @control.write(%({"op":"stop"}\n))
+    @control.close
+    result = Process.run(@helper, ["cleanup", "--run", @run_dir, "--sock", @sock_dir])
+    if result.is_a?(ProcessResult) && result.success?
+      _ = @child.wait
+      @destroyed = true
+      return nil
+    end
+    if !Dir.exists?(@run_dir) && !Dir.exists?(@sock_dir)
+      _ = @child.wait
+      @destroyed = true
+      return nil
+    end
+    if result.is_a?(ProcessResult)
+      return SandboxError.new("cannot destroy macOS VM: #{result.stderr.strip}")
+    end
+    SandboxError.new("cannot destroy macOS VM: cleanup command failed")
+  end
+end
+
+pub struct VzDriver
+  def initialize(@helper : String, @recipe : String, @tools : String, @state : String, @growth_mb : Int32 = 20480)
+  end
+
+  def base_dir : String | SandboxError
+    contents = File.read?(@recipe)
+    return SandboxError.new("cannot read macOS recipe") unless contents.is_a?(String)
+    parsed = JSON.parse?(contents)
+    return SandboxError.new("invalid macOS recipe") if parsed.nil?
+    obj = parsed.as_h?
+    return SandboxError.new("invalid macOS recipe") if obj.nil?
+    key_value = obj["base_key"]?
+    key = key_value ? key_value.as_s? : nil
+    return SandboxError.new("invalid macOS base key") if key.nil? || key.empty? || key.bytesize > 128
+    i = 0
+    while i < key.bytesize
+      c = key.byte_at(i)
+      unless (c >= 48_u8 && c <= 57_u8) || (c >= 65_u8 && c <= 90_u8) || (c >= 97_u8 && c <= 122_u8) || c == 45_u8 || c == 95_u8
+        return SandboxError.new("invalid macOS base key")
+      end
+      i = i + 1
+    end
+    "#{@state}/base/#{key}"
+  end
+
+  def verify(image : String, base : String) : Nil | SandboxError
+    result = Process.run(@helper, ["verify", "--recipe", @recipe, "--tools", @tools, "--base", base, "--image", image])
+    return nil if result.is_a?(ProcessResult) && result.success?
+    if result.is_a?(ProcessResult)
+      return SandboxError.new("macOS recipe verification failed: #{result.stderr.strip}")
+    end
+    SandboxError.new("macOS recipe verification command failed")
+  end
+end
+
+impl Driver for VzDriver
+  def name : String
+    "vz"
+  end
+
+  def probe : Array(String) | SandboxError
+    {% unless flag?(:darwin) && flag?(:aarch64) %}
+      [] of String
+    {% else %}
+      return [] of String unless File.exists?(@helper) && File.exists?(@recipe) && File.exists?(@tools)
+      base = base_dir
+      return [] of String if base.is_a?(SandboxError)
+      return [] of String unless File.exists?("#{base}/base.json")
+      result = Process.run(@helper, ["probe"])
+      return [] of String unless result.is_a?(ProcessResult) && result.success?
+      ["macos-arm64"]
+    {% end %}
+  end
+
+  def start(spec : Spec) : Sandbox | SandboxError
+    {% unless flag?(:darwin) && flag?(:aarch64) %}
+      SandboxError.new("macOS VM requires Apple Silicon macOS")
+    {% else %}
+      unless spec.os == "macos" && spec.arch == "arm64" && spec.isolation == "vm" && !spec.lease_id.empty? && spec.limits.cpus > 0 && spec.limits.memory_mb > 0 && spec.limits.disk_mb > 0 && @growth_mb > 0
+        return SandboxError.new("invalid macOS VM specification")
+      end
+      base = base_dir
+      return base if base.is_a?(SandboxError)
+      checked = verify(spec.image, base)
+      return checked if checked.is_a?(SandboxError)
+      id = "gr-#{Random::Secure.hex(16)}"
+      run_dir = "#{@state}/run/#{id}"
+      sock_dir = "/tmp/gr-vz-#{id}"
+      Dir.mkdir_p("#{@state}/run")
+      args = ["run", "--base", base, "--tools", @tools, "--run", run_dir, "--sock", sock_dir,
+        "--cpus", spec.limits.cpus.to_s, "--memory-mb", spec.limits.memory_mb.to_s,
+        "--disk-mb", spec.limits.disk_mb.to_s, "--growth-mb", @growth_mb.to_s, "--lease-id", spec.lease_id]
+      child = Process.spawn(@helper, args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Inherit)
+      return SandboxError.new("cannot start macOS VM: #{child.message}") unless child.is_a?(ChildProcess)
+      n = 0
+      while !File.exists?("#{sock_dir}/control.sock") && n < 300
+        _ = sleep(50)
+        n = n + 1
+      end
+      unless File.exists?("#{sock_dir}/control.sock")
+        return SandboxError.new("macOS VM control socket did not appear")
+      end
+      control = IyiSocket.connect_unix("#{sock_dir}/control.sock")
+      return SandboxError.new("cannot connect macOS VM control socket") unless control.is_a?(IyiSocket)
+      control.read_timeout_ms = 120000
+      line = String::Builder.new
+      while line.bytesize < 4096
+        part = control.read(1)
+        unless part.is_a?(String) && !part.empty?
+          control.close
+          return SandboxError.new("macOS VM did not report startup")
+        end
+        break if part == "\n"
+        line << part
+      end
+      event = JSON.parse?(line.to_s)
+      obj = event ? event.as_h? : nil
+      value = obj ? obj["ev"]? : nil
+      status = value ? value.as_s? : nil
+      unless status == "running"
+        control.close
+        return SandboxError.new("macOS VM failed to start: #{line.to_s}")
+      end
+      control.read_timeout_ms = nil
+      VzSandbox.new(@helper, run_dir, sock_dir, control, child)
+    {% end %}
+  end
+
+  def reap(live : Array(String)) : Int32 | SandboxError
+    {% unless flag?(:darwin) && flag?(:aarch64) %}
+      0
+    {% else %}
+      parent = "#{@state}/run"
+      return 0 unless Dir.exists?(parent)
+      count = 0
+      Dir.children(parent).each do |id|
+        next unless id.starts_with?("gr-")
+        next unless Dir.exists?("#{parent}/#{id}")
+        record = File.read?("#{parent}/#{id}/lease.json")
+        if !record.is_a?(String)
+          result = Process.run(@helper, ["cleanup", "--run", "#{parent}/#{id}", "--sock", "/tmp/gr-vz-#{id}"])
+          return SandboxError.new("cannot clean incomplete macOS VM #{id}") unless result.is_a?(ProcessResult) && result.success?
+          count = count + 1
+          next
+        end
+        parsed = JSON.parse?(record)
+        obj = parsed ? parsed.as_h? : nil
+        value = obj ? obj["lease_id"]? : nil
+        lease = value ? value.as_s? : nil
+        return SandboxError.new("invalid macOS VM lease record for #{id}") if lease.nil?
+        next if live.includes?(lease)
+        result = Process.run(@helper, ["cleanup", "--run", "#{parent}/#{id}", "--sock", "/tmp/gr-vz-#{id}"])
+        unless result.is_a?(ProcessResult) && result.success?
+          if result.is_a?(ProcessResult)
+            return SandboxError.new("cannot reap macOS VM #{id}: #{result.stderr.strip}")
+          end
+          return SandboxError.new("cannot reap macOS VM #{id}: cleanup command failed")
+        end
+        count = count + 1
+      end
+      count
+    {% end %}
+  end
+end

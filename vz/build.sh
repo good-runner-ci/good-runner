@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 1 ]; then
+  echo "usage: sh vz/build.sh OUTPUT_DIR" >&2
+  exit 2
+fi
+src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+out=$1
+mkdir -p "$out"
+out=$(CDPATH= cd -- "$out" && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/gr-vz-build.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+xcrun clang -O2 -Wall -Wextra -Werror -c "$src/gr-vz-support.c" -o "$tmp/support.o"
+xcrun swiftc -O -parse-as-library "$src/gr-vz.swift" "$src/gr-vz-build-base.swift" "$src/gr-vz-disk-policy.swift" "$tmp/support.o" -o "$out/gr-vz"
+codesign --force --sign - --entitlements "$src/entitlements.plist" "$out/gr-vz"
+xcrun swiftc -O "$src/gr-vsock-bridge.swift" -o "$out/gr-vsock-bridge"
+xcrun clang -O2 -Wall -Wextra -Werror "$src/gr-pf-natlook.c" -o "$out/gr-pf-natlook"
