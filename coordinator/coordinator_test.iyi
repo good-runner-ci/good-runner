@@ -1042,14 +1042,23 @@ def run_test_macos_notice_and_capacity(store : Store) : Nil
   store.set_commitment(account.id, 13002_i64, 1).or_panic
   store.db.exec("UPDATE machines SET slots = 4, apple_notice_version = 1 WHERE id = $1", machine.id).or_panic
   store.db.exec("INSERT INTO machine_macos_repos (machine_id, repo_id) VALUES ($1, $2)", machine.id, 13002_i64).or_panic
-  ctx = SyncMachineContext.new(machine.id, account.id, "donor", false, 8, 16384, 65536, false, 1, offers_json, 0_i64)
+  ctx = SyncMachineContext.new(machine.id, account.id, "donor", false, 8, 16384, 40960, false, 1, offers_json, 0_i64)
 
   assert store.claim_next_lease(ctx, now).or_panic.nil?
-  store.db.exec("UPDATE machines SET apple_notice_version = 2 WHERE id = $1", machine.id).or_panic
+  store.db.exec("UPDATE machines SET apple_notice_version = 2, use_disk_mb = 81919 WHERE id = $1", machine.id).or_panic
+  assert store.claim_next_lease(ctx, now).or_panic.nil?
   assert store.claim_next_lease(ctx, now, false).or_panic.nil?
+  store.db.exec("UPDATE machines SET use_disk_mb = 163840 WHERE id = $1", machine.id).or_panic
   first = store.claim_next_lease(ctx, now).or_panic
   assert !first.nil?
-  assert !store.claim_next_lease(ctx, now).or_panic.nil?
+  if first
+    assert first.disk_mb == 81920
+  end
+  second = store.claim_next_lease(ctx, now).or_panic
+  assert !second.nil?
+  if second
+    assert second.disk_mb == 81920
+  end
   assert store.claim_next_lease(ctx, now).or_panic.nil?
   assert store.db.query_one("SELECT count(*) FROM leases WHERE machine_id = $1 AND state <> 'ended'", machine.id, as: Int64).or_panic == 2_i64
   assert store.db.query_one("SELECT backoff_until IS NULL FROM repos WHERE github_id = 13002", as: Bool).or_panic
@@ -1059,6 +1068,18 @@ def run_test_macos_notice_and_capacity(store : Store) : Nil
     assert store.authorized_offer_ids(ctx, [first.lease_id], now).or_panic.empty?
     store.db.exec("UPDATE machines SET apple_notice_version = 2 WHERE id = $1", machine.id).or_panic
     assert !store.claim_next_lease(ctx, now).or_panic.nil?
+  end
+
+  mixed_offers = JSON.to_json([Offer.new("macos", "arm64", "vm", "vz"), Offer.new("linux", "arm64", "vm", "firecracker")])
+  mixed_ctx = SyncMachineContext.new(machine.id, account.id, "donor", false, 8, 16384, 40960, false, 2, mixed_offers, 0_i64)
+  store.upsert_job(13014_i64, 13002_i64, 13024_i64, "test", "linux", "good-runner/linux-arm64/13024", "linux", "arm64", "queued", nil, nil, now).or_panic
+  assert store.claim_next_lease(mixed_ctx, now).or_panic.nil?
+  store.db.exec("UPDATE machines SET use_disk_mb = 204800 WHERE id = $1", machine.id).or_panic
+  linux = store.claim_next_lease(mixed_ctx, now).or_panic
+  assert !linux.nil?
+  if linux
+    assert linux.os == "linux"
+    assert linux.disk_mb == 40960
   end
 
   config = SchedulerConfig.new("runner", "linux-arm", "linux-x64", "mac-recipe")
