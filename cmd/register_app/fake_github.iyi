@@ -8,7 +8,7 @@ puts listener.local_port
 STDOUT.flush
 Server.serve(listener, workers: 1) do |req|
   if req.method == "POST" && req.path == "/app-manifests/abc123/conversions"
-    Response.new(201, %({"id":123,"slug":"goodrunner-app","client_id":"client-id","client_secret":"fake-client-secret-value","webhook_secret":"fake-webhook-secret-value","pem":"fake-private-key-value"}), {"Content-Type" => "application/json"})
+    Response.new(201, %({"id":123,"slug":"goodrunner-app","owner":{"login":"good-runner-ci"},"client_id":"client-id","client_secret":"fake-client-secret-value","webhook_secret":"fake-webhook-secret-value","pem":"fake-private-key-value"}), {"Content-Type" => "application/json"})
   else
     Response.new(404, "not found")
   end
