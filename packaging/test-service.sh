@@ -6,7 +6,7 @@ work=$(mktemp -d)
 cleanup() {
   case "$(uname -s)" in
     Linux) sudo systemctl disable --now good-runner.service >/dev/null 2>&1 || :; sudo rm -f /etc/systemd/system/good-runner.service; sudo systemctl daemon-reload ;;
-    Darwin) sudo launchctl bootout system/dev.goodrunner.agent >/dev/null 2>&1 || :; sudo rm -f /Library/LaunchDaemons/dev.goodrunner.agent.plist ;;
+    Darwin) launchctl bootout "gui/$(id -u)/dev.goodrunner.agent" >/dev/null 2>&1 || : ;;
   esac
   rm -rf "$work"
 }
@@ -24,7 +24,7 @@ case "$(uname -s)" in
   Darwin)
     attempts=0
     while [ "$attempts" -lt 20 ]; do
-      status=$(sudo launchctl print system/dev.goodrunner.agent)
+      status=$(launchctl print "gui/$(id -u)/dev.goodrunner.agent")
       if printf '%s\n' "$status" | grep -q 'state = running'; then
         printf '%s\n' "$status" | grep 'state = running'
         exit 0
@@ -36,7 +36,7 @@ case "$(uname -s)" in
     for log in "$work/home/.local/state/good-runner/agent.out" "$work/home/.local/state/good-runner/agent.err"; do
       if [ -f "$log" ]; then cat "$log" >&2; fi
     done
-    echo 'Launch daemon did not start.' >&2
+    echo 'Launch agent did not start.' >&2
     exit 1
     ;;
 esac
