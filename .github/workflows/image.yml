@@ -10,6 +10,8 @@ on:
       - 'wire/**'
       - 'cmd/gr_engine/**'
       - 'cmd/gr_firecracker_canary.iyi'
+      - 'cmd/good_runner/**'
+      - 'agent/**'
       - 'sandbox/**'
       - 'scripts/firecracker-hosted.sh'
       - 'iyi.mod'
@@ -282,11 +284,16 @@ jobs:
         with:
           scope: firecracker-canary-build
       - name: Build canary
-        run: iyi build cmd/gr_firecracker_canary.iyi -o "$RUNNER_TEMP/gr-firecracker-canary" --no-color
+        run: |
+          iyi mod tidy --check
+          iyi build cmd/gr_firecracker_canary.iyi -o "$RUNNER_TEMP/gr-firecracker-canary" --no-color
+          iyi build cmd/good_runner/main.iyi -o "$RUNNER_TEMP/good-runner" --no-color
       - uses: actions/upload-artifact@v4
         with:
           name: firecracker-canary
-          path: ${{ runner.temp }}/gr-firecracker-canary
+          path: |
+            ${{ runner.temp }}/gr-firecracker-canary
+            ${{ runner.temp }}/good-runner
           if-no-files-found: error
 
   firecracker-diagnostic:

@@ -79,6 +79,8 @@ The aim is for every kind of machine to run jobs for its own system, and Linux j
 
 A Windows container job reaches the network only through an HTTP proxy inside the container, set in `HTTP_PROXY` and `HTTPS_PROXY`. git, curl, Node and PowerShell use it. A tool that ignores those variables gets no network. Certificate revocation isn't checked there, as it isn't in the Linux sandboxes. Microsoft licenses these containers on desktop Windows for test and development only, so they are for builds and tests, not releases.
 
+On a Linux PC, starting a Firecracker VM needs root. The installer adds a small root service, `good-runner-firecracker`, that only starts and stops jailed VMs for your account; the agent itself runs unprivileged. The kernel and root filesystem come from the release and are checked against its signed manifest before use.
+
 Intel Macs are not supported yet. The Mac release requires Apple silicon.
 
 A machine only runs jobs without a sandbox if its owner turns that on.

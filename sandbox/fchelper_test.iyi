@@ -1,0 +1,74 @@
+module sandbox/fchelper_test
+
+import std/base64::{Base64}
+import std/curve25519::{Ed25519}
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process, ProcessResult}
+import std/random::{Random}
+import sandbox/driver::{SandboxError}
+import sandbox/fchelper::{expected_guest, install_guest, installed_guest, sha256_file, valid_lease_id?}
+
+SEED = "0123456789abcdef0123456789abcdef"
+
+def scratch : String
+  path = "/tmp/gr-fchelper-#{Random::Secure.hex(8)}"
+  Dir.mkdir_p("#{path}/source")
+  path
+end
+
+def stage(root : String, kernel : String, rootfs : String) : Nil
+  _ = File.write?("#{root}/source/vmlinux", kernel)
+  _ = File.write?("#{root}/source/rootfs.ext4", rootfs)
+  kernel_sha = sha256_file("#{root}/source/vmlinux") || ""
+  rootfs_sha = sha256_file("#{root}/source/rootfs.ext4") || ""
+  manifest = "ghcr.io/example/job@sha256:1234\ngoodrunner.dev/linux-x64-kernel@sha256:#{kernel_sha}\ngoodrunner.dev/linux-x64-rootfs@sha256:#{rootfs_sha}\n"
+  _ = File.write?("#{root}/source/images.manifest", manifest)
+  _ = File.write?("#{root}/source/images.manifest.sig", Base64.encode(Ed25519.sign(SEED, "good-runner-images-v1\n#{manifest}")))
+end
+
+test "the manifest names a guest only with both digests" do
+  sha = "a" * 64
+  both = "goodrunner.dev/linux-x64-kernel@sha256:#{sha}\ngoodrunner.dev/linux-x64-rootfs@sha256:#{sha}\n"
+  assert expected_guest(both) == "#{sha} #{sha}"
+  assert expected_guest("goodrunner.dev/linux-x64-kernel@sha256:#{sha}\n") == ""
+  assert expected_guest("goodrunner.dev/linux-x64-kernel@sha256:../x\ngoodrunner.dev/linux-x64-rootfs@sha256:#{sha}\n") == ""
+end
+
+test "lease ids cannot carry spaces, separators or paths" do
+  assert valid_lease_id?("lease-01HZ_abc")
+  assert !valid_lease_id?("")
+  assert !valid_lease_id?("a b")
+  assert !valid_lease_id?("../a")
+  assert !valid_lease_id?("a,b")
+end
+
+test "install keeps only files a signed manifest names" do
+  root = scratch
+  stage(root, "kernel bytes", "rootfs bytes")
+  key = Ed25519.public_key(SEED)
+  assert install_guest("#{root}/source", "#{root}/guest", key).nil?
+  assert installed_guest("#{root}/guest") == expected_guest(File.read?("#{root}/source/images.manifest").to_s)
+
+  # Changed bytes under the same signed manifest are refused and not kept.
+  _ = File.write?("#{root}/source/rootfs.ext4", "tampered")
+  refused = install_guest("#{root}/source", "#{root}/other", key)
+  assert refused.is_a?(SandboxError)
+  assert !File.exists?("#{root}/other/rootfs.ext4")
+
+  wrong = Ed25519.public_key("abcdefghijklmnopqrstuvwxyz012345")
+  assert install_guest("#{root}/source", "#{root}/third", wrong).is_a?(SandboxError)
+  assert !File.exists?("#{root}/third/vmlinux")
+  _ = Process.run("rm", ["-rf", root])
+end
+
+test "install refuses a symlinked guest file" do
+  root = scratch
+  stage(root, "kernel bytes", "rootfs bytes")
+  _ = Process.run("mv", ["#{root}/source/vmlinux", "#{root}/elsewhere"])
+  linked = Process.run("ln", ["-s", "#{root}/elsewhere", "#{root}/source/vmlinux"])
+  assert linked.is_a?(ProcessResult) && linked.success?
+  assert install_guest("#{root}/source", "#{root}/guest", Ed25519.public_key(SEED)).is_a?(SandboxError)
+  assert !File.exists?("#{root}/guest/vmlinux")
+  _ = Process.run("rm", ["-rf", root])
+end

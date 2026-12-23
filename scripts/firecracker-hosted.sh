@@ -24,20 +24,40 @@ run_dir="$RUNNER_TEMP/gr-firecracker"
 mkdir -p "$run_dir"
 jail_base=$(mktemp -d /tmp/grfc.XXXXXXXX)
 run_id=''
+helper_pid=''
 cleanup() {
   if [ -s "$run_dir/engine.log" ]; then cat "$run_dir/engine.log" >&2; fi
+  if [ -s "$run_dir/helper.log" ]; then cat "$run_dir/helper.log" >&2; fi
+  if [ -n "$helper_pid" ]; then sudo pkill -TERM -P "$helper_pid" 2>/dev/null || true; fi
   if [ -n "$run_id" ]; then gh run cancel "$run_id" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true; fi
   if ! sudo find "$jail_base" -mindepth 3 -maxdepth 3 -type d -name root -print -quit | grep -q .; then
     sudo rm -rf "$jail_base"
   fi
 }
 trap cleanup EXIT
-gunzip -c "$RUNNER_TEMP/firecracker-rootfs/guest.ext4.gz" > "$run_dir/root.ext4"
-install -m 0755 "$RUNNER_TEMP/firecracker-bin/firecracker" "$run_dir/firecracker"
-install -m 0755 "$RUNNER_TEMP/firecracker-bin/jailer" "$run_dir/jailer"
+# The helper's root-owned layout. A release installs the guest only from a signed
+# manifest; this canary writes the same files and marker directly.
+guest_dir="$jail_base/guest"
+lib_dir="$jail_base/lib"
+socket="$jail_base/helper.sock"
+sudo install -d -m 0755 "$guest_dir" "$lib_dir"
+chmod 755 "$jail_base"
+gunzip -c "$RUNNER_TEMP/firecracker-rootfs/guest.ext4.gz" | sudo dd of="$guest_dir/rootfs.ext4" bs=1M iflag=fullblock conv=sparse status=none
+sudo install -m 0644 "$RUNNER_TEMP/firecracker-kernel/vmlinux" "$guest_dir/vmlinux"
+echo 'canary canary' | sudo tee "$guest_dir/installed" >/dev/null
+sudo install -m 0755 "$RUNNER_TEMP/firecracker-bin/firecracker" "$RUNNER_TEMP/firecracker-bin/jailer" "$lib_dir/"
+sudo install -m 0755 "$RUNNER_TEMP/firecracker-canary/good-runner" "$lib_dir/good-runner"
 sudo useradd --system --no-create-home --user-group grfirecracker
 uid=$(id -u grfirecracker)
 gid=$(id -g grfirecracker)
+sudo "$lib_dir/good-runner" firecracker-helper --owner "$(id -u)" --vm-uid "$uid" --vm-gid "$gid" \
+  --socket "$socket" --guest "$guest_dir" --jail "$jail_base" --lib "$lib_dir" > "$run_dir/helper.log" 2>&1 &
+helper_pid=$!
+for _ in $(seq 100); do
+  if [ -S "$socket" ] && [ -O "$socket" ]; then break; fi
+  sleep 0.1
+done
+test -S "$socket" && test -O "$socket"
 
 if [ -z "${GR_FC_OBSERVED_IP:-}" ]; then
   echo 'No observed public IP supplied; router-hairpin refusal is not exercised.'
@@ -54,11 +74,10 @@ case "$run_id" in *[!0-9]*|'') echo 'Invalid workflow run ID.' >&2; exit 1 ;; es
 echo "$run_url"
 fi
 
-printf '%s' "${GR_FC_JIT:-}" | sudo env \
+# Unprivileged, like the agent on a donor machine.
+printf '%s' "${GR_FC_JIT:-}" | env \
   GR_FC_DIAGNOSTIC="$diagnostic" \
-  GR_FC_ROOTFS="$run_dir/root.ext4" GR_FC_KERNEL="$RUNNER_TEMP/firecracker-kernel/vmlinux" \
-  GR_FC_BINARY="$run_dir/firecracker" GR_FC_JAILER="$run_dir/jailer" \
-  GR_FC_JAIL_BASE="$jail_base" GR_FC_UID="$uid" GR_FC_GID="$gid" \
+  GR_FC_SOCKET="$socket" GR_FC_GUEST='canary canary' \
   GR_FC_OBSERVED_IP="${GR_FC_OBSERVED_IP:-93.184.216.34}" \
   GR_FC_TEST_HOST="$host_ip" GR_FC_TEST_LAN="$lan_ip" GR_FC_LEASE="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
   GR_FC_REPO="$GITHUB_REPOSITORY" "$run_dir/canary" 2> "$run_dir/engine.log"

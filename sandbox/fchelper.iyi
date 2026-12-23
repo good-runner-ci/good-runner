@@ -1,0 +1,411 @@
+# The root half of Linux-on-Linux. Firecracker's jailer needs root, the agent does
+# not, so a small root service starts and destroys jailed VMs for one donor user.
+# It takes no paths from the agent except the directory to install guest files
+# from, and installs only files a release-signed manifest names by digest.
+@[Unsafe("copies bytes between sockets for the agent's guest connections")]
+module sandbox/fchelper
+
+import std/digest::{Digest}
+import std/dir::{Dir}
+import std/file::{File, IOError}
+import std/process::{Process, ProcessResult}
+import std/slice::{Bytes}
+import std/socket::{IyiSocket, SocketError}
+import std/text
+import agent/update::{ReleaseError, release_public_key, verify_release_signature}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import sandbox/firecracker::{FirecrackerDriver, FirecrackerSandbox}
+import wire/lease::{Limits}
+
+pub FC_HELPER_SOCKET = "/run/good-runner/firecracker.sock"
+pub FC_GUEST_DIR     = "/var/lib/good-runner/guest"
+pub FC_JAIL_DIR      = "/var/lib/good-runner/jail"
+pub FC_LIB_DIR       = "/usr/local/lib/good-runner"
+pub RELEASE_BASE     = "https://github.com/good-runner-ci/good-runner/releases/download"
+pub KERNEL_MARKER    = "goodrunner.dev/linux-x64-kernel@sha256:"
+pub ROOTFS_MARKER    = "goodrunner.dev/linux-x64-rootfs@sha256:"
+pub MAX_REQUEST      = 65536
+
+# The digest a manifest line gives for *marker*, or "" when it names none.
+pub def manifest_digest(manifest : String, marker : String) : String
+  manifest.each_line do |line|
+    if line.starts_with?(marker)
+      digest = line[marker.bytesize, line.bytesize - marker.bytesize].strip
+      return digest if digest.bytesize == 64 && all_hex?(digest)
+    end
+  end
+  ""
+end
+
+private def all_hex?(text : String) : Bool
+  i = 0
+  while i < text.bytesize
+    c = text.byte_at(i)
+    return false unless (c >= 48_u8 && c <= 57_u8) || (c >= 97_u8 && c <= 102_u8)
+    i = i + 1
+  end
+  true
+end
+
+pub def valid_lease_id?(id : String) : Bool
+  return false if id.empty? || id.bytesize > 64
+  i = 0
+  while i < id.bytesize
+    c = id.byte_at(i)
+    ok = (c >= 48_u8 && c <= 57_u8) || (c >= 65_u8 && c <= 90_u8) || (c >= 97_u8 && c <= 122_u8) || c == 45_u8 || c == 95_u8
+    return false unless ok
+    i = i + 1
+  end
+  true
+end
+
+# "kernel-digest rootfs-digest" for the guest a manifest names, or "".
+pub def expected_guest(manifest : String) : String
+  kernel = manifest_digest(manifest, KERNEL_MARKER)
+  rootfs = manifest_digest(manifest, ROOTFS_MARKER)
+  kernel.empty? || rootfs.empty? ? "" : "#{kernel} #{rootfs}"
+end
+
+pub def sha256_file(path : String) : String?
+  res = Process.run("sha256sum", ["--", path])
+  return nil unless res.is_a?(ProcessResult) && res.success? && res.stdout.bytesize >= 64
+  res.stdout[0, 64]
+end
+
+# Copies the guest files from *source* into *dir* once the manifest there is
+# release-signed and each root-owned copy has the digest the manifest names.
+pub def install_guest(source : String, dir : String, public_key : String) : Nil | SandboxError
+  manifest = File.read?("#{source}/images.manifest")
+  signature = File.read?("#{source}/images.manifest.sig")
+  unless manifest.is_a?(String) && signature.is_a?(String)
+    return SandboxError.new("no signed manifest in the source directory")
+  end
+  refused = verify_release_signature(public_key, "good-runner-images-v1\n#{manifest}", signature.strip)
+  return SandboxError.new(refused.message) if refused.is_a?(ReleaseError)
+  kernel = manifest_digest(manifest, KERNEL_MARKER)
+  rootfs = manifest_digest(manifest, ROOTFS_MARKER)
+  return SandboxError.new("the manifest names no Linux guest") if kernel.empty? || rootfs.empty?
+  Dir.mkdir_p(dir)
+  [{"vmlinux", kernel}, {"rootfs.ext4", rootfs}].each do |pair|
+    name = pair[0]
+    staged = "#{dir}/#{name}.new"
+    File.delete(staged) if File.exists?(staged)
+    # --no-dereference: a symlink planted in the source must not be followed,
+    # and the copy must itself be a plain file, not a copied link.
+    copied = Process.run("cp", ["--no-dereference", "--sparse=always", "--", "#{source}/#{name}", staged])
+    return SandboxError.new("cannot copy #{name}") unless copied.is_a?(ProcessResult) && copied.success?
+    plain = Process.run("test", ["!", "-L", staged])
+    unless plain.is_a?(ProcessResult) && plain.success? && sha256_file(staged) == pair[1]
+      File.delete(staged) if File.exists?(staged)
+      return SandboxError.new("#{name} does not match the signed manifest")
+    end
+    moved = Process.run("mv", ["--", staged, "#{dir}/#{name}"])
+    return SandboxError.new("cannot install #{name}") unless moved.is_a?(ProcessResult) && moved.success?
+  end
+  written = File.write?("#{dir}/installed", "#{kernel} #{rootfs}\n")
+  return SandboxError.new("cannot record the installed guest") if written.is_a?(Error)
+  nil
+end
+
+pub def installed_guest(dir : String) : String
+  text = File.read?("#{dir}/installed")
+  text.is_a?(String) ? text.strip : ""
+end
+
+# Running VMs, shared by the helper's connection fibers (all on one unit).
+pub class FcHelperState
+  getter sandboxes : Hash(String, FirecrackerSandbox)
+
+  def initialize(@driver : FirecrackerDriver, @guest_dir : String, @public_key : String)
+    @sandboxes = {} of String => FirecrackerSandbox
+  end
+
+  # One request line; returns the reply line. "dial" is handled by the caller.
+  pub def handle(line : String) : String
+    words = line.split(' ')
+    case words[0]
+    when "probe"
+      probed = @driver.probe
+      return "err #{probed.message}" if probed.is_a?(SandboxError)
+      return "err this host cannot run Firecracker" if probed.empty?
+      "ok #{installed_guest(@guest_dir)}"
+    when "install"
+      return "err usage" unless words.size == 2 && words[1].starts_with?("/")
+      failed = install_guest(words[1], @guest_dir, @public_key)
+      failed ? "err #{failed.message}" : "ok"
+    when "start"
+      return "err usage" unless words.size == 5 && valid_lease_id?(words[1])
+      start(words[1], words[2].to_i? || 0, words[3].to_i? || 0, words[4].to_i? || 0)
+    when "running"
+      return "err usage" unless words.size == 2
+      sandbox = @sandboxes[words[1]]?
+      sandbox && sandbox.running? ? "ok yes" : "ok no"
+    when "stop"
+      return "err usage" unless words.size == 2
+      sandbox = @sandboxes[words[1]]?
+      return "ok" unless sandbox
+      failed = sandbox.destroy
+      return "err #{failed.message}" if failed.is_a?(SandboxError)
+      @sandboxes.delete(words[1])
+      "ok"
+    when "reap"
+      live = words.size == 2 ? words[1].split(',') : [] of String
+      reaped = @driver.reap(live)
+      return "err #{reaped.message}" if reaped.is_a?(SandboxError)
+      @sandboxes.keys.each { |id| @sandboxes.delete(id) unless live.includes?(id) }
+      "ok #{reaped}"
+    else
+      "err unknown request"
+    end
+  end
+
+  def sandbox(lease : String) : FirecrackerSandbox?
+    @sandboxes[lease]?
+  end
+
+  private def start(lease : String, cpus : Int32, memory_mb : Int32, disk_mb : Int32) : String
+    return "err lease already running" if @sandboxes.has_key?(lease)
+    return "err no Linux guest installed" if installed_guest(@guest_dir).empty?
+    spec = Spec.new(lease, "linux", "x64", "vm", "#{@guest_dir}/rootfs.ext4", Limits.new(cpus, memory_mb, disk_mb, 0))
+    started = @driver.start(spec)
+    return "err #{started.message}" if started.is_a?(SandboxError)
+    unless started.is_a?(FirecrackerSandbox)
+      _ = started.destroy
+      return "err unexpected sandbox"
+    end
+    @sandboxes[lease] = started
+    "ok"
+  end
+end
+
+# Listens on *socket_path*, usable only by *owner_uid* (and root).
+pub def run_firecracker_helper(driver : FirecrackerDriver, socket_path : String, guest_dir : String, owner_uid : Int32) : Int32
+  key = release_public_key
+  if key.is_a?(ReleaseError)
+    STDERR.puts("good-runner helper: #{key.message}")
+    return 1
+  end
+  # Clear anything a previous helper left running before taking requests.
+  state = FcHelperState.new(driver, guest_dir, key)
+  _ = state.handle("reap")
+  File.delete(socket_path) if File.exists?(socket_path)
+  listener = IyiSocket.listen_unix(socket_path)
+  owned = Process.run("chown", ["#{owner_uid}", socket_path])
+  private_mode = Process.run("chmod", ["600", socket_path])
+  unless owned.is_a?(ProcessResult) && owned.success? && private_mode.is_a?(ProcessResult) && private_mode.success?
+    STDERR.puts("good-runner helper: cannot restrict #{socket_path}")
+    listener.close
+    return 1
+  end
+  group do |g|
+    while true
+      accepted = listener.accept
+      break unless accepted.is_a?(IyiSocket)
+      serve_connection(g, state, accepted)
+    end
+    g.cancel_children
+  end
+  listener.close unless listener.closed?
+  0
+end
+
+private def serve_connection(g : IyiGroup, state : FcHelperState, conn : IyiSocket) : Nil
+  g.spawn(unit: :same) do
+    line = read_request(conn)
+    if line && line.starts_with?("dial ")
+      splice_guest(state, line[5, line.bytesize - 5], conn)
+    elsif line
+      _ = conn.write("#{state.handle(line)}\n")
+    end
+    conn.close unless conn.closed?
+    0
+  end
+end
+
+private def splice_guest(state : FcHelperState, lease : String, conn : IyiSocket) : Nil
+  sandbox = state.sandbox(lease)
+  if sandbox.nil?
+    _ = conn.write("err no such lease\n")
+    return
+  end
+  guest = sandbox.dial
+  unless guest.is_a?(IyiSocket)
+    _ = conn.write("err guest not listening\n")
+    return
+  end
+  defer guest.close
+  return unless conn.write("ok\n").is_a?(Int32)
+  group do |g|
+    g.spawn(unit: :same) do
+      copy_stream(conn, guest)
+      0
+    end
+    copy_stream(guest, conn)
+  end
+end
+
+private def copy_stream(from : IyiSocket, to : IyiSocket) : Nil
+  buf = Bytes.new(32768)
+  while !from.closed? && !to.closed?
+    n = from.read(buf)
+    break unless n.is_a?(Int32) && n > 0
+    break unless to.write(buf[0, n]).is_a?(Int32)
+  end
+  _ = to.close_write unless to.closed?
+end
+
+# A newline-terminated line, read byte by byte so stream bytes after it stay put.
+private def read_request(sock : IyiSocket) : String?
+  line = String::Builder.new
+  one = Bytes.new(1)
+  while line.bytesize < MAX_REQUEST
+    n = sock.read(one)
+    return nil unless n.is_a?(Int32) && n == 1
+    return line.to_s if one[0] == 10_u8
+    line.write_byte(one[0])
+  end
+  nil
+end
+
+private def helper_call(socket_path : String, request : String) : String | SandboxError
+  sock = IyiSocket.connect_unix(socket_path)
+  return SandboxError.new("the Firecracker helper is not running") unless sock.is_a?(IyiSocket)
+  defer sock.close
+  return SandboxError.new("helper write failed") unless sock.write("#{request}\n").is_a?(Int32)
+  reply = read_request(sock)
+  return SandboxError.new("helper closed without a reply") if reply.nil?
+  return SandboxError.new(reply.starts_with?("err ") ? reply[4, reply.bytesize - 4] : reply) unless reply == "ok" || reply.starts_with?("ok ")
+  reply.bytesize > 3 ? reply[3, reply.bytesize - 3] : ""
+end
+
+private def run_step(program : String, args : Array(String), what : String) : Nil | SandboxError
+  result = Process.run(program, args)
+  return nil if result.is_a?(ProcessResult) && result.success?
+  SandboxError.new("cannot #{what}")
+end
+
+# Downloads the guest this release names into *staging* and has the helper
+# verify and install it. Does nothing when it is already installed.
+pub def pull_linux_guest(socket_path : String, manifest_dir : String, version : String, staging : String) : Nil | SandboxError
+  manifest = File.read?("#{manifest_dir}/images.manifest")
+  signature = File.read?("#{manifest_dir}/images.manifest.sig")
+  unless manifest.is_a?(String) && signature.is_a?(String)
+    return SandboxError.new("no signed image manifest beside the agent")
+  end
+  expected = expected_guest(manifest)
+  return SandboxError.new("this release names no Linux guest") if expected.empty?
+  installed = helper_installed(socket_path)
+  return installed if installed.is_a?(SandboxError)
+  return nil if installed == expected
+
+  Dir.mkdir_p(staging, 0o700)
+  base = "#{RELEASE_BASE}/v#{version}"
+  fetch = ["-fsSL", "--retry", "3", "-o"]
+  failed = run_step("curl", fetch + ["#{staging}/vmlinux", "#{base}/linux-x64-vmlinux"], "download the kernel")
+  return failed if failed
+  packed = "#{staging}/rootfs.ext4.gz"
+  failed = run_step("curl", fetch + [packed, "#{base}/linux-x64-rootfs.ext4.gz"], "download the root filesystem")
+  return failed if failed
+  # Holes keep the unpacked filesystem from using its whole size on disk.
+  unpack = "set -e -o pipefail; gzip -dc \"$1\" | dd of=\"$2\" bs=1M iflag=fullblock conv=sparse status=none"
+  failed = run_step("bash", ["-c", unpack, "bash", packed, "#{staging}/rootfs.ext4"], "unpack the root filesystem")
+  return failed if failed
+  File.delete(packed)
+  return SandboxError.new("cannot stage the manifest") if File.write?("#{staging}/images.manifest", manifest).is_a?(Error)
+  return SandboxError.new("cannot stage the signature") if File.write?("#{staging}/images.manifest.sig", signature).is_a?(Error)
+  result = helper_install(socket_path, staging)
+  ["vmlinux", "rootfs.ext4", "images.manifest", "images.manifest.sig"].each do |name|
+    File.delete("#{staging}/#{name}") if File.exists?("#{staging}/#{name}")
+  end
+  result
+end
+
+# Asks the helper to install the guest files staged in *source*.
+pub def helper_install(socket_path : String, source : String) : Nil | SandboxError
+  reply = helper_call(socket_path, "install #{source}")
+  reply.is_a?(SandboxError) ? reply : nil
+end
+
+pub def helper_installed(socket_path : String) : String | SandboxError
+  helper_call(socket_path, "probe")
+end
+
+pub class FcHelperSandbox
+  getter lease_id : String
+
+  def initialize(@socket_path : String, @lease_id : String)
+    @destroyed = false
+  end
+end
+
+impl Sandbox for FcHelperSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    return SocketError.new("dial sandbox", 2) if @destroyed
+    sock = IyiSocket.connect_unix(@socket_path)
+    return sock unless sock.is_a?(IyiSocket)
+    reply = sock.write("dial #{@lease_id}\n").is_a?(Int32) ? read_request(sock) : nil
+    unless reply == "ok"
+      sock.close
+      return SocketError.new("guest not ready", 111)
+    end
+    sock
+  end
+
+  def running? : Bool
+    return false if @destroyed
+    helper_call(@socket_path, "running #{@lease_id}") == "yes"
+  end
+
+  def destroy : Nil | SandboxError
+    return nil if @destroyed
+    reply = helper_call(@socket_path, "stop #{@lease_id}")
+    return reply if reply.is_a?(SandboxError)
+    @destroyed = true
+    nil
+  end
+end
+
+# The agent's side. *expected* is "kernel-digest rootfs-digest" from its manifest.
+pub struct FcHelperDriver
+  def initialize(@socket_path : String, @expected : String)
+  end
+end
+
+impl Driver for FcHelperDriver
+  def name : String
+    "firecracker"
+  end
+
+  def probe : Array(String) | SandboxError
+    {% unless flag?(:linux) && flag?(:x86_64) %}
+      return [] of String
+    {% else %}
+      return [] of String if @expected.strip.empty? || !File.exists?(@socket_path)
+      installed = helper_installed(@socket_path)
+      return installed if installed.is_a?(SandboxError)
+      return SandboxError.new("Linux guest out of date; run: good-runner linux-image pull") unless installed == @expected
+      ["linux-x64"]
+    {% end %}
+  end
+
+  def start(spec : Spec) : Sandbox | SandboxError
+    unless spec.os == "linux" && spec.arch == "x64" && spec.isolation == "vm" && valid_lease_id?(spec.lease_id)
+      return SandboxError.new("firecracker supports only linux-x64 vm leases")
+    end
+    reply = helper_call(@socket_path, "start #{spec.lease_id} #{spec.limits.cpus} #{spec.limits.memory_mb} #{spec.limits.disk_mb}")
+    return reply if reply.is_a?(SandboxError)
+    FcHelperSandbox.new(@socket_path, spec.lease_id)
+  end
+
+  def reap(live : Array(String)) : Int32 | SandboxError
+    {% unless flag?(:linux) && flag?(:x86_64) %}
+      return 0
+    {% else %}
+      return 0 unless File.exists?(@socket_path)
+      ids = live.select { |id| valid_lease_id?(id) }
+      reply = helper_call(@socket_path, ids.empty? ? "reap" : "reap #{ids.join(",")}")
+      return reply if reply.is_a?(SandboxError)
+      reply.to_i? || 0
+    {% end %}
+  end
+end
