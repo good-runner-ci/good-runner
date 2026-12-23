@@ -31,6 +31,11 @@ test "parses and serializes gr-guest/1 messages" do
 
   hr = HelloReply.from_json(HelloReply.new("l1", "jit", "2.321.0").to_json)
   assert hr.lease_id == "l1"
+  assert hr.host_unix.nil?
+  timed = HelloReply.from_json(HelloReply.new("l2", "jit", "2.321.0", 1798020000_i64).to_json)
+  assert timed.host_unix == 1798020000_i64
+  older = HelloReply.from_json(%({"lease_id":"l3","jit_config":"jit","runner_version":"2.321.0"}))
+  assert older.host_unix.nil?
   tr = TcpReply.from_json(TcpReply.new(false, "denied").to_json)
   assert !tr.ok
   assert tr.reason == "denied"

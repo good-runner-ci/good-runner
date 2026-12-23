@@ -354,6 +354,16 @@ private def run_guest_mode(args : Array(String)) : Int32
 
   res = shim.serve_with_hello do |reply, ctrl|
     ctrl.send_event(GuestEventKind::Listening, reply.lease_id)
+    {% if flag?(:darwin) %}
+      unless run_as.empty?
+        clock = GuestShim.sync_macos_clock(reply.host_unix)
+        if clock.is_a?(GuestError)
+          print_err(clock.message)
+          ctrl.send_event(GuestEventKind::JobFinished, "clock_error")
+          next EXIT_PROTOCOL_ERROR
+        end
+      end
+    {% end %}
 
     Dir.mkdir_p(work_dir)
     Dir.mkdir_p(tools_dir)

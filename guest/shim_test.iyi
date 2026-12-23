@@ -51,6 +51,13 @@ test "loopback TCP DNS reaches a nonstandard listener before the loopback exempt
   assert !default_rules[0].includes?("--dport")
 end
 
+test "macOS guest clock requires a positive host timestamp" do
+  assert GuestShim.macos_clock_epoch(nil).is_a?(GuestError)
+  assert GuestShim.macos_clock_epoch(0_i64).is_a?(GuestError)
+  assert GuestShim.macos_clock_epoch(-1_i64).is_a?(GuestError)
+  assert GuestShim.macos_clock_epoch(1798020000_i64) == "1798020000"
+end
+
 test "parses valid and invalid listen specs" do
   u = ListenSpec.parse("unix:/run/gr-guest.sock")
   assert u.is_a?(ListenSpec)

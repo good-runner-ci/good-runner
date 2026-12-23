@@ -8,8 +8,8 @@ import std/process::{Process, ProcessResult}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
 import std/udp::{UdpSocket}
- import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
- 
+import wire/guest::{GuestError, GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
+
 {% if flag?(:linux) %}
   lib LibVsock
     fun socket(domain : Int32, kind : Int32, protocol : Int32) : Int32
@@ -24,7 +24,7 @@ import std/udp::{UdpSocket}
     fun getsockname(fd : Int32, address : Pointer(Void), size : Pointer(UInt32)) : Int32
   end
 {% end %}
- pub DEFAULT_PROXY_PORT    =     0
+pub DEFAULT_PROXY_PORT    =     0
 pub DEFAULT_DNS_PORT      =    53
 pub MAX_DNS_PACKET        =  4096
 pub MAX_HELLO_REPLY_BYTES = 65536
@@ -230,6 +230,29 @@ pub class GuestShim
       return GuestError.new("write PF configuration: #{written.message}") if written.is_a?(Error)
       run_net_cmd("/sbin/pfctl", ["-f", "/var/run/gr-pf.conf"])!
       run_net_cmd("/sbin/pfctl", ["-e"])!
+      nil
+    {% end %}
+  end
+
+  pub def self.macos_clock_epoch(host_unix : Int64?) : String | GuestError
+    return GuestError.new("macOS guest requires a valid host clock in hello") if host_unix.nil? || host_unix <= 0_i64
+    host_unix.to_s
+  end
+
+  pub def self.sync_macos_clock(host_unix : Int64?) : Nil | GuestError
+    {% unless flag?(:darwin) %}
+      GuestError.new("macOS guest clock setup requires Darwin")
+    {% else %}
+      epoch = macos_clock_epoch(host_unix)
+      return epoch if epoch.is_a?(GuestError)
+      formatted = Process.run("/bin/date", ["-u", "-r", epoch, "+%m%d%H%M%Y.%S"])
+      unless formatted.is_a?(ProcessResult) && formatted.success? && !formatted.stdout.strip.empty?
+        return GuestError.new("cannot format host clock for macOS guest")
+      end
+      set = Process.run("/bin/date", ["-u", formatted.stdout.strip])
+      unless set.is_a?(ProcessResult) && set.success?
+        return GuestError.new("cannot set macOS guest clock")
+      end
       nil
     {% end %}
   end
