@@ -59,31 +59,6 @@ private func event(_ fd: Int32, _ name: String, _ detail: String = "") {
     line += "\n"
     _ = line.withCString { write(fd, $0, strlen($0)) }
 }
-private func pipe(_ from: Int32, _ to: Int32) {
-    var buf = [UInt8](repeating: 0, count: 65536)
-    while true {
-        let n = read(from, &buf, buf.count)
-        if n == 0 { break }
-        if n < 0 {
-            if errno == EINTR { continue }
-            break
-        }
-        var sent = 0
-        while sent < n {
-            let written = buf.withUnsafeBytes {
-                write(to, $0.baseAddress!.advanced(by: sent), n - sent)
-            }
-            if written < 0 && errno == EINTR { continue }
-            if written <= 0 {
-                _ = shutdown(to, SHUT_RDWR)
-                _ = shutdown(from, SHUT_RDWR)
-                return
-            }
-            sent += written
-        }
-    }
-    _ = shutdown(to, SHUT_WR)
-}
 private final class Connection: @unchecked Sendable {
     let value: VZVirtioSocketConnection
     init(_ value: VZVirtioSocketConnection) { self.value = value }
@@ -93,10 +68,10 @@ private func relay(_ client: Int32, _ connection: Connection) {
     let group = DispatchGroup()
     group.enter()
     Thread.detachNewThread {
-        pipe(client, remote)
+        grCopyStream(client, remote, label: "host-to-vsock")
         group.leave()
     }
-    pipe(remote, client)
+    grCopyStream(remote, client, label: "vsock-to-host")
     group.wait()
     close(client)
     connection.value.close()
@@ -458,6 +433,12 @@ struct GoodRunnerVZ {
                 while vm.state == .running {
                     do {
                         let connection = Connection(try await socket.connect(toPort: 1024))
+                        guard grSetBlocking(connection.value.fileDescriptor) else {
+                            fputs("gr-vz: cannot set vsock blocking mode: \(errno)\n", stderr)
+                            connection.value.close()
+                            close(client)
+                            return
+                        }
                         Thread.detachNewThread { relay(client, connection) }
                         return
                     } catch { try? await Task.sleep(nanoseconds: 250_000_000) }

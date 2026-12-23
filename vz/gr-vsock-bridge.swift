@@ -2,42 +2,6 @@ import Darwin
 import Dispatch
 import Foundation
 
-// Each virtio connection represents one connection to the guest engine. Keep
-// both directions blocking and propagate EOF independently so request protocols
-// that half-close their write side continue to receive their response.
-private func copyStream(_ source: Int32, _ destination: Int32) {
-    var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-    while true {
-        let count = read(source, &buffer, buffer.count)
-        if count == 0 { break }
-        if count < 0 {
-            if errno == EINTR { continue }
-            _ = shutdown(source, SHUT_RDWR)
-            _ = shutdown(destination, SHUT_RDWR)
-            return
-        }
-        var offset = 0
-        while offset < count {
-            let written = buffer.withUnsafeBytes { bytes in
-                write(destination, bytes.baseAddress!.advanced(by: offset), count - offset)
-            }
-            if written < 0 {
-                if errno == EINTR { continue }
-                _ = shutdown(source, SHUT_RDWR)
-                _ = shutdown(destination, SHUT_RDWR)
-                return
-            }
-            if written == 0 {
-                _ = shutdown(source, SHUT_RDWR)
-                _ = shutdown(destination, SHUT_RDWR)
-                return
-            }
-            offset += written
-        }
-    }
-    _ = shutdown(destination, SHUT_WR)
-}
-
 private func connectEngine() -> Int32 {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return -1 }
@@ -95,10 +59,10 @@ while true {
         let group = DispatchGroup()
         group.enter()
         Thread.detachNewThread {
-            copyStream(client, engine)
+            grCopyStream(client, engine, label: "vsock-to-engine")
             group.leave()
         }
-        copyStream(engine, client)
+        grCopyStream(engine, client, label: "engine-to-vsock")
         group.wait()
         close(engine)
         close(client)
