@@ -102,7 +102,7 @@ test "reap kills its fake jailer but not a different jail" do
     records = "#{dir}/.good-runner"
     jail = "#{dir}/true/#{id}"
     Dir.mkdir_p(records)
-    Dir.mkdir_p(jail)
+    Dir.mkdir_p("#{jail}/root")
     File.write("#{records}/#{id}", "lease-dead")
     args = ["-c", "read x", "--id", id, "--exec-file", "/bin/true", "--chroot-base-dir", dir]
     other_args = ["-c", "read x", "--id", id, "--exec-file", "/bin/true", "--chroot-base-dir", "#{dir}-other"]
