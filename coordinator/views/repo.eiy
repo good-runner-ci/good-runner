@@ -35,7 +35,7 @@
 <% end -%>
 </section>
 <% end -%>
-<% unless frame.me.suspended? || r.mine || r.blocked -%>
+<% unless frame.me.suspended? || r.blocked -%>
 <section class="sec last"><h2><%= r.listed? || r.asked ? "Leave or block" : "Block" %></h2><div class="row"><% if r.listed? || r.asked %><%= asks("leave", "Stop helping", "btn plain") %><% end %><%= asks("block", "Block this repo", "btn stop") %><%= asks("report", "Report it", "link") %></div></section>
 <%= question(frame, "leave", "Stop helping #{r.name}?", "<p>Your machines take no more of its jobs. Any job already running finishes.</p>", r.path + "/leave", "Stop helping") %>
 <%= block_question(frame, "block", r.name) %>

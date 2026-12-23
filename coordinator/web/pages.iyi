@@ -224,7 +224,6 @@ end
 # What a donor can do about a repo they are looking at.
 def repo_action(frame : Frame, r : RepoView) : SafeHTML
   return raw("") if frame.me.suspended?
-  return raw("<a class=\"btn plain\" href=\"/setup/#{r.name}\">You maintain this</a>") if r.mine
   return raw("<span class=\"onlist\">#{icon("pass")}Number #{r.rank} on your list</span>") if r.listed?
   return post_button(frame, r.path + "/unblock", "Unblock", "btn plain") if r.blocked
   return raw("<span class=\"onlist\">Waiting for the maintainer</span>") if r.asked
