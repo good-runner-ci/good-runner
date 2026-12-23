@@ -1,4 +1,5 @@
-# Runs a single JIT job in a Firecracker guest using the production egress relay.
+# Runs a single JIT job in a Firecracker guest the way a donor machine does:
+# unprivileged, through the root helper, using the production egress relay.
 module cmd/gr_firecracker_canary
 
 import std/env::{ENV}
@@ -7,7 +8,7 @@ import std/socket::{IyiSocket, SocketError}
 import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
 import sandbox/driver::{Driver, SandboxError, Spec}
 import sandbox/egress::{HostEgress}
-import sandbox/firecracker::{FirecrackerDriver}
+import sandbox/fchelper::{FcHelperDriver}
 import wire/lease::{Lease, Limits}
 
 def progress(message : String) : Nil
@@ -27,13 +28,8 @@ def required(name : String) : String
   value
 end
 
-image = required("GR_FC_ROOTFS")
-kernel = required("GR_FC_KERNEL")
-firecracker = required("GR_FC_BINARY")
-jailer = required("GR_FC_JAILER")
-jail_base = required("GR_FC_JAIL_BASE")
-uid = required("GR_FC_UID").to_i
-gid = required("GR_FC_GID").to_i
+socket = required("GR_FC_SOCKET")
+guest = required("GR_FC_GUEST")
 observed = required("GR_FC_OBSERVED_IP")
 test_host = required("GR_FC_TEST_HOST")
 test_lan = required("GR_FC_TEST_LAN")
@@ -65,8 +61,13 @@ unless egress.update_observed_ip(observed)
   exit 1
 end
 limits = Limits.new(2, 4096, 8192, 1200)
-lease = Lease.new(lease_id, repo, "linux", "x64", "vm", image, jit, "2.339.0", 0_i64, limits)
-driver = FirecrackerDriver.new(kernel, firecracker, jailer, jail_base, uid, gid, console_output: true)
+lease = Lease.new(lease_id, repo, "linux", "x64", "vm", "canary@sha256:0", jit, "2.339.0", 0_i64, limits)
+driver = FcHelperDriver.new(socket, guest)
+offered = driver.probe
+if offered.is_a?(SandboxError) || !offered.includes?("linux-x64")
+  progress("the helper offers no linux-x64: #{offered.is_a?(SandboxError) ? offered.message : "nothing"}")
+  exit 1
+end
 sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))
 if sandbox.is_a?(SandboxError)
   progress("sandbox start failed: #{sandbox.message}")
@@ -88,6 +89,11 @@ if diagnostic
     end
   end
   sockets.each { |socket| socket.close }
+  reaped = driver.reap([lease.id])
+  if reaped.is_a?(SandboxError) || !sandbox.running?
+    progress("reap removed or lost the live VM")
+    exit 1
+  end
   destroyed = sandbox.destroy
   if destroyed.is_a?(SandboxError)
     progress("sandbox cleanup failed: #{destroyed.message}")
