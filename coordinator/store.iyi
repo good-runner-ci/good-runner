@@ -1024,10 +1024,12 @@ pub class Store
           "LEFT JOIN approvals a ON a.repo_id = r.github_id AND a.machine_id = l.machine_id " \
           "WHERE l.id = $2 AND l.machine_id = $3 AND l.state = 'offered' " \
           "AND r.github_id = $4 AND r.state = 'active' AND i.state = 'active' " \
+          "AND (l.os <> 'macos' OR (EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $3 AND nm.apple_notice_version = $5) " \
+          "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $3 AND mr.repo_id = l.repo_id))) " \
           "AND ((l.approved_lease AND a.state = 'approved') OR " \
           "(NOT l.approved_lease AND NOT r.private AND r.public_help_accepted_at IS NOT NULL)) " \
           "FOR UPDATE OF l, r",
-          ctx.account_id, lease_id, ctx.machine_id, repo_id, as: String
+          ctx.account_id, lease_id, ctx.machine_id, repo_id, APPLE_NOTICE_VERSION, as: String
         )!
         unless permitted.nil?
           _ = conn.exec("UPDATE leases SET github_runner_id = $1, updated_at = $2 WHERE id = $3", runner_id, now, lease_id)!
@@ -1067,10 +1069,12 @@ pub class Store
             "LEFT JOIN approvals a ON a.repo_id = r.github_id AND a.machine_id = l.machine_id " \
             "WHERE l.id = $2 AND l.machine_id = $3 AND l.state = 'offered' " \
             "AND r.state = 'active' AND i.state = 'active' " \
+            "AND (l.os <> 'macos' OR (EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $3 AND nm.apple_notice_version = $4) " \
+            "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $3 AND mr.repo_id = l.repo_id))) " \
             "AND ((l.approved_lease AND a.state = 'approved') OR " \
             "(NOT l.approved_lease AND NOT r.private AND r.public_help_accepted_at IS NOT NULL)) " \
             "FOR UPDATE OF l, r",
-            ctx.account_id, id, ctx.machine_id, as: String
+            ctx.account_id, id, ctx.machine_id, APPLE_NOTICE_VERSION, as: String
           )!
         end
         if allowed.nil?

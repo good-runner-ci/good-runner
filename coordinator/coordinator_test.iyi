@@ -1047,12 +1047,19 @@ def run_test_macos_notice_and_capacity(store : Store) : Nil
   assert store.claim_next_lease(ctx, now).or_panic.nil?
   store.db.exec("UPDATE machines SET apple_notice_version = 2 WHERE id = $1", machine.id).or_panic
   assert store.claim_next_lease(ctx, now, false).or_panic.nil?
-  assert !store.claim_next_lease(ctx, now).or_panic.nil?
+  first = store.claim_next_lease(ctx, now).or_panic
+  assert !first.nil?
   assert !store.claim_next_lease(ctx, now).or_panic.nil?
   assert store.claim_next_lease(ctx, now).or_panic.nil?
   assert store.db.query_one("SELECT count(*) FROM leases WHERE machine_id = $1 AND state <> 'ended'", machine.id, as: Int64).or_panic == 2_i64
   assert store.db.query_one("SELECT backoff_until IS NULL FROM repos WHERE github_id = 13002", as: Bool).or_panic
   assert store.db.query_one("SELECT count(*) FROM jobs j WHERE j.repo_id = 13002 AND j.status = 'queued' AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.hinted_job_id = j.github_job_id AND l.state <> 'ended')", as: Int64).or_panic == 1_i64
+  if first
+    store.db.exec("UPDATE machines SET apple_notice_version = 1 WHERE id = $1", machine.id).or_panic
+    assert store.authorized_offer_ids(ctx, [first.lease_id], now).or_panic.empty?
+    store.db.exec("UPDATE machines SET apple_notice_version = 2 WHERE id = $1", machine.id).or_panic
+    assert !store.claim_next_lease(ctx, now).or_panic.nil?
+  end
 
   config = SchedulerConfig.new("runner", "linux-arm", "linux-x64", "mac-recipe")
   assert config.image_for("macos", "arm64", "vm") == "mac-recipe"
