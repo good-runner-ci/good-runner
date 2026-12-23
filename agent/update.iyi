@@ -4,11 +4,14 @@ module agent/update
 import std/base64::{Base64, Base64Error}
 import std/curve25519::{Ed25519PublicKey, CurveError}
 import std/digest::{SHA256}
+import std/dir::{Dir}
 import std/file::{File, IOError}
+import std/file_utils::{FileUtils}
 import std/http::{HTTP, HTTPError, Response}
 import std/json::{JSON}
 import std/path::{Path}
-import std/process::{Process}
+import std/process::{Process, ProcessResult}
+import std/random::{Random}
 import std/socket::{SocketError}
 import wire/sync::{UpdateInfo}
 
@@ -181,6 +184,70 @@ pub def validate_macos_artifact_hashes(key : String, manifest : String, signatur
   nil
 end
 
+# Copy into a private staging directory, verify the copied bytes, then publish
+# the whole directory under the recipe digest. Published bundles are never
+# overwritten, so a running driver keeps the same paths across updates.
+pub def stage_macos_bundle(key : String, bin : String) : String | ReleaseError
+  recipe = File.read?(Path[bin, "macos-recipe.json"].to_s)
+  return ReleaseError.new("macOS release recipe is missing") unless recipe.is_a?(String)
+  root = Path[bin, "macos-bundles"].to_s
+  Dir.mkdir_p(root, 0o700)
+  File.chmod(root, 0o700)
+  bundle = Path[root, SHA256.hexdigest(recipe)].to_s
+  if !Dir.exists?(bundle)
+    staging = Path[root, ".staging-#{Random::Secure.hex(16)}"].to_s
+    Dir.mkdir(staging, 0o700)
+    names = ["images.manifest", "images.manifest.sig", "macos-recipe.json", "gr-vz", "macos-tools.img"]
+    names.each do |name|
+      copied = Process.run("cp", [Path[bin, name].to_s, Path[staging, name].to_s])
+      unless copied.is_a?(ProcessResult) && copied.success?
+        FileUtils.rm_rf(staging)
+        return ReleaseError.new("cannot stage macOS release artifact #{name}")
+      end
+    end
+    checked = verify_macos_bundle(key, staging)
+    if checked.is_a?(ReleaseError)
+      FileUtils.rm_rf(staging)
+      return checked
+    end
+    # The source may have changed while it was copied.
+    staged_recipe = File.read?(Path[staging, "macos-recipe.json"].to_s)
+    if !staged_recipe.is_a?(String) || SHA256.hexdigest(staged_recipe) != SHA256.hexdigest(recipe)
+      FileUtils.rm_rf(staging)
+      return ReleaseError.new("macOS recipe changed while staging")
+    end
+    # rename cannot replace a non-empty published directory. If another
+    # publisher won the race, verify and reuse its completed bundle.
+    moved = Process.run("mv", ["-n", staging, bundle])
+    unless moved.is_a?(ProcessResult) && moved.success?
+      FileUtils.rm_rf(staging)
+      return ReleaseError.new("cannot publish macOS release bundle")
+    end
+    FileUtils.rm_rf(staging) if Dir.exists?(staging)
+    nested_staging = Path[bundle, Path[staging].basename].to_s
+    FileUtils.rm_rf(nested_staging) if Dir.exists?(nested_staging)
+  end
+  checked = verify_macos_bundle(key, bundle)
+  return checked if checked.is_a?(ReleaseError)
+  published_recipe = File.read?(Path[bundle, "macos-recipe.json"].to_s)
+  if !published_recipe.is_a?(String) || SHA256.hexdigest(published_recipe) != SHA256.hexdigest(recipe)
+    return ReleaseError.new("macOS bundle does not match its recipe identity")
+  end
+  bundle
+end
+
+pub def verify_macos_bundle(key : String, bundle : String) : Nil | ReleaseError
+  manifest = File.read?(Path[bundle, "images.manifest"].to_s)
+  signature = File.read?(Path[bundle, "images.manifest.sig"].to_s)
+  recipe = File.read?(Path[bundle, "macos-recipe.json"].to_s)
+  return ReleaseError.new("macOS release metadata is missing") unless manifest.is_a?(String) && signature.is_a?(String) && recipe.is_a?(String)
+  helper_hash = release_file_sha256(Path[bundle, "gr-vz"].to_s)
+  return helper_hash if helper_hash.is_a?(ReleaseError)
+  tools_hash = release_file_sha256(Path[bundle, "macos-tools.img"].to_s)
+  return tools_hash if tools_hash.is_a?(ReleaseError)
+  validate_macos_artifact_hashes(key, manifest, signature, recipe, helper_hash, tools_hash)
+end
+
 # Download and verify everything before changing files. After this succeeds the
 # service manager restarts the idle agent so it runs the replacement binary.
 pub def apply_update(update : UpdateInfo, current_version : String) : Nil | ReleaseError
@@ -248,6 +315,8 @@ pub def apply_update(update : UpdateInfo, current_version : String) : Nil | Rele
     return err if err.is_a?(ReleaseError)
     err = install_file(Path[dir, "macos-tools.img"].to_s, mac_tools, 0o644)
     return err if err.is_a?(ReleaseError)
+    bundle = stage_macos_bundle(key, dir.to_s)
+    return bundle if bundle.is_a?(ReleaseError)
   {% end %}
   install_file(executable, binary, 0o755)
 end

@@ -3,7 +3,12 @@ module agent/update_test
 import std/base64::{Base64}
 import std/curve25519::{Ed25519}
 import std/digest::{SHA256}
-import agent/update::{ReleaseError, parse_update_metadata, update_signed_bytes, validate_macos_artifact_hashes, verify_update}
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/random::{Random}
+import agent/update::{ReleaseError, parse_update_metadata, stage_macos_bundle, update_signed_bytes, validate_macos_artifact_hashes, verify_macos_bundle, verify_update}
 import wire/sync::{UpdateInfo}
 
 SEED = "0123456789abcdef0123456789abcdef"
@@ -20,6 +25,53 @@ test "macOS recipe binds signed manifest, helper and tools" do
   assert validate_macos_artifact_hashes(key, manifest, signature, recipe, helper, SHA256.hexdigest("other")).is_a?(ReleaseError)
   assert validate_macos_artifact_hashes(key, manifest, signature, recipe + " ", helper, tools).is_a?(ReleaseError)
   assert validate_macos_artifact_hashes(key, manifest + "other\n", signature, recipe, helper, tools).is_a?(ReleaseError)
+end
+
+test "published macOS bundle rejects swapped release artifacts" do
+  root = "/tmp/gr-bundle-test-#{Random::Secure.hex(16)}"
+  Dir.mkdir(root, 0o700)
+  helper = "trusted helper"
+  tools = "trusted tools"
+  recipe = %({"helper_sha256":"#{SHA256.hexdigest(helper)}","tools_sha256":"#{SHA256.hexdigest(tools)}"})
+  manifest = "goodrunner.dev/macos-arm64@sha256:#{SHA256.hexdigest(recipe)}\n"
+  key = Ed25519.public_key(SEED)
+  signature = Base64.encode(Ed25519.sign(SEED, "good-runner-images-v1\n#{manifest}"))
+  File.write(Path[root, "images.manifest"].to_s, manifest)
+  File.write(Path[root, "images.manifest.sig"].to_s, signature)
+  File.write(Path[root, "macos-recipe.json"].to_s, recipe)
+  File.write(Path[root, "gr-vz"].to_s, helper)
+  File.write(Path[root, "macos-tools.img"].to_s, tools)
+  bundle = stage_macos_bundle(key, root)
+  assert bundle.is_a?(String)
+  if bundle.is_a?(String)
+    assert verify_macos_bundle(key, bundle).nil?
+    next_recipe = %({"helper_sha256":"#{SHA256.hexdigest("new helper")}","tools_sha256":"#{SHA256.hexdigest("new tools")}"})
+    next_manifest = "goodrunner.dev/macos-arm64@sha256:#{SHA256.hexdigest(next_recipe)}\n"
+    next_signature = Base64.encode(Ed25519.sign(SEED, "good-runner-images-v1\n#{next_manifest}"))
+    File.write(Path[root, "images.manifest"].to_s, next_manifest)
+    File.write(Path[root, "images.manifest.sig"].to_s, next_signature)
+    File.write(Path[root, "macos-recipe.json"].to_s, next_recipe)
+    File.write(Path[root, "gr-vz"].to_s, "new helper")
+    File.write(Path[root, "macos-tools.img"].to_s, "new tools")
+    next_bundle = stage_macos_bundle(key, root)
+    assert next_bundle.is_a?(String)
+    if next_bundle.is_a?(String)
+      assert next_bundle != bundle
+      assert verify_macos_bundle(key, next_bundle).nil?
+      assert verify_macos_bundle(key, bundle).nil?
+      assert File.read(Path[bundle, "gr-vz"].to_s) == helper
+      assert File.read(Path[bundle, "macos-tools.img"].to_s) == tools
+    end
+    File.write(Path[bundle, "gr-vz"].to_s, "swapped helper")
+    assert verify_macos_bundle(key, bundle).is_a?(ReleaseError)
+    File.write(Path[bundle, "gr-vz"].to_s, helper)
+    File.write(Path[bundle, "macos-tools.img"].to_s, "swapped tools")
+    assert verify_macos_bundle(key, bundle).is_a?(ReleaseError)
+    File.write(Path[bundle, "macos-tools.img"].to_s, tools)
+    File.write(Path[bundle, "macos-recipe.json"].to_s, recipe + " ")
+    assert verify_macos_bundle(key, bundle).is_a?(ReleaseError)
+  end
+  FileUtils.rm_rf(root)
 end
 
 test "signed update rejects tampered bytes, metadata and downgrade" do
