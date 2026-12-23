@@ -177,17 +177,20 @@ struct GoodRunnerVZ {
         let tools = URL(fileURLWithPath: try require(opts, "--tools"))
         let base = URL(fileURLWithPath: try require(opts, "--base"), isDirectory: true)
         let image = try require(opts, "--image")
-        guard image == "goodrunner.dev/macos-arm64@sha256:\(try digest(recipe))" else {
+        let recipeBytes = try Data(contentsOf: recipe)
+        let recipeDigest = SHA256.hash(data: recipeBytes).map { String(format: "%02x", $0) }
+            .joined()
+        guard image == "goodrunner.dev/macos-arm64@sha256:\(recipeDigest)" else {
             throw fail("lease recipe digest mismatch")
         }
         guard
-            let data = try JSONSerialization.jsonObject(with: Data(contentsOf: recipe))
-                as? [String: Any],
+            let data = try JSONSerialization.jsonObject(with: recipeBytes) as? [String: Any],
             let baseKey = data["base_key"] as? String, !baseKey.isEmpty,
             base.lastPathComponent == baseKey,
             let expectedTools = data["tools_sha256"] as? String,
             let expectedHelper = data["helper_sha256"] as? String,
             let restoreBuild = data["restore_build"] as? String, !restoreBuild.isEmpty,
+            let xcodeBuild = data["xcode_build"] as? String, !xcodeBuild.isEmpty,
             let diskBytes = (data["disk_bytes"] as? NSNumber)?.uint64Value,
             diskBytes > 0
         else { throw fail("invalid recipe") }
@@ -199,7 +202,8 @@ struct GoodRunnerVZ {
                 with: Data(contentsOf: base.appendingPathComponent("base.json"))) as? [String: Any],
             let baseDisk = (baseData["disk_bytes"] as? NSNumber)?.uint64Value,
             baseDisk == diskBytes, baseData["base_key"] as? String == baseKey,
-            baseData["restore_build"] as? String == restoreBuild
+            baseData["restore_build"] as? String == restoreBuild,
+            baseData["xcode_build"] as? String == xcodeBuild
         else { throw fail("base metadata does not match recipe") }
         let attributes = try FileManager.default.attributesOfItem(
             atPath: base.appendingPathComponent("disk.img").path)
@@ -258,37 +262,24 @@ struct GoodRunnerVZ {
         else { throw fail("invalid lease record") }
         var seconds: UInt64 = 0
         var micros: UInt64 = 0
-        if processStarted(pid, &seconds, &micros) == 0 {
-            guard seconds == expectedSeconds && micros == expectedMicros else {
-                throw fail("PID belongs to a different process")
-            }
-            guard kill(pid, SIGTERM) == 0 || errno == ESRCH else {
-                throw fail("cannot stop helper: \(errno)")
-            }
-            for _ in 0..<100 {
-                if processStarted(pid, &seconds, &micros) != 0 || seconds != expectedSeconds
-                    || micros != expectedMicros
-                {
-                    break
-                }
+        // The driver requests stop over its authenticated control connection.
+        // Never signal a PID: it can be reassigned after an identity check.
+        for attempt in 0...100 {
+            if processStarted(pid, &seconds, &micros) == 0 {
+                if seconds != expectedSeconds || micros != expectedMicros { break }
+                if attempt == 100 { throw fail("helper is still running") }
                 usleep(50_000)
+                continue
             }
-            if processStarted(pid, &seconds, &micros) == 0 && seconds == expectedSeconds
-                && micros == expectedMicros
-            {
-                throw fail("helper did not stop")
-            }
-        } else {
-            let inspectionError = errno
-            if inspectionError != ESRCH && (kill(pid, 0) == 0 || errno != ESRCH) {
-                throw fail("cannot verify helper process identity")
-            }
+            guard errno == ESRCH else { throw fail("cannot verify helper process identity") }
+            break
         }
         if fm.fileExists(atPath: sockets.path) { try fm.removeItem(at: sockets) }
         if fm.fileExists(atPath: run.path) { try fm.removeItem(at: run) }
     }
 
     static func run(_ opts: [String: String]) async throws {
+        try verify(opts)
         let fm = FileManager.default
         let base = URL(fileURLWithPath: try require(opts, "--base"), isDirectory: true)
         let tools = URL(fileURLWithPath: try require(opts, "--tools"))
@@ -303,12 +294,6 @@ struct GoodRunnerVZ {
             throw fail("invalid growth budget")
         }
         let budgetBytes = budget * 1_048_576
-        guard
-            try grAdmitDisk(
-                free: freeBytes(run.deletingLastPathComponent().path), budget: budgetBytes)
-        else {
-            throw fail("insufficient free disk for growth budget and reserve")
-        }
         let metadata = try JSONSerialization.jsonObject(
             with: Data(contentsOf: base.appendingPathComponent("base.json")))
         guard let object = metadata as? [String: Any],
@@ -335,6 +320,29 @@ struct GoodRunnerVZ {
             fm.fileExists(atPath: $0.appendingPathComponent("lease.json").path)
         }.count
         guard activeCount < 2 else { throw fail("macOS VM limit reached") }
+        var reserved = budgetBytes
+        for entry in entries {
+            let marker = entry.appendingPathComponent("lease.json")
+            guard fm.fileExists(atPath: marker.path) else { continue }
+            guard
+                let lease = try JSONSerialization.jsonObject(with: Data(contentsOf: marker))
+                    as? [String: Any],
+                let existingBudget = (lease["growth_budget_bytes"] as? NSNumber)?.uint64Value,
+                let existingInitial = (lease["initial_private_bytes"] as? NSNumber)?.uint64Value
+            else { throw fail("cannot account for active VM reservation") }
+            let diskSize = try privateSize(entry.appendingPathComponent("disk.img").path)
+            let auxSize = try privateSize(entry.appendingPathComponent("aux.img").path)
+            let (current, sizeOverflow) = diskSize.addingReportingOverflow(auxSize)
+            guard !sizeOverflow else { throw fail("active VM size overflow") }
+            let used = current > existingInitial ? current - existingInitial : 0
+            let remaining = existingBudget > used ? existingBudget - used : 0
+            let (sum, reservationOverflow) = reserved.addingReportingOverflow(remaining)
+            guard !reservationOverflow else { throw fail("VM reservation overflow") }
+            reserved = sum
+        }
+        guard try grAdmitDisk(free: freeBytes(parent.path), budget: reserved) else {
+            throw fail("insufficient free disk for active VM reservations and reserve")
+        }
         guard !fm.fileExists(atPath: run.path), !fm.fileExists(atPath: sockets.path) else {
             throw fail("run or socket directory exists")
         }
@@ -346,12 +354,6 @@ struct GoodRunnerVZ {
         guard processStarted(getpid(), &seconds, &micros) == 0 else {
             throw fail("cannot identify helper process")
         }
-        let record: [String: Any] = [
-            "pid": getpid(), "start_seconds": seconds, "start_microseconds": micros,
-            "lease_id": opts["--lease-id"] ?? run.lastPathComponent, "socket_dir": sockets.path,
-        ]
-        try JSONSerialization.data(withJSONObject: record).write(
-            to: run.appendingPathComponent("lease.json"), options: .atomic)
         try fm.createDirectory(
             at: sockets, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: sockets) }
@@ -362,11 +364,20 @@ struct GoodRunnerVZ {
                 throw fail("APFS clone \(name): \(errno)")
             }
         }
+        let (initial, initialOverflow) = try privateSize(
+            run.appendingPathComponent("disk.img").path
+        )
+        .addingReportingOverflow(privateSize(run.appendingPathComponent("aux.img").path))
+        guard !initialOverflow else { throw fail("initial VM size overflow") }
+        let record: [String: Any] = [
+            "pid": getpid(), "start_seconds": seconds, "start_microseconds": micros,
+            "lease_id": opts["--lease-id"] ?? run.lastPathComponent, "socket_dir": sockets.path,
+            "growth_budget_bytes": budgetBytes, "initial_private_bytes": initial,
+        ]
+        try JSONSerialization.data(withJSONObject: record).write(
+            to: run.appendingPathComponent("lease.json"), options: .atomic)
         _ = flock(lock, LOCK_UN)
         locked = false
-        let initial =
-            try privateSize(run.appendingPathComponent("disk.img").path)
-            + privateSize(run.appendingPathComponent("aux.img").path)
         let controlListener = try listenUnix(sockets.appendingPathComponent("control.sock").path)
         defer { close(controlListener) }
         let guestListener = try listenUnix(sockets.appendingPathComponent("guest.sock").path)
