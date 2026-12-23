@@ -249,6 +249,20 @@ def run_test_private_repo_is_unseen(rig : Rig, donor : Browser) : Nil
   assert rig.yes?("SELECT count(*) = 1 FROM asks WHERE repo_id = 501")
 end
 
+def run_test_maintainer_can_donate(rig : Rig, keeper : Browser) : Nil
+  rig.run("INSERT INTO machines (id, account_id, name, public_key, key_fingerprint, os, arch, cpus, memory_mb, use_cpus, use_memory_mb, offers, last_seen_at) " \
+          "SELECT 'm_keeper', id, 'keeper-box', 'keeper-key', '0123456789abcdef', 'linux', 'x64', 8, 16384, 4, 8192, '#{OFFERS}'::jsonb, '2026-12-21 12:29:50+00' FROM accounts WHERE login = 'keeper'")
+  page = rig.get(keeper, "/repos/keeper/open")
+  assert page.status_code == 200
+  assert page.body.includes?("Ask to help")
+  assert rig.post(keeper, "/repos/keeper/open/notice", {"accept" => "yes"}).status_code == 303
+  assert rig.yes?("SELECT state = 'pending' FROM approvals WHERE repo_id = 501 AND machine_id = 'm_keeper'")
+  assert rig.post(keeper, "/donors/approve", {"repo" => "keeper/open", "machine" => "m_keeper", "accept" => "yes"}).status_code == 303
+  assert rig.yes?("SELECT state = 'approved' FROM approvals WHERE repo_id = 501 AND machine_id = 'm_keeper'")
+  assert rig.yes?("SELECT count(*) = 1 FROM commitments c JOIN accounts a ON c.account_id = a.id WHERE c.repo_id = 501 AND a.login = 'keeper'")
+  assert rig.get(keeper, "/repos/keeper/open").body.includes?("Stop helping")
+end
+
 def run_test_approval(rig : Rig, keeper : Browser) : Nil
   unticked = approval
   unticked["accept"] = ""
@@ -318,6 +332,7 @@ if rig = open_rig
   run_test_forms_need_their_token(rig, keeper, donor)
   run_test_only_maintainers_decide(rig, keeper, donor)
   run_test_private_repo_is_unseen(rig, donor)
+  run_test_maintainer_can_donate(rig, keeper)
   run_test_public_help(rig, keeper)
   run_test_approval(rig, keeper)
   run_test_machines_are_their_owners(rig, keeper, donor)
