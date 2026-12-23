@@ -131,11 +131,13 @@ private let provisionScript = #"""
     xcodebuild -license accept
     xcodebuild -version
     rm -rf /Users/runner/gr-base /Users/runner/.ssh
-    # Disable the service without terminating the current provisioning connection.
+    # Disable the launchd socket persistently before closing this SSH session.
+    # systemsetup -setremotelogin requires Full Disk Access on current macOS;
+    # the launchd override is the effective control and can be set by root.
     launchctl disable system/com.openssh.sshd
-    # Let SSH return before a clean guest shutdown, so the host never seals a
-    # filesystem that was forcibly stopped.
-    (sleep 5; /sbin/shutdown -h now) >/var/log/gr-base-shutdown.log 2>&1 </dev/null &
+    launchctl print-disabled system | grep -q '"com.openssh.sshd" => disabled'
+    # Boot the active socket out only after SSH has returned, then shut down.
+    (sleep 5; launchctl bootout system/com.openssh.sshd; /sbin/shutdown -h now) >/var/log/gr-base-shutdown.log 2>&1 </dev/null &
     """#
 
 @MainActor
