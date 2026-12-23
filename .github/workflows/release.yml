@@ -76,6 +76,7 @@ jobs:
               linux-arm64)
                 iyi build --cross-compile --target aarch64-linux-gnu "cmd/$program/main.iyi" -o "$output" --no-color
                 aarch64-linux-gnu-gcc "$output.o" -o "$output" -lm -lpthread -ldl
+                rm "$output.o"
                 ;;
               *)
                 iyi build "cmd/$program/main.iyi" -o "$output" --no-color
