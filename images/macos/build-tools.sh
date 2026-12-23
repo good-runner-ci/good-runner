@@ -37,7 +37,7 @@ mounted=0
 detach_image() {
   local attempt
   for attempt in 1 2 3 4 5; do
-    if hdiutil detach "$mountpoint" -quiet; then return 0; fi
+    if hdiutil detach "$mountpoint"; then return 0; fi
     sleep 1
   done
   return 1
