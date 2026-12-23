@@ -83,8 +83,10 @@ impl Sandbox for VzSandbox
 
   def destroy : Nil | SandboxError
     return nil if @destroyed
-    _ = @control.write(%({"op":"stop"}\n))
-    @control.close
+    unless @control.closed?
+      _ = @control.write(%({"op":"stop"}\n))
+      @control.close
+    end
     return SandboxError.new("untrusted macOS VM helper") unless vz_trusted_helper?(@helper, @recipe)
     result = Process.run(@helper, ["cleanup", "--run", @run_dir, "--sock", @sock_dir])
     if result.is_a?(ProcessResult) && result.success?

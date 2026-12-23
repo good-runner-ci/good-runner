@@ -73,6 +73,12 @@ pub def run_guest_session(
 
   started_at = Time.utc.to_unix
   wall_deadline = lease.limits.wall_seconds > 0 ? started_at + lease.limits.wall_seconds.to_i64 : 0_i64
+  # Started leases have a 180-second coordinator deadline, versus 60 for offers.
+  # Anchor the extension to the offer so it cannot outlast the coordinator.
+  ready_deadline = lease.ready_by
+  if ready_deadline > 0_i64 && lease.os == "macos" && lease.isolation == "vm"
+    ready_deadline = ready_deadline + 120_i64
+  end
 
   group do |g|
     # Stop / wall-time / expiry watcher.
@@ -82,9 +88,9 @@ pub def run_guest_session(
         now = Time.utc.to_unix
         deadline_at = wall_deadline
         is_ready_deadline = false
-        if !hello_claimed && lease.ready_by > 0_i64
-          if deadline_at <= 0_i64 || lease.ready_by < deadline_at
-            deadline_at = lease.ready_by
+        if !hello_claimed && ready_deadline > 0_i64
+          if deadline_at <= 0_i64 || ready_deadline < deadline_at
+            deadline_at = ready_deadline
             is_ready_deadline = true
           end
         end

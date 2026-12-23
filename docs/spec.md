@@ -21,7 +21,7 @@ A donor signs in, picks and ranks repos, and enrols a machine. A maintainer's wo
 3. **Administration: write is far more than runner registration.**
    - The same permission deletes repos, edits branch protection and manages collaborators (GitHub permissions reference).
    - The App key is therefore the most dangerous secret in the system. It goes in Cloud KMS and never into the process.
-4. **Per-host firewalls (nftables, `pf`, Hyper-V ACLs) are unnecessary. Give the guest no network card.**
+4. **Per-host firewalls (nftables, `pf`, Hyper-V ACLs) are unnecessary. Give the guest no connection to a host network.**
    - The guest redirects TCP and DNS into a socket that the host agent dials, and one piece of iyi policy code decides what goes out.
    - **Measured** in Apple `container` with `--network none`: HTTPS returned 200, `git ls-remote` worked, and a 28 MB download ran at 14.0 MB/s against 17.5 MB/s direct on the host. `192.168.1.1` and `169.254.169.254` were refused.
    - The default kernel needs `iptables-legacy`; the nft form failed.
@@ -136,7 +136,7 @@ pub trait Driver
 end
 ```
 
-A job sandbox never mounts host paths or attaches a network card. Building the macOS base temporarily uses NAT for unattended provisioning; no job runs during that build. The macOS driver clones a donor-built base for each VM and attaches a read-only tools disk. The base includes the donor's own Xcode and is not redistributed.
+A job sandbox never mounts host paths or attaches to a host network, NAT, bridge, or vmnet interface. The macOS VM has one virtual network device connected only to an unread, unforwarded datagram socket pair. This gives macOS network-path APIs a link without connecting it to the host network; guest TCP still travels through the host egress relay. Building the macOS base temporarily uses NAT for unattended provisioning; no job runs during that build. The macOS driver clones a donor-built base for each VM and attaches a read-only tools disk. The base includes the donor's own Xcode and is not redistributed.
 
 The macOS VM's disk limit is its visible disk size, not a host reservation. Admission accounts for existing VM growth budgets and requires the new budget plus 10 GiB free; the default budget is 20 GiB and `GOOD_RUNNER_VZ_GROWTH_MB` changes it. While running, the helper stops the VM if private clone growth exceeds the budget or free space drops below 10 GiB. This monitoring is reactive, not a filesystem quota or a guaranteed free-space floor. At most two macOS VM leases run per machine. A macOS VM offer requires macOS 27 or later, a logged-in console session, a complete base, and the current Apple notice acceptance.
 
@@ -217,7 +217,7 @@ Without that acceptance, only donors the maintainer approves by name get the rep
 |---|---|---|
 | Donor steals code or secrets | Maintainer's explicit public-help acceptance, or per-machine approval, each with a plain warning | A donor can read everything the job sees. The UI says so |
 | Donor fakes a green result | UI and docs say donated results are not release evidence | Not detectable. Rerun on a trusted runner |
-| Job attacks the donor's host or LAN | VM per job, no network card, egress policy, destroyed after | Hypervisor escape. A host route change between the route lookup and the TCP connect can send a connection over a non-default route |
+| Job attacks the donor's host or LAN | VM per job, no host-network attachment, egress policy, destroyed after | Hypervisor escape. A host route change between the route lookup and the TCP connect can send a connection over a non-default route |
 | Job abuses the donor's IP | Ports 80/443 only, connection cap, wall limit (60 min unapproved, 360 approved) | Web abuse is possible. The donor sees each run link and can block a repo |
 | Job exhausts donor storage | Apple container applies CPU and memory limits, and the agent applies the wall limit | Apple container exposes no per-container writable-disk quota or host stdout/stderr log cap. Both can consume donor storage |
 | Maintainer mines coins | Donors choose repos; per-repo cap; report and suspend | Needs a human to handle reports |
