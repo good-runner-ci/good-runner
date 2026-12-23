@@ -310,6 +310,7 @@ impl Driver for FirecrackerDriver
 
   def probe : Array(String) | SandboxError
     {% if flag?(:linux) && flag?(:x86_64) %}
+      return [] of String unless File.exists?(@firecracker_path) && File.exists?(@jailer_path)
       return SandboxError.new("#{@kvm_path} is unavailable") unless File.exists?(@kvm_path)
       failed = command(@firecracker_path, ["--version"])
       return failed if failed
@@ -317,7 +318,7 @@ impl Driver for FirecrackerDriver
       return failed if failed
       ["linux-x64"]
     {% else %}
-      SandboxError.new("Firecracker requires Linux x64")
+      [] of String
     {% end %}
   end
 
