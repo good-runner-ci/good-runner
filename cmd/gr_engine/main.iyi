@@ -5,7 +5,7 @@ import std/dir::{Dir}
 import std/env::{ENV}
 import std/file::{File}
 import std/http::{HTTP}
-import std/process::{ChildProcess, Process, ProcessStatus, Redirect}
+import std/process::{ChildProcess, Process, ProcessResult, ProcessStatus, Redirect}
 import std/tls::{TlsConfig, TlsVersion}
 import engine/broker::{BrokerClient, BrokerError, BrokerErrorKind, TaskAgentMessage, TaskAgentSession}
 import engine/jit::{JitConfig, JitError}
@@ -284,6 +284,7 @@ private def run_guest_mode(args : Array(String)) : Int32
   listen_arg = ""
   work_dir = "/tmp/work"
   tools_dir = "/tmp/tools"
+  run_as = ""
 
   i = 1
   while i < args.size
@@ -297,6 +298,9 @@ private def run_guest_mode(args : Array(String)) : Int32
     elsif arg == "--tools" && i + 1 < args.size
       tools_dir = args[i + 1]
       i = i + 2
+    elsif arg == "--run-as" && i + 1 < args.size
+      run_as = args[i + 1]
+      i = i + 2
     else
       print_err("unknown or incomplete guest argument #{arg.inspect}")
       return EXIT_PROTOCOL_ERROR
@@ -304,7 +308,7 @@ private def run_guest_mode(args : Array(String)) : Int32
   end
 
   if listen_arg.empty?
-    print_err("usage: gr-engine guest --listen unix:PATH|vsock:PORT [--work DIR] [--tools DIR]")
+    print_err("usage: gr-engine guest --listen unix:PATH|vsock:PORT [--work DIR] [--tools DIR] [--run-as USER]")
     return EXIT_PROTOCOL_ERROR
   end
 
@@ -336,6 +340,14 @@ private def run_guest_mode(args : Array(String)) : Int32
         return EXIT_PROTOCOL_ERROR
       end
     end
+  {% elsif flag?(:darwin) %}
+    if ENV["GOOD_RUNNER_SKIP_NET_SETUP"]? != "1"
+      net_res = GuestShim.setup_macos_network(shim.tcp_port, shim.dns_port)
+      if net_res.is_a?(GuestError)
+        print_err("failed to configure guest network redirect: #{net_res.message}")
+        return EXIT_PROTOCOL_ERROR
+      end
+    end
   {% end %}
 
   docker_proc = start_guest_dockerd
@@ -347,9 +359,39 @@ private def run_guest_mode(args : Array(String)) : Int32
     Dir.mkdir_p(tools_dir)
 
     exe = Process.executable || "/usr/local/bin/gr-engine"
+    command = exe
+    child_args = ["run", "--work", work_dir, "--tools", tools_dir]
+    unless run_as.empty?
+      {% if flag?(:darwin) %}
+        uid_result = Process.run("/usr/bin/id", ["-u", run_as])
+        unless uid_result.is_a?(ProcessResult) && uid_result.success?
+          print_err("cannot resolve guest user #{run_as.inspect}")
+          ctrl.send_event(GuestEventKind::JobFinished, "spawn_error")
+          next EXIT_PROTOCOL_ERROR
+        end
+        uid = uid_result.stdout.strip
+        unless uid.to_i?
+          print_err("invalid guest user ID")
+          ctrl.send_event(GuestEventKind::JobFinished, "spawn_error")
+          next EXIT_PROTOCOL_ERROR
+        end
+        owned = Process.run("/usr/sbin/chown", ["-R", "#{run_as}", work_dir, tools_dir])
+        unless owned.is_a?(ProcessResult) && owned.success?
+          print_err("cannot assign guest work directories to #{run_as.inspect}")
+          ctrl.send_event(GuestEventKind::JobFinished, "spawn_error")
+          next EXIT_PROTOCOL_ERROR
+        end
+        command = "/bin/launchctl"
+        child_args = ["asuser", uid, "/usr/bin/sudo", "-E", "-H", "-u", run_as, "--", exe] + child_args
+      {% else %}
+        print_err("--run-as is only supported on macOS")
+        ctrl.send_event(GuestEventKind::JobFinished, "spawn_error")
+        next EXIT_PROTOCOL_ERROR
+      {% end %}
+    end
     child = Process.spawn(
-      exe,
-      args: ["run", "--work", work_dir, "--tools", tools_dir],
+      command,
+      args: child_args,
       input: Redirect::Pipe,
       output: Redirect::Inherit,
       error: Redirect::Pipe,

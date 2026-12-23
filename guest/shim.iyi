@@ -18,6 +18,12 @@ import std/udp::{UdpSocket}
     fun close(fd : Int32) : Int32
   end
 {% end %}
+{% if flag?(:darwin) %}
+  lib LibGuestAddress
+    fun getpeername(fd : Int32, address : Pointer(Void), size : Pointer(UInt32)) : Int32
+    fun getsockname(fd : Int32, address : Pointer(Void), size : Pointer(UInt32)) : Int32
+  end
+{% end %}
  pub DEFAULT_PROXY_PORT    =     0
 pub DEFAULT_DNS_PORT      =    53
 pub MAX_DNS_PACKET        =  4096
@@ -197,6 +203,33 @@ pub class GuestShim
 
       run_net_cmd("iptables-legacy", ["-t", "filter", "-F", "OUTPUT"])!
       run_net_cmd("iptables-legacy", ["-t", "filter", "-A", "OUTPUT", "-p", "udp", "!", "--dport", "53", "!", "-d", "127.0.0.0/8", "-j", "REJECT"])!
+      nil
+    {% end %}
+  end
+
+  # The guest has no network device. PF redirects its loopback-detoured traffic;
+  # the host egress policy, not PF, is the isolation boundary.
+  pub def self.setup_macos_network(tcp_port : Int32, dns_port : Int32) : Nil | GuestError
+    {% unless flag?(:darwin) %}
+      return GuestError.new("setup_macos_network is only supported on macOS")
+    {% else %}
+      run_net_cmd("/sbin/ifconfig", ["lo0", "alias", GUEST_SOURCE_IP, "255.255.255.255"])!
+      run_net_cmd("/sbin/route", ["-n", "add", "default", "-interface", "lo0"])!
+      # Native macOS clients use the dynamic DNS store rather than resolv.conf.
+      dns_script = "d.init\nd.add ServerAddresses * 127.0.0.1\nd.add SupplementalMatchDomains * \"\"\nset State:/Network/Service/good-runner/DNS\nset State:/Network/Global/DNS\nquit\n"
+      written = File.write?("/var/run/gr-dns.scutil", dns_script)
+      return GuestError.new("write DNS configuration: #{written.message}") if written.is_a?(Error)
+      run_net_cmd("/bin/sh", ["-c", "/usr/sbin/scutil < /var/run/gr-dns.scutil"])!
+      if dns_port != 53
+        return GuestError.new("macOS guest DNS requires port 53")
+      end
+      rules = "rdr pass on lo0 inet proto tcp from any to ! 127.0.0.0/8 -> 127.0.0.1 port #{tcp_port}\n" +
+              "pass out route-to lo0 inet proto tcp from any to ! 127.0.0.0/8 keep state\n" +
+              "block drop out inet6 all\n"
+      written = File.write?("/var/run/gr-pf.conf", rules)
+      return GuestError.new("write PF configuration: #{written.message}") if written.is_a?(Error)
+      run_net_cmd("/sbin/pfctl", ["-f", "/var/run/gr-pf.conf"])!
+      run_net_cmd("/sbin/pfctl", ["-e"])!
       nil
     {% end %}
   end
@@ -706,6 +739,25 @@ pub class GuestShim
       port = (addr[2].to_i32 << 8) | addr[3].to_i32
       ip = "#{addr[4]}.#{addr[5]}.#{addr[6]}.#{addr[7]}"
       {ip, port}
+    {% elsif flag?(:darwin) %}
+      peer = Pointer(UInt8).malloc(16_u64)
+      local = Pointer(UInt8).malloc(16_u64)
+      peer_len = 16_u32
+      local_len = 16_u32
+      return nil unless LibGuestAddress.getpeername(sock.fd, peer.as(Pointer(Void)), pointerof(peer_len)) == 0
+      return nil unless LibGuestAddress.getsockname(sock.fd, local.as(Pointer(Void)), pointerof(local_len)) == 0
+      return nil unless peer_len >= 8 && local_len >= 8 && peer[1] == 2_u8 && local[1] == 2_u8
+      peer_ip = "#{peer[4]}.#{peer[5]}.#{peer[6]}.#{peer[7]}"
+      local_ip = "#{local[4]}.#{local[5]}.#{local[6]}.#{local[7]}"
+      peer_port = (peer[2].to_i32 << 8) | peer[3].to_i32
+      local_port = (local[2].to_i32 << 8) | local[3].to_i32
+      lookup = Process.run("/Volumes/GRTOOLS/gr-pf-natlook", [peer_ip, peer_port.to_s, local_ip, local_port.to_s])
+      return nil unless lookup.is_a?(ProcessResult) && lookup.success?
+      fields = lookup.stdout.strip.split(' ')
+      return nil unless fields.size == 2
+      port = fields[1].to_i?
+      return nil unless port && port > 0 && port <= 65535
+      {fields[0], port}
     {% else %}
       nil
     {% end %}
