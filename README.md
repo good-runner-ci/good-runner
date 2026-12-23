@@ -9,17 +9,19 @@
 
 ![A small desktop computer sitting idle on a bookshelf between old books, a jar of screws and a lamp](brand/banner.png)
 
-A good computer can spend most of its day doing nothing, while an open-source project waits in a queue for a runner. good-runner connects the two. A donor picks the repos their machine helps. A maintainer changes one line in a workflow. The job runs on the donor's machine, in a VM that is thrown away afterwards, and GitHub shows it like any other run.
+A good computer can spend most of its day doing nothing, while an open-source project waits in a queue for a runner. good-runner connects the two. A donor picks the repos their machine helps. A maintainer changes one line in a workflow. The job runs on the donor's machine, by default in a VM that is thrown away afterwards, and GitHub shows it like any other run.
 
 > [!IMPORTANT]
 > **You can't use good-runner yet.** The hosted service isn't running, the GitHub App isn't available, and there is no release to install. The parts below are built and tested one at a time, but no job has gone the whole way from a repo to a donor's machine and back.
 
 ## How a job travels
 
+<p>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/job-path-dark.svg">
   <img src="docs/images/job-path-light.svg" alt="GitHub tells the coordinator a job is queued. The coordinator picks a machine and gives it one job. On the donated machine, the engine runs the steps in a throwaway VM and sends the steps, logs and result straight to GitHub." width="880">
 </picture>
+</p>
 
 1. GitHub tells the **coordinator**, a small hosted service, that a job is waiting.
 2. The coordinator finds an idle machine whose owner chose that repo, and gives it that one job. The **agent** on the machine starts a fresh VM.
@@ -65,15 +67,15 @@ good-runner/<os>-<arch>/<run_id>[/<name>]
 
 The aim is for every kind of machine to run jobs for its own system, and Linux jobs as well. This is what the code on `main` does today:
 
-| Label | Donor's machine | Where the job runs | State |
+| Label | State | Donor's machine | Where the job runs |
 |---|---|---|---|
-| `linux-arm64` | Mac with Apple silicon, macOS 26 or later | Linux VM, through Apple's `container` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51092408166) |
-| `macos-arm64` | Mac with Apple silicon | Directly on the Mac, with no sandbox | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159680772) |
-| `windows-x64` | Windows PC | Directly on Windows, with no sandbox | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159898705) |
-| `linux-x64` | Linux PC with KVM | Linux VM, through Firecracker | **In progress** in [#30](https://github.com/good-runner-ci/good-runner/pull/30) |
-| `linux-x64` | Windows Pro PC | Linux VM, through Hyper-V | Planned |
-| `macos-arm64` | Mac with Apple silicon | macOS VM | Planned |
-| `windows-x64` | Windows Pro PC | Windows container, isolated by Hyper-V | Planned |
+| `linux-arm64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51092408166) | Mac with Apple silicon, macOS 26 or later | Linux VM, through Apple's `container` |
+| `macos-arm64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159680772) | Mac with Apple silicon | Directly on the Mac, with no sandbox |
+| `windows-x64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159898705) | Windows PC | Directly on Windows, with no sandbox |
+| `linux-x64` | **In progress** in [#30](https://github.com/good-runner-ci/good-runner/pull/30) | Linux PC with KVM | Linux VM, through Firecracker |
+| `linux-x64` | Planned | Windows Pro PC | Linux VM, through Hyper-V |
+| `macos-arm64` | Planned | Mac with Apple silicon | macOS VM |
+| `windows-x64` | Planned | Windows Pro PC | Windows container, isolated by Hyper-V |
 
 A machine only runs jobs without a sandbox if its owner turns that on.
 
