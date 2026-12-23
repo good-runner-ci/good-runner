@@ -72,7 +72,7 @@ The aim is for every kind of machine to run jobs for its own system, and Linux j
 | `linux-arm64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51092408166) | Mac with Apple silicon, macOS 26 or later | Linux VM, through Apple's `container` |
 | `macos-arm64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159680772) | Mac with Apple silicon | Directly on the Mac, with no sandbox |
 | `windows-x64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159898705) | Windows PC | Directly on Windows, with no sandbox |
-| `linux-x64` | **In progress** in [#30](https://github.com/good-runner-ci/good-runner/pull/30) | Linux PC with KVM | Linux VM, through Firecracker |
+| `linux-x64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51253716417) | Linux PC with KVM | Linux VM, through Firecracker |
 | `linux-x64` | Planned | Windows Pro PC | Linux VM, through Hyper-V |
 | `macos-arm64` | Planned | Mac with Apple silicon | macOS VM |
 | `windows-x64` | Planned | Windows Pro PC | Windows container, isolated by Hyper-V |
