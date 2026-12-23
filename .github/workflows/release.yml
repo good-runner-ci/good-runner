@@ -86,7 +86,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
-          path: out/*
+          path: |
+            out/good-runner-${{ matrix.platform }}${{ matrix.windows && '.exe' || '' }}
+            out/gr-engine-${{ matrix.platform }}${{ matrix.windows && '.exe' || '' }}
           if-no-files-found: error
 
   sign-and-publish:
