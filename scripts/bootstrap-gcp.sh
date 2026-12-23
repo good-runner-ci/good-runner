@@ -2,7 +2,7 @@
 set +x
 set -euo pipefail
 
-REPO="${GITHUB_REPOSITORY:-goodrunner-dev/good-runner}"
+REPO="${GITHUB_REPOSITORY:-good-runner-ci/good-runner}"
 REGION="${GCP_REGION:-us-central1}"
 PROJECT_ID="${GCP_PROJECT_ID:-good-runner-prod}"
 BILLING_ACCOUNT="${GCP_BILLING_ACCOUNT:-}"

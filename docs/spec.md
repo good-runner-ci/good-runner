@@ -59,7 +59,7 @@ The engine talks to GitHub itself. The coordinator never sees job content, logs 
 ## 4. Shared contracts (settled; workers do not renegotiate)
 
 ### 4.1 Repo layout
-One module: `github.com/goodrunner-dev/good-runner`.
+One module: `github.com/good-runner-ci/good-runner`.
 
 ```
 PATH.md  iyi.mod  iyi.sum

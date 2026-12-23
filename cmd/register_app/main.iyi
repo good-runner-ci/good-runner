@@ -66,7 +66,7 @@ def main : Int32
     end
   end
   escaped = manifest.gsub("&", "&amp;").gsub("\"", "&quot;").gsub("<", "&lt;").gsub(">", "&gt;")
-  page = "<!doctype html><html><body><h1>Create goodrunner-app</h1><form method=\"post\" action=\"#{github}/organizations/goodrunner-dev/settings/apps/new?state=#{state}\"><input type=\"hidden\" name=\"manifest\" value=\"#{escaped}\"><button type=\"submit\">Create GitHub App</button></form></body></html>"
+  page = "<!doctype html><html><body><h1>Create goodrunner-app</h1><form method=\"post\" action=\"#{github}/organizations/good-runner-ci/settings/apps/new?state=#{state}\"><input type=\"hidden\" name=\"manifest\" value=\"#{escaped}\"><button type=\"submit\">Create GitHub App</button></form></body></html>"
   STDERR.puts "Open http://127.0.0.1:#{listener.local_port}/ in your browser."
   tls = TlsConfig.new
   tls.min_version = TlsVersion::TLS12

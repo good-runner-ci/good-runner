@@ -13,7 +13,7 @@ import coordinator/web/model::{Donor, MachineView, MachineState, Next, Outcome, 
 
 pub GITHUB_URL = "https://github.com"
 # The same place whoever owns the repo now.
-pub SOURCE_URL = GITHUB_URL + "/jwaldrip/good-runner"
+pub SOURCE_URL = GITHUB_URL + "/good-runner-ci/good-runner"
 pub SITE_URL   = "https://goodrunner.dev"
 
 pub LABEL_PLATFORMS = List.new(["linux-arm64", "linux-x64", "macos-arm64", "windows-x64"])

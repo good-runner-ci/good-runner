@@ -75,7 +75,7 @@ if lease_id.empty?
   puts "canary lease ID is required"
   exit 1
 end
-lease = Lease.new(lease_id, "goodrunner-dev/good-runner", "linux", "arm64", "vm", image, jit, "2.339.0", 0_i64, limits)
+lease = Lease.new(lease_id, "good-runner-ci/good-runner", "linux", "arm64", "vm", image, jit, "2.339.0", 0_i64, limits)
 driver = AppleContainerDriver.new
 progress("starting guest sandbox")
 sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))

@@ -22,7 +22,7 @@ const PEOPLE = {
 const REPOS = {
   "iyilang/iyi": { about: "Compiler and standard library for the iyi language", help: "public", queue: { "linux-arm64": 3, "linux-x64": 4 }, donors: 31, oldest: "18 minutes", mins: 26, job: { "linux-arm64": "ci / test (linux-arm64)", "linux-x64": "ci / std (linux-x64)" } },
   "brightwater/flood-gauge": { about: "River level alerts for towns downstream of the Brightwater dam", help: "public", queue: { "linux-x64": 2 }, donors: 12, oldest: "9 minutes", mins: 31, job: { "linux-x64": "build / integration" } },
-  "goodrunner-dev/good-runner": { about: "This project: the runner, the agent and these pages", help: "public", queue: { "linux-arm64": 1, "linux-x64": 1 }, donors: 9, oldest: "4 minutes", mins: 12, job: { "linux-arm64": "path / engine", "linux-x64": "path / agent" } },
+  "good-runner-ci/good-runner": { about: "This project: the runner, the agent and these pages", help: "public", queue: { "linux-arm64": 1, "linux-x64": 1 }, donors: 9, oldest: "4 minutes", mins: 12, job: { "linux-arm64": "path / engine", "linux-x64": "path / agent" } },
   "kerbline/routes": { about: "Wheelchair routing from surveyed kerb heights and ramps", help: "public", queue: { "linux-x64": 5, "macos-arm64": 2 }, donors: 4, oldest: "3 hours", mins: 48, job: { "linux-x64": "nightly / graph-build", "macos-arm64": "app / build" } },
   "old-quarry/members": { about: "Member records for the Old Quarry housing co-op", private: true, help: "approved", queue: { "linux-arm64": 1 }, donors: 2, oldest: "1 hour", mins: 8, invitedBy: "wren-holloway", job: { "linux-arm64": "ci / test" } },
   "eastgate/intake": { about: "Appointment intake for a volunteer eye clinic", private: true, help: "approved", queue: { "linux-x64": 2 }, donors: 1, oldest: "2 hours", mins: 11, invitedBy: "dr-okonjo", job: { "linux-x64": "ci / test" } },
@@ -42,7 +42,7 @@ const MACHINES = {
     slots: 1, useCpus: 4, useMem: 8, useDisk: 40,
     fp: "4f1c 9a02 e7b3 58d1 0c6e 72fa 9b14 d3e8 a5c0 1f97 6be2 480d c39a 05f6 7e21 b84c",
     running: [{ repo: "iyilang/iyi", job: "ci / test (linux-arm64)", run: "18274650193", mins: 11 }],
-    hours: "all", macos: false, approved: ["iyilang/iyi", "goodrunner-dev/good-runner"],
+    hours: "all", macos: false, approved: ["iyilang/iyi", "good-runner-ci/good-runner"],
   },
   "garage-tower": {
     os: "Ubuntu 24.04", platform: "linux-x64", cpus: 16, mem: 64, disk: 900,
@@ -112,7 +112,7 @@ const RUNS = [
   { id: 4, end: "12:46", at: 21.4, dur: 0.83, repo: "iyilang/iyi", job: "ci / compiler", run: "18273902216", machine: "coat-closet", reason: "stopped", result: "cancelled" },
   { id: 5, end: "11:20", at: 19.6, dur: 1.2, repo: "kerbline/routes", job: "nightly / graph-build", run: "18272855301", machine: "coat-closet", reason: "completed", result: "success" },
   { id: 6, end: "09:52", at: 19.28, dur: 0.05, repo: "kerbline/routes", job: "ci / lint", run: "18271990874", machine: "loft-nuc", reason: "no_job", result: "" },
-  { id: 7, end: "06:40", at: 14.9, dur: 1.2, repo: "goodrunner-dev/good-runner", job: "path / engine", run: "18270136692", machine: "shelf-mini", reason: "completed", result: "success" },
+  { id: 7, end: "06:40", at: 14.9, dur: 1.2, repo: "good-runner-ci/good-runner", job: "path / engine", run: "18270136692", machine: "shelf-mini", reason: "completed", result: "success" },
   { id: 8, end: "04:12", at: 11.3, dur: 2.4, repo: "kerbline/routes", job: "nightly / elevation", run: "18269004417", machine: "garage-tower", reason: "completed", result: "success" },
   { id: 9, end: "02:55", at: 10.6, dur: 1.8, repo: "iyilang/iyi", job: "nightly / fuzz", run: "18268431950", machine: "coat-closet", reason: "completed", result: "success" },
   { id: 10, end: "00:37", at: 8.4, dur: 1.7, repo: "iyilang/iyi", job: "ci / test (linux-arm64)", run: "18267220583", machine: "shelf-mini", reason: "completed", result: "success" },
