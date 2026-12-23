@@ -33,6 +33,9 @@ case "$(uname -s)" in
       sleep 1
     done
     printf '%s\n' "$status" >&2
+    for log in "$work/home/.local/state/good-runner/agent.out" "$work/home/.local/state/good-runner/agent.err"; do
+      if [ -f "$log" ]; then cat "$log" >&2; fi
+    done
     echo 'Launch daemon did not start.' >&2
     exit 1
     ;;

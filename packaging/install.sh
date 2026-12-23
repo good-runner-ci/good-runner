@@ -58,6 +58,8 @@ EOF
 <key>UserName</key><string>$user</string>
 <key>EnvironmentVariables</key><dict><key>HOME</key><string>$HOME</string><key>PATH</key><string>$PATH</string></dict>
 <key>ProgramArguments</key><array><string>$bin/good-runner</string><string>run</string><string>--state</string><string>$state</string></array>
+<key>StandardOutPath</key><string>$HOME/.local/state/good-runner/agent.out</string>
+<key>StandardErrorPath</key><string>$HOME/.local/state/good-runner/agent.err</string>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 </dict></plist>
 EOF
