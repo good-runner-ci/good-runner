@@ -1,2 +1,155 @@
-# good-runner
-Donate idle hardware as GitHub Actions runners for the projects you care about. Written in iyi.
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="brand/logo-dark.svg">
+  <img src="brand/logo-light.svg" alt="good-runner" width="420">
+</picture>
+</p>
+
+**Run GitHub Actions jobs on your own machines, or on machines other people donate.**
+
+![A small desktop computer sitting idle on a bookshelf between old books, a jar of screws and a lamp](brand/banner.png)
+
+A good computer can spend most of its day doing nothing, while an open-source project waits in a queue for a runner. good-runner connects the two. A donor picks the repos their machine helps. A maintainer changes one line in a workflow. The job runs on the donor's machine, in a VM that is thrown away afterwards, and GitHub shows it like any other run.
+
+> [!IMPORTANT]
+> **You can't use good-runner yet.** The hosted service isn't running, the GitHub App isn't available, and there is no release to install. The parts below are built and tested one at a time, but no job has gone the whole way from a repo to a donor's machine and back.
+
+## How a job travels
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/job-path-dark.svg">
+  <img src="docs/images/job-path-light.svg" alt="GitHub tells the coordinator a job is queued. The coordinator picks a machine and gives it one job. On the donated machine, the engine runs the steps in a throwaway VM and sends the steps, logs and result straight to GitHub." width="880">
+</picture>
+
+1. GitHub tells the **coordinator**, a small hosted service, that a job is waiting.
+2. The coordinator finds an idle machine whose owner chose that repo, and gives it that one job. The **agent** on the machine starts a fresh VM.
+3. The **engine** inside the VM talks to GitHub directly: it fetches the job, runs the steps, and streams the logs back. The coordinator never sees your code, logs or secrets.
+
+When the job ends, the VM is destroyed. The engine is written from scratch in [iyi](https://iyi.dev). It isn't a wrapper around GitHub's own runner.
+
+## Asking for a machine
+
+A workflow asks for a donated machine through its `runs-on` label:
+
+```yaml
+jobs:
+  test:
+    runs-on: good-runner/linux-arm64/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+```
+
+The label always has the same shape:
+
+```text
+good-runner/<os>-<arch>/<run_id>[/<name>]
+```
+
+| Part | What to write |
+|---|---|
+| `<os>` | `linux`, `macos` or `windows` |
+| `<arch>` | `x64` or `arm64` |
+| `<run_id>` | `${{ github.run_id }}`, always. GitHub gives a runner any waiting job with a matching label, so this is what ties a machine to your run. A label without it is ignored |
+| `<name>` | Optional. Use it to tell jobs in the same run apart |
+
+## Whose machine, whose repo
+
+**If you donate a machine,** you choose the repos it works for and put them in order. It takes a job from the first repo that has one waiting, then moves down the list. You can pause it, or set the hours it works.
+
+**If you maintain a public repo,** nobody's machine gets your jobs until you say so. You can approve machines one at a time, or turn on public help, which lets any donor who picks your repo run its jobs. Turning it on means accepting the risks below first.
+
+**If you maintain a private repo,** public help isn't offered. Only machines you have approved get its jobs, and the repo is never listed or searchable.
+
+## Platforms
+
+The aim is for every kind of machine to run jobs for its own system, and Linux jobs as well. This is what the code on `main` does today:
+
+| Label | Donor's machine | Where the job runs | State |
+|---|---|---|---|
+| `linux-arm64` | Mac with Apple silicon, macOS 26 or later | Linux VM, through Apple's `container` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51092408166) |
+| `macos-arm64` | Mac with Apple silicon | Directly on the Mac, with no sandbox | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159680772) |
+| `windows-x64` | Windows PC | Directly on Windows, with no sandbox | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159898705) |
+| `linux-x64` | Linux PC with KVM | Linux VM, through Firecracker | **In progress** in [#30](https://github.com/good-runner-ci/good-runner/pull/30) |
+| `linux-x64` | Windows Pro PC | Linux VM, through Hyper-V | Planned |
+| `macos-arm64` | Mac with Apple silicon | macOS VM | Planned |
+| `windows-x64` | Windows Pro PC | Windows container, isolated by Hyper-V | Planned |
+
+A machine only runs jobs without a sandbox if its owner turns that on.
+
+### What the engine can run
+
+| Works | Not yet |
+|---|---|
+| JavaScript actions, such as `actions/checkout`, with their pre and post steps | Composite and local actions, `hashFiles()` |
+| `run` steps in `bash`, `sh`, `pwsh`, `powershell` and `cmd` | Caches, artifacts and OIDC tokens |
+| Expressions, step outputs, environment files, secret masking | Job containers, service containers and Docker actions |
+
+[#34](https://github.com/good-runner-ci/good-runner/pull/34), now in review, adds composite and local actions, `hashFiles()`, caches, artifacts and OIDC tokens. When a job needs something the engine doesn't support, the step fails and says what is missing. It is never skipped quietly.
+
+## Who can see what
+
+Running someone else's code, or running your code on someone else's machine, takes trust. good-runner makes some of that trust unnecessary. It can't remove the rest.
+
+**If you donate a machine,** treat every job as hostile. In a sandbox, good-runner does.
+
+- The VM has no network card. Its traffic goes through the agent, which allows only ports 80 and 443 on public internet addresses. It refuses your home network and the machine itself.
+- A job is stopped after 1 hour, or 6 hours where the maintainer has approved your machine.
+- Jobs still use your internet connection, so they can see your public IP address.
+- On a Mac, a job's disk use isn't capped yet, so a bad job could fill your disk.
+- Without a sandbox, a job can do anything your user account can.
+
+**If you maintain a repo,** remember that the machine belongs to someone else.
+
+> [!WARNING]
+> The machine's owner can read everything a job is given: your code, its `GITHUB_TOKEN` and its secrets. They can fake a passing result or poison a cache, and good-runner can't detect it. Don't build releases, deploy, or use signing keys on a donated machine.
+
+Two more things to know. The GitHub App needs permission to administer a repo, because GitHub requires that to add a runner, and that permission allows far more than adding runners. And iyi's encryption code has not had an independent review.
+
+The [threat table in the specification](docs/spec.md#5-trust-boundaries-and-abuse-cases) lists each risk, what controls it, and what remains.
+
+## Build and test
+
+You need [iyi 0.22.0](https://github.com/iyilang/iyi/releases/tag/v0.22.0), which has builds for macOS on Apple silicon, Linux x64 and Windows x64.
+
+```sh
+git clone https://github.com/good-runner-ci/good-runner.git
+cd good-runner
+iyi mod tidy --check
+iyi test
+```
+
+The first `iyi` command also fetches the dependencies. Tests that need Postgres are skipped unless `DATABASE_URL` is set.
+
+There are three programs:
+
+```sh
+iyi build cmd/good_runner/main.iyi -o /tmp/good-runner   # the agent on a donor's machine
+iyi build cmd/gr_engine/main.iyi -o /tmp/gr-engine       # the engine that runs a job
+iyi build cmd/coordinator/main.iyi -o /tmp/coordinator   # the hosted service
+```
+
+`/tmp/good-runner --help` lists the agent's commands. It has no service to enrol with yet.
+
+Before sending a change, check its formatting:
+
+```sh
+iyi fmt --check wire sandbox engine agent cmd coordinator
+```
+
+[PATH.md](PATH.md) explains how maintainers run a real GitHub job through the engine.
+
+## Find your way around
+
+| Folder | What's in it |
+|---|---|
+| [`engine/`](engine) | Speaks GitHub's runner protocol and runs the steps |
+| [`agent/`](agent) | Enrols a machine, takes jobs, and starts and destroys sandboxes |
+| [`sandbox/`](sandbox), [`guest/`](guest) | The sandboxes, and the rules for what a job can reach |
+| [`coordinator/`](coordinator) | The web pages, GitHub App and scheduler |
+| [`wire/`](wire) | The label and the messages the parts send each other |
+| [`docs/`](docs) | The [specification](docs/spec.md) and a [clickable mock of the site](docs/mocks) |
+
+## Licence
+
+[Apache License 2.0](LICENSE)
