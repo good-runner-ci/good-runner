@@ -55,6 +55,8 @@ jobs:
         with:
           scope: installer-${{ matrix.os }}
       - name: Install and register service
+        # Service registration requires sudo, which Stoop's sandbox prevents.
+        shell: bash
         run: packaging/test-service.sh
 
   service-windows:
@@ -84,4 +86,6 @@ jobs:
         with:
           scope: installer-windows
       - name: Install and register startup task
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/test-service.ps1
+        # Task Scheduler registration needs the runner's elevated context.
+        shell: pwsh
+        run: ./packaging/test-service.ps1

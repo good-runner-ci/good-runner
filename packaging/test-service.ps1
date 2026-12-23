@@ -15,8 +15,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Engine build failed.' }
     } finally { Pop-Location }
     Copy-Item (Join-Path $PSScriptRoot 'install.ps1') $package
-    Set-Content -NoNewline (Join-Path $package 'images.manifest') 'unused'
-    Set-Content -NoNewline (Join-Path $package 'images.manifest.sig') 'unused'
+    & node (Join-Path $PSScriptRoot 'test-manifest.js') $package
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to create signed manifest.' }
     $state = @{ version=1; coordinator_url='http://127.0.0.1:1'; machine_id='test'; machine_name='test'; seed_b64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('0123456789abcdef0123456789abcdef')); seq=0; active_leases=@(); pending_reports=@() } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText((Join-Path $env:LOCALAPPDATA 'good-runner\state.json'), $state)
     & (Join-Path $package 'install.ps1')
