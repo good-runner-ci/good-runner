@@ -15,9 +15,9 @@ jobs:
       matrix:
         include:
           - { platform: linux-x64, runner: ubuntu-24.04, windows: false }
-          - { platform: linux-arm64, runner: ubuntu-24.04-arm, windows: false }
+          - { platform: linux-arm64, runner: ubuntu-24.04, windows: false }
           - { platform: macos-arm64, runner: macos-15, windows: false }
-          - { platform: macos-x64, runner: macos-15-intel, windows: false }
+          - { platform: macos-x64, runner: macos-15, windows: false }
           - { platform: windows-x64, runner: windows-2022, windows: true }
     runs-on: ${{ matrix.runner }}
     env:
@@ -48,6 +48,10 @@ jobs:
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           node -e 'const fs=require("fs"), p="agent/sysinfo.iyi", s=fs.readFileSync(p,"utf8"), re=/^pub AGENT_VERSION = "[^"]+"$/m; if(!re.test(s)) throw Error("version declaration missing"); fs.writeFileSync(p,s.replace(re, `pub AGENT_VERSION = "${process.env.GITHUB_REF_NAME.slice(1)}"`))'
+      - name: Install Linux cross linker
+        if: ${{ matrix.platform == 'linux-arm64' }}
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
       - name: Fetch dependencies
         shell: bash
         run: iyi mod tidy --check
@@ -60,8 +64,24 @@ jobs:
           mkdir -p out
           suffix=''
           if [[ '${{ matrix.windows }}' == 'true' ]]; then suffix='.exe'; fi
-          iyi build cmd/good_runner/main.iyi -o "out/good-runner-${{ matrix.platform }}${suffix}" --no-color
-          iyi build cmd/gr_engine/main.iyi -o "out/gr-engine-${{ matrix.platform }}${suffix}" --no-color
+          for program in good_runner gr_engine; do
+            artifact="good-runner"
+            if [[ "$program" == gr_engine ]]; then artifact="gr-engine"; fi
+            output="out/${artifact}-${{ matrix.platform }}${suffix}"
+            case '${{ matrix.platform }}' in
+              linux-arm64)
+                iyi build --cross-compile --target aarch64-linux-gnu "cmd/$program/main.iyi" -o "$output" --no-color
+                aarch64-linux-gnu-gcc "$output.o" -o "$output" -lm -lpthread -ldl
+                ;;
+              macos-x64)
+                iyi build --cross-compile --target x86_64-apple-darwin "cmd/$program/main.iyi" -o "$output" --no-color
+                clang -target x86_64-apple-darwin "$output.o" -o "$output" -lm -lpthread
+                ;;
+              *)
+                iyi build "cmd/$program/main.iyi" -o "$output" --no-color
+                ;;
+            esac
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
@@ -96,17 +116,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PROJECT: ${{ vars.GCP_PROJECT_ID }}
           REGION: ${{ vars.GCP_REGION }}
+          ARM64_IMAGE: ${{ vars.LINUX_ARM64_IMAGE }}
+          X64_IMAGE: ${{ vars.LINUX_X64_IMAGE }}
         run: |
           set -euo pipefail
           : "${PROJECT:?GCP_PROJECT_ID is required}" "${REGION:?GCP_REGION is required}"
           repo=${GITHUB_REPOSITORY,,}
           image="ghcr.io/${repo}-job"
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           : > out/images.manifest
-          for arch in amd64 arm64; do
-            digest=$(docker manifest inspect -v "$image:${GITHUB_SHA}-${arch}" | jq -er 'if type == "array" then .[0].Descriptor.digest else .Descriptor.digest end')
+          for ref in "$X64_IMAGE" "$ARM64_IMAGE"; do
+            [[ "$ref" == "$image"@sha256:* ]]
+            digest=${ref#"$image"@}
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            printf '%s@%s\n' "$image" "$digest" >> out/images.manifest
+            printf '%s\n' "$ref" >> out/images.manifest
           done
           sign() {
             gcloud kms asymmetric-sign --project="$PROJECT" --location="$REGION" --keyring=good-runner --key=release-ed25519 --version=1 --input-file="$1" --signature-file="$2" --quiet
@@ -143,4 +165,4 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease
