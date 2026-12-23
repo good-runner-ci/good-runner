@@ -1,0 +1,330 @@
+# Linux jobs on Windows: a Hyper-V Linux VM per lease, with no network card.
+# The guest engine listens on vsock port 1024, which Hyper-V exposes to the host
+# as the hvsock service 00000400-facb-11e6-bd58-64006a7986d3.
+@[Unsafe("builds a SOCKADDR_HV and hands the connected Winsock handle to IyiSocket")]
+module sandbox/hyperv
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/path::{Path}
+import std/process::{Process, ProcessError, ProcessResult}
+import std/random::{Random}
+import std/slice::{Bytes}
+import std/socket::{IyiSocket, SocketError}
+import std/text
+import agent/update::{ReleaseError, release_file_sha256, verify_release_signature}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+
+pub HVSOCK_SERVICE = "00000400-facb-11e6-bd58-64006a7986d3"
+pub HYPERV_MARKER  = "goodrunner.dev/linux-x64-hyperv@sha256:"
+pub VM_PREFIX      = "grhv-"
+
+private CREATE_VM = <<-'PS'
+  $ErrorActionPreference = 'Stop'
+  $disk = Join-Path $env:GR_DIR 'disk.vhdx'
+  New-VHD -Differencing -ParentPath $env:GR_BASE -Path $disk | Out-Null
+  New-VM -Name $env:GR_VM -Generation 2 -MemoryStartupBytes ([int64]$env:GR_MEMORY_MB * 1MB) -VHDPath $disk -Path $env:GR_DIR | Out-Null
+  Set-VMFirmware -VMName $env:GR_VM -EnableSecureBoot Off
+  Set-VMProcessor -VMName $env:GR_VM -Count ([int]$env:GR_CPUS)
+  Set-VM -Name $env:GR_VM -StaticMemory -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -AutomaticStartAction Nothing -AutomaticStopAction TurnOff -Notes $env:GR_LEASE
+  Get-VMNetworkAdapter -VMName $env:GR_VM | Remove-VMNetworkAdapter
+  if (@(Get-VMNetworkAdapter -VMName $env:GR_VM).Count -ne 0) { throw 'the VM still has a network card' }
+  Start-VM -Name $env:GR_VM
+  (Get-VM -Name $env:GR_VM).Id.Guid
+  PS
+
+private REMOVE_VM = <<-'PS'
+  $ErrorActionPreference = 'Stop'
+  $vm = Get-VM -Name $env:GR_VM -ErrorAction SilentlyContinue
+  if ($vm) {
+    if ($vm.State -ne 'Off') { Stop-VM -Name $env:GR_VM -TurnOff -Force }
+    Remove-VM -Name $env:GR_VM -Force
+  }
+  if (Test-Path -LiteralPath $env:GR_DIR) { Remove-Item -LiteralPath $env:GR_DIR -Recurse -Force }
+  PS
+
+private LIST_VMS = "$ErrorActionPreference = 'Stop'; Get-VM | Where-Object { $_.Name.StartsWith('grhv-') } | ForEach-Object { '{0} {1}' -f $_.Name, $_.Notes }"
+private VM_STATE = "$ErrorActionPreference = 'Stop'; (Get-VM -Name $env:GR_VM).State"
+private CAN_RUN  = <<-'PS'
+$ErrorActionPreference = 'Stop'
+Get-VM | Out-Null
+Get-Command New-VHD | Out-Null
+# Forward slashes: `iyi fmt` drops backslashes from heredocs.
+if (-not (Test-Path "HKLM:/SOFTWARE/Microsoft/Windows NT/CurrentVersion/Virtualization/GuestCommunicationServices/00000400-facb-11e6-bd58-64006a7986d3")) { throw 'the good-runner hvsock service is not registered' }
+PS
+
+private def powershell(script : String, env : Hash(String, String)) : String | SandboxError
+  res = Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], env: env)
+  case res
+  in ProcessResult
+    return res.stdout if res.success?
+    SandboxError.new(res.stderr.strip)
+  in Cancelled
+    SandboxError.new("powershell cancelled")
+  in ProcessError
+    SandboxError.new("powershell unavailable: #{res.message}")
+  end
+end
+
+# The GUID's bytes in Windows struct order: three little-endian fields, then eight bytes.
+pub def guid_bytes(text : String) : Array(UInt8)?
+  hex = [] of UInt8
+  i = 0
+  while i < text.bytesize
+    c = text.byte_at(i)
+    i = i + 1
+    next if c == 45_u8
+    v = hex_value(c)
+    return nil if v < 0
+    hex << v.to_u8
+  end
+  return nil unless hex.size == 32
+  raw = [] of UInt8
+  j = 0
+  while j < 32
+    raw << ((hex[j] << 4) | hex[j + 1])
+    j = j + 2
+  end
+  [raw[3], raw[2], raw[1], raw[0], raw[5], raw[4], raw[7], raw[6], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]]
+end
+
+private def hex_value(c : UInt8) : Int32
+  return (c - 48_u8).to_i32 if c >= 48_u8 && c <= 57_u8
+  return (c - 87_u8).to_i32 if c >= 97_u8 && c <= 102_u8
+  return (c - 55_u8).to_i32 if c >= 65_u8 && c <= 70_u8
+  -1
+end
+
+{% if flag?(:win32) %}
+  @[Link("ws2_32")]
+  lib LibHvSock
+    fun socket(af : Int32, kind : Int32, protocol : Int32) : UInt64
+    fun connect(s : UInt64, name : Void*, namelen : Int32) : Int32
+    fun setsockopt(s : UInt64, level : Int32, optname : Int32, optval : Void*, optlen : Int32) : Int32
+    fun closesocket(s : UInt64) : Int32
+    fun WSAGetLastError : Int32
+  end
+
+  # A blocking connect with a short bound: hvsock is a local call, and a guest
+  # that is not listening yet refuses at once.
+  private def connect_hvsock(vm_id : String) : IyiSocket | Cancelled | SocketError
+    vm = guid_bytes(vm_id)
+    service = guid_bytes(HVSOCK_SERVICE)
+    return SocketError.new("parse VM id", 22) if vm.nil? || service.nil?
+    addr = Pointer(UInt8).malloc(36_u64)
+    addr[0] = 34_u8 # AF_HYPERV
+    16.times do |i|
+      addr[4 + i] = vm[i]
+      addr[20 + i] = service[i]
+    end
+    IyiSocket.__sys_winsock
+    s = LibHvSock.socket(34, 1, 1)
+    return SocketError.new("create an hvsock socket", LibHvSock.WSAGetLastError) if s == 0xffffffffffffffff_u64
+    timeout = 2000_u32
+    _ = LibHvSock.setsockopt(s, 1, 1, pointerof(timeout).as(Void*), 4)
+    if LibHvSock.connect(s, addr.as(Void*), 36) != 0
+      code = LibHvSock.WSAGetLastError
+      _ = LibHvSock.closesocket(s)
+      return SocketError.new("connect to the guest", code)
+    end
+    fd = IyiSocket.__sys_made(s)
+    IyiSocket.__sys_set_nonblock(fd)
+    # Marked AF_UNIX so no TCP option is ever applied to it.
+    IyiSocket.new(fd, IyiSocket::AF_UNIX)
+  end
+{% end %}
+
+pub class HyperVSandbox
+  getter vm_name : String
+  getter vm_id : String
+
+  def initialize(@vm_name : String, @vm_id : String, @directory : String)
+    @destroyed = false
+  end
+end
+
+impl Sandbox for HyperVSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    return SocketError.new("dial sandbox", 2) if @destroyed
+    {% if flag?(:win32) %}
+      connect_hvsock(@vm_id)
+    {% else %}
+      SocketError.new("Hyper-V requires Windows", 2)
+    {% end %}
+  end
+
+  def running? : Bool
+    return false if @destroyed
+    state = powershell(VM_STATE, {"GR_VM" => @vm_name})
+    state.is_a?(String) && state.strip == "Running"
+  end
+
+  def destroy : Nil | SandboxError
+    return nil if @destroyed
+    removed = powershell(REMOVE_VM, {"GR_VM" => @vm_name, "GR_DIR" => @directory})
+    return removed if removed.is_a?(SandboxError)
+    @destroyed = true
+    nil
+  end
+end
+
+# Installs a release-built base disk once its digest is the one a signed manifest names.
+pub def install_hyperv_image(public_key : String, manifest : String, signature : String, vhdx : String, state_dir : String) : Nil | SandboxError
+  refused = verify_release_signature(public_key, "good-runner-images-v1\n#{manifest}", signature.strip)
+  return SandboxError.new(refused.message) if refused.is_a?(ReleaseError)
+  expected = hyperv_digest(manifest)
+  return SandboxError.new("this release names no Hyper-V guest") if expected.empty?
+  actual = release_file_sha256(vhdx)
+  return SandboxError.new(actual.message) if actual.is_a?(ReleaseError)
+  return SandboxError.new("the Hyper-V disk does not match the signed manifest") unless actual == expected
+  Dir.mkdir_p(state_dir)
+  File.rename(vhdx, "#{state_dir}/base.vhdx")
+  return SandboxError.new("cannot record the installed guest") if File.write?("#{state_dir}/installed", "#{expected}\n").is_a?(Error)
+  nil
+end
+
+private FETCH_DISK = <<-'PS'
+  $ErrorActionPreference = 'Stop'
+  $ProgressPreference = 'SilentlyContinue'
+  $packed = Join-Path $env:GR_DIR 'base.vhdx.gz'
+  curl.exe -fsSL --retry 3 -o $packed $env:GR_URL
+  if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+  $in = [IO.File]::OpenRead($packed)
+  $gz = [IO.Compression.GZipStream]::new($in, [IO.Compression.CompressionMode]::Decompress)
+  $out = [IO.File]::Create((Join-Path $env:GR_DIR 'download.vhdx'))
+  $gz.CopyTo($out, 4MB); $out.Close(); $gz.Close(); $in.Close()
+  Remove-Item -LiteralPath $packed -Force
+  PS
+
+# Downloads the disk this release names and installs it after checking it.
+pub def pull_hyperv_image(public_key : String, manifest_dir : String, base_url : String, state_dir : String) : Nil | SandboxError
+  manifest = File.read?("#{manifest_dir}/images.manifest")
+  signature = File.read?("#{manifest_dir}/images.manifest.sig")
+  unless manifest.is_a?(String) && signature.is_a?(String)
+    return SandboxError.new("no signed image manifest beside the agent")
+  end
+  expected = hyperv_digest(manifest)
+  return SandboxError.new("this release names no Hyper-V guest") if expected.empty?
+  return nil if hyperv_installed(state_dir) == expected
+  Dir.mkdir_p(state_dir)
+  fetched = powershell(FETCH_DISK, {"GR_DIR" => state_dir, "GR_URL" => "#{base_url}/linux-x64-hyperv.vhdx.gz"})
+  return fetched if fetched.is_a?(SandboxError)
+  install_hyperv_image(public_key, manifest, signature, "#{state_dir}/download.vhdx", state_dir)
+end
+
+pub def hyperv_digest(manifest : String) : String
+  manifest.each_line do |line|
+    if line.starts_with?(HYPERV_MARKER)
+      digest = line[HYPERV_MARKER.bytesize, line.bytesize - HYPERV_MARKER.bytesize].strip
+      return digest if digest.bytesize == 64 && all_hex?(digest)
+    end
+  end
+  ""
+end
+
+private def all_hex?(text : String) : Bool
+  i = 0
+  while i < text.bytesize
+    return false if hex_value(text.byte_at(i)) < 0
+    i = i + 1
+  end
+  true
+end
+
+pub def hyperv_installed(state_dir : String) : String
+  text = File.read?("#{state_dir}/installed")
+  text.is_a?(String) && File.exists?("#{state_dir}/base.vhdx") ? text.strip : ""
+end
+
+# The VM name for a lease: Hyper-V names are free text, so keep only safe bytes.
+pub def vm_name(lease_id : String, suffix : String) : String
+  b = String::Builder.new
+  b << VM_PREFIX
+  i = 0
+  while i < lease_id.bytesize && i < 40
+    c = lease_id.byte_at(i)
+    keep = (c >= 48_u8 && c <= 57_u8) || (c >= 65_u8 && c <= 90_u8) || (c >= 97_u8 && c <= 122_u8) || c == 45_u8 || c == 95_u8
+    b.write_byte(keep ? c : 45_u8)
+    i = i + 1
+  end
+  b << "-" << suffix
+  b.to_s
+end
+
+# Lines of "name lease" for VMs this driver made that no live lease owns.
+pub def hyperv_reap_targets(listing : String, live : Array(String)) : Array(String)
+  targets = [] of String
+  listing.each_line do |line|
+    fields = line.strip.split(' ')
+    next unless fields.size == 2 && fields[0].starts_with?(VM_PREFIX)
+    targets << fields[0] unless fields[1].empty? || live.includes?(fields[1])
+  end
+  targets
+end
+
+pub struct HyperVDriver
+  # *ready* remembers that this account can manage VMs, since asking costs a
+  # PowerShell start on every sync.
+  def initialize(@state_dir : String, @expected : String)
+    @ready = [] of Bool
+  end
+end
+
+impl Driver for HyperVDriver
+  def name : String
+    "hyperv"
+  end
+
+  def probe : Array(String) | SandboxError
+    {% unless flag?(:win32) %}
+      return [] of String
+    {% else %}
+      return [] of String if @expected.empty?
+      installed = hyperv_installed(@state_dir)
+      return [] of String if installed.empty?
+      return SandboxError.new("Linux guest out of date; run: good-runner hyperv-image pull") unless installed == @expected
+      if @ready.empty?
+        checked = powershell(CAN_RUN, {} of String => String)
+        return checked if checked.is_a?(SandboxError)
+        @ready << true
+      end
+      ["linux-x64"]
+    {% end %}
+  end
+
+  def start(spec : Spec) : Sandbox | SandboxError
+    unless spec.os == "linux" && spec.arch == "x64" && spec.isolation == "vm" && !spec.lease_id.empty?
+      return SandboxError.new("hyperv supports only linux-x64 vm leases")
+    end
+    return SandboxError.new("no Linux guest installed") if hyperv_installed(@state_dir).empty?
+    name = vm_name(spec.lease_id, Random::Secure.hex(3))
+    directory = Path[@state_dir, "vms", name].to_s
+    Dir.mkdir_p(directory)
+    cpus = spec.limits.cpus > 0 ? spec.limits.cpus : 2
+    memory = spec.limits.memory_mb > 0 ? spec.limits.memory_mb : 4096
+    env = {"GR_VM" => name, "GR_DIR" => directory, "GR_BASE" => Path[@state_dir, "base.vhdx"].to_s, "GR_CPUS" => cpus.to_s, "GR_MEMORY_MB" => memory.to_s, "GR_LEASE" => spec.lease_id}
+    made = powershell(CREATE_VM, env)
+    if made.is_a?(SandboxError)
+      _ = powershell(REMOVE_VM, {"GR_VM" => name, "GR_DIR" => directory})
+      return made
+    end
+    HyperVSandbox.new(name, made.strip, directory)
+  end
+
+  def reap(live : Array(String)) : Int32 | SandboxError
+    {% unless flag?(:win32) %}
+      return 0
+    {% else %}
+      return 0 if hyperv_installed(@state_dir).empty?
+      listing = powershell(LIST_VMS, {} of String => String)
+      return listing if listing.is_a?(SandboxError)
+      reaped = 0
+      hyperv_reap_targets(listing, live).each do |name|
+        removed = powershell(REMOVE_VM, {"GR_VM" => name, "GR_DIR" => Path[@state_dir, "vms", name].to_s})
+        return removed if removed.is_a?(SandboxError)
+        reaped = reaped + 1
+      end
+      reaped
+    {% end %}
+  end
+end
