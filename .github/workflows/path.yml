@@ -224,7 +224,7 @@ jobs:
           echo "curl=https-ok"
           git ls-remote https://github.com/good-runner-ci/good-runner.git HEAD
           echo "git=https-ok"
-          swift -e 'import Foundation; import Dispatch; let done = DispatchSemaphore(value: 0); var ok = false; URLSession.shared.dataTask(with: URL(string: "https://github.com/")!) { _, response, error in ok = error == nil && (response as? HTTPURLResponse)?.statusCode == 200; done.signal() }.resume(); if done.wait(timeout: .now() + 30) == .timedOut || !ok { exit(1) }'
+          swift -e 'import Foundation; import Dispatch; let done = DispatchSemaphore(value: 0); var ok = false; URLSession.shared.dataTask(with: URL(string: "https://github.com/")!) { _, response, error in if let error = error as NSError? { print("urlsession_error_domain=\(error.domain) code=\(error.code)") }; if let response = response as? HTTPURLResponse { print("urlsession_status=\(response.statusCode)"); ok = response.statusCode == 200 }; done.signal() }.resume(); if done.wait(timeout: .now() + 30) == .timedOut { print("urlsession_timeout"); exit(1) }; if !ok { exit(1) }'
           echo "urlsession=https-ok"
           softwareupdate -l
           echo "softwareupdate=list-ok"
