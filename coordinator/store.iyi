@@ -1380,11 +1380,17 @@ private def pick_isolation(offers_json : String, os : String, arch : String, bar
   nil
 end
 
+# A report's detail is the end reason, optionally followed by ": " and the
+# agent's own explanation. Only the reason decides the lease's outcome.
 private def normalize_end_reason(detail : String?) : String
   return "completed" if detail.nil? || detail.empty?
-  case detail
+  key = detail
+  if at = detail.index(": ")
+    key = detail[0, at]
+  end
+  case key
   when "completed", "no_job", "expired", "stopped", "machine_lost", "driver_error", "refused_version"
-    detail
+    key
   else
     "driver_error"
   end
