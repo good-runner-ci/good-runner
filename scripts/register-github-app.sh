@@ -38,8 +38,8 @@ if [[ -n "$key_versions" && ( "$key_versions" == *$'\n'* || ( "$key_versions" !=
 fi
 webhook_version="$(secret_version good-runner-github-app-webhook-secret)"
 client_version="$(secret_version good-runner-github-app-client-secret)"
-app_id="$(variable GITHUB_APP_ID)"
-client_id="$(variable GITHUB_APP_CLIENT_ID)"
+app_id="$(variable GH_APP_ID)"
+client_id="$(variable GH_APP_CLIENT_ID)"
 
 if [[ -n "$app_id$client_id$webhook_version$client_version$key_version" ]]; then
   if [[ -z "$app_id" || -z "$client_id" || -z "$webhook_version" || -z "$client_version" || -z "$key_version" ]]; then
@@ -50,7 +50,7 @@ if [[ -n "$app_id$client_id$webhook_version$client_version$key_version" ]]; then
   existing_id="$(printf '%s' "$existing_app" | jq -r '.id')"
   existing_owner="$(printf '%s' "$existing_app" | jq -r '.owner.login')"
   if [[ "$existing_id" != "$app_id" || "$existing_owner" != good-runner-ci ]]; then
-    echo 'The existing GitHub App does not match GITHUB_APP_ID and owner good-runner-ci. Restore the matching App and credentials before continuing.' >&2
+    echo 'The existing GitHub App does not match GH_APP_ID and owner good-runner-ci. Restore the matching App and credentials before continuing.' >&2
     exit 1
   fi
   state="$(gcloud kms keys versions describe 1 --project="$project" --location="$region" --keyring=good-runner --key=github-app-rsa --format='value(state)')"
@@ -109,8 +109,9 @@ else
     sleep 2
   done
   if [[ "$ready" != true ]]; then echo 'KMS key version did not become enabled.' >&2; exit 1; fi
-  gh variable set GITHUB_APP_ID --repo "$repo" --body "$app_id"
-  gh variable set GITHUB_APP_CLIENT_ID --repo "$repo" --body "$client_id"
+  # GitHub refuses variable names that start with GITHUB_.
+  gh variable set GH_APP_ID --repo "$repo" --body "$app_id"
+  gh variable set GH_APP_CLIENT_ID --repo "$repo" --body "$client_id"
 fi
 
 for secret in db-password session-secret; do
