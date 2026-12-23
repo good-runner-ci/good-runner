@@ -14,9 +14,9 @@ import std/socket::{IyiSocket, SocketError}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 
 {% if flag?(:darwin) %}
-lib LibVzPeer
-  fun getsockopt(fd : Int32, level : Int32, optname : Int32, value : Void*, len : UInt32*) : Int32
-end
+  lib LibVzPeer
+    fun getsockopt(fd : Int32, level : Int32, optname : Int32, value : Void*, len : UInt32*) : Int32
+  end
 {% end %}
 
 def vz_helper_peer?(socket : IyiSocket, child : ChildProcess) : Bool
