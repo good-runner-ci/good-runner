@@ -14,4 +14,13 @@ RUN function Get-Pinned($url, $sha, $out) { Invoke-WebRequest -UseBasicParsing -
     Remove-Item C:\node.zip, C:\pwsh.zip, C:\git.exe; `
     [Environment]::SetEnvironmentVariable('Path', 'C:\pwsh;C:\node;C:\Git\cmd;C:\Git\bin;' + [Environment]::GetEnvironmentVariable('Path', 'Machine'), 'Machine')
 
+# A container fetches root certificates on demand, which the engine's own TLS does
+# not trigger, so install Microsoft's current set now while the build has network.
+RUN certutil -generateSSTFromWU C:\roots.sst; if ($LASTEXITCODE) { throw 'cannot fetch roots' }; `
+    certutil -addstore -f Root C:\roots.sst | Out-Null; if ($LASTEXITCODE) { throw 'cannot add roots' }; `
+    Remove-Item C:\roots.sst
+# Schannel (curl.exe, git) checks revocation over WinHTTP, which ignores the proxy
+# environment variables. Point it at the guest's proxy.
+RUN netsh winhttp set proxy proxy-server='127.0.0.1:3128' bypass-list='localhost;127.0.0.1'
+
 COPY .build/ C:/gr/
