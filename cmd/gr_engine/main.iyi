@@ -15,7 +15,7 @@ import engine/oauth::{OAuthError, TokenClient}
 import engine/platform::{runner_os, runner_arch}
 import engine/runservice::{RunServiceClient, RunServiceError}
 import engine/steps::{ENGINE_REVISION, StepsError, run_job}
-import guest/shim::{GuestShim, ListenSpec}
+import guest/shim::{GuestShim, ListenKind, ListenSpec}
 import wire/guest::{GuestError, GuestEventKind}
 
 EXIT_OK              = 0
@@ -35,6 +35,13 @@ def main : Int32
   sub = args[0]
   if sub == "guest"
     return run_guest_mode(args)
+  elsif sub == "relay"
+    port = args.size == 2 ? args[1].to_i? : nil
+    if port.nil?
+      print_err("usage: gr-engine relay PORT")
+      return EXIT_PROTOCOL_ERROR
+    end
+    return GuestShim.relay_stdio(port) ? EXIT_OK : EXIT_PROTOCOL_ERROR
   elsif sub == "host"
     if args.size != 7 || args[1] != "--listen" || args[3] != "--work" || args[5] != "--tools"
       print_err("usage: gr-engine host --listen SOCKET --work DIR --tools DIR")
@@ -318,23 +325,36 @@ private def run_guest_mode(args : Array(String)) : Int32
     return EXIT_PROTOCOL_ERROR
   end
 
-  dns_port = 53
+  # A tcp: listener means a guest with no network card: traffic goes through an
+  # explicit loopback HTTP proxy instead of a packet redirect.
+  proxied = listen_spec.kind == ListenKind::Tcp
+  dns_port = proxied ? 0 : 53
   if env_dns = ENV["GOOD_RUNNER_GUEST_DNS_PORT"]?
     if p = env_dns.to_i?
       dns_port = p
     end
   end
+  proxy_port = 0
+  if proxied
+    proxy_port = 3128
+    if env_proxy = ENV["GOOD_RUNNER_GUEST_PROXY_PORT"]?
+      if p = env_proxy.to_i?
+        proxy_port = p
+      end
+    end
+  end
 
-  shim = GuestShim.bind(listen_spec, tcp_port: 0, dns_port: dns_port, bind_host: "0.0.0.0")
+  shim = GuestShim.bind(listen_spec, tcp_port: proxy_port, dns_port: dns_port, bind_host: proxied ? "127.0.0.1" : "0.0.0.0")
   if shim.is_a?(GuestError)
     print_err("failed to bind guest shim: #{shim.message}")
     return EXIT_PROTOCOL_ERROR
   end
   defer shim.stop
+  shim.use_proxy if proxied
 
   network_error = nil.as(String?)
   {% if flag?(:linux) %}
-    if ENV["GOOD_RUNNER_SKIP_NET_SETUP"]? != "1"
+    if !proxied && ENV["GOOD_RUNNER_SKIP_NET_SETUP"]? != "1"
       net_res = GuestShim.setup_linux_network(shim.tcp_port, shim.dns_port)
       if net_res.is_a?(GuestError)
         print_err("failed to configure guest network redirect: #{net_res.message}")
@@ -342,7 +362,7 @@ private def run_guest_mode(args : Array(String)) : Int32
       end
     end
   {% elsif flag?(:darwin) %}
-    if ENV["GOOD_RUNNER_SKIP_NET_SETUP"]? != "1"
+    if !proxied && ENV["GOOD_RUNNER_SKIP_NET_SETUP"]? != "1"
       net_res = GuestShim.setup_macos_network(shim.tcp_port, shim.dns_port)
       if net_res.is_a?(GuestError)
         print_err("failed to configure guest network redirect: #{net_res.message}")
@@ -404,16 +424,24 @@ private def run_guest_mode(args : Array(String)) : Int32
         next EXIT_PROTOCOL_ERROR
       {% end %}
     end
+    child_env = {
+      "GOOD_RUNNER_VERSION"      => reply.runner_version,
+      "GOOD_RUNNER_EVENT_STREAM" => "1",
+    }
+    if proxied
+      # Inherited by every step. Node's own fetch needs the second switch.
+      url = "http://127.0.0.1:#{shim.tcp_port}"
+      ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"].each { |k| child_env[k] = url }
+      child_env["no_proxy"] = "localhost,127.0.0.1"
+      child_env["NODE_USE_ENV_PROXY"] = "1"
+    end
     child = Process.spawn(
       command,
       args: child_args,
       input: Redirect::Pipe,
       output: Redirect::Inherit,
       error: Redirect::Pipe,
-      env: {
-        "GOOD_RUNNER_VERSION"      => reply.runner_version,
-        "GOOD_RUNNER_EVENT_STREAM" => "1",
-      }
+      env: child_env
     )
     if child.is_a?(Error)
       print_err("failed to spawn gr-engine run: #{child.message}")

@@ -4,6 +4,7 @@ module engine/launch
 import std/dir::{Dir}
 import std/file::{File, IOError}
 import std/http::{HTTP, HTTPError}
+import std/http_proxy::{HTTPProxy}
 import std/json::{JSON}
 import std/path::{Path}
 import std/zip::{ZipReader, ZipError}
@@ -182,7 +183,7 @@ pub struct LaunchClient
       "Accept"        => "application/json",
       "User-Agent"    => "good-runner/0.1.0",
     }
-    resp = HTTP.request("POST", url, headers: headers, body: body, timeout_ms: 30000)!
+    resp = HTTP.request("POST", url, headers: headers, body: body, timeout_ms: 30000, proxy: HTTPProxy.from_env(url))!
     if resp.status < 200 || resp.status >= 300
       snippet = resp.body.bytesize > 200 ? resp.body[0, 200] : resp.body
       return LaunchError.new("runnerresolve/actions failed with HTTP #{resp.status}: #{snippet}")
@@ -234,7 +235,7 @@ pub struct LaunchClient
     headers = {} of String => String
     headers["Authorization"] = "Bearer #{tok}" unless tok.empty?
 
-    resp = HTTP.request("GET", url, headers: headers, redirects: 10, timeout_ms: 60000)!
+    resp = HTTP.request("GET", url, headers: headers, redirects: 10, timeout_ms: 60000, proxy: HTTPProxy.from_env(url))!
     if resp.status < 200 || resp.status >= 300
       return LaunchError.new("action download #{info.key} failed with HTTP #{resp.status}")
     end

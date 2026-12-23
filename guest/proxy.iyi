@@ -1,0 +1,158 @@
+# Pure parsing for the guest HTTP proxy used where traffic cannot be redirected:
+# a Windows container with no network card. Names are resolved with a DNS A query
+# sent through the host, so the host's address policy still decides every dial.
+module guest/proxy
+
+import std/slice::{Bytes}
+
+pub MAX_PROXY_HEAD = 16384
+
+pub struct ProxyTarget
+  getter host : String
+  getter port : Int32
+  getter connect : Bool
+  # For absolute-form requests: the head rewritten to origin form, ready to forward.
+  getter head : String
+
+  def initialize(@host : String, @port : Int32, @connect : Bool, @head : String = "")
+  end
+end
+
+# *head* is the request head up to and including the blank line.
+pub def parse_proxy_head(head : String) : ProxyTarget?
+  lines = head.split('\n').map { |l| l.ends_with?("\r") ? l[0, l.bytesize - 1] : l }
+  return nil if lines.empty?
+  parts = lines[0].split(' ')
+  return nil unless parts.size == 3 && parts[2].starts_with?("HTTP/1.")
+  method = parts[0]
+  target = parts[1]
+  if method == "CONNECT"
+    hp = split_authority(target, 0)
+    return nil if hp.nil?
+    return ProxyTarget.new(hp[0], hp[1], true)
+  end
+  return nil unless target.starts_with?("http://")
+  rest = target[7, target.bytesize - 7]
+  slash = rest.index('/')
+  authority = slash ? rest[0, slash] : rest
+  path = slash ? rest[slash, rest.bytesize - slash] : "/"
+  hp = split_authority(authority, 80)
+  return nil if hp.nil?
+  out = "#{method} #{path} #{parts[2]}\r\n"
+  i = 1
+  while i < lines.size
+    line = lines[i]
+    i = i + 1
+    next if line.empty?
+    lower = line.downcase
+    # One upstream connection per proxy request, so a later request to another host cannot be misrouted.
+    next if lower.starts_with?("proxy-connection:") || lower.starts_with?("connection:") || lower.starts_with?("proxy-authorization:")
+    out = "#{out}#{line}\r\n"
+  end
+  ProxyTarget.new(hp[0], hp[1], false, "#{out}Connection: close\r\n\r\n")
+end
+
+private def split_authority(authority : String, default_port : Int32) : Tuple(String, Int32)?
+  return nil if authority.empty? || authority.includes?("@") || authority.starts_with?("[")
+  colon = authority.index(':')
+  if colon.nil?
+    return nil if default_port == 0
+    return {authority, default_port}
+  end
+  host = authority[0, colon]
+  port = authority[colon + 1, authority.bytesize - colon - 1].to_i?
+  return nil if host.empty? || port.nil? || port <= 0 || port > 65535
+  {host, port}
+end
+
+# True when *host* is a dotted IPv4 literal.
+pub def ipv4_literal?(host : String) : Bool
+  parts = host.split('.')
+  return false unless parts.size == 4
+  parts.all? do |p|
+    n = p.to_i?
+    !n.nil? && n >= 0 && n <= 255 && !p.empty?
+  end
+end
+
+# A recursive A query for *name*, or nil when the name cannot be encoded.
+pub def dns_a_query(name : String, id : Int32) : Bytes?
+  labels = name.ends_with?(".") ? name[0, name.bytesize - 1].split('.') : name.split('.')
+  size = 12 + 1 + 4
+  labels.each do |label|
+    return nil if label.empty? || label.bytesize > 63
+    size = size + 1 + label.bytesize
+  end
+  return nil if size > 12 + 255 + 4
+  q = Bytes.new(size, 0_u8)
+  q[0] = ((id >> 8) & 255).to_u8
+  q[1] = (id & 255).to_u8
+  q[2] = 1_u8 # recursion desired
+  q[5] = 1_u8 # one question
+  pos = 12
+  labels.each do |label|
+    q[pos] = label.bytesize.to_u8
+    pos = pos + 1
+    i = 0
+    while i < label.bytesize
+      q[pos] = label.byte_at(i)
+      pos = pos + 1
+      i = i + 1
+    end
+  end
+  q[pos + 2] = 1_u8 # type A
+  q[pos + 4] = 1_u8 # class IN
+  q
+end
+
+# The first A record in a successful reply to query *id*.
+pub def dns_first_a(reply : Bytes, id : Int32) : String?
+  return nil if reply.size < 12
+  return nil unless u16(reply, 0) == (id & 65535)
+  flags = u16(reply, 2)
+  return nil unless (flags & 0x8000) != 0 && (flags & 0x000F) == 0
+  questions = u16(reply, 4)
+  answers = u16(reply, 6)
+  pos = 12
+  i = 0
+  while i < questions
+    after = skip_name(reply, pos)
+    return nil if after.nil?
+    pos = after + 4
+    i = i + 1
+  end
+  i = 0
+  while i < answers
+    after = skip_name(reply, pos)
+    return nil if after.nil? || after + 10 > reply.size
+    kind = u16(reply, after)
+    klass = u16(reply, after + 2)
+    length = u16(reply, after + 8)
+    data = after + 10
+    return nil if data + length > reply.size
+    if kind == 1 && klass == 1 && length == 4
+      return "#{reply[data]}.#{reply[data + 1]}.#{reply[data + 2]}.#{reply[data + 3]}"
+    end
+    pos = data + length
+    i = i + 1
+  end
+  nil
+end
+
+private def u16(b : Bytes, at : Int32) : Int32
+  (b[at].to_i32 << 8) | b[at + 1].to_i32
+end
+
+private def skip_name(b : Bytes, start : Int32) : Int32?
+  pos = start
+  while pos < b.size
+    len = b[pos].to_i32
+    return pos + 1 if len == 0
+    if (len & 0xC0) == 0xC0
+      return pos + 2 <= b.size ? pos + 2 : nil
+    end
+    return nil if (len & 0xC0) != 0
+    pos = pos + 1 + len
+  end
+  nil
+end

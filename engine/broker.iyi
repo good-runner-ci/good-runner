@@ -2,6 +2,7 @@
 module engine/broker
 
 import std/http::{HTTP, HTTPError, Response}
+import std/http_proxy::{HTTPProxy}
 import std/json::{Any, JSON}
 import std/socket::{SocketError}
 import std/uri::{URI}
@@ -173,18 +174,18 @@ pub class BrokerClient
       "Accept"        => "application/json",
       "User-Agent"    => "good-runner/0.1.0",
     }
-    _ = HTTP.request("DELETE", url, headers: headers, timeout_ms: 5000)
+    _ = HTTP.request("DELETE", url, headers: headers, timeout_ms: 5000, proxy: HTTPProxy.from_env(url))
     nil
   end
 
   private def authed_request(method : String, url : String, body : String) : Response | OAuthError | Cancelled | SocketError | HTTPError
     tok = @oauth.token!
     headers = build_headers(tok, !body.empty?)
-    resp = HTTP.request(method, url, headers: headers, body: body, timeout_ms: 65000)!
+    resp = HTTP.request(method, url, headers: headers, body: body, timeout_ms: 65000, proxy: HTTPProxy.from_env(url))!
     if resp.status == 401
       tok2 = @oauth.token(force_refresh: true)!
       headers2 = build_headers(tok2, !body.empty?)
-      resp = HTTP.request(method, url, headers: headers2, body: body, timeout_ms: 65000)!
+      resp = HTTP.request(method, url, headers: headers2, body: body, timeout_ms: 65000, proxy: HTTPProxy.from_env(url))!
     end
     resp
   end

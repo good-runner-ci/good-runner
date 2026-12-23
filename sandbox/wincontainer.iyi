@@ -1,0 +1,287 @@
+# Hyper-V isolated Windows container with no network card and no host mounts.
+# The host reaches the guest only by piping `docker exec -i` into `gr-engine relay`,
+# through a bridge process that turns that pipe into the unix socket `dial` expects.
+@[Unsafe("reads this process's stdin and copies pipe bytes between buffers")]
+module sandbox/wincontainer
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/path::{Path}
+import std/process::{ChildProcess, Process, ProcessError, ProcessResult, ProcessStatus, Redirect}
+import std/random::{Random}
+import std/slice::{Bytes}
+import std/text
+import std/socket::{IyiSocket, SocketError}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+
+pub WIN_LEASE_LABEL = "good-runner.lease"
+pub WIN_GUEST_PORT  = 7777
+pub WIN_ENGINE_PATH = "C:\\gr\\gr-engine.exe"
+# The manifest line naming the Windows job image.
+pub WIN_IMAGE_MARKER = "-job-windows@sha256:"
+# Docker's Go templates, kept outside macro blocks, which would read their braces.
+private OS_TYPE_FORMAT   = "{{.OSType}}"
+private REAP_LIST_FORMAT = "{{.Names}} {{.Label \"good-runner.lease\"}}"
+
+pub class WinContainerSandbox
+  getter container_id : String
+  getter socket_path : String
+  @bridge : ChildProcess
+  @destroyed : Bool
+
+  def initialize(@container_id : String, @socket_path : String, @bridge : ChildProcess)
+    @destroyed = false
+  end
+end
+
+impl Sandbox for WinContainerSandbox
+  def dial : IyiSocket | Cancelled | SocketError
+    return SocketError.new("dial sandbox", 2) if @destroyed
+    IyiSocket.connect_unix(@socket_path)
+  end
+
+  def running? : Bool
+    return false if @destroyed
+    res = Process.run("docker", ["inspect", "-f", "{{.State.Running}}", @container_id])
+    res.is_a?(ProcessResult) && res.success? && res.stdout.strip == "true"
+  end
+
+  def destroy : Nil | SandboxError
+    return nil if @destroyed
+    @bridge.kill
+    _ = @bridge.wait
+    failed = remove_container(@container_id)
+    File.delete(@socket_path) if File.exists?(@socket_path)
+    return failed if failed
+    @destroyed = true
+    nil
+  end
+end
+
+private def remove_container(name : String) : SandboxError?
+  res = Process.run("docker", ["rm", "--force", name])
+  case res
+  in ProcessResult
+    return nil if res.success? || res.stderr.downcase.includes?("no such container")
+    SandboxError.new("docker rm failed: #{res.stderr.strip}")
+  in Cancelled
+    SandboxError.new("docker rm cancelled")
+  in Error
+    SandboxError.new("docker rm failed: #{res.message}")
+  end
+end
+
+pub struct WinContainerDriver
+  # *bridge_exe* runs `wincontainer-bridge`; *state_dir* holds the per-job sockets.
+  def initialize(@bridge_exe : String, @state_dir : String, @image : String)
+  end
+
+  pub def self.image_from_manifest(manifest : String) : String
+    manifest.each_line do |line|
+      return line.strip if line.includes?(WIN_IMAGE_MARKER)
+    end
+    ""
+  end
+
+  pub def self.build_run_args(spec : Spec, container_id : String) : Array(String)
+    args = ["run", "--detach", "--name", container_id, "--label", "#{WIN_LEASE_LABEL}=#{spec.lease_id}", "--isolation", "hyperv", "--network", "none"]
+    if spec.limits.cpus > 0
+      args << "--cpus"
+      args << spec.limits.cpus.to_s
+    end
+    if spec.limits.memory_mb > 0
+      args << "--memory"
+      args << "#{spec.limits.memory_mb}m"
+    end
+    args << spec.image
+    args << WIN_ENGINE_PATH
+    args << "guest"
+    args << "--listen"
+    args << "tcp:#{WIN_GUEST_PORT}"
+    args << "--work"
+    args << "C:\\gr\\work"
+    args << "--tools"
+    args << "C:\\gr\\tools"
+    args
+  end
+
+  pub def self.container_name(lease_id : String) : String
+    b = String::Builder.new
+    b << "grwc-"
+    i = 0
+    while i < lease_id.bytesize && i < 40
+      ch = lease_id.byte_at(i)
+      keep = (ch >= 97_u8 && ch <= 122_u8) || (ch >= 65_u8 && ch <= 90_u8) || (ch >= 48_u8 && ch <= 57_u8) || ch == 45_u8 || ch == 95_u8
+      b.write_byte(keep ? ch : 45_u8)
+      i = i + 1
+    end
+    b.to_s
+  end
+
+  # `docker ps` lines of "name lease" for containers this driver started and no live lease owns.
+  pub def self.reap_targets(listing : String, live : Array(String)) : Array(String)
+    targets = [] of String
+    listing.each_line do |line|
+      fields = line.strip.split(' ')
+      next unless fields.size == 2 && fields[0].starts_with?("grwc-")
+      targets << fields[0] unless fields[1].empty? || live.includes?(fields[1])
+    end
+    targets
+  end
+end
+
+impl Driver for WinContainerDriver
+  def name : String
+    "wincontainer"
+  end
+
+  def probe : Array(String) | SandboxError
+    {% unless flag?(:win32) %}
+      return [] of String
+    {% else %}
+      return [] of String if @image.empty?
+      res = Process.run("docker", ["info", "--format", OS_TYPE_FORMAT])
+      case res
+      in ProcessResult
+        return SandboxError.new("docker is not running: #{res.stderr.strip}") unless res.success?
+        return SandboxError.new("docker runs #{res.stdout.strip} containers; switch it to Windows containers") unless res.stdout.strip == "windows"
+        have = Process.run("docker", ["image", "inspect", "--format", "ok", @image])
+        unless have.is_a?(ProcessResult) && have.success?
+          return SandboxError.new("Windows job image not pulled; run: good-runner windows-image pull")
+        end
+        ["windows-x64"]
+      in Cancelled
+        SandboxError.new("docker probe cancelled")
+      in ProcessError
+        return [] of String if res.not_found?
+        SandboxError.new("docker unavailable: #{res.message}")
+      end
+    {% end %}
+  end
+
+  def start(spec : Spec) : Sandbox | SandboxError
+    unless spec.os == "windows" && spec.arch == "x64" && spec.isolation == "vm"
+      return SandboxError.new("wincontainer supports only windows-x64 vm (got #{spec.os}-#{spec.arch} #{spec.isolation})")
+    end
+    return SandboxError.new("spec requires non-empty lease_id and image") if spec.lease_id.empty? || spec.image.empty?
+
+    cid = "#{WinContainerDriver.container_name(spec.lease_id)}-#{Random::Secure.hex(3)}"
+    Dir.mkdir_p(@state_dir)
+    sock = Path[@state_dir, "#{Random::Secure.hex(6)}.sock"].to_s
+    res = Process.run("docker", WinContainerDriver.build_run_args(spec, cid))
+    case res
+    in ProcessResult
+      return SandboxError.new("docker run failed: #{res.stderr.strip}") unless res.success?
+    in Cancelled
+      _ = remove_container(cid)
+      return SandboxError.new("docker run cancelled")
+    in Error
+      _ = remove_container(cid)
+      return SandboxError.new("docker run failed: #{res.message}")
+    end
+
+    # The bridge exits when this pipe closes, so it cannot outlive the agent.
+    bridge = Process.spawn(@bridge_exe, args: ["wincontainer-bridge", cid, sock], input: Redirect::Pipe, output: Redirect::Inherit, error: Redirect::Inherit)
+    unless bridge.is_a?(ChildProcess)
+      _ = remove_container(cid)
+      return SandboxError.new("starting the container bridge failed")
+    end
+    waited = 0
+    until File.exists?(sock)
+      if waited >= 10000
+        bridge.kill
+        _ = bridge.wait
+        _ = remove_container(cid)
+        return SandboxError.new("the container bridge did not start listening")
+      end
+      _ = sleep(100)
+      waited = waited + 100
+    end
+    WinContainerSandbox.new(cid, sock, bridge)
+  end
+
+  def reap(live : Array(String)) : Int32 | SandboxError
+    {% unless flag?(:win32) %}
+      return 0
+    {% else %}
+      res = Process.run("docker", ["ps", "--all", "--filter", "label=#{WIN_LEASE_LABEL}", "--format", REAP_LIST_FORMAT])
+      case res
+      in ProcessResult
+        return SandboxError.new("docker ps failed: #{res.stderr.strip}") unless res.success?
+        reaped = 0
+        WinContainerDriver.reap_targets(res.stdout, live).each do |name|
+          if failed = remove_container(name)
+            return failed
+          end
+          reaped = reaped + 1
+        end
+        reaped
+      in Cancelled
+        SandboxError.new("docker ps cancelled")
+      in Error
+        return 0 if res.is_a?(ProcessError) && res.not_found?
+        SandboxError.new("docker ps failed: #{res.message}")
+      end
+    {% end %}
+  end
+end
+
+# `good-runner wincontainer-bridge CONTAINER SOCKET`: one `docker exec -i ... relay` per connection.
+pub def run_wincontainer_bridge(container : String, socket_path : String) : Int32
+  File.delete(socket_path) if File.exists?(socket_path)
+  listener = IyiSocket.listen_unix(socket_path)
+  group do |g|
+    g.spawn do
+      buf = Bytes.new(64)
+      while true
+        got = iyi_read(0, buf.to_unsafe.as(Void*), 64_u64)
+        break unless got.is_a?(Int64) && got > 0
+      end
+      listener.close unless listener.closed?
+      0
+    end
+    while !listener.closed?
+      accepted = listener.accept
+      break unless accepted.is_a?(IyiSocket)
+      spawn_relay(g, container, accepted)
+    end
+    g.cancel_children
+  end
+  listener.close unless listener.closed?
+  File.delete(socket_path) if File.exists?(socket_path)
+  0
+end
+
+private def spawn_relay(g : IyiGroup, container : String, conn : IyiSocket) : Nil
+  g.spawn do
+    pipe_exec(container, conn)
+    conn.close unless conn.closed?
+    0
+  end
+end
+
+private def pipe_exec(container : String, conn : IyiSocket) : Nil
+  child = Process.spawn("docker", args: ["exec", "-i", container, WIN_ENGINE_PATH, "relay", "#{WIN_GUEST_PORT}"], input: Redirect::Pipe, output: Redirect::Pipe, error: Redirect::Null)
+  return unless child.is_a?(ChildProcess)
+  group do |g|
+    g.spawn do
+      buf = Bytes.new(32768)
+      while true
+        got = conn.read(buf)
+        break unless got.is_a?(Int32) && got > 0
+        break unless child.stdin.write(String.new(got) { |dst| dst.copy_from(buf.to_unsafe, got) }).nil?
+      end
+      child.stdin.close
+      0
+    end
+    while true
+      chunk = child.stdout.read(32768)
+      break unless chunk.is_a?(String)
+      break unless conn.write(chunk).is_a?(Int32)
+    end
+    child.kill
+    g.cancel_children
+  end
+  _ = child.wait
+end

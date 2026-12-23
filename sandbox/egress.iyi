@@ -28,6 +28,13 @@ pub MAX_DNS_A_RECORD =    16
     fun freeifaddrs(ifa : Pointer(UInt8)) : Void
   end
 {% end %}
+{% if flag?(:win32) %}
+  @[Link("iphlpapi")]
+  lib LibIpHelper
+    fun get_ip_addr_table = GetIpAddrTable(table : Pointer(UInt8), size : Pointer(UInt32), order : Int32) : UInt32
+    fun get_best_route = GetBestRoute(dest : UInt32, source : UInt32, row : Pointer(UInt8)) : UInt32
+  end
+{% end %}
 
 pub struct EgressPolicy
   getter host_subnets : PrefixSet
@@ -116,6 +123,21 @@ pub struct EgressPolicy
       route = Process.run("ip", ["-4", "route", "get", "fibmatch", ip])
       return false unless route.is_a?(ProcessResult) && route.success?
       route.stdout.strip.starts_with?("default ") && route.stdout.includes?(" dev ")
+    {% elsif flag?(:win32) %}
+      addr = IP.parse_v4(ip)
+      return false if addr.is_a?(NetipError)
+      octets = ip.split('.')
+      # The API takes the address as a DWORD holding network-order bytes.
+      dest = 0_u32
+      i = 3
+      while i >= 0
+        dest = (dest << 8) | octets[i].to_i.to_u32
+        i = i - 1
+      end
+      # MIB_IPFORWARDROW is 14 DWORDs; the first two are destination and mask.
+      row = Bytes.new(56, 0_u8)
+      return false unless LibIpHelper.get_best_route(dest, 0_u32, row.to_unsafe) == 0_u32
+      (0...8).all? { |n| row[n] == 0_u8 }
     {% else %}
       false
     {% end %}
@@ -193,6 +215,22 @@ pub struct EgressPolicy
         end
       else
         return SandboxError.new("cannot discover host interfaces")
+      end
+    {% elsif flag?(:win32) %}
+      size = 0_u32
+      LibIpHelper.get_ip_addr_table(Pointer(UInt8).new(0_u64), pointerof(size), 0)
+      return SandboxError.new("cannot discover host interfaces") if size < 4_u32
+      table = Bytes.new(size.to_i32, 0_u8)
+      return SandboxError.new("cannot discover host interfaces") unless LibIpHelper.get_ip_addr_table(table.to_unsafe, pointerof(size), 0) == 0_u32
+      count = table.to_unsafe.as(Pointer(UInt32)).value.to_i32
+      # MIB_IPADDRROW is 24 bytes: address at 0, netmask at 8.
+      i = 0
+      while i < count && 4 + (i + 1) * 24 <= table.size
+        at = 4 + i * 24
+        plen = netmask_prefix_len(table[at + 8], table[at + 9], table[at + 10], table[at + 11])
+        return SandboxError.new("invalid IPv4 interface netmask") if plen < 0
+        found << IP.v4(table[at], table[at + 1], table[at + 2], table[at + 3]).prefix(plen)
+        i = i + 1
       end
     {% else %}
       return SandboxError.new("host interface discovery is unsupported")

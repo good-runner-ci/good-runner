@@ -3,6 +3,7 @@ module engine/oauth
 
 import std/base64::{Base64}
 import std/http::{HTTP, HTTPError, Response}
+import std/http_proxy::{HTTPProxy}
 import std/json::{JSON}
 import std/rsa::{RsaError, RsaHash, RsaPrivateKey}
 import std/socket::{SocketError}
@@ -114,7 +115,7 @@ pub class TokenClient
       "Accept"       => "application/json",
       "User-Agent"   => "good-runner/0.1.0",
     }
-    resp = HTTP.post(@creds.token_endpoint, body: body, headers: headers)!
+    resp = HTTP.request("POST", @creds.token_endpoint, headers: headers, body: body, proxy: HTTPProxy.from_env(@creds.token_endpoint))!
     if resp.status < 200 || resp.status >= 300
       snippet = resp.body.bytesize > 300 ? resp.body[0, 300] : resp.body
       return OAuthError.new("OAuth token exchange failed with status #{resp.status}: #{snippet}")

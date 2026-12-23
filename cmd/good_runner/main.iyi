@@ -22,6 +22,8 @@ import sandbox/driver::{SandboxError}
 import sandbox/egress::{HostEgress}
 import sandbox/host::{HostDriver}
 import sandbox/vz::{VzDriver}
+import sandbox/wincontainer::{WinContainerDriver, run_wincontainer_bridge}
+import agent/image::{ImageError, validate_approved_image}
 import wire/sign::{fingerprint_groups}
 
 DEFAULT_COORDINATOR_URL = "https://goodrunner.dev"
@@ -60,6 +62,11 @@ def main : Int32
     cmd_policy(args)
   when "macos"
     cmd_macos(args)
+  when "windows-image"
+    cmd_windows_image(args)
+  when "wincontainer-bridge"
+    # Started by the wincontainer driver for one job; not for direct use.
+    args.size == 3 ? run_wincontainer_bridge(args[1], args[2]) : 2
   else
     print_err("unknown command #{cmd.inspect}")
     print_usage
@@ -427,6 +434,46 @@ private def cmd_macos(args : Array(String)) : Int32
   {% end %}
 end
 
+# The Windows job image named by the manifest beside this agent, or "" when there is none.
+private def windows_job_image(executable : String) : String
+  return "" if executable.empty?
+  manifest = File.read?(Path[Path[executable].parent, "images.manifest"].to_s)
+  manifest.is_a?(String) ? WinContainerDriver.image_from_manifest(manifest) : ""
+end
+
+private def cmd_windows_image(args : Array(String)) : Int32
+  unless args.size == 2 && args[1] == "pull"
+    print_err("usage: good-runner windows-image pull")
+    return 2
+  end
+  executable = Process.executable || ""
+  image = windows_job_image(executable)
+  if image.empty?
+    print_err("no Windows job image in images.manifest beside the agent")
+    return 1
+  end
+  directory = Path[executable].parent
+  manifest = File.read?(Path[directory, "images.manifest"].to_s)
+  signature = File.read?(Path[directory, "images.manifest.sig"].to_s)
+  key = release_public_key
+  unless manifest.is_a?(String) && signature.is_a?(String) && key.is_a?(String)
+    print_err("cannot read the signed image manifest")
+    return 1
+  end
+  refused = validate_approved_image(key, manifest, signature.strip, image)
+  if refused.is_a?(ImageError)
+    print_err("image refused: #{refused.message}")
+    return 1
+  end
+  child = Process.spawn("docker", args: ["pull", image], input: Redirect::Null, output: Redirect::Inherit, error: Redirect::Inherit)
+  unless child.is_a?(ChildProcess)
+    print_err("cannot run docker")
+    return 1
+  end
+  status = child.wait
+  status.is_a?(ProcessStatus) && status.success? ? 0 : 1
+end
+
 # Only cmd/* wires concrete sandbox drivers together (section 4.1).
 private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
   registry = DriverRegistry.new
@@ -441,6 +488,10 @@ private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
       driver = VzDriver.new(Path[verified, "gr-vz"].to_s, Path[verified, "macos-recipe.json"].to_s, Path[verified, "macos-tools.img"].to_s, macos_state_dir, growth)
       registry.register_with_policy(driver)
     end
+  {% end %}
+  {% if flag?(:win32) %}
+    state_dir = Path[Path[StateStore.default_path].parent, "wincontainer"].to_s
+    registry.register_with_policy(WinContainerDriver.new(executable, state_dir, windows_job_image(executable)))
   {% end %}
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
   engine_path = ENV["GOOD_RUNNER_ENGINE"]? || Path[Path[executable].parent, engine_name].to_s
@@ -465,7 +516,7 @@ private def parse_positive_int(text : String) : Int32?
 end
 
 private def print_usage : Nil
-  puts "usage: good-runner <enrol|run|reap|status|policy|macos|version> [options]"
+  puts "usage: good-runner <enrol|run|reap|status|policy|macos|windows-image|version> [options]"
   puts "macos: setup or verify"
   puts "policy: pause, drain, run, or run START END (UTC hours 0 through 23)"
 end
