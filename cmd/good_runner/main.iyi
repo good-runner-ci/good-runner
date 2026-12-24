@@ -22,7 +22,7 @@ import sandbox/driver::{SandboxError}
 import sandbox/egress::{HostEgress}
 import sandbox/fchelper::{FC_GUEST_DIR, FC_HELPER_SOCKET, FC_JAIL_DIR, FC_LIB_DIR, FcHelperDriver, RELEASE_BASE, expected_guest, pull_linux_guest, run_firecracker_helper}
 import sandbox/firecracker::{FirecrackerDriver}
-import sandbox/hyperv::{HyperVDriver, hyperv_digest, pull_hyperv_image}
+import sandbox/hyperv::{HyperVDriver, hyperv_digest, pull_hyperv_image, run_hyperv_bridge}
 import sandbox/host::{HostDriver}
 import sandbox/vz::{VzDriver}
 import sandbox/wincontainer::{WinContainerDriver, run_wincontainer_bridge}
@@ -77,6 +77,9 @@ def main : Int32
   when "wincontainer-bridge"
     # Started by the wincontainer driver for one job; not for direct use.
     args.size == 3 ? run_wincontainer_bridge(args[1], args[2]) : 2
+  when "hyperv-bridge"
+    # Started by the hyperv driver for one job; not for direct use.
+    args.size == 3 ? run_hyperv_bridge(args[1], args[2]) : 2
   else
     print_err("unknown command #{cmd.inspect}")
     print_usage
@@ -624,7 +627,7 @@ private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
     state_dir = Path[Path[StateStore.default_path].parent, "wincontainer"].to_s
     registry.register_with_policy(WinContainerDriver.new(executable, state_dir, windows_job_image(executable)))
     manifest = File.read?(Path[agent_directory, "images.manifest"].to_s)
-    registry.register_with_policy(HyperVDriver.new(hyperv_state_dir, manifest.is_a?(String) ? hyperv_digest(manifest) : ""))
+    registry.register_with_policy(HyperVDriver.new(hyperv_state_dir, manifest.is_a?(String) ? hyperv_digest(manifest) : "", executable))
   {% end %}
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
   engine_path = ENV["GOOD_RUNNER_ENGINE"]? || Path[Path[executable].parent, engine_name].to_s

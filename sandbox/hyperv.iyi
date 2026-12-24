@@ -7,13 +7,14 @@ module sandbox/hyperv
 import std/dir::{Dir}
 import std/file::{File}
 import std/path::{Path}
-import std/process::{Process, ProcessError, ProcessResult}
+import std/process::{ChildProcess, Process, ProcessError, ProcessResult, Redirect}
 import std/random::{Random}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
 import std/text
 import agent/update::{ReleaseError, release_file_sha256, verify_release_signature}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import sandbox/splice::{splice_sockets}
 
 pub HVSOCK_SERVICE = "00000400-facb-11e6-bd58-64006a7986d3"
 pub HYPERV_MARKER  = "goodrunner.dev/linux-x64-hyperv@sha256:"
@@ -137,11 +138,12 @@ end
   end
 {% end %}
 
+# The agent never holds an hvsock handle itself: a bridge process does, and is
+# ended before the VM, so no open connection can stall Hyper-V's teardown.
 pub class HyperVSandbox
   getter vm_name : String
-  getter vm_id : String
 
-  def initialize(@vm_name : String, @vm_id : String, @directory : String)
+  def initialize(@vm_name : String, @socket_path : String, @bridge : ChildProcess, @directory : String)
     @destroyed = false
   end
 end
@@ -149,11 +151,7 @@ end
 impl Sandbox for HyperVSandbox
   def dial : IyiSocket | Cancelled | SocketError
     return SocketError.new("dial sandbox", 2) if @destroyed
-    {% if flag?(:win32) %}
-      connect_hvsock(@vm_id)
-    {% else %}
-      SocketError.new("Hyper-V requires Windows", 2)
-    {% end %}
+    IyiSocket.connect_unix(@socket_path)
   end
 
   def running? : Bool
@@ -164,6 +162,9 @@ impl Sandbox for HyperVSandbox
 
   def destroy : Nil | SandboxError
     return nil if @destroyed
+    @bridge.kill
+    _ = @bridge.wait
+    File.delete(@socket_path) if File.exists?(@socket_path)
     removed = powershell(REMOVE_VM, {"GR_VM" => @vm_name, "GR_DIR" => @directory})
     return removed if removed.is_a?(SandboxError)
     @destroyed = true
@@ -239,6 +240,56 @@ pub def hyperv_installed(state_dir : String) : String
   text.is_a?(String) && File.exists?("#{state_dir}/base.vhdx") ? text.strip : ""
 end
 
+# `good-runner hyperv-bridge VM_ID SOCKET`: one hvsock connection per client.
+pub def run_hyperv_bridge(vm_id : String, socket_path : String) : Int32
+  File.delete(socket_path) if File.exists?(socket_path)
+  listener = IyiSocket.listen_unix(socket_path)
+  group do |g|
+    g.spawn do
+      buf = Bytes.new(64)
+      while true
+        got = iyi_read(0, buf.to_unsafe.as(Void*), 64_u64)
+        break unless got.is_a?(Int64) && got > 0
+      end
+      listener.close unless listener.closed?
+      0
+    end
+    while !listener.closed?
+      accepted = listener.accept
+      break unless accepted.is_a?(IyiSocket)
+      bridge_connection(g, vm_id, accepted)
+    end
+    g.cancel_children
+  end
+  listener.close unless listener.closed?
+  File.delete(socket_path) if File.exists?(socket_path)
+  0
+end
+
+private def bridge_connection(g : IyiGroup, vm_id : String, conn : IyiSocket) : Nil
+  g.spawn(unit: :same) do
+    guest = dial_guest(vm_id)
+    splice_sockets(conn, guest) if guest.is_a?(IyiSocket)
+    conn.close unless conn.closed?
+    guest.close if guest.is_a?(IyiSocket) && !guest.closed?
+    0
+  end
+end
+
+# The guest listens a while after boot; hvsock refuses until then.
+private def dial_guest(vm_id : String) : IyiSocket | SocketError
+  last = SocketError.new("connect to the guest", 111)
+  150.times do
+    {% if flag?(:win32) %}
+      connected = connect_hvsock(vm_id)
+      return connected if connected.is_a?(IyiSocket)
+      last = connected if connected.is_a?(SocketError)
+    {% end %}
+    break if sleep(200).is_a?(Cancelled)
+  end
+  last
+end
+
 # The VM name for a lease: Hyper-V names are free text, so keep only safe bytes.
 pub def vm_name(lease_id : String, suffix : String) : String
   b = String::Builder.new
@@ -266,9 +317,9 @@ pub def hyperv_reap_targets(listing : String, live : Array(String)) : Array(Stri
 end
 
 pub struct HyperVDriver
-  # *ready* remembers that this account can manage VMs, since asking costs a
-  # PowerShell start on every sync.
-  def initialize(@state_dir : String, @expected : String)
+  # *bridge_exe* runs `hyperv-bridge`. *ready* remembers that this account can
+  # manage VMs, since asking costs a PowerShell start on every sync.
+  def initialize(@state_dir : String, @expected : String, @bridge_exe : String)
     @ready = [] of Bool
   end
 end
@@ -311,7 +362,25 @@ impl Driver for HyperVDriver
       _ = powershell(REMOVE_VM, {"GR_VM" => name, "GR_DIR" => directory})
       return made
     end
-    HyperVSandbox.new(name, made.strip, directory)
+    sock = Path[@state_dir, "#{Random::Secure.hex(6)}.sock"].to_s
+    # The bridge exits when this pipe closes, so it cannot outlive the agent.
+    bridge = Process.spawn(@bridge_exe, args: ["hyperv-bridge", made.strip, sock], input: Redirect::Pipe, output: Redirect::Inherit, error: Redirect::Inherit)
+    unless bridge.is_a?(ChildProcess)
+      _ = powershell(REMOVE_VM, {"GR_VM" => name, "GR_DIR" => directory})
+      return SandboxError.new("starting the Hyper-V bridge failed")
+    end
+    waited = 0
+    until File.exists?(sock)
+      if waited >= 10000
+        bridge.kill
+        _ = bridge.wait
+        _ = powershell(REMOVE_VM, {"GR_VM" => name, "GR_DIR" => directory})
+        return SandboxError.new("the Hyper-V bridge did not start listening")
+      end
+      _ = sleep(100)
+      waited = waited + 100
+    end
+    HyperVSandbox.new(name, sock, bridge, directory)
   end
 
   def reap(live : Array(String)) : Int32 | SandboxError

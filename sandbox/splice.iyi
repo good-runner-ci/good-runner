@@ -1,0 +1,28 @@
+# Copies bytes both ways between two connected sockets, for drivers whose
+# guest is only reachable from a helper process. Each socket is closed only
+# after both directions have finished, so no close lands under a pending read.
+@[Unsafe("copies bytes between sockets through a raw buffer")]
+module sandbox/splice
+
+import std/slice::{Bytes}
+import std/socket::{IyiSocket}
+
+pub def splice_sockets(a : IyiSocket, b : IyiSocket) : Nil
+  group do |g|
+    g.spawn(unit: :same) do
+      copy_stream(a, b)
+      0
+    end
+    copy_stream(b, a)
+  end
+end
+
+private def copy_stream(from : IyiSocket, to : IyiSocket) : Nil
+  buf = Bytes.new(32768)
+  while !from.closed? && !to.closed?
+    n = from.read(buf)
+    break unless n.is_a?(Int32) && n > 0
+    break unless to.write(buf[0, n]).is_a?(Int32)
+  end
+  _ = to.close_write unless to.closed?
+end

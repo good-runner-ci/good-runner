@@ -15,6 +15,7 @@ import std/text
 import agent/update::{ReleaseError, release_public_key, verify_release_signature}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import sandbox/firecracker::{FirecrackerDriver, FirecrackerSandbox}
+import sandbox/splice::{splice_sockets}
 import wire/lease::{Limits}
 
 pub FC_HELPER_SOCKET = "/run/good-runner/firecracker.sock"
@@ -235,23 +236,7 @@ private def splice_guest(state : FcHelperState, lease : String, conn : IyiSocket
   end
   defer guest.close
   return unless conn.write("ok\n").is_a?(Int32)
-  group do |g|
-    g.spawn(unit: :same) do
-      copy_stream(conn, guest)
-      0
-    end
-    copy_stream(guest, conn)
-  end
-end
-
-private def copy_stream(from : IyiSocket, to : IyiSocket) : Nil
-  buf = Bytes.new(32768)
-  while !from.closed? && !to.closed?
-    n = from.read(buf)
-    break unless n.is_a?(Int32) && n > 0
-    break unless to.write(buf[0, n]).is_a?(Int32)
-  end
-  _ = to.close_write unless to.closed?
+  splice_sockets(conn, guest)
 end
 
 # A newline-terminated line, read byte by byte so stream bytes after it stay put.
