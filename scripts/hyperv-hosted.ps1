@@ -20,9 +20,9 @@ if ($run -notmatch '^\d+$') { throw "workflow dispatch did not return a run URL:
 
 try {
     $log = Join-Path $env:RUNNER_TEMP 'hv-engine.log'
-    & "$env:RUNNER_TEMP\gr-hyperv-canary.exe" 2> $log
+    # Stream the log as it happens, so a hung session shows where it stopped.
+    & "$env:RUNNER_TEMP\gr-hyperv-canary.exe" 2>&1 | ForEach-Object { "$_"; Add-Content -LiteralPath $log -Value "$_" }
     $code = $LASTEXITCODE
-    Get-Content $log
     if ($code -ne 0) { throw "the canary exited $code" }
     foreach ($denial in @('host', 'lan', 'metadata', 'port25')) {
         if (-not (Select-String -LiteralPath $log -SimpleMatch "egress denied ${denial}: " -Quiet)) { throw "the relay did not record the $denial denial" }

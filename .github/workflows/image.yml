@@ -329,6 +329,7 @@ jobs:
           exit $code
       - name: Run a real job
         if: needs.canary-config.outputs.hyperv == 'true'
+        timeout-minutes: 8
         shell: pwsh
         env:
           GR_HV_STATE: ${{ runner.temp }}\hv
