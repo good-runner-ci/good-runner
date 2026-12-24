@@ -342,10 +342,12 @@ jobs:
           if ($left.Count -ne 0) { Write-Error "VMs remain: $($left.Name -join ', ')"; exit 1 }
       - name: Show VM state after a failure
         if: failure() || cancelled()
+        timeout-minutes: 3
         shell: pwsh
         run: |
-          Get-VM | Format-Table Name, State, Status, Uptime -AutoSize | Out-String
-          Get-CimInstance Win32_Process -Filter "Name='powershell.exe' or Name='gr-hyperv-canary.exe'" | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)" }
+          Get-Process gr-hyperv-canary, powershell -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, StartTime, CPU | Out-String
+          $job = Start-Job { Get-VM | Format-Table Name, State, Status, Uptime -AutoSize | Out-String }
+          if (Wait-Job $job -Timeout 60) { Receive-Job $job } else { 'Get-VM did not answer in 60 seconds' }
 
   canary-config:
     name: Check Firecracker canary configuration

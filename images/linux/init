@@ -15,4 +15,13 @@ for device in /sys/bus/virtio/devices/virtio*; do
   readlink "$device/driver" || true
 done
 mkdir -p /run/docker /tmp/work /tmp/tools
+if [ -d /sys/bus/vmbus ]; then
+  # Hyper-V: PID 1 exiting would panic and reboot into a second engine, so power
+  # the VM off when the engine is done.
+  /usr/local/bin/gr-engine guest --listen vsock:1024 --work /tmp/work --tools /tmp/tools || true
+  sync
+  echo 1 > /proc/sys/kernel/sysrq
+  echo o > /proc/sysrq-trigger
+  exec sleep 600
+fi
 exec /usr/local/bin/gr-engine guest --listen vsock:1024 --work /tmp/work --tools /tmp/tools
