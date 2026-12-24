@@ -81,6 +81,8 @@ A Windows container job reaches the network only through an HTTP proxy inside th
 
 Intel Macs are not supported yet. The Mac release requires Apple silicon.
 
+A Mac offers macOS jobs only while it has about 30 GiB of disk free, so a job never starts without room for its VM.
+
 A machine only runs jobs without a sandbox if its owner turns that on.
 
 ### What the engine can run
