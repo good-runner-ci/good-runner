@@ -115,6 +115,19 @@ impl Sandbox for VzSandbox
   end
 end
 
+# Whether `df -Pk` output leaves the helper's 10 GiB reserve plus the VM's
+# growth budget free. Unreadable output counts as room, so the helper decides.
+pub def vz_has_room?(df_output : String, growth_mb : Int32) : Bool
+  lines = df_output.strip.split('\n')
+  return true if lines.size < 2
+  fields = [] of String
+  lines[1].split(' ').each { |field| fields << field unless field.empty? }
+  return true if fields.size < 4
+  free_kib = fields[3].to_i64?
+  return true if free_kib.nil?
+  free_kib >= (growth_mb.to_i64 + 10_240_i64) * 1024_i64
+end
+
 pub struct VzDriver
   def initialize(@helper : String, @recipe : String, @tools : String, @state : String, @growth_mb : Int32 = 20480)
   end
@@ -178,6 +191,11 @@ impl Driver for VzDriver
       return [] of String unless File.exists?(@helper) && File.exists?(@recipe) && File.exists?(@tools)
       base = base_dir
       return [] of String if base.is_a?(SandboxError)
+      # Offering macOS without room for a VM only turns jobs into driver errors.
+      room = Process.run("df", ["-Pk", @state])
+      if room.is_a?(ProcessResult) && room.success? && !vz_has_room?(room.stdout, @growth_mb)
+        return SandboxError.new("not enough free disk for a macOS VM")
+      end
       return [] of String unless File.exists?("#{base}/base.json") && File.exists?("#{base}/disk.img") && File.exists?("#{base}/aux.img") && File.exists?("#{base}/hardware-model.bin")
       meta = File.read?("#{base}/base.json")
       return [] of String unless meta.is_a?(String)
