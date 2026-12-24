@@ -83,10 +83,23 @@ def pool_checks(driver : Driver, lease : String) : Int32
     progress("the guest's greeting did not arrive")
     failures = failures + 1
   end
-  sockets.each { |socket| socket.close }
+  # The engine exits and powers the VM off once its connections close.
   reaped = driver.reap([lease])
   if reaped.is_a?(SandboxError) || !sandbox.running?
     progress("reap removed or lost the live VM: #{reaped.is_a?(SandboxError) ? reaped.message : "not running"}")
+    failures = failures + 1
+  end
+  sockets.each { |socket| socket.close }
+  off = false
+  60.times do
+    unless sandbox.running?
+      off = true
+      break
+    end
+    _ = sleep(1000)
+  end
+  unless off
+    progress("the guest did not power off after its connections closed")
     failures = failures + 1
   end
   destroyed = sandbox.destroy
