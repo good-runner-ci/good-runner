@@ -14,7 +14,6 @@ import std/socket::{IyiSocket, SocketError}
 import std/text
 import agent/update::{ReleaseError, release_file_sha256, verify_release_signature}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
-import sandbox/splice::{splice_sockets}
 
 pub HVSOCK_SERVICE = "00000400-facb-11e6-bd58-64006a7986d3"
 pub HYPERV_MARKER  = "goodrunner.dev/linux-x64-hyperv@sha256:"
@@ -266,10 +265,34 @@ end
 private def bridge_connection(g : IyiGroup, vm_id : String, conn : IyiSocket) : Nil
   g.spawn(unit: :same) do
     guest = dial_guest(vm_id)
-    splice_sockets(conn, guest) if guest.is_a?(IyiSocket)
+    relay_connection(conn, guest) if guest.is_a?(IyiSocket)
     conn.close unless conn.closed?
     guest.close if guest.is_a?(IyiSocket) && !guest.closed?
     0
+  end
+end
+
+# An hvsock connection is never half-closed: one the guest has not closed back
+# then wedges Stop-VM and Hyper-V's management service (seen on Server 2022).
+# The guest's half-close still reaches the agent; the agent's end closes it fully.
+private def relay_connection(conn : IyiSocket, guest : IyiSocket) : Nil
+  group do |g|
+    g.spawn(unit: :same) do
+      pump(guest, conn)
+      _ = conn.close_write unless conn.closed?
+      0
+    end
+    pump(conn, guest)
+    guest.close unless guest.closed?
+  end
+end
+
+private def pump(from : IyiSocket, to : IyiSocket) : Nil
+  buf = Bytes.new(32768)
+  while !from.closed? && !to.closed?
+    n = from.read(buf)
+    break unless n.is_a?(Int32) && n > 0
+    break unless to.write(buf[0, n]).is_a?(Int32)
   end
 end
 
