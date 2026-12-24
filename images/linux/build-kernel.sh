@@ -21,9 +21,9 @@ if [ "$variant" = hyperv ]; then
     --enable HYPERVISOR_GUEST --enable HYPERV --enable HYPERV_UTILS --enable SCSI --enable BLK_DEV_SD \
     --enable HYPERV_STORAGE --enable VSOCKETS --enable HYPERV_VSOCKETS --enable SERIAL_8250 --enable SERIAL_8250_CONSOLE \
     --enable CMDLINE_BOOL --set-str CMDLINE "root=/dev/sda2 rw console=ttyS0 init=/sbin/gr-init panic=10" \
-    --enable MAGIC_SYSRQ --disable MODULE_SIG --disable VIRTIO_VSOCKETS
+    --disable MODULE_SIG --disable VIRTIO_VSOCKETS
   make olddefconfig
-  for option in EFI_STUB HYPERV HYPERV_STORAGE HYPERV_VSOCKETS BLK_DEV_SD CMDLINE_BOOL MAGIC_SYSRQ; do
+  for option in EFI_STUB HYPERV HYPERV_STORAGE HYPERV_VSOCKETS BLK_DEV_SD CMDLINE_BOOL; do
     grep -qx "CONFIG_$option=y" .config
   done
   make -j"$(nproc)" bzImage

@@ -84,23 +84,13 @@ def pool_checks(driver : Driver, lease : String) : Int32
     progress("the guest's greeting did not arrive")
     failures = failures + 1
   end
-  # The engine exits and powers the VM off once its connections close.
+  sockets.each { |socket| socket.close }
+  # The engine exits once its connections close; the VM must stay up until
+  # destroyed, or Hyper-V can hang.
+  _ = sleep(15000)
   reaped = driver.reap([lease])
   if reaped.is_a?(SandboxError) || !sandbox.running?
     progress("reap removed or lost the live VM: #{reaped.is_a?(SandboxError) ? reaped.message : "not running"}")
-    failures = failures + 1
-  end
-  sockets.each { |socket| socket.close }
-  off = false
-  60.times do
-    unless sandbox.running?
-      off = true
-      break
-    end
-    _ = sleep(1000)
-  end
-  unless off
-    progress("the guest did not power off after its connections closed")
     failures = failures + 1
   end
   destroyed = sandbox.destroy
@@ -157,12 +147,6 @@ def run_job(driver : Driver, lease_id : String, jit : String) : Int32
     progress("guest event: #{event.ev}")
   end
   progress("guest session ended: #{outcome.kind}, #{outcome.detail || ""}")
-  60.times do |i|
-    running = sandbox.running?
-    progress("after the job, second #{i}: #{running ? "running" : "off"}")
-    break unless running
-    _ = sleep(1000)
-  end
   progress("destroying the VM")
   destroyed = sandbox.destroy
   if destroyed.is_a?(SandboxError)

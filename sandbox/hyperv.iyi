@@ -38,9 +38,6 @@ private REMOVE_VM = <<-'PS'
   $ErrorActionPreference = 'Stop'
   $vm = Get-VM -Name $env:GR_VM -ErrorAction SilentlyContinue
   if ($vm) {
-    # A finished guest powers itself off; turning it off mid-shutdown can hang
-    # Hyper-V's management service, so give it time first.
-    for ($i = 0; $i -lt 30 -and $vm.State -ne 'Off'; $i++) { Start-Sleep -Seconds 1; $vm = Get-VM -Name $env:GR_VM }
     if ($vm.State -ne 'Off') { Stop-VM -Name $env:GR_VM -TurnOff -Force }
     Remove-VM -Name $env:GR_VM -Force
   }
