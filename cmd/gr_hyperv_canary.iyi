@@ -156,6 +156,12 @@ def run_job(driver : Driver, lease_id : String, jit : String) : Int32
     progress("guest event: #{event.ev}")
   end
   progress("guest session ended: #{outcome.kind}, #{outcome.detail || ""}")
+  60.times do |i|
+    running = sandbox.running?
+    progress("after the job, second #{i}: #{running ? "running" : "off"}")
+    break unless running
+    _ = sleep(1000)
+  end
   progress("destroying the VM")
   destroyed = sandbox.destroy
   if destroyed.is_a?(SandboxError)
