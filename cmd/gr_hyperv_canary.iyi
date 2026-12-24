@@ -49,7 +49,8 @@ def connect(sandbox : Sandbox) : IyiSocket?
   nil
 end
 
-# The guest greets one pool connection first; it must arrive over hvsock.
+# The guest greets one pool connection; other connections may carry its DNS or
+# TCP requests first. The greeting must arrive over hvsock.
 def greeted?(sockets : Array(IyiSocket)) : Bool
   buf = Bytes.new(4096)
   30.times do
@@ -58,8 +59,9 @@ def greeted?(sockets : Array(IyiSocket)) : Bool
       n = sock.read(buf)
       next unless n.is_a?(Int32) && n > 0
       line = String.new(n) { |dst| dst.copy_from(buf.to_unsafe, n) }
+      next unless line.includes?("\"hello\"")
       progress("guest said: #{line.strip}")
-      return line.includes?("hello")
+      return true
     end
   end
   false
