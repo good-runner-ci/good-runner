@@ -16,6 +16,25 @@ foreach ($name in @('good-runner.exe', 'gr-engine.exe', 'images.manifest', 'imag
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $bin $name) -Force
 }
 $exe = Join-Path $bin 'good-runner.exe'
+# Linux jobs run in a Hyper-V Linux VM. Registering its host socket and letting this
+# account manage VMs need the elevation this installer already has.
+$hasLinux = Select-String -LiteralPath (Join-Path $bin 'images.manifest') -SimpleMatch 'goodrunner.dev/linux-x64-hyperv@sha256:' -Quiet
+if ($hasLinux -and (Get-Command New-VM, New-VHD -ErrorAction SilentlyContinue).Count -eq 2) {
+    try {
+        $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices\00000400-facb-11e6-bd58-64006a7986d3'
+        New-Item -Path $key -Force | Out-Null
+        Set-ItemProperty -Path $key -Name ElementName -Value 'good-runner guest'
+        $hyperVAdmins = Get-LocalGroup -SID 'S-1-5-32-578'
+        if (-not (Get-LocalGroupMember -Group $hyperVAdmins -Member $identity.Name -ErrorAction SilentlyContinue)) {
+            Add-LocalGroupMember -Group $hyperVAdmins -Member $identity.Name
+        }
+        & $exe hyperv-image pull
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'Linux guest not downloaded. Linux jobs stay off until this works: good-runner hyperv-image pull' }
+    } catch {
+        Write-Warning "Linux jobs on this PC are off: $($_.Exception.Message)"
+    }
+}
+$global:LASTEXITCODE = 0
 if (-not (Test-Path -LiteralPath $state)) {
     & $exe enrol --state $state
     if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed.' }

@@ -15,4 +15,11 @@ for device in /sys/bus/virtio/devices/virtio*; do
   readlink "$device/driver" || true
 done
 mkdir -p /run/docker /tmp/work /tmp/tools
+if [ -d /sys/bus/vmbus ]; then
+  # Hyper-V: the guest must not shut down or reboot by itself; doing so while the
+  # host holds hvsock connections can hang Hyper-V. The host turns the VM off.
+  /usr/local/bin/gr-engine guest --listen vsock:1024 --work /tmp/work --tools /tmp/tools || true
+  sync
+  exec sleep infinity
+fi
 exec /usr/local/bin/gr-engine guest --listen vsock:1024 --work /tmp/work --tools /tmp/tools

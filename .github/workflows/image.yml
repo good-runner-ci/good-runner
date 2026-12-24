@@ -10,6 +10,7 @@ on:
       - 'wire/**'
       - 'cmd/gr_engine/**'
       - 'cmd/gr_firecracker_canary.iyi'
+      - 'cmd/gr_hyperv_canary.iyi'
       - 'cmd/good_runner/**'
       - 'agent/**'
       - 'sandbox/**'
@@ -240,12 +241,121 @@ jobs:
           path: ${{ runner.temp }}/vmlinux
           if-no-files-found: error
 
+  hyperv-kernel:
+    name: Build Hyper-V kernel
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    # The output is in RUNNER_TEMP, which is not restored on a Stoop hit.
+    env:
+      STOOP_ENV: |
+        GITHUB_RUN_ID
+        GITHUB_RUN_ATTEMPT
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kernel build dependencies
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y bc bison flex libelf-dev libssl-dev
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: hyperv-kernel
+      - name: Build Linux kernel
+        run: images/linux/build-kernel.sh "$RUNNER_TEMP/BOOTX64.EFI" hyperv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hyperv-kernel
+          path: ${{ runner.temp }}/BOOTX64.EFI
+          if-no-files-found: error
+
+  # Boots the guest through the Windows donor driver on real Hyper-V.
+  hyperv-canary:
+    name: Hyper-V Linux guest canary
+    if: github.event_name == 'pull_request'
+    needs: [image, hyperv-kernel, canary-config]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      actions: write
+      contents: read
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-rootfs
+          path: ${{ runner.temp }}/rootfs
+      - uses: actions/download-artifact@v4
+        with:
+          name: hyperv-kernel
+          path: ${{ runner.temp }}/kernel
+      - name: Install iyi
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $script = Join-Path $env:RUNNER_TEMP 'install-iyi.ps1'
+          Invoke-WebRequest "https://raw.githubusercontent.com/iyilang/iyi/v$env:IYI_VERSION/install.ps1" -OutFile $script
+          $prefix = Join-Path $env:USERPROFILE '.iyi'
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      - name: Build the canary
+        shell: pwsh
+        run: |
+          iyi mod tidy --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          iyi build cmd/gr_hyperv_canary.iyi -o "$env:RUNNER_TEMP\gr-hyperv-canary.exe" --no-color
+          exit $LASTEXITCODE
+      - name: Build the boot disk
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\hv" | Out-Null
+          images/linux/build-hyperv-vhdx.ps1 -Kernel "$env:RUNNER_TEMP\kernel\BOOTX64.EFI" -RootfsGz "$env:RUNNER_TEMP\rootfs\guest.ext4.gz" -Output "$env:RUNNER_TEMP\hv\base.vhdx"
+          Set-Content -Path "$env:RUNNER_TEMP\hv\installed" -Value 'canary'
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices\00000400-facb-11e6-bd58-64006a7986d3'
+          New-Item -Path $key -Force | Out-Null
+          Set-ItemProperty -Path $key -Name ElementName -Value 'good-runner guest'
+      - name: Run the canary
+        shell: pwsh
+        env:
+          GR_HV_STATE: ${{ runner.temp }}\hv
+        run: |
+          & "$env:RUNNER_TEMP\gr-hyperv-canary.exe"
+          $code = $LASTEXITCODE
+          $left = @(Get-VM | Where-Object { $_.Name.StartsWith('grhv-') })
+          if ($left.Count -ne 0) { Write-Error "VMs remain: $($left.Name -join ', ')"; exit 1 }
+          exit $code
+      - name: Run a real job
+        if: needs.canary-config.outputs.hyperv == 'true'
+        timeout-minutes: 8
+        shell: pwsh
+        env:
+          GR_HV_STATE: ${{ runner.temp }}\hv
+          GR_HV_JIT: ${{ secrets.GR_HV_JIT }}
+          GR_HV_LABEL: ${{ secrets.GR_HV_LABEL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/hyperv-hosted.ps1
+          $left = @(Get-VM | Where-Object { $_.Name.StartsWith('grhv-') })
+          if ($left.Count -ne 0) { Write-Error "VMs remain: $($left.Name -join ', ')"; exit 1 }
+      - name: Show VM state after a failure
+        if: failure() || cancelled()
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          Get-Process gr-hyperv-canary, powershell -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, StartTime, CPU | Out-String
+          $job = Start-Job { Get-VM | Format-Table Name, State, Status, Uptime -AutoSize | Out-String }
+          if (Wait-Job $job -Timeout 60) { Receive-Job $job } else { 'Get-VM did not answer in 60 seconds' }
+
   canary-config:
     name: Check Firecracker canary configuration
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     outputs:
       enabled: ${{ steps.config.outputs.enabled }}
+      hyperv: ${{ steps.config.outputs.hyperv }}
     steps:
       - name: Check canary configuration
         id: config
@@ -253,12 +363,19 @@ jobs:
         env:
           GR_FC_JIT: ${{ secrets.GR_FC_JIT }}
           GR_FC_LABEL: ${{ secrets.GR_FC_LABEL }}
+          GR_HV_JIT: ${{ secrets.GR_HV_JIT }}
+          GR_HV_LABEL: ${{ secrets.GR_HV_LABEL }}
         run: |
           if [ -n "$GR_FC_JIT" ] && [ -n "$GR_FC_LABEL" ]; then
             echo 'enabled=true' >> "$GITHUB_OUTPUT"
           else
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
-            echo 'Canary not configured for this run.'
+            echo 'Firecracker canary not configured for this run.'
+          fi
+          if [ -n "$GR_HV_JIT" ] && [ -n "$GR_HV_LABEL" ]; then
+            echo 'hyperv=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'hyperv=false' >> "$GITHUB_OUTPUT"
           fi
 
   canary-build:
