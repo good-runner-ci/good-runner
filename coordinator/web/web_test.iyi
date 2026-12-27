@@ -9,7 +9,7 @@ import web/iyi_web/harness::{dispatch, form_request, http_request}
 import web/iyi_web/router::{RouteHandler}
 import coordinator/api::{Clock}
 import coordinator/github::{GitHubClient, GitHubError, JitConfigResult, RemoteRunner, RemoteWorkflowJob}
-import coordinator/store::{PilotAllowlist, Store, SyncMachineContext}
+import coordinator/store::{Store, SyncMachineContext}
 import coordinator/web/data::{Maintained, PUBLIC_HELP_VERSION, WebStore}
 import coordinator/web/pages::{Pages}
 import coordinator/web/routes::{Site, web_routes}
@@ -91,7 +91,7 @@ class Rig
     @web = WebStore.new(@store)
     @github = AnswerGitHub.new
     @signin = Signin.new(WebConfig.new("https://goodrunner.dev", "cid", "csecret", "0123456789abcdef0123456789abcdef"))
-    @handler = RouteHandler.new(web_routes(Site.new(@web, @signin, Pages.new("v1", "https://goodrunner.dev"), @github, PilotAllowlist.from_csv("keeper,donor"), FixedClock.new)))
+    @handler = RouteHandler.new(web_routes(Site.new(@web, @signin, Pages.new("v1", "https://goodrunner.dev"), @github, FixedClock.new)))
   end
 
   def sign_in(id : Int64, login : String) : Browser

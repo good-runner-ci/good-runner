@@ -53,12 +53,6 @@ variable "github_app_client_id" {
   default     = ""
 }
 
-variable "pilot_logins" {
-  description = "Comma-separated GitHub logins allowed to participate in the pilot."
-  type        = string
-  default     = ""
-}
-
 variable "releases_json" {
   description = "Platform-keyed signed agent update metadata."
   type        = string

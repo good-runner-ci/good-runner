@@ -17,7 +17,7 @@ import wire/lease::{Lease}
 import wire/sign::{AuthHeader, SignError, parse_header}
 import wire/sync::{PROTO_VERSION, SyncRequest, SyncResponse, UpdateInfo}
 import coordinator/schedule::{Scheduler}
-import coordinator/store::{PilotAllowlist, Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
+import coordinator/store::{Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
 import coordinator/webhook::{WebhookError, WebhookOutcome, process_webhook, verify_webhook_signature}
 
 pub trait Clock
@@ -159,7 +159,6 @@ end
 pub struct CoordinatorConfig
   getter base_url : String
   getter webhook_secret : String
-  getter pilot : PilotAllowlist
   getter sync_retry_ms : Int32
   getter long_poll_ms : Int32
   getter long_poll_step_ms : Int32
@@ -168,7 +167,6 @@ pub struct CoordinatorConfig
   def initialize(
     @base_url : String,
     @webhook_secret : String,
-    @pilot : PilotAllowlist,
     @sync_retry_ms : Int32 = 5000,
     @long_poll_ms : Int32 = 20000,
     @long_poll_step_ms : Int32 = 500,
@@ -298,7 +296,6 @@ pub def api_routes(
       raw_body,
       observed_ip,
       req,
-      config.pilot,
       now
     )
 

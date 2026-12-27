@@ -21,7 +21,7 @@ import wire/sync::{LeaseReport, Offer, SyncRequest, SyncResponse}
 import coordinator/api::{Clock, CoordinatorConfig, TickAuthenticator, api_routes}
 import coordinator/github::{GitHubApiClient, RemoteWorkflowJob}
 import coordinator/schedule::{Scheduler, SchedulerConfig}
-import coordinator/store::{PilotAllowlist, Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
+import coordinator/store::{Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
 import coordinator/test_kms::{LocalRsaSigner}
 
 class ClockBox
@@ -336,7 +336,6 @@ def run_test_webhook_to_lease(store : Store) : Nil
   gh_state = Mutex.new { StubGitHubState.new }
   gh_listener, gh_base = start_stub_github(gh_state)
   clock = MutableClock.new
-  pilot = PilotAllowlist.from_csv("jwaldrip")
   webhook_secret = "whsec_test_123"
 
   group do |g|
@@ -348,7 +347,7 @@ def run_test_webhook_to_lease(store : Store) : Nil
     github = GitHubApiClient.new("1001", signer, gh_base)
     sched_cfg = SchedulerConfig.new("2.339.0", "ghcr.io/good-runner-ci/good-runner-linux-arm64@sha256:arm", "ghcr.io/good-runner-ci/good-runner-linux-x64@sha256:x64")
     scheduler = Scheduler.new(store, github, sched_cfg)
-    coord_cfg = CoordinatorConfig.new("https://goodrunner.dev", webhook_secret, pilot, long_poll_ms: 0)
+    coord_cfg = CoordinatorConfig.new("https://goodrunner.dev", webhook_secret, long_poll_ms: 0)
     handler = RouteHandler.new(api_routes(store, scheduler, coord_cfg, TestTickAuth.new, clock))
 
     # Health checks
@@ -373,10 +372,10 @@ def run_test_webhook_to_lease(store : Store) : Nil
     assert poll1.status_code == 200
     assert EnrolPollResponse.from_json(poll1.body).state == EnrolState::Pending
 
-    # Approve enrolment for pilot account
+    # Approve the enrolment
     acc = store.upsert_account(101_i64, "jwaldrip", clock.utc_now).or_panic
     offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
-    mach = store.approve_enrolment(enrol_resp.user_code, acc.id, pilot, offers, clock.utc_now).or_panic
+    mach = store.approve_enrolment(enrol_resp.user_code, acc.id, offers, clock.utc_now).or_panic
 
     poll2 = dispatch(handler, json_request("POST", "/v1/enrolments/poll", EnrolPollRequest.new(enrol_resp.poll_secret).to_json)).response
     poll2_parsed = EnrolPollResponse.from_json(poll2.body)
@@ -456,7 +455,6 @@ def run_test_private_repo_and_gates(store : Store) : Nil
   gh_state = Mutex.new { StubGitHubState.new }
   gh_listener, gh_base = start_stub_github(gh_state)
   clock = MutableClock.new
-  pilot = PilotAllowlist.from_csv("jwaldrip,trusted-donor")
   webhook_secret = "whsec_priv"
 
   group do |g|
@@ -468,27 +466,28 @@ def run_test_private_repo_and_gates(store : Store) : Nil
     github = GitHubApiClient.new("1001", signer, gh_base)
     sched_cfg = SchedulerConfig.new("2.339.0", "img-arm64@sha256:1", "img-x64@sha256:2")
     scheduler = Scheduler.new(store, github, sched_cfg)
-    coord_cfg = CoordinatorConfig.new("https://goodrunner.dev", webhook_secret, pilot, long_poll_ms: 0)
+    coord_cfg = CoordinatorConfig.new("https://goodrunner.dev", webhook_secret, long_poll_ms: 0)
     handler = RouteHandler.new(api_routes(store, scheduler, coord_cfg, TestTickAuth.new, clock))
 
-    # Non-allowlisted pilot user is refused enrolment approval
+    # A suspended account is refused enrolment approval
     outsider = store.upsert_account(999_i64, "outsider", clock.utc_now).or_panic
+    assert store.set_account_status(outsider.id, "suspended", clock.utc_now).nil?
     out_seed = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     out_pub = encode_public_key(Ed25519.public_key(out_seed)).or_panic
     out_enr = store.create_enrolment(EnrolRequest.new(out_pub, "rogue", "linux", "arm64", 4, 4096, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
-    refused_enr = store.approve_enrolment(out_enr.user_code, outsider.id, pilot, [Offer.new("linux", "arm64", "vm", "firecracker")], clock.utc_now)
+    refused_enr = store.approve_enrolment(out_enr.user_code, outsider.id, [Offer.new("linux", "arm64", "vm", "firecracker")], clock.utc_now)
     assert refused_enr.is_a?(StoreError)
     if refused_enr.is_a?(StoreError)
       assert refused_enr.kind == StoreErrorKind::Forbidden
     end
 
-    # Enrol allowlisted machine
+    # Enrol the donor's machine
     donor = store.upsert_account(101_i64, "jwaldrip", clock.utc_now).or_panic
     seed = "11111111111111111111111111111111"
     pub_key = encode_public_key(Ed25519.public_key(seed)).or_panic
     offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
     enr = store.create_enrolment(EnrolRequest.new(pub_key, "donor-box", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
-    mach = store.approve_enrolment(enr.user_code, donor.id, pilot, offers, clock.utc_now).or_panic
+    mach = store.approve_enrolment(enr.user_code, donor.id, offers, clock.utc_now).or_panic
 
     # Queue job on a PRIVATE repo
     priv_wh = workflow_job_webhook(3001_i64, "org/secret-repo", true, 4001_i64, 7001_i64, 9101_i64, "queued", ["good-runner/linux-arm64/9101"])
@@ -554,7 +553,7 @@ def run_test_private_repo_and_gates(store : Store) : Nil
     pub2 = encode_public_key(Ed25519.public_key(seed2)).or_panic
     enr2 = store.create_enrolment(EnrolRequest.new(pub2, "donor2-box", "linux", "x64", 4, 8192, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
     vm_x64 = [Offer.new("linux", "x64", "vm", "firecracker")]
-    mach2 = store.approve_enrolment(enr2.user_code, donor2.id, pilot, vm_x64, clock.utc_now).or_panic
+    mach2 = store.approve_enrolment(enr2.user_code, donor2.id, vm_x64, clock.utc_now).or_panic
     store.set_commitment(donor2.id, 3002_i64, 1).or_panic
     store.set_max_public_jobs(3002_i64, 1, clock.utc_now).or_panic
 
@@ -592,7 +591,6 @@ def run_test_replay_freeze(store : Store) : Nil
   gh_state = Mutex.new { StubGitHubState.new }
   gh_listener, gh_base = start_stub_github(gh_state)
   clock = MutableClock.new
-  pilot = PilotAllowlist.from_csv("jwaldrip")
 
   group do |g|
     g.spawn(unit: :same) do
@@ -602,14 +600,14 @@ def run_test_replay_freeze(store : Store) : Nil
 
     github = GitHubApiClient.new("1001", signer, gh_base)
     scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "img@sha256:1", "img@sha256:2"))
-    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", "whsec", pilot, long_poll_ms: 0), TestTickAuth.new, clock))
+    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", "whsec", long_poll_ms: 0), TestTickAuth.new, clock))
 
     donor = store.upsert_account(101_i64, "jwaldrip", clock.utc_now).or_panic
     seed = "33333333333333333333333333333333"
     pub_key = encode_public_key(Ed25519.public_key(seed)).or_panic
     offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
     enr = store.create_enrolment(EnrolRequest.new(pub_key, "box", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
-    mach = store.approve_enrolment(enr.user_code, donor.id, pilot, offers, clock.utc_now).or_panic
+    mach = store.approve_enrolment(enr.user_code, donor.id, offers, clock.utc_now).or_panic
 
     store.upsert_installation(5001_i64, "priv-org", "Organization", "active", clock.utc_now).or_panic
     store.upsert_repo(6001_i64, 5001_i64, "priv-org/app", "private", true, "active", clock.utc_now).or_panic
@@ -675,7 +673,7 @@ def run_test_webhook_security(store : Store) : Nil
 
     github = GitHubApiClient.new("1001", signer, gh_base)
     scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "img@sha256:1", "img@sha256:2"))
-    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", secret, PilotAllowlist.from_csv("jwaldrip"), long_poll_ms: 0), TestTickAuth.new, clock))
+    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", secret, long_poll_ms: 0), TestTickAuth.new, clock))
 
     # A write failure must roll back all effects while keeping the inbox retryable.
     atomic = workflow_job_webhook(7710_i64, "jwaldrip/atomic", false, 8810_i64, 9910_i64, 5510_i64, "queued", ["good-runner/linux-arm64/5510"])
@@ -736,7 +734,6 @@ def run_test_omitted_lease_tick_and_backoff(store : Store) : Nil
   gh_listener, gh_base = start_stub_github(gh_state)
   clock = MutableClock.new
   secret = "whsec_tick"
-  pilot = PilotAllowlist.from_csv("jwaldrip")
 
   group do |g|
     g.spawn(unit: :same) do
@@ -746,14 +743,14 @@ def run_test_omitted_lease_tick_and_backoff(store : Store) : Nil
 
     github = GitHubApiClient.new("1001", signer, gh_base)
     scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "img@sha256:1", "img@sha256:2"))
-    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", secret, pilot, long_poll_ms: 0), TestTickAuth.new("tick-ok"), clock))
+    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", secret, long_poll_ms: 0), TestTickAuth.new("tick-ok"), clock))
 
     donor = store.upsert_account(101_i64, "jwaldrip", clock.utc_now).or_panic
     seed = "55555555555555555555555555555555"
     pub_key = encode_public_key(Ed25519.public_key(seed)).or_panic
     offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
     enr = store.create_enrolment(EnrolRequest.new(pub_key, "tick-box", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
-    mach = store.approve_enrolment(enr.user_code, donor.id, pilot, offers, clock.utc_now).or_panic
+    mach = store.approve_enrolment(enr.user_code, donor.id, offers, clock.utc_now).or_panic
 
     wh = workflow_job_webhook(9010_i64, "jwaldrip/tick-repo", false, 9020_i64, 9030_i64, 9040_i64, "queued", ["good-runner/linux-arm64/9040"])
     assert post_signed_webhook(handler, secret, "d-tick-1", "workflow_job", wh).status_code == 202
@@ -851,7 +848,6 @@ def run_test_long_poll_wakeup(store : Store) : Nil
   gh_listener, gh_base = start_stub_github(gh_state)
   clock = PollGateClock.new
   secret = "whsec_lp"
-  pilot = PilotAllowlist.from_csv("jwaldrip")
 
   group do |g|
     g.spawn(unit: :same) do
@@ -861,14 +857,14 @@ def run_test_long_poll_wakeup(store : Store) : Nil
 
     github = GitHubApiClient.new("1001", signer, gh_base)
     scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "img@sha256:1", "img@sha256:2"))
-    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", secret, pilot, long_poll_ms: 1500, long_poll_step_ms: 50), TestTickAuth.new, clock))
+    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", secret, long_poll_ms: 1500, long_poll_step_ms: 50), TestTickAuth.new, clock))
 
     donor = store.upsert_account(101_i64, "jwaldrip", clock.utc_now).or_panic
     seed = "66666666666666666666666666666666"
     pub_key = encode_public_key(Ed25519.public_key(seed)).or_panic
     offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
     enr = store.create_enrolment(EnrolRequest.new(pub_key, "lp-box", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
-    mach = store.approve_enrolment(enr.user_code, donor.id, pilot, offers, clock.utc_now).or_panic
+    mach = store.approve_enrolment(enr.user_code, donor.id, offers, clock.utc_now).or_panic
 
     store.upsert_installation(9501_i64, "jwaldrip", "User", "active", clock.utc_now).or_panic
     store.upsert_repo(9502_i64, 9501_i64, "jwaldrip/lp-repo", "lp", false, "active", clock.utc_now).or_panic
@@ -925,7 +921,6 @@ end
 def run_test_concurrent_public_cap(store : Store) : Nil
   reset_db(store)
   now = Time.utc
-  pilot = PilotAllowlist.from_csv("donor-a,donor-b")
   offers = [Offer.new("linux", "arm64", "vm", "firecracker")]
   offers_json = JSON.to_json(offers)
   store.upsert_installation(12001_i64, "owner", "User", "active", now).or_panic
@@ -941,7 +936,7 @@ def run_test_concurrent_public_cap(store : Store) : Nil
     seed = index == 0 ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     key = encode_public_key(Ed25519.public_key(seed)).or_panic
     enrol = store.create_enrolment(EnrolRequest.new(key, login, "linux", "arm64", 4, 4096, "0.1.0"), "https://goodrunner.dev", now).or_panic
-    machine = store.approve_enrolment(enrol.user_code, account.id, pilot, offers, now).or_panic
+    machine = store.approve_enrolment(enrol.user_code, account.id, offers, now).or_panic
     store.set_commitment(account.id, 12002_i64, 1).or_panic
     contexts << SyncMachineContext.new(machine.id, account.id, login, false, 4, 4096, 0, false, 0, offers_json, 0_i64)
   end
@@ -1002,7 +997,7 @@ def run_test_concurrent_public_cap(store : Store) : Nil
       sleep(1)
     end
     g.spawn(unit: :same) do
-      result = store.verify_and_begin_sync(header, "POST", "/v1/machine/sync", raw, "198.51.100.42", request, pilot, now)
+      result = store.verify_and_begin_sync(header, "POST", "/v1/machine/sync", raw, "198.51.100.42", request, now)
       assert result.is_a?(SyncAuthFailure) && result.kind == SyncAuthKind::Frozen
       0
     end
@@ -1024,7 +1019,6 @@ end
 def run_test_macos_notice_and_capacity(store : Store) : Nil
   reset_db(store)
   now = Time.utc
-  pilot = PilotAllowlist.from_csv("donor")
   offers = [Offer.new("macos", "arm64", "vm", "vz")]
   offers_json = JSON.to_json(offers)
   store.upsert_installation(13001_i64, "owner", "User", "active", now).or_panic
@@ -1038,7 +1032,7 @@ def run_test_macos_notice_and_capacity(store : Store) : Nil
   seed = "cccccccccccccccccccccccccccccccc"
   key = encode_public_key(Ed25519.public_key(seed)).or_panic
   enrol = store.create_enrolment(EnrolRequest.new(key, "mac", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", now).or_panic
-  machine = store.approve_enrolment(enrol.user_code, account.id, pilot, offers, now).or_panic
+  machine = store.approve_enrolment(enrol.user_code, account.id, offers, now).or_panic
   store.set_commitment(account.id, 13002_i64, 1).or_panic
   store.db.exec("UPDATE machines SET slots = 4, apple_notice_version = 1 WHERE id = $1", machine.id).or_panic
   store.db.exec("INSERT INTO machine_macos_repos (machine_id, repo_id) VALUES ($1, $2)", machine.id, 13002_i64).or_panic
