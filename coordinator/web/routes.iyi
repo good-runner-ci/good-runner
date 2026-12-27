@@ -10,7 +10,7 @@ import web/iyi_web/context::{Context}
 import web/iyi_web/router::{Router}
 import coordinator/api::{Clock, SystemClock}
 import coordinator/github::{GitHubClient, GitHubError}
-import coordinator/store::{MachineRecord, PilotAllowlist, StoreError, StoreErrorKind}
+import coordinator/store::{MachineRecord, StoreError, StoreErrorKind}
 import coordinator/web/data::{Account, Kept, Maintained, PUBLIC_HELP_VERSION, WebStore}
 import coordinator/web/model::{ALL_HOURS, Donor, MachineView, NIGHT_HOURS, RepoView}
 import coordinator/web/pages::{Frame, LABEL_PLATFORMS, Pages, Share, system_named}
@@ -33,10 +33,9 @@ pub class Site
   getter signin : Signin
   getter pages : Pages
   getter github : GitHubClient
-  getter pilot : PilotAllowlist
   getter clock : Clock
 
-  def initialize(@web : WebStore, @signin : Signin, @pages : Pages, @github : GitHubClient, @pilot : PilotAllowlist, @clock : Clock)
+  def initialize(@web : WebStore, @signin : Signin, @pages : Pages, @github : GitHubClient, @clock : Clock)
   end
 
   pub def now : Time
@@ -535,11 +534,11 @@ private def enrol(site : Site, env : Context) : String | DBError | Nil
       site.go(env, "/machines/add", "Refused. That machine was not added and its code no longer works")
       next nil
     end
-    case added = site.web.store.approve_enrolment(code, me.id, site.pilot, now: site.now)
+    case added = site.web.store.approve_enrolment(code, me.id, now: site.now)
     in DBError then next added
     in StoreError
       if added.kind == StoreErrorKind::Forbidden
-        site.refuse(env, 403, "good-runner is in a closed pilot", "Your GitHub account isn’t in it yet, so the machine wasn’t added.")
+        site.refuse(env, 403, "Your account is suspended", "The machine wasn’t added.")
       else
         site.go(env, "/machines/add", "That machine wasn’t added: #{added.message}")
       end

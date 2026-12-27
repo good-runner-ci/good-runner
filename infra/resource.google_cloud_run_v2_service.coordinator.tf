@@ -55,11 +55,6 @@ resource "google_cloud_run_v2_service" "coordinator" {
       }
 
       env {
-        name  = "GOOD_RUNNER_PILOT_LOGINS"
-        value = var.pilot_logins
-      }
-
-      env {
         name  = "GOOD_RUNNER_RUNNER_VERSION"
         value = var.runner_version
       }

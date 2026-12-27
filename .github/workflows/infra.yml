@@ -91,7 +91,6 @@ jobs:
       TF_VAR_linux_x64_image: ${{ vars.LINUX_X64_IMAGE || '' }}
       TF_VAR_windows_x64_image: ${{ vars.WINDOWS_X64_IMAGE || '' }}
       TF_VAR_macos_arm64_image: ${{ vars.MACOS_ARM64_IMAGE || '' }}
-      TF_VAR_pilot_logins: ${{ vars.PILOT_LOGINS || '' }}
       TF_VAR_releases_json: ${{ vars.GOOD_RUNNER_RELEASES_JSON || '' }}
     steps:
       - uses: actions/checkout@v4
@@ -137,7 +136,6 @@ jobs:
       TF_VAR_linux_x64_image: ${{ vars.LINUX_X64_IMAGE || '' }}
       TF_VAR_windows_x64_image: ${{ vars.WINDOWS_X64_IMAGE || '' }}
       TF_VAR_macos_arm64_image: ${{ vars.MACOS_ARM64_IMAGE || '' }}
-      TF_VAR_pilot_logins: ${{ vars.PILOT_LOGINS || '' }}
       TF_VAR_releases_json: ${{ vars.GOOD_RUNNER_RELEASES_JSON || '' }}
     steps:
       - uses: actions/checkout@v4

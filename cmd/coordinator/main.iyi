@@ -13,7 +13,7 @@ import coordinator/api::{CoordinatorConfig, GoogleOidcTickVerifier, SystemClock,
 import coordinator/github::{GitHubApiClient}
 import coordinator/kms::{CloudKmsSigner}
 import coordinator/schedule::{Scheduler, SchedulerConfig}
-import coordinator/store::{PilotAllowlist, Store}
+import coordinator/store::{Store}
 import coordinator/web/data::{WebStore}
 import coordinator/web/pages::{Pages}
 import coordinator/web/routes::{Site, web_routes}
@@ -102,7 +102,6 @@ def main : Nil
   public_dir = ENV["GOOD_RUNNER_PUBLIC_DIR"]? || "coordinator/public"
   webhook_secret = require_any_env(["GOOD_RUNNER_GITHUB_WEBHOOK_SECRET", "GITHUB_APP_WEBHOOK_SECRET"])
   kms_key_version = resolve_kms_key_version
-  pilot_csv = first_env(["GOOD_RUNNER_PILOT_LOGINS"])
   runner_version = require_any_env(["GOOD_RUNNER_RUNNER_VERSION"])
   linux_arm64_image = require_any_env(["GOOD_RUNNER_LINUX_ARM64_IMAGE"])
   linux_x64_image = require_any_env(["GOOD_RUNNER_LINUX_X64_IMAGE"])
@@ -124,13 +123,12 @@ def main : Nil
   sched_cfg = SchedulerConfig.new(runner_version, linux_arm64_image, linux_x64_image, first_env(["GOOD_RUNNER_MACOS_ARM64_IMAGE"]), first_env(["GOOD_RUNNER_WINDOWS_X64_IMAGE"]))
   scheduler = Scheduler.new(store, github, sched_cfg)
 
-  pilot = PilotAllowlist.from_csv(pilot_csv)
-  coord_cfg = CoordinatorConfig.new(base_url, webhook_secret, pilot, releases_json: ENV["GOOD_RUNNER_RELEASES_JSON"]? || "")
+  coord_cfg = CoordinatorConfig.new(base_url, webhook_secret, releases_json: ENV["GOOD_RUNNER_RELEASES_JSON"]? || "")
   tick_auth = GoogleOidcTickVerifier.new(scheduler_audience, scheduler_email)
 
   site_url = base_url.rstrip('/')
   signin = Signin.new(WebConfig.new(site_url, client_id, client_secret, session_secret, github_url, github_api_url))
-  site = Site.new(WebStore.new(store), signin, Pages.new(asset_version(public_dir), site_url), github, pilot, SystemClock.new)
+  site = Site.new(WebStore.new(store), signin, Pages.new(asset_version(public_dir), site_url), github, SystemClock.new)
 
   config.public_folder = public_dir
   serve_static({"gzip" => true, "dir_index" => false})

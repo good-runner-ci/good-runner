@@ -1,4 +1,4 @@
-# Postgres store, migrations, pilot allowlist, and atomic scheduler queries.
+# Postgres store, migrations, and atomic scheduler queries.
 module coordinator/store
 
 import std/digest::{SHA256}
@@ -44,29 +44,6 @@ end
 impl Error for StoreError
   def message : String
     @message
-  end
-end
-
-pub struct PilotAllowlist
-  getter logins : List(String)
-
-  def initialize(logins : Array(String))
-    normalized = [] of String
-    logins.each do |login|
-      trimmed = login.strip.downcase
-      normalized << trimmed unless trimmed.empty? || normalized.includes?(trimmed)
-    end
-    @logins = List.new(normalized)
-  end
-
-  pub def self.from_csv(csv : String) : PilotAllowlist
-    PilotAllowlist.new(csv.split(','))
-  end
-
-  pub def allowed?(login : String) : Bool
-    return false if @logins.empty?
-    needle = login.strip.downcase
-    @logins.any? { |item| item == needle }
   end
 end
 
@@ -361,7 +338,6 @@ pub class Store
   pub def approve_enrolment(
     user_code : String,
     account_id : String,
-    pilot : PilotAllowlist,
     offers : Array(Offer) = [] of Offer,
     now : Time = Time.utc,
   ) : MachineRecord | StoreError | DBError
@@ -377,8 +353,8 @@ pub class Store
         outcome = StoreError.new(StoreErrorKind::NotFound, "account not found")
         next
       end
-      if acc.status != "active" || !pilot.allowed?(acc.login)
-        outcome = StoreError.new(StoreErrorKind::Forbidden, "account is not allowlisted for pilot")
+      if acc.status != "active"
+        outcome = StoreError.new(StoreErrorKind::Forbidden, "account is suspended")
         next
       end
 
@@ -493,7 +469,6 @@ pub class Store
     raw_body : String,
     observed_ip : String,
     req : SyncRequest,
-    pilot : PilotAllowlist,
     now : Time = Time.utc,
   ) : SyncMachineContext | SyncAuthFailure | DBError
     outcome = nil.as(SyncMachineContext | SyncAuthFailure | Nil)
@@ -583,8 +558,8 @@ pub class Store
         outcome = SyncAuthFailure.new(SyncAuthKind::Forbidden, "machine is revoked")
         next
       end
-      if acc_status != "active" || !pilot.allowed?(acc_login)
-        outcome = SyncAuthFailure.new(SyncAuthKind::Forbidden, "account is suspended or not allowlisted for pilot")
+      if acc_status != "active"
+        outcome = SyncAuthFailure.new(SyncAuthKind::Forbidden, "account is suspended")
         next
       end
 
