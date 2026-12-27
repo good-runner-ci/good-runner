@@ -25,6 +25,11 @@ if ($Package) {
 }
 # A running agent holds its files open, so an upgrade stops it first.
 Stop-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue
+# Stopping the task returns before the processes have gone.
+Get-Process good-runner, gr-engine -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$bin\*" } | ForEach-Object {
+    Stop-Process -InputObject $_ -Force -ErrorAction SilentlyContinue
+    Wait-Process -InputObject $_ -Timeout 30 -ErrorAction SilentlyContinue
+}
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
 foreach ($name in @('good-runner.exe', 'gr-engine.exe', 'images.manifest', 'images.manifest.sig')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $bin $name) -Force

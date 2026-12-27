@@ -30,6 +30,9 @@ if (Get-Service docker -ErrorAction SilentlyContinue) { throw 'The runner Docker
 $log = Join-Path $work 'setup.log'
 $setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
 if ($setup.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "Setup exited $($setup.ExitCode)." }
+# Again, over the running agent: an upgrade is how most people will meet it.
+$setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+if ($setup.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "Upgrade exited $($setup.ExitCode)." }
 $bin = Join-Path $env:LOCALAPPDATA 'good-runner\bin'
 $app = Join-Path $env:ProgramFiles 'Good Runner'
 foreach ($path in @("$bin\good-runner.exe", "$bin\node\node.exe", "$app\git\cmd\git.exe", "$app\unins000.exe")) {

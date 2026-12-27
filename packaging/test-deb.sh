@@ -14,6 +14,8 @@ packaging/linux/build-deb.sh amd64 0.0.0 "$work/release" "$work/good-runner.deb"
 sudo apt-get install -y "$work/good-runner.deb"
 # pkexec needs a desktop to ask for the password; this is the same call without it.
 sudo PKEXEC_UID="$(id -u)" /usr/lib/good-runner/install.sh
+# Again, over the running agent, as an upgrade does.
+sudo apt-get install -y --reinstall "$work/good-runner.deb"
 
 sleep 10
 systemctl is-active good-runner.service

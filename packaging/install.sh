@@ -200,10 +200,23 @@ EOF
     as_donor tee "$plist" < "$unit" >/dev/null
     as_donor chmod 644 "$plist"
     domain="gui/$uid"
-    as_donor launchctl bootout "$domain/dev.goodrunner.agent" 2>/dev/null || true
-    as_donor launchctl bootstrap "$domain" "$plist"
-    as_donor launchctl enable "$domain/dev.goodrunner.agent"
-    as_donor launchctl kickstart -k "$domain/dev.goodrunner.agent"
+    label="$domain/dev.goodrunner.agent"
+    as_donor launchctl bootout "$label" 2>/dev/null || true
+    # On an upgrade, bootout answers before the old agent has exited, and
+    # bootstrap fails with "Input/output error" until it has.
+    waited=0
+    while as_donor launchctl print "$label" >/dev/null 2>&1 && [ "$waited" -lt 60 ]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+    as_donor launchctl enable "$label"
+    attempt=1
+    until as_donor launchctl bootstrap "$domain" "$plist"; do
+      [ "$attempt" -lt 5 ] || exit 1
+      attempt=$((attempt + 1))
+      sleep 2
+    done
+    as_donor launchctl kickstart -k "$label"
     ;;
   *) echo 'This installer supports Linux and macOS.' >&2; exit 1;;
 esac
