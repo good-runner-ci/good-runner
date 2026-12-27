@@ -18,6 +18,8 @@ COPY iyi.mod iyi.sum ./
 COPY wire ./wire
 COPY coordinator ./coordinator
 COPY cmd/coordinator ./cmd/coordinator
+# Nothing here builds it; `iyi mod tidy --check` needs every requirement's importer.
+COPY cmd/good_runner_app ./cmd/good_runner_app
 COPY db ./db
 
 RUN mkdir -p /out \

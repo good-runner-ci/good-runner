@@ -134,7 +134,7 @@ jobs:
           scope: check
       - name: Type-check modules
         run: |
-          for f in wire/*.iyi sandbox/driver.iyi engine/*.iyi agent/*.iyi cmd/gr_engine/main.iyi cmd/good_runner/main.iyi; do
+          for f in wire/*.iyi sandbox/driver.iyi engine/*.iyi agent/*.iyi cmd/gr_engine/main.iyi cmd/good_runner/main.iyi cmd/good_runner_app/main.iyi; do
             case "$f" in *_test.iyi) continue ;; esac
             iyi check "$f" --no-color
           done

@@ -1,0 +1,207 @@
+# The menu bar app (notification area on Windows): what this computer is doing,
+# Pause and Resume, and a small status window. It only reads and writes the files
+# the agent keeps; closing it leaves the agent running.
+#
+#   good-runner-app          the icon and its menu
+#   good-runner-app window   the status window
+#   good-runner-app status   the same words, printed
+#   good-runner-app snapshot FILE.bmp   the window drawn off screen, for CI
+module cmd/good_runner_app/main
+
+import std/env::{ENV}
+import std/file::{File}
+import std/io
+import std/path::{Path}
+import std/process::{Process, Redirect}
+import std/time::{Time}
+import kilim
+import kilim/kilim/button::{Button}
+import kilim/kilim/label::{Label}
+import kilim/kilim/widget::{Widget}
+import kilim/kilim/window::{Window}
+import kilim/kilim/tray::{TrayItem, serve_tray}
+import agent/setup::{open_in_browser}
+import agent/state::{StateError, StateStore}
+import agent/status::{Summary, paused?, read_sync_status, set_paused, summarise}
+
+DEFAULT_WEBSITE = "https://goodrunner.dev"
+# Good Runner's forest green, in light and dark mode alike.
+STYLE        = ":root { --accent: #1d6b38; --on-accent: #ffffff; }"
+OPEN_STATUS  = 1
+TOGGLE_PAUSE = 2
+CONNECT      = 3
+OPEN_WEBSITE = 4
+QUIT         = 5
+
+struct View
+  getter connected : Bool
+  getter paused : Bool
+  getter summary : Summary
+  getter website : String
+
+  def initialize(@connected : Bool, @paused : Bool, @summary : Summary, @website : String)
+  end
+end
+
+private def state_path : String
+  ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+end
+
+private def state_dir : String
+  Path[state_path].parent.to_s
+end
+
+private def read_view : View
+  store = StateStore.load(state_path)
+  connected = false
+  website = "#{DEFAULT_WEBSITE}/machines"
+  if store.is_a?(StateStore)
+    connected = store.enrolled?
+    website = "#{store.coordinator_url}/machines" unless store.coordinator_url.empty?
+  end
+  paused = paused?(state_dir)
+  summary = summarise(connected, paused, read_sync_status(state_dir), Time.utc.to_unix)
+  View.new(connected, paused, summary, website)
+end
+
+# The agent the installers put in the donor's own folder.
+private def agent_binary : String
+  {% if flag?(:win32) %}
+    base = ENV["LOCALAPPDATA"]? || "."
+    Path[[base, "good-runner", "bin", "good-runner.exe"]].to_s
+  {% else %}
+    home = ENV["HOME"]? || "."
+    Path[[home, ".local", "share", "good-runner", "bin", "good-runner"]].to_s
+  {% end %}
+end
+
+# Setup opens the connect page in the browser and waits there; no terminal needed.
+private def connect : Nil
+  program = agent_binary
+  return unless File.exists?(program)
+  _ = Process.spawn(program, args: ["setup"], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+end
+
+private def toggle_pause : Nil
+  result = set_paused(state_dir, !paused?(state_dir))
+  STDERR.puts "could not change the pause setting: #{result.message}" unless result.nil?
+end
+
+private def open_website : Nil
+  _ = open_in_browser(read_view.website)
+end
+
+private def open_window : Nil
+  program = Process.executable || return
+  _ = Process.spawn(program, args: ["window"], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+end
+
+private def icon_path : String
+  {% if flag?(:darwin) %}
+    exe = Process.executable || ""
+    Path[Path[exe].parent.parent, "Resources", "tray.png"].to_s
+  {% elsif flag?(:win32) %}
+    exe = Process.executable || ""
+    Path[Path[exe].parent, "good-runner.ico"].to_s
+  {% else %}
+    # A theme icon name; the Debian package installs it.
+    "good-runner"
+  {% end %}
+end
+
+private def menu : Array(TrayItem)
+  view = read_view
+  items = [TrayItem.new(view.summary.headline), TrayItem.new(view.summary.detail), TrayItem.separator]
+  items << TrayItem.new("Open status window", OPEN_STATUS)
+  if view.connected
+    items << TrayItem.new(view.paused ? "Resume taking jobs" : "Pause new jobs", TOGGLE_PAUSE)
+  else
+    items << TrayItem.new("Connect this computer…", CONNECT)
+  end
+  items << TrayItem.new("Open Good Runner website", OPEN_WEBSITE)
+  items << TrayItem.separator
+  items << TrayItem.new("Close this menu (jobs keep running)", QUIT)
+  items
+end
+
+private def pick(id : Int32) : Nil
+  case id
+  when OPEN_STATUS  then open_window
+  when TOGGLE_PAUSE then toggle_pause
+  when CONNECT      then connect
+  when OPEN_WEBSITE then open_website
+  when QUIT         then exit 0
+  end
+end
+
+class StatusScreen
+  getter headline : Label
+  getter detail : Label
+  getter action : Button
+  getter window : Window
+
+  def initialize(show : Bool = true)
+    @headline = Kilim.label("", size: 24_f32, bold: true, wrap: true)
+    @detail = Kilim.label("", wrap: true, muted: true)
+    @action = Kilim.button("", -> { act; nil }, primary: true)
+    website = Kilim.button("Open website", -> { open_website; nil })
+    buttons = Kilim.row([@action, website] of Widget, spacing: 8_f32)
+    root = Kilim.column([@headline, @detail, buttons] of Widget, padding: 24_f32, spacing: 16_f32)
+    @window = Kilim.window("Good Runner", 380, 220, root, show: show, app_id: "dev.goodrunner.app")
+    @window.stylesheet = Kilim.css(STYLE)
+    update
+  end
+
+  def act : Nil
+    read_view.connected ? toggle_pause : connect
+    update
+  end
+
+  def update : Nil
+    view = read_view
+    @headline.text = view.summary.headline
+    @detail.text = view.summary.detail
+    @action.text = if !view.connected
+                     "Connect this computer"
+                   elsif view.paused
+                     "Resume"
+                   else
+                     "Pause new jobs"
+                   end
+  end
+
+  def keep_current : Nil
+    _ = @window.after(2000) do
+      update
+      keep_current
+    end
+  end
+
+  def run : Nil
+    keep_current
+    @window.run
+  end
+end
+
+def main : Int32
+  # kilim would send its own error reports; a donor's computer sends nothing of theirs.
+  Kilim.telemetry = false
+  case Program.args.first?
+  when "window"
+    StatusScreen.new.run
+  when "snapshot"
+    path = Program.args[1]? || "good-runner.bmp"
+    screen = StatusScreen.new(show: false)
+    screen.window.step
+    _ = screen.window.screenshot(path)
+    screen.window.close
+  when "status"
+    view = read_view
+    puts "#{view.summary.headline}: #{view.summary.detail}"
+  else
+    serve_tray(icon_path, "Good Runner", -> { menu }, ->(id : Int32) { pick(id); nil })
+  end
+  0
+end
+
+exit main

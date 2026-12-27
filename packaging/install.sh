@@ -217,6 +217,26 @@ EOF
       sleep 2
     done
     as_donor launchctl kickstart -k "$label"
+    # The menu bar icon, from the Mac package; it starts again at each login.
+    app='/Applications/Good Runner.app/Contents/MacOS/good-runner-app'
+    if [ -x "$app" ]; then
+      app_plist="$agents/dev.goodrunner.app.plist"
+      cat > "$unit" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>dev.goodrunner.app</string><key>ProgramArguments</key><array><string>$app</string></array><key>LimitLoadToSessionType</key><string>Aqua</string><key>RunAtLoad</key><true/></dict></plist>
+EOF
+      as_donor tee "$app_plist" < "$unit" >/dev/null
+      as_donor chmod 644 "$app_plist"
+      as_donor launchctl bootout "$domain/dev.goodrunner.app" 2>/dev/null || true
+      waited=0
+      while as_donor launchctl print "$domain/dev.goodrunner.app" >/dev/null 2>&1 && [ "$waited" -lt 60 ]; do
+        sleep 1
+        waited=$((waited + 1))
+      done
+      # The icon is a convenience: a failure here must not fail the install.
+      as_donor launchctl bootstrap "$domain" "$app_plist" || echo 'The menu bar icon will appear after you log in again.' >&2
+    fi
     ;;
   *) echo 'This installer supports Linux and macOS.' >&2; exit 1;;
 esac

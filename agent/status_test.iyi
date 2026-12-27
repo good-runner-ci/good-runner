@@ -1,0 +1,50 @@
+module agent/status_test
+
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import agent/policy::{policy_allows_jobs}
+import agent/status::{SyncStatus, paused?, read_sync_status, set_paused, summarise, write_sync_status}
+import agent/stub::{make_temp_dir}
+
+test "the status a person reads follows connection, pause, staleness and jobs" do
+  now = 1000000_i64
+  fresh = SyncStatus.new(now, 0)
+  busy = SyncStatus.new(now, 2)
+  assert summarise(false, false, fresh, now).headline == "Not connected yet"
+  assert summarise(true, false, nil, now).headline == "Not running"
+  assert summarise(true, false, SyncStatus.new(now - 301_i64, 0), now).headline == "Not running"
+  assert summarise(true, false, fresh, now).headline == "Ready for jobs"
+  assert summarise(true, false, busy, now).headline == "Running 2 jobs"
+  assert summarise(true, true, busy, now).headline == "Paused"
+  assert summarise(true, false, SyncStatus.new(now, 0, "timeout"), now).headline == "Can't reach Good Runner"
+end
+
+test "pausing stops new jobs and resuming restores the daily schedule" do
+  tmp = make_temp_dir("pause")
+  defer FileUtils.rm_rf(tmp)
+  policy = Path[tmp, "policy"].to_s
+  _ = File.write?(policy, "run 9 17\n")
+  _ = set_paused(tmp, true)
+  assert paused?(tmp)
+  assert !policy_allows_jobs(policy, 36000_i64)
+  _ = set_paused(tmp, false)
+  assert !paused?(tmp)
+  assert policy_allows_jobs(policy, 36000_i64)
+  assert !policy_allows_jobs(policy, 64800_i64)
+end
+
+test "a written status reads back, and a missing one reads as none" do
+  tmp = make_temp_dir("status")
+  defer FileUtils.rm_rf(tmp)
+  assert read_sync_status(tmp).nil?
+  write_sync_status(tmp, SyncStatus.new(42_i64, 3, "no route"))
+  back = read_sync_status(tmp)
+  if back.nil?
+    assert false
+  else
+    assert back.at == 42_i64
+    assert back.jobs == 3
+    assert back.error == "no route"
+  end
+end

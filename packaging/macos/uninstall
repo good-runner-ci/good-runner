@@ -7,8 +7,10 @@ if [ "${GOOD_RUNNER_CONFIRMED:-}" != yes ]; then
 fi
 launchctl bootout "gui/$(id -u)/dev.goodrunner.agent" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/dev.goodrunner.agent.plist"
+launchctl bootout "gui/$(id -u)/dev.goodrunner.app" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/dev.goodrunner.app.plist"
 rm -rf "$HOME/.local/share/good-runner" "$HOME/.local/state/good-runner"
-remove='rm -rf "/Library/Application Support/Good Runner" "/Applications/Set up Good Runner.app" "/Applications/Uninstall Good Runner.app"; pkgutil --forget dev.goodrunner.agent >/dev/null'
+remove='rm -rf "/Library/Application Support/Good Runner" "/Applications/Good Runner.app" "/Applications/Set up Good Runner.app" "/Applications/Uninstall Good Runner.app"; pkgutil --forget dev.goodrunner.agent >/dev/null'
 if [ "${GOOD_RUNNER_CONFIRMED:-}" = yes ]; then
   sudo sh -c "$remove"
 else

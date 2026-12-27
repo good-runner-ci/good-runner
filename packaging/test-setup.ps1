@@ -12,6 +12,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Agent build failed.' }
     & iyi build cmd/gr_engine/main.iyi -o (Join-Path $release 'gr-engine.exe') --no-color
     if ($LASTEXITCODE -ne 0) { throw 'Engine build failed.' }
+    & iyi build --release cmd/good_runner_app/main.iyi -o (Join-Path $release 'good-runner-app.exe') --no-color --link-flags '/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup'
+    if ($LASTEXITCODE -ne 0) { throw 'Menu app build failed.' }
     & node packaging/test-manifest.js $release windows
     if ($LASTEXITCODE -ne 0) { throw 'Failed to create signed manifest.' }
 } finally { Pop-Location }
@@ -28,10 +30,15 @@ while ((Get-Service docker -ErrorAction SilentlyContinue) -and [DateTime]::UtcNo
 if (Get-Service docker -ErrorAction SilentlyContinue) { throw 'The runner Docker service did not go away.' }
 
 $log = Join-Path $work 'setup.log'
-$setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+$setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
+# Not -Wait: that also waits for the menu app setup leaves running.
+$null = $setup.Handle
+$setup.WaitForExit()
 if ($setup.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "Setup exited $($setup.ExitCode)." }
 # Again, over the running agent: an upgrade is how most people will meet it.
-$setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+$setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
+$null = $setup.Handle
+$setup.WaitForExit()
 if ($setup.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "Upgrade exited $($setup.ExitCode)." }
 $bin = Join-Path $env:LOCALAPPDATA 'good-runner\bin'
 $app = Join-Path $env:ProgramFiles 'Good Runner'
@@ -39,6 +46,9 @@ foreach ($path in @("$bin\good-runner.exe", "$bin\node\node.exe", "$app\git\cmd\
     if (-not (Test-Path -LiteralPath $path)) { Get-Content $log -Tail 60; throw "Missing after setup: $path" }
 }
 & "$bin\node\node.exe" --version
+Start-Sleep -Seconds 3
+if (-not (Get-Process good-runner-app -ErrorAction SilentlyContinue)) { throw 'The notification area app is not running.' }
+if (-not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').GoodRunnerApp) { throw 'The app will not start at sign-in.' }
 & "$app\git\cmd\git.exe" --version
 $docker = Join-Path $env:ProgramFiles 'docker\docker.exe'
 $service = Get-Service docker -ErrorAction SilentlyContinue
@@ -64,6 +74,7 @@ $deadline = [DateTime]::UtcNow.AddSeconds(60)
 while ((Test-Path -LiteralPath $app) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Seconds 1 }
 if (Get-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue) { throw 'The startup task is still registered.' }
 if (Get-Service docker -ErrorAction SilentlyContinue) { throw 'The Docker service setup installed is still registered.' }
+if (Get-Process good-runner-app -ErrorAction SilentlyContinue) { throw 'The notification area app is still running.' }
 foreach ($path in @($app, (Join-Path $env:LOCALAPPDATA 'good-runner'))) {
     if (Test-Path -LiteralPath $path) { throw "Still present after uninstall: $path" }
 }
