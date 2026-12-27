@@ -400,6 +400,10 @@ jobs:
           "$HOME/.local/share/good-runner/bin/good-runner" version | grep -F "${GITHUB_REF_NAME#v}"
           sleep 5
           launchctl print "gui/$(id -u)/dev.goodrunner.agent" | grep -F 'state = running'
+          # And over the running agent, as an upgrade does.
+          sudo installer -pkg "$RUNNER_TEMP/good-runner-macos.pkg" -target /
+          sleep 5
+          launchctl print "gui/$(id -u)/dev.goodrunner.agent" | grep -F 'state = running'
       - name: Upload the package
         env:
           GH_TOKEN: ${{ github.token }}

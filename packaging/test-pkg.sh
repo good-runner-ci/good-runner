@@ -18,6 +18,12 @@ sudo installer -pkg "$work/good-runner.pkg" -target / || {
   exit 1
 }
 
+# Again, over the running agent: an upgrade is how most people will meet it.
+sudo installer -pkg "$work/good-runner.pkg" -target / || {
+  sudo grep -iE 'postinstall|good.?runner|install\.sh|error' /var/log/install.log | tail -60
+  exit 1
+}
+
 test -x /usr/local/bin/container
 test -d '/Applications/Set up Good Runner.app'
 test -x "$HOME/.local/share/good-runner/bin/node/node"
