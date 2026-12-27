@@ -12,7 +12,7 @@
 A good computer can spend most of its day doing nothing, while an open-source project waits in a queue for a runner. good-runner connects the two. A donor picks the repos their machine helps. A maintainer changes one line in a workflow. The job runs on the donor's machine, by default in a VM that is thrown away afterwards, and GitHub shows it like any other run.
 
 > [!IMPORTANT]
-> [goodrunner.dev](https://goodrunner.dev) is live, with sign-ups currently limited to jwaldrip. [Releases](https://github.com/good-runner-ci/good-runner/releases) are pre-releases. A [hosted Linux job](https://github.com/good-runner-ci/good-runner/actions/runs/51402810469) has run on an enrolled donor machine.
+> [goodrunner.dev](https://goodrunner.dev) is live, with sign-ups currently limited to jwaldrip. A [hosted Linux job](https://github.com/good-runner-ci/good-runner/actions/runs/51402810469) has run on an enrolled donor machine.
 
 ## Install on your computer
 
