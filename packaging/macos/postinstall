@@ -3,6 +3,9 @@
 # logged in, because the agent and Apple's container live in their session.
 set -eu
 dir='/Library/Application Support/Good Runner'
+# The boxes ticked in this run only: a failed install must not leave them behind
+# for the next one to read.
+trap 'rm -rf "$dir/options"' EXIT
 user=$(stat -f %Su /dev/console)
 if [ "$user" = root ] || [ "$user" = loginwindow ] || [ -z "$user" ]; then
   echo 'Nobody is logged in. Open "Set up Good Runner" from Applications after logging in.'
@@ -22,6 +25,5 @@ GOOD_RUNNER_DONOR="$user" GOOD_RUNNER_BARE_METAL="$bare" "$dir/install.sh"
 if [ -f "$dir/options/macos-jobs" ]; then
   as_user open "$dir/Set up macOS jobs.command"
 fi
-rm -rf "$dir/options"
 # Detached: it waits for the donor to approve the machine in the browser.
 as_user /bin/sh -c 'nohup "$HOME/.local/share/good-runner/bin/good-runner" setup </dev/null >"$HOME/.local/state/good-runner/setup.log" 2>&1 &'

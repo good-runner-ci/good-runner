@@ -3,7 +3,8 @@
 # The release dir holds good-runner, gr-engine, images.manifest and its signature,
 # plus gr-vz, macos-recipe.json and macos-tools.img for macOS jobs.
 # GR_APP_IDENTITY and GR_PKG_IDENTITY name Developer ID certificates; unset
-# builds an unsigned package.
+# builds an unsigned package. Binaries are packaged byte for byte: the release
+# signs them before recording their checksums, and re-signing would change them.
 set -eu
 version=$1 release=$2 out=$3
 packaging=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -15,12 +16,6 @@ fetch() { # url sha256 file
   curl -fsSL -o "$3" "$1"
   echo "$2  $3" | shasum -a 256 -c - >/dev/null
 }
-sign_code() { # path...
-  if [ -n "${GR_APP_IDENTITY:-}" ]; then
-    codesign --force --options runtime --timestamp --sign "$GR_APP_IDENTITY" "$@"
-  fi
-}
-
 # Payload: the files install.sh copies into the donor's account.
 root="$work/root"
 dir="$root/Library/Application Support/Good Runner"
@@ -70,12 +65,17 @@ iconutil -c icns "$iconset" -o "$work/icon.icns"
 make_app 'Set up Good Runner' "$packaging/macos/set-up" setup
 make_app 'Uninstall Good Runner' "$packaging/macos/uninstall" uninstall
 
-sign_code "$dir/good-runner" "$dir/gr-engine"
-# gr-vz keeps the virtualization entitlement it was signed with.
-if [ -n "${GR_APP_IDENTITY:-}" ] && [ -f "$dir/gr-vz" ]; then
-  codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$GR_APP_IDENTITY" "$dir/gr-vz"
+if [ -n "${GR_APP_IDENTITY:-}" ]; then
+  # Notarization refuses anything without a Developer ID signature, so say which.
+  for file in good-runner gr-engine gr-vz; do
+    [ -f "$dir/$file" ] || continue
+    codesign -dvv "$dir/$file" 2>&1 | grep -q '^Authority=Developer ID Application' ||
+      { echo "$file is not signed with a Developer ID" >&2; exit 1; }
+  done
+  for app in "$root/Applications/Set up Good Runner.app" "$root/Applications/Uninstall Good Runner.app"; do
+    codesign --force --options runtime --timestamp --sign "$GR_APP_IDENTITY" "$app"
+  done
 fi
-sign_code "$root/Applications/Set up Good Runner.app" "$root/Applications/Uninstall Good Runner.app"
 
 scripts="$work/scripts"
 mkdir -p "$scripts"

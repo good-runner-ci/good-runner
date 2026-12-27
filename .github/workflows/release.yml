@@ -325,6 +325,16 @@ jobs:
           }
           console.log(`verified the image manifest and ${Object.keys(releases).length} update signatures`);
           JS
+      - name: Install the Debian package as a donor would
+        shell: bash
+        run: |
+          set -euo pipefail
+          node packaging/loopback-state.js "$HOME/.local/state/good-runner/state.json"
+          sudo apt-get install -y ./out/good-runner-linux-x64.deb
+          sudo PKEXEC_UID="$(id -u)" /usr/lib/good-runner/install.sh
+          "$HOME/.local/share/good-runner/bin/good-runner" version | grep -F "${GITHUB_REF_NAME#v}"
+          sleep 5
+          systemctl is-active good-runner.service
       - name: Publish release
         shell: bash
         env:
@@ -378,7 +388,22 @@ jobs:
           grep -q 'status: Accepted' "$RUNNER_TEMP/notary.log"
           xcrun stapler staple "$pkg"
           spctl -a -vv -t install "$pkg"
-          gh release upload "$GITHUB_REF_NAME" "$pkg" --repo "$GITHUB_REPOSITORY"
+      # The real package, installed on a clean Mac, before anyone can download it.
+      - name: Install the package as a donor would
+        run: |
+          set -euo pipefail
+          node packaging/loopback-state.js "$HOME/.local/state/good-runner/state.json"
+          sudo installer -pkg "$RUNNER_TEMP/good-runner-macos.pkg" -target / || {
+            sudo grep -iE 'postinstall|good.?runner|install\.sh|error' /var/log/install.log | tail -60
+            exit 1
+          }
+          "$HOME/.local/share/good-runner/bin/good-runner" version | grep -F "${GITHUB_REF_NAME#v}"
+          sleep 5
+          launchctl print "gui/$(id -u)/dev.goodrunner.agent" | grep -F 'state = running'
+      - name: Upload the package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/good-runner-macos.pkg" --repo "$GITHUB_REPOSITORY"
 
   windows-package:
     name: Package Windows installer
@@ -422,6 +447,20 @@ jobs:
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
+      - name: Install the setup program as a donor would
+        shell: pwsh
+        run: |
+          node packaging/loopback-state.js (Join-Path $env:LOCALAPPDATA 'good-runner\state.json')
+          $log = Join-Path $env:RUNNER_TEMP 'setup.log'
+          $setup = Start-Process -FilePath (Join-Path $env:RUNNER_TEMP 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+          $said = & (Join-Path $env:LOCALAPPDATA 'good-runner\bin\good-runner.exe') version
+          if ($setup.ExitCode -ne 0 -or "$said" -notmatch [regex]::Escape($env:GITHUB_REF_NAME.Substring(1))) {
+              Get-Content $log -Tail 60
+              Get-Content (Join-Path $env:LOCALAPPDATA 'good-runner\install.log') -ErrorAction SilentlyContinue
+              throw "Setup exited $($setup.ExitCode) and the agent says '$said'."
+          }
+          Start-Sleep -Seconds 5
+          if ((Get-ScheduledTask -TaskName 'good-runner').State -ne 'Running') { throw 'The agent is not running.' }
       - name: Upload the setup program
         shell: pwsh
         env:

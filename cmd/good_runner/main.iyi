@@ -505,8 +505,8 @@ private def cmd_macos(args : Array(String)) : Int32
       return 1
     end
     if Dir.exists?(base)
-      print_err("macOS base already exists: #{base}")
-      return 1
+      puts "macOS base already installed: #{base}"
+      return 0
     end
     Dir.mkdir_p(Path[base].parent.to_s)
     key = release_public_key
