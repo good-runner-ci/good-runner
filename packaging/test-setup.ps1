@@ -30,10 +30,15 @@ while ((Get-Service docker -ErrorAction SilentlyContinue) -and [DateTime]::UtcNo
 if (Get-Service docker -ErrorAction SilentlyContinue) { throw 'The runner Docker service did not go away.' }
 
 $log = Join-Path $work 'setup.log'
-$setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+$setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
+# Not -Wait: that also waits for the menu app setup leaves running.
+$null = $setup.Handle
+$setup.WaitForExit()
 if ($setup.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "Setup exited $($setup.ExitCode)." }
 # Again, over the running agent: an upgrade is how most people will meet it.
-$setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+$setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
+$null = $setup.Handle
+$setup.WaitForExit()
 if ($setup.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "Upgrade exited $($setup.ExitCode)." }
 $bin = Join-Path $env:LOCALAPPDATA 'good-runner\bin'
 $app = Join-Path $env:ProgramFiles 'Good Runner'

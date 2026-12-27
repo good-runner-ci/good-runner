@@ -523,7 +523,10 @@ jobs:
         run: |
           node packaging/loopback-state.js (Join-Path $env:LOCALAPPDATA 'good-runner\state.json')
           $log = Join-Path $env:RUNNER_TEMP 'setup.log'
-          $setup = Start-Process -FilePath (Join-Path $env:RUNNER_TEMP 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+          $setup = Start-Process -FilePath (Join-Path $env:RUNNER_TEMP 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
+          # Not -Wait: that also waits for the menu app setup leaves running.
+          $null = $setup.Handle
+          $setup.WaitForExit()
           $said = & (Join-Path $env:LOCALAPPDATA 'good-runner\bin\good-runner.exe') version
           if ($setup.ExitCode -ne 0 -or "$said" -notmatch [regex]::Escape($env:GITHUB_REF_NAME.Substring(1))) {
               Get-Content $log -Tail 60
