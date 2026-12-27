@@ -34,18 +34,20 @@ mountpoint="$tmp/mount"
 image="$tmp/tools.dmg"
 mkdir "$mountpoint"
 mounted=0
+device=
+# Detach by device: a busy eject still unmounts, after which the path is gone.
 detach_image() {
   local attempt
   for attempt in 1 2 3 4 5; do
-    if hdiutil detach "$mountpoint"; then return 0; fi
-    sleep 1
+    if hdiutil detach "$device"; then return 0; fi
+    sleep "$attempt"
   done
-  return 1
+  hdiutil detach -force "$device"
 }
 cleanup() {
   if [ "$mounted" = 1 ]; then
     if ! detach_image; then
-      echo "could not detach $mountpoint; leaving $tmp intact" >&2
+      echo "could not detach $device; leaving $tmp intact" >&2
       return
     fi
   fi
@@ -53,7 +55,7 @@ cleanup() {
 }
 trap cleanup EXIT
 hdiutil create -size "${size_mb}m" -fs HFS+ -volname GRTOOLS -layout GPTSPUD "$image"
-hdiutil attach -nobrowse -mountpoint "$mountpoint" -quiet "$image"
+device=$(hdiutil attach -nobrowse -mountpoint "$mountpoint" "$image" | awk 'NR == 1 { print $1 }')
 mounted=1
 install -m 755 "$engine" "$mountpoint/gr-engine"
 install -m 755 "$bridge" "$mountpoint/gr-vsock-bridge"
