@@ -1,16 +1,16 @@
 #!/bin/sh
 # Runs only on a disposable hosted Mac: installs the package as a double-click
 # would, checks the agent is running, then removes it with the uninstaller.
-# A state file pointing at loopback keeps CI from asking the live site for a code.
+# The state file points at loopback, so CI never asks the live site for a code.
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d)
 cd "$root"
-mkdir -p "$work/release" "$HOME/.local/state/good-runner"
+mkdir -p "$work/release"
 iyi build cmd/good_runner/main.iyi -o "$work/release/good-runner" --no-color
 iyi build cmd/gr_engine/main.iyi -o "$work/release/gr-engine" --no-color
 node packaging/test-manifest.js "$work/release"
-node -e 'require("fs").writeFileSync(process.env.HOME+"/.local/state/good-runner/state.json",JSON.stringify({version:1,coordinator_url:"http://127.0.0.1:1",machine_id:"test",machine_name:"test",seed_b64:Buffer.from("0123456789abcdef0123456789abcdef").toString("base64"),seq:0,active_leases:[],pending_reports:[]}))'
+node packaging/loopback-state.js "$HOME/.local/state/good-runner/state.json"
 packaging/macos/build-pkg.sh 0.0.0 "$work/release" "$work/good-runner.pkg"
 sudo installer -pkg "$work/good-runner.pkg" -target / || {
   # The installer's own output doesn't say what a script printed; its log does.
