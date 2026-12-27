@@ -1,6 +1,7 @@
 #!/bin/sh
 set -e
 [ "$1" = remove ] || exit 0
+pkill -x good-runner-app || true
 for unit in good-runner.service good-runner-firecracker.service; do
   if [ -f "/etc/systemd/system/$unit" ]; then
     systemctl disable --now "$unit" || true

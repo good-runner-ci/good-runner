@@ -27,6 +27,8 @@ You don't need to be a developer. You need a GitHub account and one of the compu
 
 A page opens with a code. Press **Connect**, sign in with GitHub and check that the fingerprint matches. That's it: Good Runner starts with your computer, and you pause it, set its hours and choose repos on [goodrunner.dev](https://goodrunner.dev).
 
+A small Good Runner icon sits in your menu bar (the notification area on Windows, the top bar on Ubuntu). It shows what your computer is doing, and its menu pauses new jobs, opens a status window or takes you to the website. On a Linux desktop that shows no status icons, open **Good Runner status** from your applications instead.
+
 The installer brings what jobs need: Apple's `container` on a Mac, Hyper-V and Docker Engine on Windows, Firecracker on Linux, plus Node, and Git on Windows. Windows needs one restart. Windows Home has no Hyper-V, so it can only run jobs without a sandbox.
 
 To remove it, use **Uninstall Good Runner** in Applications on a Mac, **Apps** in Windows Settings, or your software centre on Linux.

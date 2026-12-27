@@ -8,6 +8,7 @@ chmod 755 "$work"
 cd "$root"
 mkdir -p "$work/release"
 iyi build cmd/good_runner/main.iyi -o "$work/release/good-runner" --no-color
+iyi build --release cmd/good_runner_app/main.iyi -o "$work/release/good-runner-app" --no-color
 iyi build cmd/gr_engine/main.iyi -o "$work/release/gr-engine" --no-color
 node packaging/test-manifest.js "$work/release"
 packaging/linux/build-deb.sh amd64 0.0.0 "$work/release" "$work/good-runner.deb"
@@ -19,6 +20,12 @@ sudo apt-get install -y --reinstall "$work/good-runner.deb"
 
 sleep 10
 systemctl is-active good-runner.service
+# The icon stays up on a session bus, as a desktop would run it.
+/usr/lib/good-runner/good-runner-app status
+started=0
+dbus-run-session -- timeout 5 /usr/lib/good-runner/good-runner-app || started=$?
+test "$started" = 124
+test -f /etc/xdg/autostart/good-runner-app.desktop
 journalctl -u good-runner.service --no-pager | grep -F 'Waiting for this computer to be connected'
 test -x "$HOME/.local/share/good-runner/bin/node/node"
 "$HOME/.local/share/good-runner/bin/node/node" --version

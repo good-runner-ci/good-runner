@@ -1,0 +1,126 @@
+# What the running agent last did, written after each sync, and the plain words
+# the menu bar app shows for it. Both live beside state.json.
+module agent/status
+
+import std/file::{File, IOError}
+import std/json::{JSON}
+import std/path::{Path}
+
+# The agent retries at least every 30 s, so five quiet minutes means stopped.
+pub STALE_AFTER_SECONDS = 300_i64
+
+pub struct SyncStatus
+  getter at : Int64
+  getter jobs : Int32
+  getter error : String
+
+  def initialize(@at : Int64, @jobs : Int32, @error : String = "")
+  end
+end
+
+pub struct Summary
+  getter headline : String
+  getter detail : String
+
+  def initialize(@headline : String, @detail : String)
+  end
+end
+
+private def status_path(dir : String) : String
+  Path[dir, "status.json"].to_s
+end
+
+# Best effort: a status that cannot be written must never stop a job.
+pub def write_sync_status(dir : String, status : SyncStatus) : Nil
+  text = JSON.build do |json|
+    json.object do
+      json.field("at", status.at)
+      json.field("jobs", status.jobs)
+      json.field("error", status.error)
+    end
+  end
+  path = status_path(dir)
+  tmp = "#{path}.tmp"
+  return if File.write?(tmp, text).is_a?(IOError)
+  File.rename(tmp, path)
+end
+
+pub def read_sync_status(dir : String) : SyncStatus?
+  path = status_path(dir)
+  return nil unless File.exists?(path)
+  raw = File.read?(path)
+  return nil unless raw.is_a?(String)
+  parsed = JSON.parse?(raw)
+  return nil if parsed.nil?
+  obj = parsed.as_h?
+  return nil if obj.nil?
+  at = nil.as(Int64?)
+  if value = obj["at"]?
+    at = value.as_i64?
+  end
+  jobs = nil.as(Int64?)
+  if value = obj["jobs"]?
+    jobs = value.as_i64?
+  end
+  error = ""
+  if value = obj["error"]?
+    error = value.as_s? || ""
+  end
+  return nil if at.nil? || jobs.nil?
+  SyncStatus.new(at, jobs.to_i32, error)
+end
+
+private def policy_text(path : String) : String
+  return "" unless File.exists?(path)
+  raw = File.read?(path)
+  raw.is_a?(String) ? raw.strip : ""
+end
+
+pub def paused?(dir : String) : Bool
+  text = policy_text(Path[dir, "policy"].to_s)
+  text == "pause" || text == "drain"
+end
+
+# Pausing remembers a daily schedule ("run 9 17") so resuming puts it back.
+pub def set_paused(dir : String, paused : Bool) : Nil | IOError
+  policy = Path[dir, "policy"].to_s
+  remembered = Path[dir, "policy.resume"].to_s
+  next_policy = "run"
+  if paused
+    current = policy_text(policy)
+    if current.starts_with?("run ")
+      wrote = File.write?(remembered, "#{current}\n")
+      return wrote if wrote.is_a?(IOError)
+    elsif current != "pause" && current != "drain" && File.exists?(remembered)
+      File.delete(remembered)
+    end
+    next_policy = "pause"
+  else
+    saved = policy_text(remembered)
+    next_policy = saved unless saved.empty?
+  end
+  tmp = "#{policy}.tmp"
+  wrote = File.write?(tmp, "#{next_policy}\n")
+  return wrote if wrote.is_a?(IOError)
+  File.rename(tmp, policy)
+  nil
+end
+
+pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int64) : Summary
+  unless connected
+    return Summary.new("Not connected yet", "Connect this computer to start helping.")
+  end
+  if sync.nil? || now - sync.at > STALE_AFTER_SECONDS
+    return Summary.new("Not running", "Restart your computer, or run the installer again.")
+  end
+  running = sync.jobs == 1 ? "Running 1 job" : "Running #{sync.jobs} jobs"
+  if paused
+    detail = sync.jobs > 0 ? "#{running}, then stopping." : "No new jobs until you resume."
+    return Summary.new("Paused", detail)
+  end
+  unless sync.error.empty?
+    return Summary.new("Can't reach Good Runner", "Retrying. Check your internet connection.")
+  end
+  return Summary.new(running, "Thank you for helping.") if sync.jobs > 0
+  Summary.new("Ready for jobs", "Waiting for a project to need help.")
+end

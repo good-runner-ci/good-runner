@@ -1,5 +1,6 @@
 # build-setup.ps1 -Version 1.2.3 -Release <dir> -Output <dir>
-# <dir> holds good-runner.exe, gr-engine.exe, images.manifest and its signature.
+# <dir> holds good-runner.exe, good-runner-app.exe, gr-engine.exe, images.manifest
+# and its signature.
 param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Release, [Parameter(Mandatory)][string]$Output)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'

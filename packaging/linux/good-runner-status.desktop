@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Good Runner status
+Comment=See what Good Runner is doing, pause or resume it
+Exec=/usr/lib/good-runner/good-runner-app window
+Icon=good-runner
+Terminal=false
+Categories=Utility;
+StartupWMClass=dev.goodrunner.app

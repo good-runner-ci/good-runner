@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Continue'
 Stop-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName 'good-runner' -Confirm:$false -ErrorAction SilentlyContinue
-Get-Process good-runner, gr-engine -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process good-runner, good-runner-app, gr-engine -ErrorAction SilentlyContinue | Stop-Process -Force
 $data = Join-Path $env:LOCALAPPDATA 'good-runner'
 Remove-Item -LiteralPath $data -Recurse -Force -ErrorAction SilentlyContinue
 # Docker goes only if Good Runner put it there.

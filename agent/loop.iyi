@@ -21,6 +21,7 @@ import agent/image::{ImageError, validate_lease_image, validate_approved_image}
 import agent/policy::{policy_allows_jobs}
 import agent/update::{ReleaseError, apply_update, release_public_key}
 import agent/state::{PersistedLease, StateError, StateStore, end_reason_wire}
+import agent/status::{SyncStatus, write_sync_status}
 import agent/sysinfo::{AGENT_VERSION}
 
 pub enum AgentErrorKind
@@ -271,6 +272,12 @@ pub class RunnerAgent
     StartupRecovery.new(reaped, recovered.size)
   end
 
+  # For the menu bar app: when the agent last checked in, and how many jobs run.
+  private def record_status(step : SyncStepResult | AgentError) : Nil
+    error = step.is_a?(AgentError) ? step.message : ""
+    write_sync_status(Path[@store.path].parent.to_s, SyncStatus.new(Time.utc.to_unix, @active.size, error))
+  end
+
   def sync_once(g : IyiGroup) : SyncStepResult | AgentError
     @active.keys.each do |id|
       if al = @active[id]?
@@ -357,6 +364,7 @@ pub class RunnerAgent
         end
 
         step = sync_once(g)
+        record_status(step)
         wait_ms = @cfg.default_retry_ms
         case step
         in AgentError

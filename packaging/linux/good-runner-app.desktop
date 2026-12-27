@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Good Runner status icon
+Comment=Shows what Good Runner is doing
+Exec=/usr/lib/good-runner/good-runner-app
+Icon=good-runner
+Terminal=false
+NoDisplay=true

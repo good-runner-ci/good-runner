@@ -29,6 +29,8 @@ Name: "baremetal"; Description: "Also run jobs without a sandbox (they can read 
 
 [Files]
 Source: "{#Release}\good-runner.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Release}\good-runner-app.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\brand\tray.ico"; DestDir: "{app}"; DestName: "good-runner.ico"; Flags: ignoreversion
 Source: "{#Release}\gr-engine.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Release}\images.manifest"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Release}\images.manifest.sig"; DestDir: "{app}"; Flags: ignoreversion
@@ -39,16 +41,20 @@ Source: "..\pins.env"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
+Name: "{autoprograms}\Good Runner\Good Runner"; Filename: "{app}\good-runner-app.exe"; Parameters: "window"; IconFilename: "{app}\good-runner.ico"
 Name: "{autoprograms}\Good Runner\Set up Good Runner"; Filename: "{localappdata}\good-runner\bin\good-runner.exe"; Parameters: "setup"
 Name: "{autoprograms}\Good Runner\Good Runner website"; Filename: "https://goodrunner.dev/machines"
 
 [Run]
 ; As the person who started setup, so the browser is theirs.
 Filename: "{localappdata}\good-runner\bin\good-runner.exe"; Parameters: "setup"; Description: "Connect this PC"; Flags: nowait postinstall runasoriginaluser skipifsilent
+; The notification area icon, now rather than at the next sign-in.
+Filename: "{app}\good-runner-app.exe"; Flags: nowait runasoriginaluser
 
 [Registry]
 ; Turning Hyper-V on needs a restart; the connect page then opens at next sign-in.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\RunOnce"; ValueType: string; ValueName: "GoodRunnerSetup"; ValueData: """{localappdata}\good-runner\bin\good-runner.exe"" setup"; Flags: uninsdeletevalue; Check: NeedRestart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "GoodRunnerApp"; ValueData: """{app}\good-runner-app.exe"""; Flags: uninsdeletevalue
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\uninstall.ps1"""; Flags: runhidden; RunOnceId: "goodrunner"
@@ -102,6 +108,15 @@ begin
       Download.Hide;
     end;
   end;
+end;
+
+// The icon from an earlier install holds its file open; stop it before copying.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM good-runner-app.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

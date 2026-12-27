@@ -97,6 +97,39 @@ jobs:
               codesign --force --options runtime --timestamp --sign "$GR_APP_IDENTITY" "$output"
             fi
           done
+      - name: Install the menu bar app's libraries (Linux x64)
+        if: ${{ matrix.platform == 'linux-x64' }}
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libcairo2-dev libfreetype-dev libharfbuzz-dev libdbus-1-dev
+      # Named gr-app-*, so the update manifest (good-runner-*) leaves it out: the
+      # installers update it, the agent's self-update never does.
+      - name: Build the menu bar app
+        shell: bash
+        env:
+          MSYS2_ARG_CONV_EXCL: '*'
+        run: |
+          case '${{ matrix.platform }}' in
+            linux-arm64)
+              # Linked on an arm64 runner, where its libraries are.
+              iyi build --release --cross-compile --target aarch64-linux-gnu cmd/good_runner_app/main.iyi -o out/gr-app-linux-arm64 --no-color
+              mkdir -p app-object
+              mv out/gr-app-linux-arm64.o app-object/
+              ;;
+            windows-x64)
+              iyi build --release cmd/good_runner_app/main.iyi -o out/gr-app-windows-x64.exe --no-color --link-flags "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup"
+              ;;
+            *)
+              iyi build --release cmd/good_runner_app/main.iyi -o 'out/gr-app-${{ matrix.platform }}' --no-color
+              if [[ -n "${GR_APP_IDENTITY:-}" ]]; then
+                codesign --force --options runtime --timestamp --sign "$GR_APP_IDENTITY" 'out/gr-app-${{ matrix.platform }}'
+              fi
+              ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: ${{ matrix.platform == 'linux-arm64' }}
+        with:
+          name: app-object-linux-arm64
+          path: app-object/gr-app-linux-arm64.o
+          if-no-files-found: error
       - uses: actions/setup-node@v4
         if: ${{ matrix.platform == 'macos-arm64' }}
         with:
@@ -128,6 +161,32 @@ jobs:
           path: |
             out/good-runner-${{ matrix.platform }}${{ matrix.windows && '.exe' || '' }}
             out/gr-engine-${{ matrix.platform }}${{ matrix.windows && '.exe' || '' }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ matrix.platform != 'linux-arm64' }}
+        with:
+          name: release-app-${{ matrix.platform }}
+          path: out/gr-app-${{ matrix.platform }}${{ matrix.windows && '.exe' || '' }}
+          if-no-files-found: error
+
+  app-linux-arm64:
+    name: Link the Linux arm64 menu bar app
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-object-linux-arm64
+      - name: Link against the arm64 desktop libraries
+        run: |
+          sudo apt-get update && sudo apt-get install -y libx11-dev libcairo2-dev libfreetype-dev libharfbuzz-dev libdbus-1-dev
+          mkdir -p out
+          cc gr-app-linux-arm64.o -o out/gr-app-linux-arm64 -rdynamic -ldbus-1 -ldl -lharfbuzz -lfreetype -lcairo -lX11 -lm -lpthread
+          out/gr-app-linux-arm64 status
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-app-linux-arm64
+          path: out/gr-app-linux-arm64
           if-no-files-found: error
 
   # The Firecracker guest a Linux donor boots, built from the same job image
@@ -210,7 +269,7 @@ jobs:
   sign-and-publish:
     name: Sign and publish
     if: ${{ startsWith(github.ref, 'refs/tags/') }}
-    needs: [build, linux-guest, hyperv-disk]
+    needs: [build, app-linux-arm64, linux-guest, hyperv-disk]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -295,6 +354,10 @@ jobs:
             chmod 755 "$dir/good-runner" "$dir/gr-engine" "$dir/install.sh"
             tar -C "$dir" -czf "out/good-runner-$platform.tar.gz" .
           done
+          # The menu bar app rides in the installers, not the script tarballs.
+          for platform in linux-x64 linux-arm64 macos-arm64; do
+            install -m 755 "out/gr-app-$platform" "$RUNNER_TEMP/package-$platform/good-runner-app"
+          done
           # Debian packages, named without a version so the latest-release link works.
           packaging/linux/build-deb.sh amd64 "$version" "$RUNNER_TEMP/package-linux-x64" out/good-runner-linux-x64.deb
           packaging/linux/build-deb.sh arm64 "$version" "$RUNNER_TEMP/package-linux-arm64" out/good-runner-linux-arm64.deb
@@ -371,9 +434,11 @@ jobs:
           release="$RUNNER_TEMP/release"
           mkdir -p "$release"
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/assets" \
-            -p good-runner-macos-arm64 -p gr-engine-macos-arm64 -p gr-vz-macos-arm64 \
+            -p good-runner-macos-arm64 -p gr-app-macos-arm64 -p gr-engine-macos-arm64 -p gr-vz-macos-arm64 \
             -p macos-recipe.json -p macos-tools.img -p images.manifest -p images.manifest.sig
           cp "$RUNNER_TEMP/assets/good-runner-macos-arm64" "$release/good-runner"
+          cp "$RUNNER_TEMP/assets/gr-app-macos-arm64" "$release/good-runner-app"
+          chmod 755 "$release/good-runner-app"
           cp "$RUNNER_TEMP/assets/gr-engine-macos-arm64" "$release/gr-engine"
           cp "$RUNNER_TEMP/assets/gr-vz-macos-arm64" "$release/gr-vz"
           cp "$RUNNER_TEMP/assets/macos-recipe.json" "$RUNNER_TEMP/assets/macos-tools.img" \
@@ -404,6 +469,7 @@ jobs:
           sudo installer -pkg "$RUNNER_TEMP/good-runner-macos.pkg" -target /
           sleep 5
           launchctl print "gui/$(id -u)/dev.goodrunner.agent" | grep -F 'state = running'
+          launchctl print "gui/$(id -u)/dev.goodrunner.app" | grep -F 'state = running'
       - name: Upload the package
         env:
           GH_TOKEN: ${{ github.token }}
@@ -428,9 +494,10 @@ jobs:
         run: |
           $release = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'release')
           $assets = Join-Path $env:RUNNER_TEMP 'assets'
-          gh release download $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --dir $assets -p good-runner-windows-x64.exe -p gr-engine-windows-x64.exe -p images.manifest -p images.manifest.sig
+          gh release download $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --dir $assets -p good-runner-windows-x64.exe -p gr-app-windows-x64.exe -p gr-engine-windows-x64.exe -p images.manifest -p images.manifest.sig
           if ($LASTEXITCODE -ne 0) { throw 'Could not download the signed release files.' }
           Copy-Item (Join-Path $assets 'good-runner-windows-x64.exe') (Join-Path $release 'good-runner.exe')
+          Copy-Item (Join-Path $assets 'gr-app-windows-x64.exe') (Join-Path $release 'good-runner-app.exe')
           Copy-Item (Join-Path $assets 'gr-engine-windows-x64.exe') (Join-Path $release 'gr-engine.exe')
           Copy-Item (Join-Path $assets 'images.manifest'), (Join-Path $assets 'images.manifest.sig') $release
           ./packaging/windows/build-setup.ps1 -Version $env:GITHUB_REF_NAME.Substring(1) -Release $release -Output $env:RUNNER_TEMP
@@ -465,6 +532,7 @@ jobs:
           }
           Start-Sleep -Seconds 5
           if ((Get-ScheduledTask -TaskName 'good-runner').State -ne 'Running') { throw 'The agent is not running.' }
+          if (-not (Get-Process good-runner-app -ErrorAction SilentlyContinue)) { throw 'The notification area app is not running.' }
       - name: Upload the setup program
         shell: pwsh
         env:

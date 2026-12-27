@@ -1,6 +1,9 @@
 #!/bin/sh
 # Started from the Good Runner icon, as the person at the desktop.
 if pkexec /usr/lib/good-runner/install.sh && "$HOME/.local/share/good-runner/bin/good-runner" setup; then
+  # The status icon now, rather than at the next login.
+  pkill -x good-runner-app || true
+  setsid -f /usr/lib/good-runner/good-runner-app >/dev/null 2>&1
   echo
   echo 'Good Runner is set up. You can close this window.'
 else

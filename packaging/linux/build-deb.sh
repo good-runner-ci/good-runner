@@ -1,6 +1,7 @@
 #!/bin/sh
 # build-deb.sh <amd64|arm64> <version> <release dir> <out.deb>
-# The release dir holds good-runner, gr-engine, images.manifest and its signature.
+# The release dir holds good-runner, good-runner-app, gr-engine, images.manifest
+# and its signature.
 set -eu
 arch=$1 version=$2 release=$3 out=$4
 packaging=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -14,9 +15,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 root="$work/root"
 lib="$root/usr/lib/good-runner"
-mkdir -p "$lib/node" "$root/DEBIAN" "$root/usr/share/applications" "$root/usr/share/pixmaps" "$root/usr/share/doc/good-runner"
+mkdir -p "$lib/node" "$root/DEBIAN" "$root/usr/share/applications" "$root/usr/share/pixmaps" "$root/usr/share/doc/good-runner" "$root/etc/xdg/autostart"
 
-for file in good-runner gr-engine; do install -m 755 "$release/$file" "$lib/$file"; done
+for file in good-runner good-runner-app gr-engine; do install -m 755 "$release/$file" "$lib/$file"; done
 for file in images.manifest images.manifest.sig; do install -m 644 "$release/$file" "$lib/$file"; done
 install -m 644 "$packaging/pins.env" "$lib/pins.env"
 install -m 755 "$packaging/install.sh" "$packaging/linux/open-setup" "$packaging/linux/allow-no-sandbox" "$lib/"
@@ -40,6 +41,9 @@ if [ "$arch" = amd64 ]; then
 fi
 
 install -m 644 "$packaging/linux/good-runner.desktop" "$root/usr/share/applications/good-runner.desktop"
+# The status icon at login, and a menu entry that opens its window.
+install -m 644 "$packaging/linux/good-runner-app.desktop" "$root/etc/xdg/autostart/good-runner-app.desktop"
+install -m 644 "$packaging/linux/good-runner-status.desktop" "$root/usr/share/applications/good-runner-status.desktop"
 install -m 644 "$packaging/../brand/avatar.png" "$root/usr/share/pixmaps/good-runner.png"
 install -m 644 "$packaging/../LICENSE" "$root/usr/share/doc/good-runner/copyright"
 cat > "$root/DEBIAN/control" <<EOF
@@ -48,7 +52,7 @@ Version: $version
 Architecture: $arch
 Maintainer: Jason Waldrip <jason@waldrip.net>
 Homepage: https://goodrunner.dev
-Depends: curl, iproute2, e2fsprogs, pkexec | policykit-1, xdg-utils
+Depends: curl, iproute2, e2fsprogs, pkexec | policykit-1, xdg-utils, libdbus-1-3, libx11-6, libcairo2, libfreetype6, libharfbuzz0b
 Section: utils
 Priority: optional
 Description: Lend this computer to run GitHub Actions jobs
