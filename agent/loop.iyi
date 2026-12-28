@@ -322,7 +322,8 @@ pub class RunnerAgent
       offers,
       slots_free,
       !accepting_jobs?,
-      leases_payload
+      leases_payload,
+      driver_error: @recovery_failures.map { |name, reason| "#{name}: #{reason}" }.join("; ")
     )
 
     resp = CoordinatorClient.sync(@store, req, @cfg.sync_timeout_ms)!

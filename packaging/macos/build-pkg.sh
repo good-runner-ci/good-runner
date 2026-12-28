@@ -109,6 +109,7 @@ fetch "https://github.com/apple/container/releases/download/$APPLE_CONTAINER_VER
 resources="$work/resources"
 mkdir -p "$resources"
 cp "$packaging/macos/welcome.html" "$resources/welcome.html"
+install -m 755 "$packaging/macos/needs-container" "$resources/needs-container"
 cp "$packaging/../LICENSE" "$resources/license.txt"
 if [ -n "${GR_PKG_IDENTITY:-}" ]; then
   productbuild --distribution "$packaging/macos/distribution.xml" --resources "$resources" --package-path "$parts" --sign "$GR_PKG_IDENTITY" --timestamp "$out"

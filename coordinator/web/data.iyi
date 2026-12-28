@@ -102,6 +102,7 @@ pub struct MachineRow
   getter time_zone : String
   getter hour_now : Int32
   getter offers : String
+  getter driver_error : String
   getter bare_metal_at : Time?
   getter apple_notice : Int32
   getter synced : Bool
@@ -556,7 +557,7 @@ pub class WebStore
     rows = @store.db.query_all(
       "SELECT m.id, m.name, m.key_fingerprint AS fingerprint, m.state, m.paused, m.consecutive_no_shows AS no_shows, m.os, m.arch, " \
       "m.cpus, m.memory_mb, m.slots, m.use_cpus, m.use_memory_mb, m.use_disk_mb, m.hours_mask, m.time_zone, " \
-      "extract(hour FROM ($2::timestamptz AT TIME ZONE m.time_zone))::int AS hour_now, m.offers::text AS offers, " \
+      "extract(hour FROM ($2::timestamptz AT TIME ZONE m.time_zone))::int AS hour_now, m.offers::text AS offers, m.driver_error, " \
       "m.bare_metal_accepted_at AS bare_metal_at, m.apple_notice_version AS apple_notice, (m.last_seq > 0) AS synced, " \
       "m.last_seen_at AS seen_at, m.frozen_at, " \
       "COALESCE((SELECT sum(extract(epoch FROM COALESCE(l.ended_at, $2::timestamptz) - GREATEST(l.started_at, $2::timestamptz - interval '1 day'))) / 3600 " \
@@ -583,6 +584,7 @@ pub class WebStore
       view = MachineView.new(r.id, r.name, r.fingerprint, r.state, r.paused, r.no_shows, r.os, r.arch, r.cpus, r.memory_mb, r.slots,
         r.use_cpus, r.use_memory_mb, r.use_disk_mb, r.hours_mask, r.time_zone, r.hour_now, JSON.from_json(r.offers, Array(Offer)),
         r.bare_metal_at, r.apple_notice, r.synced, r.seen_at, r.frozen_at, r.hours_given)
+      view.driver_error = r.driver_error
       view.running = live.select { |l| l.machine_id == r.id }.map do |l|
         RunningJob.new(l.lease_id, l.machine_id, l.machine_name, l.repo_id, l.repo, l.job, l.run_id, l.started_at)
       end

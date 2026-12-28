@@ -26,7 +26,7 @@ if [ "$(id -u)" -eq 0 ]; then
     HOME=$(getent passwd "$user" | cut -d: -f6)
   fi
   export HOME
-  PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
+  PATH=/opt/homebrew/bin:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
   as_root() { "$@"; }
   as_donor() {
     if [ "$(uname -s)" = Darwin ]; then

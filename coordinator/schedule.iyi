@@ -5,7 +5,7 @@ import std/time::{Time}
 import db/db/errors::{DBError}
 import wire/label::{Label}
 import wire/lease::{ISOLATION_HOST, Lease, Limits}
-import wire/sync::{SyncRequest}
+import wire/sync::{Offer, SyncRequest}
 import coordinator/github::{GitHubClient, GitHubError, JitConfigResult, RemoteRunner, RemoteWorkflowJob}
 import coordinator/store::{ClaimedLease, Store, SyncMachineContext}
 import coordinator/webhook::{process_webhook}
@@ -58,6 +58,29 @@ pub struct TickSummary
 
   def initialize(@expired_leases : Int32, @reconciled_jobs : Int32)
   end
+end
+
+pub def valid_macos_recipe(ref : String) : Bool
+  prefix = "goodrunner.dev/macos-arm64@sha256:"
+  return false unless ref.starts_with?(prefix) && ref.bytesize == prefix.bytesize + 64
+  i = prefix.bytesize
+  while i < ref.bytesize
+    c = ref.byte_at(i)
+    return false unless (c >= 48_u8 && c <= 57_u8) || (c >= 97_u8 && c <= 102_u8)
+    i = i + 1
+  end
+  true
+end
+
+pub def select_macos_recipe(configured : String, offers : Array(Offer)) : String
+  return "" if configured.empty?
+  offers.each do |offer|
+    next unless offer.os == "macos" && offer.arch == "arm64" && offer.isolation == "vm"
+    if advertised = offer.image
+      return advertised if valid_macos_recipe(advertised)
+    end
+  end
+  configured
 end
 
 pub class Scheduler
@@ -133,13 +156,7 @@ pub class Scheduler
         # A newer agent advertises its own signed macOS recipe. Keep the
         # configured value as both the enable switch and legacy-agent fallback.
         if claimed.os == "macos" && claimed.arch == "arm64" && claimed.isolation == "vm"
-          req.offers.each do |offer|
-            if offer.os == claimed.os && offer.arch == claimed.arch && offer.isolation == claimed.isolation
-              if advertised = offer.image
-                image = advertised if advertised.starts_with?("goodrunner.dev/macos-arm64@sha256:")
-              end
-            end
-          end
+          image = select_macos_recipe(image, req.offers)
         end
         leases << Lease.new(
           claimed.lease_id,
