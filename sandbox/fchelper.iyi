@@ -30,7 +30,7 @@ pub RELEASE_BASE     = "https://github.com/good-runner-ci/good-runner/releases/d
   pub KERNEL_MARKER = "goodrunner.dev/linux-x64-kernel@sha256:"
   pub ROOTFS_MARKER = "goodrunner.dev/linux-x64-rootfs@sha256:"
 {% end %}
-pub MAX_REQUEST      = 65536
+pub MAX_REQUEST = 65536
 
 # The digest a manifest line gives for *marker*, or "" when it names none.
 pub def manifest_digest(manifest : String, marker : String) : String
