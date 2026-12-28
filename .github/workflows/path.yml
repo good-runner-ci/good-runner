@@ -326,7 +326,8 @@ jobs:
 
   macos-canary:
     if: ${{ inputs.feature == 'macos' }}
-    runs-on: ${{ inputs.label }}
+    # A coordinator label carries this run's ID, which only the run itself knows.
+    runs-on: ${{ inputs.label || format('good-runner/macos-arm64/{0}', github.run_id) }}
     permissions:
       contents: read
     steps:
