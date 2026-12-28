@@ -49,7 +49,7 @@ install -m 644 "$packaging/linux/good-runner.desktop" "$root/usr/share/applicati
 # The status icon at login, and a menu entry that opens its window.
 install -m 644 "$packaging/linux/good-runner-app.desktop" "$root/etc/xdg/autostart/good-runner-app.desktop"
 install -m 644 "$packaging/linux/good-runner-status.desktop" "$root/usr/share/applications/good-runner-status.desktop"
-install -m 644 "$packaging/../brand/avatar.png" "$root/usr/share/pixmaps/good-runner.png"
+install -m 644 "$packaging/../brand/app-icon.png" "$root/usr/share/pixmaps/good-runner.png"
 install -m 644 "$packaging/../LICENSE" "$root/usr/share/doc/good-runner/copyright"
 cat > "$root/DEBIAN/control" <<EOF
 Package: good-runner

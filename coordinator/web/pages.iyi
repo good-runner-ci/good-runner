@@ -285,24 +285,24 @@ pub struct Share
 
   pub def self.donors(path : String) : Share
     new("good-runner: dedicate your idle hardware to the repos you choose",
-      "good-runner turns a machine you aren’t using into a GitHub Actions runner for the repos you pick. Pre-release.",
+      "good-runner turns a machine you aren’t using into a GitHub Actions runner for the repos you pick.",
       path, "share-donors.png", DONORS_ALT)
   end
 
   pub def self.maintainers(path : String) : Share
     new("good-runner for maintainers: donated machines for your repo",
-      "Install the GitHub App, change one line in your workflow and choose who may help. Pre-release.",
-      path, "share-maintainers.png", "good-runner, pre-release: donated machines for your repo. A person working at a laptop on a kitchen table.")
+      "Install the GitHub App, change one line in your workflow and choose who may help.",
+      path, "share-maintainers.png", "good-runner: donated machines for your repo. A person working at a laptop on a kitchen table.")
   end
 
   # Only for a repo whose maintainer asked everyone for help.
   pub def self.repo(full_name : String) : Share
     new("#{full_name} on good-runner",
-      "#{full_name} accepts public help: donors can run its GitHub Actions jobs on machines they aren’t using. Pre-release.",
+      "#{full_name} accepts public help: donors can run its GitHub Actions jobs on machines they aren’t using.",
       "/repos/" + full_name, "share-donors.png", DONORS_ALT)
   end
 
-  DONORS_ALT = "good-runner, pre-release: dedicate your idle hardware to the repos you choose. A small desktop computer sitting idle on a bookshelf."
+  DONORS_ALT = "good-runner: dedicate your idle hardware to the repos you choose. A small desktop computer sitting idle on a bookshelf."
 end
 
 def platform_words(m : MachineView) : String
