@@ -16,7 +16,7 @@
     <line choice="agent"/>
   </choices-outline>
   <choice id="bare" title="Run jobs without a sandbox" start_selected="false"
-      description="Leave this off unless you trust everyone whose jobs you run. A job outside a sandbox can read, change and delete your files.">
+      description="Off by default: jobs run in Apple containers. Tick this only if you trust everyone whose jobs you run. A job outside a container can read, change and delete your files.">
     <pkg-ref id="dev.goodrunner.bare"/>
   </choice>
   <choice id="macosjobs" title="Also run macOS jobs" start_selected="false"

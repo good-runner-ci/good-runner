@@ -94,13 +94,13 @@ pub struct System
 end
 
 SYSTEMS = List.new([
-  System.new("mac", "Mac", "A Mac with Apple silicon, on macOS 26 or later. It runs Linux jobs in VMs. On macOS 27 or later it can also run macOS jobs if you tick that box while installing.",
+  System.new("mac", "Mac", "A Mac with Apple silicon, on macOS 26 or later. By default, jobs run in containers using Apple’s own container system. On macOS 27 or later it can also run macOS jobs if you tick that box while installing.",
     "Open the downloaded file and follow the steps. A page opens with a code when it finishes, and a Good Runner icon in your menu bar shows what your Mac is doing.",
     List.new([Download.new("Download for Mac", "good-runner-macos.pkg")])),
-  System.new("windows", "Windows", "Windows 10 or 11 Pro, Enterprise or Education. Setup turns on Hyper-V, which needs one restart. Windows Home has no Hyper-V, so it can only run jobs without a sandbox.",
+  System.new("windows", "Windows", "Windows 10 or 11 Pro, Enterprise or Education. By default, Windows jobs run in Windows containers and Linux jobs in a Hyper-V virtual machine. Setup turns on Hyper-V for this, which needs one restart. Windows Home has no Hyper-V, so it can only run jobs without a sandbox.",
     "Run the downloaded file. If Windows says it protected your PC, choose <b>More info</b>, then <b>Run anyway</b>: our Windows signature isn’t in place yet. If it asks to restart, the code page opens after you sign back in. A Good Runner icon by the clock shows what your PC is doing.",
     List.new([Download.new("Download for Windows", "good-runner-setup.exe")])),
-  System.new("linux", "Linux", "Ubuntu or Debian. Sandboxed jobs need a 64-bit Intel or AMD PC with KVM, which most recent ones have. ARM computers can only run jobs without a sandbox.",
+  System.new("linux", "Linux", "Ubuntu or Debian. By default, each job runs in its own Firecracker virtual machine, which needs a 64-bit Intel or AMD PC with KVM; most recent ones have it. ARM computers can only run jobs without a sandbox.",
     "Open the downloaded file to install it, then open <b>Good Runner</b> from your applications. A page opens with a code, and a Good Runner status icon shows what your computer is doing.",
     List.new([Download.new("Download for Intel or AMD", "good-runner-linux-x64.deb"), Download.new("Download for ARM", "good-runner-linux-arm64.deb")])),
 ])

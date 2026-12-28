@@ -25,7 +25,7 @@ Compression=lzma2
 WizardStyle=modern
 
 [Tasks]
-Name: "baremetal"; Description: "Also run jobs without a sandbox (they can read and change your files)"; Flags: unchecked
+Name: "baremetal"; Description: "Also run jobs without a sandbox, directly on this PC (they can read and change your files)"; GroupDescription: "By default, jobs run in Windows containers and Hyper-V virtual machines."; Flags: unchecked
 
 [Files]
 Source: "{#Release}\good-runner.exe"; DestDir: "{app}"; Flags: ignoreversion
