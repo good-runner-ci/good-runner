@@ -91,6 +91,10 @@ pub struct AppleContainerDriver
       path = resolved.stdout.strip
       candidates << path unless path.empty? || candidates.includes?(path)
     end
+    select_container_cli(candidates)
+  end
+
+  pub def self.select_container_cli(candidates : Array(String)) : String | SandboxError
     reasons = [] of String
     candidates.each do |path|
       next unless File.exists?(path)
