@@ -15,10 +15,14 @@ pub def isolation_summary : String
     "By default, jobs run in Apple containers: a fresh one for each job, with none of your files shared with it."
   {% elsif flag?(:win32) %}
     "By default, Windows jobs run in Windows containers and Linux jobs in a Hyper-V virtual machine, with none of your files shared. Windows Home has neither."
-  {% elsif flag?(:x86_64) %}
-    "By default, each job runs in its own Firecracker virtual machine, with none of your files shared with it."
+  {% elsif flag?(:linux) %}
+    if File.exists?("/dev/kvm")
+      "By default, each job runs in its own Firecracker virtual machine, with none of your files shared with it."
+    else
+      "KVM is unavailable on this computer, so sandboxed jobs cannot run. Jobs without a sandbox require your permission."
+    end
   {% else %}
-    "There is no sandbox for ARM Linux yet, so this computer takes no jobs unless you allowed them without one."
+    "This computer takes jobs without a sandbox only when you allow them."
   {% end %}
 end
 

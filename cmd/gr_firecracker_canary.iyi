@@ -61,11 +61,15 @@ unless egress.update_observed_ip(observed)
   exit 1
 end
 limits = Limits.new(2, 4096, 8192, 1200)
-lease = Lease.new(lease_id, repo, "linux", "x64", "vm", "canary@sha256:0", jit, "2.339.0", 0_i64, limits)
+arch = "x64"
+{% if flag?(:linux) && flag?(:aarch64) %}
+  arch = "arm64"
+{% end %}
+lease = Lease.new(lease_id, repo, "linux", arch, "vm", "canary@sha256:0", jit, "2.339.0", 0_i64, limits)
 driver = FcHelperDriver.new(socket, guest)
 offered = driver.probe
-if offered.is_a?(SandboxError) || !offered.includes?("linux-x64")
-  progress("the helper offers no linux-x64: #{offered.is_a?(SandboxError) ? offered.message : "nothing"}")
+if offered.is_a?(SandboxError) || !offered.includes?("linux-#{arch}")
+  progress("the helper offers no linux-#{arch}: #{offered.is_a?(SandboxError) ? offered.message : "nothing"}")
   exit 1
 end
 sandbox = driver.start(Spec.new(lease.id, lease.os, lease.arch, lease.isolation, lease.image, limits))

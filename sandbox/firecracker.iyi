@@ -318,23 +318,31 @@ impl Driver for FirecrackerDriver
   end
 
   def probe : Array(String) | SandboxError
-    {% if flag?(:linux) && flag?(:x86_64) %}
+    {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
       return [] of String unless File.exists?(@firecracker_path) && File.exists?(@jailer_path)
       return SandboxError.new("#{@kvm_path} is unavailable") unless File.exists?(@kvm_path)
       failed = command(@firecracker_path, ["--version"])
       return failed if failed
       failed = command(@jailer_path, ["--version"])
       return failed if failed
-      ["linux-x64"]
+      {% if flag?(:aarch64) %}
+        ["linux-arm64"]
+      {% else %}
+        ["linux-x64"]
+      {% end %}
     {% else %}
       [] of String
     {% end %}
   end
 
   def start(spec : Spec) : Sandbox | SandboxError
-    {% if flag?(:linux) && flag?(:x86_64) %}
-      unless spec.os == "linux" && spec.arch == "x64" && spec.isolation == "vm"
-        return SandboxError.new("Firecracker supports only linux-x64 vm")
+    {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
+      arch = "x64"
+      {% if flag?(:aarch64) %}
+        arch = "arm64"
+      {% end %}
+      unless spec.os == "linux" && spec.arch == arch && spec.isolation == "vm"
+        return SandboxError.new("Firecracker supports only native Linux VM jobs")
       end
       if spec.lease_id.empty? || spec.image.empty? || spec.limits.cpus <= 0 || spec.limits.memory_mb <= 0 || spec.limits.disk_mb <= 0 || @uid <= 0 || @gid <= 0
         return SandboxError.new("invalid Firecracker specification")
@@ -430,12 +438,12 @@ impl Driver for FirecrackerDriver
       dial_diagnostic("host socket ready; returning sandbox") if @console_output
       FirecrackerSandbox.new(self, id, child, socket, @console_output)
     {% else %}
-      SandboxError.new("Firecracker requires Linux x64")
+      SandboxError.new("Firecracker requires a Linux x64 or arm64 host")
     {% end %}
   end
 
   def reap(live : Array(String)) : Int32 | SandboxError
-    {% if flag?(:linux) && flag?(:x86_64) %}
+    {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
       return 0 unless Dir.exists?(record_dir)
       count = 0
       Dir.children(record_dir).each do |id|
@@ -449,7 +457,7 @@ impl Driver for FirecrackerDriver
       end
       count
     {% else %}
-      SandboxError.new("Firecracker requires Linux x64")
+      SandboxError.new("Firecracker requires a Linux x64 or arm64 host")
     {% end %}
   end
 end

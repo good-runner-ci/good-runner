@@ -234,6 +234,40 @@ jobs:
             out/linux-x64-rootfs.ext4.gz
           if-no-files-found: error
 
+  linux-arm64-guest:
+    name: Build Linux arm64 VM guest
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install kernel build dependencies
+        run: sudo apt-get update && sudo apt-get install -y bc bison flex libelf-dev libssl-dev
+      - name: Build kernel and root filesystem
+        env:
+          ARM64_IMAGE: ${{ vars.LINUX_ARM64_IMAGE }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          : "${ARM64_IMAGE:?LINUX_ARM64_IMAGE is required}"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          mkdir -p out
+          images/linux/build-kernel.sh out/linux-arm64-vmlinux
+          docker pull "$ARM64_IMAGE"
+          images/linux/build-ext4.sh "$ARM64_IMAGE" "$RUNNER_TEMP/rootfs.ext4" 8192
+          kernel=$(sha256sum out/linux-arm64-vmlinux | cut -d ' ' -f 1)
+          rootfs=$(sha256sum "$RUNNER_TEMP/rootfs.ext4" | cut -d ' ' -f 1)
+          printf 'goodrunner.dev/linux-arm64-kernel@sha256:%s\ngoodrunner.dev/linux-arm64-rootfs@sha256:%s\n' "$kernel" "$rootfs" > out/linux-arm64-guest.manifest
+          gzip -c "$RUNNER_TEMP/rootfs.ext4" > out/linux-arm64-rootfs.ext4.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64-guest
+          path: out/linux-arm64-*
+          if-no-files-found: error
+
   # The boot disk a Windows donor runs Linux jobs from, built from the same files.
   hyperv-disk:
     name: Build Hyper-V Linux disk
@@ -269,7 +303,7 @@ jobs:
   sign-and-publish:
     name: Sign and publish
     if: ${{ startsWith(github.ref, 'refs/tags/') }}
-    needs: [build, app-linux-arm64, linux-guest, hyperv-disk]
+    needs: [build, app-linux-arm64, linux-guest, linux-arm64-guest, hyperv-disk]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -317,7 +351,7 @@ jobs:
           recipe_sha=$(sha256sum out/macos-recipe.json | cut -d ' ' -f 1)
           printf 'goodrunner.dev/macos-arm64@sha256:%s\n' "$recipe_sha" >> out/images.manifest
           printf 'macOS VM image: `goodrunner.dev/macos-arm64@sha256:%s`\n' "$recipe_sha" >> "$GITHUB_STEP_SUMMARY"
-          cat out/linux-x64-guest.manifest out/linux-x64-hyperv.manifest >> out/images.manifest
+          cat out/linux-x64-guest.manifest out/linux-arm64-guest.manifest out/linux-x64-hyperv.manifest >> out/images.manifest
           # KMS writes the raw 64-byte Ed25519 signature. The agent reads signatures as base64 text,
           # so encode it here; anything else makes every machine refuse the image.
           sign() {

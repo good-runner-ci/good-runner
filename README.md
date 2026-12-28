@@ -23,13 +23,13 @@ You don't need to be a developer. You need a GitHub account and one of the compu
 | Mac with Apple silicon, macOS 26 or later | [good-runner-macos.pkg](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-macos.pkg) | Open it and follow the steps |
 | Windows 10 or 11 | [good-runner-setup.exe](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-setup.exe) | Run it. If Windows says it protected your PC, choose **More info**, then **Run anyway** |
 | Ubuntu or Debian, Intel or AMD | [good-runner-linux-x64.deb](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-linux-x64.deb) | Open it to install, then open **Good Runner** from your applications |
-| Ubuntu or Debian, ARM | [good-runner-linux-arm64.deb](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-linux-arm64.deb) | The same. ARM can only run jobs without a sandbox |
+| Ubuntu or Debian, ARM | [good-runner-linux-arm64.deb](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-linux-arm64.deb) | Open it to install, then open **Good Runner** from your applications. Firecracker jobs require KVM |
 
 A page opens with a code. Press **Connect**, sign in with GitHub and check that the fingerprint matches. That's it: Good Runner starts with your computer, and you pause it, set its hours and choose repos on [goodrunner.dev](https://goodrunner.dev).
 
 A small Good Runner icon sits in your menu bar (the notification area on Windows, the top bar on Ubuntu). It shows what your computer is doing, and its menu pauses new jobs, opens a status window or takes you to the website. On a Linux desktop that shows no status icons, open **Good Runner status** from your applications instead.
 
-**By default, jobs run sandboxed with your system's own technology, and none of your files are shared with them:** Apple's `container` on a Mac, Windows containers and Hyper-V on Windows, and Firecracker virtual machines on Intel and AMD Linux. Running a job directly on your computer is off unless you turn it on.
+**By default, jobs run sandboxed with your system's own technology, and none of your files are shared with them:** Apple's `container` on a Mac, Windows containers and Hyper-V on Windows, and Firecracker virtual machines on Linux hosts with KVM. Running a job directly on your computer is off unless you turn it on.
 
 The installer brings what jobs need: Apple's `container` on a Mac, Hyper-V and Docker Engine on Windows, Firecracker on Linux, plus Node, and Git on Windows. Windows needs one restart. Windows Home has no Hyper-V, so it can only run jobs without a sandbox.
 
@@ -91,6 +91,7 @@ The aim is for every kind of machine to run jobs for its own system, and Linux j
 | Label | State | Donor's machine | Where the job runs |
 |---|---|---|---|
 | `linux-arm64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51092408166) | Mac with Apple silicon, macOS 26 or later | Linux VM, through Apple's `container` |
+| `linux-arm64` | [A GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/52278506612) ran under nested virtualization on Apple silicon, with a synthetic CPU cache topology supplied to the jailer. A physical ARM Linux host has not been tested | ARM Linux with KVM | Linux VM, through Firecracker |
 | `macos-arm64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159680772) | Mac with Apple silicon | Directly on the Mac, with no sandbox |
 | `windows-x64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159898705) | Windows PC | Directly on Windows, with no sandbox |
 | `linux-x64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51465002390) through the donor's helper service | Linux PC with KVM | Linux VM, through Firecracker |

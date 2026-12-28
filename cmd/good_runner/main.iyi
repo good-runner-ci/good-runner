@@ -598,7 +598,7 @@ end
 
 # Does nothing unless the Firecracker helper service is installed.
 private def refresh_linux_guest(state_path : String) : Nil | SandboxError
-  {% if flag?(:linux) && flag?(:x86_64) %}
+  {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
     directory = agent_directory
     return nil if directory.empty? || !File.exists?(FC_HELPER_SOCKET)
     staging = Path[Path[state_path].parent, "guest-download"].to_s
@@ -654,7 +654,7 @@ private def cmd_linux_image(args : Array(String)) : Int32
     print_err("usage: good-runner linux-image pull")
     return 2
   end
-  {% if flag?(:linux) && flag?(:x86_64) %}
+  {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
     unless File.exists?(FC_HELPER_SOCKET)
       print_err("the good-runner-firecracker service is not running")
       return 1
@@ -667,7 +667,7 @@ private def cmd_linux_image(args : Array(String)) : Int32
     puts "Linux guest installed"
     0
   {% else %}
-    print_err("Linux VM guests need a Linux x64 host")
+    print_err("Linux VM guests need a Linux x64 or arm64 host")
     2
   {% end %}
 end
@@ -718,7 +718,7 @@ private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
       registry.register_with_policy(driver)
     end
   {% end %}
-  {% if flag?(:linux) && flag?(:x86_64) %}
+  {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
     manifest = File.read?(Path[agent_directory, "images.manifest"].to_s)
     expected = manifest.is_a?(String) ? expected_guest(manifest) : ""
     registry.register_with_policy(FcHelperDriver.new(FC_HELPER_SOCKET, expected))
@@ -756,7 +756,7 @@ private def print_usage : Nil
   puts "setup: connect this computer from your browser"
   puts "bare-metal: on or off, whether jobs may run without a sandbox"
   puts "macos: setup or verify"
-  puts "linux-image: pull the guest for Firecracker jobs (Linux x64)"
+  puts "linux-image: pull the guest for Firecracker jobs (Linux x64 or arm64)"
   puts "hyperv-image: pull the guest for Hyper-V Linux jobs (Windows)"
   puts "policy: pause, drain, run, or run START END (UTC hours 0 through 23)"
 end

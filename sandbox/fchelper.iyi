@@ -23,9 +23,14 @@ pub FC_GUEST_DIR     = "/var/lib/good-runner/guest"
 pub FC_JAIL_DIR      = "/var/lib/good-runner/jail"
 pub FC_LIB_DIR       = "/usr/local/lib/good-runner"
 pub RELEASE_BASE     = "https://github.com/good-runner-ci/good-runner/releases/download"
-pub KERNEL_MARKER    = "goodrunner.dev/linux-x64-kernel@sha256:"
-pub ROOTFS_MARKER    = "goodrunner.dev/linux-x64-rootfs@sha256:"
-pub MAX_REQUEST      = 65536
+{% if flag?(:linux) && flag?(:aarch64) %}
+  pub KERNEL_MARKER = "goodrunner.dev/linux-arm64-kernel@sha256:"
+  pub ROOTFS_MARKER = "goodrunner.dev/linux-arm64-rootfs@sha256:"
+{% else %}
+  pub KERNEL_MARKER = "goodrunner.dev/linux-x64-kernel@sha256:"
+  pub ROOTFS_MARKER = "goodrunner.dev/linux-x64-rootfs@sha256:"
+{% end %}
+pub MAX_REQUEST = 65536
 
 # The digest a manifest line gives for *marker*, or "" when it names none.
 pub def manifest_digest(manifest : String, marker : String) : String
@@ -167,7 +172,11 @@ pub class FcHelperState
   private def start(lease : String, cpus : Int32, memory_mb : Int32, disk_mb : Int32) : String
     return "err lease already running" if @sandboxes.has_key?(lease)
     return "err no Linux guest installed" if installed_guest(@guest_dir).empty?
-    spec = Spec.new(lease, "linux", "x64", "vm", "#{@guest_dir}/rootfs.ext4", Limits.new(cpus, memory_mb, disk_mb, 0))
+    arch = "x64"
+    {% if flag?(:linux) && flag?(:aarch64) %}
+      arch = "arm64"
+    {% end %}
+    spec = Spec.new(lease, "linux", arch, "vm", "#{@guest_dir}/rootfs.ext4", Limits.new(cpus, memory_mb, disk_mb, 0))
     started = @driver.start(spec)
     return "err #{started.message}" if started.is_a?(SandboxError)
     unless started.is_a?(FirecrackerSandbox)
@@ -286,10 +295,14 @@ pub def pull_linux_guest(socket_path : String, manifest_dir : String, version : 
   Dir.mkdir_p(staging, 0o700)
   base = "#{RELEASE_BASE}/v#{version}"
   fetch = ["-fsSL", "--retry", "3", "-o"]
-  failed = run_step("curl", fetch + ["#{staging}/vmlinux", "#{base}/linux-x64-vmlinux"], "download the kernel")
+  arch = "x64"
+  {% if flag?(:linux) && flag?(:aarch64) %}
+    arch = "arm64"
+  {% end %}
+  failed = run_step("curl", fetch + ["#{staging}/vmlinux", "#{base}/linux-#{arch}-vmlinux"], "download the kernel")
   return failed if failed
   packed = "#{staging}/rootfs.ext4.gz"
-  failed = run_step("curl", fetch + [packed, "#{base}/linux-x64-rootfs.ext4.gz"], "download the root filesystem")
+  failed = run_step("curl", fetch + [packed, "#{base}/linux-#{arch}-rootfs.ext4.gz"], "download the root filesystem")
   return failed if failed
   # Holes keep the unpacked filesystem from using its whole size on disk.
   unpack = "set -e -o pipefail; gzip -dc \"$1\" | dd of=\"$2\" bs=1M iflag=fullblock conv=sparse status=none"
@@ -362,20 +375,28 @@ impl Driver for FcHelperDriver
   end
 
   def probe : Array(String) | SandboxError
-    {% unless flag?(:linux) && flag?(:x86_64) %}
+    {% unless flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
       return [] of String
     {% else %}
       return [] of String if @expected.strip.empty? || !File.exists?(@socket_path)
       installed = helper_installed(@socket_path)
       return installed if installed.is_a?(SandboxError)
       return SandboxError.new("Linux guest out of date; run: good-runner linux-image pull") unless installed == @expected
-      ["linux-x64"]
+      {% if flag?(:aarch64) %}
+        ["linux-arm64"]
+      {% else %}
+        ["linux-x64"]
+      {% end %}
     {% end %}
   end
 
   def start(spec : Spec) : Sandbox | SandboxError
-    unless spec.os == "linux" && spec.arch == "x64" && spec.isolation == "vm" && valid_lease_id?(spec.lease_id)
-      return SandboxError.new("firecracker supports only linux-x64 vm leases")
+    arch = "x64"
+    {% if flag?(:linux) && flag?(:aarch64) %}
+      arch = "arm64"
+    {% end %}
+    unless spec.os == "linux" && spec.arch == arch && spec.isolation == "vm" && valid_lease_id?(spec.lease_id)
+      return SandboxError.new("firecracker supports only native Linux VM leases")
     end
     reply = helper_call(@socket_path, "start #{spec.lease_id} #{spec.limits.cpus} #{spec.limits.memory_mb} #{spec.limits.disk_mb}")
     return reply if reply.is_a?(SandboxError)
@@ -383,7 +404,7 @@ impl Driver for FcHelperDriver
   end
 
   def reap(live : Array(String)) : Int32 | SandboxError
-    {% unless flag?(:linux) && flag?(:x86_64) %}
+    {% unless flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
       return 0
     {% else %}
       return 0 unless File.exists?(@socket_path)

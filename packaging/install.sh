@@ -108,12 +108,17 @@ setup_firecracker() {
     as_root install -m 755 "$here/jailer" "$lib/jailer" || return 1
   else
     download=$(mktemp -d) || return 1
-    curl -fsSL -o "$download/firecracker.tgz" "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/firecracker-$FIRECRACKER_VERSION-x86_64.tgz" || return 1
-    echo "$FIRECRACKER_SHA256  $download/firecracker.tgz" | sha256sum -c - >/dev/null || return 1
+    case "$(uname -m)" in
+      x86_64) fc_arch=x86_64; fc_sha=$FIRECRACKER_SHA256 ;;
+      aarch64) fc_arch=aarch64; fc_sha=$FIRECRACKER_SHA256_ARM64 ;;
+      *) return 1 ;;
+    esac
+    curl -fsSL -o "$download/firecracker.tgz" "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/firecracker-$FIRECRACKER_VERSION-$fc_arch.tgz" || return 1
+    echo "$fc_sha  $download/firecracker.tgz" | sha256sum -c - >/dev/null || return 1
     tar -xzf "$download/firecracker.tgz" -C "$download" || return 1
-    release="$download/release-$FIRECRACKER_VERSION-x86_64"
-    as_root install -m 755 "$release/firecracker-$FIRECRACKER_VERSION-x86_64" "$lib/firecracker" || return 1
-    as_root install -m 755 "$release/jailer-$FIRECRACKER_VERSION-x86_64" "$lib/jailer" || return 1
+    release="$download/release-$FIRECRACKER_VERSION-$fc_arch"
+    as_root install -m 755 "$release/firecracker-$FIRECRACKER_VERSION-$fc_arch" "$lib/firecracker" || return 1
+    as_root install -m 755 "$release/jailer-$FIRECRACKER_VERSION-$fc_arch" "$lib/jailer" || return 1
     rm -rf "$download"
   fi
   as_root install -m 755 "$here/good-runner" "$lib/good-runner" || return 1
@@ -142,7 +147,7 @@ EOF
   echo 'The Firecracker helper did not start; see journalctl -u good-runner-firecracker.' >&2
   return 1
 }
-if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+if [ "$(uname -s)" = Linux ] && { [ "$(uname -m)" = x86_64 ] || [ "$(uname -m)" = aarch64 ]; }; then
   if [ ! -c /dev/kvm ]; then
     echo 'No /dev/kvm: this machine cannot run Linux jobs in a VM.' >&2
   elif setup_firecracker; then
