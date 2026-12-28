@@ -19,10 +19,10 @@
     </ol>
     <p class="demo-say" role="status">Your machine takes its next job from <mark class="typed next">brightwater/flood-gauge</mark>. When that repo has nothing waiting, it moves on to <span class="typed second">kerbline/routes</span>.</p></div>
   <figure class="ph"><img src="/img/gauge.webp" alt="A river gauge post standing in high water across from a small town"><figcaption>River level alerts for towns downstream of a dam</figcaption></figure></div></section>
-<section class="in kinds" id="machines"><h2>What do you have?</h2><p class="lede">Only Macs with Apple silicon can take jobs today. good-runner can’t start VMs on Linux or Windows PCs yet.</p><div class="g">
+<section class="in kinds" id="machines"><h2>What do you have?</h2><p class="lede">A Mac, a Linux PC or a Windows PC can all take jobs. Each job runs in a fresh VM or container that is thrown away afterwards.</p><div class="g">
   <figure class="ph k1"><img src="/img/mini.webp" loading="lazy" alt="A small desktop computer on a workbench"><figcaption><h3>A Mac with Apple silicon</h3><p>Runs Linux jobs, each in its own VM. Needs macOS 26 or later. It can run macOS jobs too, once you have read the Apple licence warning.</p></figcaption></figure>
   <figure class="ph k2"><img src="/img/tower.webp" loading="lazy" alt="A tower computer in a garage beside a bicycle wheel"><figcaption><h3>A Linux PC</h3><p>Runs Linux jobs, each in its own VM. Needs KVM, which most recent PCs have.</p></figcaption></figure>
-  <figure class="ph k3"><img src="/img/desk.webp" loading="lazy" alt="A gaming computer under a desk"><figcaption><h3>A Windows PC</h3><p>Runs Linux jobs, each in its own VM. Needs Windows Pro or better, with Hyper-V.</p></figcaption></figure>
+  <figure class="ph k3"><img src="/img/desk.webp" loading="lazy" alt="A gaming computer under a desk"><figcaption><h3>A Windows PC</h3><p>Runs Windows jobs in Windows containers and Linux jobs in a Hyper-V VM. Needs Windows Pro or better.</p></figcaption></figure>
   <figure class="ph k4"><img src="/img/laptop.webp" loading="lazy" alt="An old laptop on a cardboard box"><figcaption><h3>An old Linux machine without KVM</h3><p>Only without a VM, and only after you accept the bare-metal warning.</p></figcaption></figure>
   </div><p class="cant">Intel Macs and Windows Home can’t take part. good-runner doesn’t build for Intel Macs, and Windows Home has no Hyper-V.</p></section>
 <section class="life"><div class="in"><h2>What happens to one job</h2><ol>

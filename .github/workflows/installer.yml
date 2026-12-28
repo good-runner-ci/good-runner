@@ -5,6 +5,7 @@ on:
     paths:
       - 'agent/**'
       - 'brand/tray*'
+      - 'brand/app-icon*'
       - 'cmd/good_runner/**'
       - 'cmd/good_runner_app/**'
       - 'cmd/gr_engine/**'
@@ -19,6 +20,7 @@ on:
     paths:
       - 'agent/**'
       - 'brand/tray*'
+      - 'brand/app-icon*'
       - 'cmd/good_runner/**'
       - 'cmd/good_runner_app/**'
       - 'cmd/gr_engine/**'

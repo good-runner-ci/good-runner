@@ -5,18 +5,20 @@
   <img src="logo-light.svg" alt="good-runner" width="420">
 </picture>
 
-The mark is the computer on the bookshelf in `banner.png`, with its lead running out of the side and back underneath. Together they make a lowercase g. One end of the machine is lit, and the light breaks up into the same halftone dots the photographs are printed in.
+The mark is a power cable that draws a passing check: lend your power and the build passes. It ends in a plug.
 
 The SVGs are the sources. `render.sh` makes the PNGs from them.
 
 | File | Use |
 |---|---|
-| `avatar` | GitHub organization and App picture, on forest |
+| `avatar` | GitHub organization and App picture, on pale |
+| `app-icon` | The app on macOS and Linux: the mark on a rounded tile |
+| `tray` | Black menu bar template for the Mac, drawn for 16px |
 | `logo-light`, `logo-dark` | Mark and name, for light and dark pages |
 | `mark-light`, `mark-dark` | Mark alone, 24px and up |
-| `mark-small-light`, `mark-small-dark` | Mark below 24px, with fewer dots |
-| `social-preview` | Repository link preview, 1280 by 640. It says "Pre-release"; take that line out at release |
-| `share-donors`, `share-maintainers` | What links to goodrunner.dev unfurl with, 1200 by 630. `render.sh` puts the PNGs in `coordinator/public/img`. They say "Pre-release" too |
+| `mark-small-light`, `mark-small-dark` | Mark below 24px |
+| `social-preview` | Repository link preview, 1280 by 640 |
+| `share-donors`, `share-maintainers` | What links to goodrunner.dev unfurl with, 1200 by 630. `render.sh` puts the PNGs in `coordinator/public/img` |
 | `banner` | Wide picture for README pages |
 | `bookshelf.webp` | The photograph in the previews and banner, copied from `docs/mocks/src/img/hero.webp` |
 | `kitchen-table.webp` | The photograph in `share-maintainers`, copied from `docs/mocks/src/img/bench.webp` |
