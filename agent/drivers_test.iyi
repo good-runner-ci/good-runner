@@ -88,9 +88,18 @@ test "recovery reaps unavailable drivers and preserves driver errors" do
   store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, "http://127.0.0.1:1", "test").or_panic
   _ = store.upsert_active_lease(PersistedLease.new("lease", "available", "linux", "arm64", "vm", LeaseState::Running, 1_i64))
   agent = RunnerAgent.new(store, reg)
-  assert agent.startup_recover.is_a?(AgentError)
+  assert !agent.startup_recover.is_a?(AgentError)
   assert store.state.active_leases.size == 1
   assert store.state.pending_reports.empty?
+  failures = {} of String => String
+  _ = reg.reap_available([] of String, failures)
+  assert failures.has_key?("available")
+  assert reg.probe_offers(failures.keys).size == 0
+  available.fail_reap = false
+  assert !agent.startup_recover.is_a?(AgentError)
+  assert store.state.active_leases.empty?
+  assert store.state.pending_reports.size == 1
+  assert reg.probe_offers.size == 1
 end
 
 test "reap_all removes non-live sandbox markers across drivers and validates image digest" do

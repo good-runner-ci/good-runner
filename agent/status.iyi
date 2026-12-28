@@ -13,8 +13,9 @@ pub struct SyncStatus
   getter at : Int64
   getter jobs : Int32
   getter error : String
+  getter driver_error : String
 
-  def initialize(@at : Int64, @jobs : Int32, @error : String = "")
+  def initialize(@at : Int64, @jobs : Int32, @error : String = "", @driver_error : String = "")
   end
 end
 
@@ -37,6 +38,7 @@ pub def write_sync_status(dir : String, status : SyncStatus) : Nil
       json.field("at", status.at)
       json.field("jobs", status.jobs)
       json.field("error", status.error)
+      json.field("driver_error", status.driver_error)
     end
   end
   path = status_path(dir)
@@ -66,8 +68,12 @@ pub def read_sync_status(dir : String) : SyncStatus?
   if value = obj["error"]?
     error = value.as_s? || ""
   end
+  driver_error = ""
+  if value = obj["driver_error"]?
+    driver_error = value.as_s? || ""
+  end
   return nil if at.nil? || jobs.nil?
-  SyncStatus.new(at, jobs.to_i32, error)
+  SyncStatus.new(at, jobs.to_i32, error, driver_error)
 end
 
 private def policy_text(path : String) : String
@@ -120,6 +126,9 @@ pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int
   end
   unless sync.error.empty?
     return Summary.new("Can't reach Good Runner", "Retrying. Check your internet connection.")
+  end
+  unless sync.driver_error.empty?
+    return Summary.new("Sandbox unavailable", sync.driver_error)
   end
   return Summary.new(running, "Thank you for helping.") if sync.jobs > 0
   Summary.new("Ready for jobs", "Waiting for a project to need help.")

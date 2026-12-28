@@ -130,6 +130,17 @@ pub class Scheduler
         end
         wall_seconds = claimed.approved_lease ? 21600 : 3600
         image = @config.image_for(claimed.os, claimed.arch, claimed.isolation)
+        # A newer agent advertises its own signed macOS recipe. Keep the
+        # configured value as both the enable switch and legacy-agent fallback.
+        if claimed.os == "macos" && claimed.arch == "arm64" && claimed.isolation == "vm"
+          req.offers.each do |offer|
+            if offer.os == claimed.os && offer.arch == claimed.arch && offer.isolation == claimed.isolation
+              if advertised = offer.image
+                image = advertised if advertised.starts_with?("goodrunner.dev/macos-arm64@sha256:")
+              end
+            end
+          end
+        end
         leases << Lease.new(
           claimed.lease_id,
           claimed.repo_full_name,

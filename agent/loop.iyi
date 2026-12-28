@@ -226,6 +226,7 @@ pub class RunnerAgent
   @active : Hash(String, ActiveLease)
   @wake_ch : Channel(Bool)
   @max_slots : Int32
+  @recovery_failures : Hash(String, String)
 
   def initialize(
     @store : StateStore,
@@ -239,6 +240,7 @@ pub class RunnerAgent
     @draining = @cfg.draining
     @max_slots = @cfg.max_slots
     @wake_ch = Channel(Bool).new(32)
+    @recovery_failures = {} of String => String
   end
 
   def active_lease_ids : Array(String)
@@ -261,11 +263,8 @@ pub class RunnerAgent
   # recover any persisted active leases into pending MachineLost reports.
   def startup_recover : StartupRecovery | AgentError
     live = active_lease_ids
-    reaped = @drivers.reap_all(live)
-    if reaped.is_a?(SandboxError)
-      return AgentError.new(AgentErrorKind::StateFailure, "sandbox recovery failed: #{reaped.message}")
-    end
-    recovered = @store.recover_crashed_leases
+    reaped = @drivers.reap_available(live, @recovery_failures)
+    recovered = @store.recover_crashed_leases(@recovery_failures.keys, live)
     if recovered.is_a?(StateError)
       return AgentError.new(AgentErrorKind::StateFailure, recovered.message)
     end
@@ -275,10 +274,15 @@ pub class RunnerAgent
   # For the menu bar app: when the agent last checked in, and how many jobs run.
   private def record_status(step : SyncStepResult | AgentError) : Nil
     error = step.is_a?(AgentError) ? step.message : ""
-    write_sync_status(Path[@store.path].parent.to_s, SyncStatus.new(Time.utc.to_unix, @active.size, error))
+    driver_error = @recovery_failures.map { |name, reason| "#{name}: #{reason}" }.join("; ")
+    write_sync_status(Path[@store.path].parent.to_s, SyncStatus.new(Time.utc.to_unix, @active.size, error, driver_error))
   end
 
   def sync_once(g : IyiGroup) : SyncStepResult | AgentError
+    unless @recovery_failures.empty?
+      recovered = startup_recover
+      return recovered if recovered.is_a?(AgentError)
+    end
     @active.keys.each do |id|
       if al = @active[id]?
         if reason = al.cleanup_reason
@@ -303,7 +307,16 @@ pub class RunnerAgent
       end
     end
 
-    offers = accepting_jobs? ? @drivers.probe_offers : ([] of Offer)
+    offers = accepting_jobs? ? @drivers.probe_offers(@recovery_failures.keys) : ([] of Offer)
+    if image = local_macos_image
+      offers = offers.map do |offer|
+        if offer.os == "macos" && offer.arch == "arm64" && offer.isolation == "vm"
+          Offer.new(offer.os, offer.arch, offer.isolation, offer.driver, image)
+        else
+          offer
+        end
+      end
+    end
     req = SyncRequest.new(
       AGENT_VERSION,
       offers,
@@ -458,6 +471,27 @@ pub class RunnerAgent
     end
   end
 
+  # Advertise only a recipe authenticated by this installation's release key.
+  private def local_macos_image : String?
+    manifest = @cfg.image_manifest
+    signature = @cfg.image_signature
+    key = @cfg.image_public_key
+    if manifest.nil? || signature.nil? || key.nil?
+      executable = Process.executable
+      return nil if executable.nil?
+      directory = Path[executable].parent
+      manifest = File.read?(Path[directory, "images.manifest"].to_s)
+      signature = File.read?(Path[directory, "images.manifest.sig"].to_s)
+      key = release_public_key
+      return nil unless manifest.is_a?(String) && signature.is_a?(String) && key.is_a?(String)
+    end
+    manifest.each_line do |line|
+      next unless line.starts_with?("goodrunner.dev/macos-arm64@sha256:")
+      return line if validate_approved_image(key, manifest, signature.strip, line).nil?
+    end
+    nil
+  end
+
   # Why a VM lease's image may not run, or nil when the signed manifest approves it.
   private def image_refusal(lease : Lease) : String?
     return nil if lease.isolation != "vm"
@@ -514,7 +548,7 @@ pub class RunnerAgent
       return refuse_lease(lease.id, refusal)
     end
 
-    drv = @drivers.select_driver(lease)
+    drv = @drivers.select_driver(lease, @recovery_failures.keys)
     if drv.is_a?(DriverPolicyError)
       return refuse_lease(lease.id, drv.message)
     end

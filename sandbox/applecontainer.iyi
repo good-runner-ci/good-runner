@@ -35,6 +35,7 @@ pub class AppleContainerSandbox
     @lease_id : String,
     @host_sock_dir : String,
     @host_sock_path : String,
+    @container_cli : String,
   )
     @destroyed = false
   end
@@ -50,14 +51,14 @@ impl Sandbox for AppleContainerSandbox
 
   def running? : Bool
     return false if @destroyed
-    res = Process.run("container", ["ls", "--all", "--format", "json"])
+    res = Process.run(@container_cli, ["ls", "--all", "--format", "json"])
     return false unless res.is_a?(ProcessResult) && res.success?
     AppleContainerDriver.container_running?(res.stdout, @container_id)
   end
 
   def destroy : Nil | SandboxError
     return nil if @destroyed
-    res = Process.run("container", ["delete", "--force", @container_id])
+    res = Process.run(@container_cli, ["delete", "--force", @container_id])
     case res
     in ProcessResult
       msg = res.stderr.strip.empty? ? res.stdout.strip : res.stderr.strip
@@ -79,6 +80,53 @@ end
 
 pub struct AppleContainerDriver
   def initialize
+  end
+
+  # The CLI and the running service must speak the same API. A successful
+  # version check alone is insufficient when multiple installations coexist.
+  pub def self.container_cli : String | SandboxError
+    candidates = ["/opt/homebrew/bin/container", "/usr/local/bin/container"]
+    resolved = Process.run("which", ["container"])
+    if resolved.is_a?(ProcessResult) && resolved.success?
+      path = resolved.stdout.strip
+      candidates << path unless path.empty? || candidates.includes?(path)
+    end
+    reasons = [] of String
+    candidates.each do |path|
+      next unless File.exists?(path)
+      version = Process.run(path, ["--version"])
+      unless version.is_a?(ProcessResult) && version.success?
+        reasons << "#{path}: version check failed"
+        next
+      end
+      unless supported_version?(version.stdout)
+        reasons << "#{path}: Apple container 1.x or newer is required (#{version.stdout.strip})"
+        next
+      end
+      check = Process.run(path, ["ls", "--all", "--format", "json"])
+      if check.is_a?(ProcessResult) && check.success?
+        return path
+      end
+      detail = if check.is_a?(ProcessResult)
+                 check.stderr.strip.empty? ? check.stdout.strip : check.stderr.strip
+               elsif check.is_a?(Cancelled)
+                 "cancelled"
+               else
+                 check.message
+               end
+      reasons << "#{path}: cannot communicate with the container service (#{detail})"
+    end
+    return SandboxError.new("no compatible Apple container CLI found") if reasons.empty?
+    SandboxError.new("no compatible Apple container CLI: #{reasons.join("; ")}")
+  end
+
+  pub def self.supported_version?(output : String) : Bool
+    prefix = "container CLI version "
+    return false unless output.starts_with?(prefix)
+    words = output[prefix.bytesize, output.bytesize - prefix.bytesize].split('.')
+    return false if words.empty?
+    major = words[0].to_i?
+    !major.nil? && major >= 1
   end
 
   pub def self.container_name(lease_id : String) : String
@@ -235,7 +283,8 @@ impl Driver for AppleContainerDriver
     {% unless flag?(:darwin) && flag?(:aarch64) %}
       return [] of String
     {% else %}
-      res = Process.run("container", ["system", "status"])
+      cli = AppleContainerDriver.container_cli!
+      res = Process.run(cli, ["system", "status"])
       case res
       in ProcessResult
         if res.success? && res.stdout.includes?("running")
@@ -260,13 +309,14 @@ impl Driver for AppleContainerDriver
       return SandboxError.new("spec requires non-empty lease_id and image")
     end
 
+    cli = AppleContainerDriver.container_cli!
     cid = "#{AppleContainerDriver.container_name(spec.lease_id)}-#{Random::Secure.hex(3)}"
     sock_dir = "/tmp/gr-sb-#{cid}"
     Dir.mkdir_p(sock_dir)
     sock_path = "#{sock_dir}/guest.sock"
 
     args = AppleContainerDriver.build_run_args(spec, cid, sock_path)
-    res = Process.run("container", args)
+    res = Process.run(cli, args)
     case res
     in ProcessResult
       unless res.success?
@@ -274,7 +324,7 @@ impl Driver for AppleContainerDriver
         msg = res.stderr.strip.empty? ? res.stdout.strip : res.stderr.strip
         return SandboxError.new("container run failed: #{msg}")
       end
-      AppleContainerSandbox.new(cid, spec.lease_id, sock_dir, sock_path)
+      AppleContainerSandbox.new(cid, spec.lease_id, sock_dir, sock_path, cli)
     in Cancelled
       FileUtils.rm_rf(sock_dir)
       SandboxError.new("container run cancelled")
@@ -288,7 +338,8 @@ impl Driver for AppleContainerDriver
     {% unless flag?(:darwin) && flag?(:aarch64) %}
       return 0
     {% end %}
-    res = Process.run("container", ["ls", "--all", "--format", "json"])
+    cli = AppleContainerDriver.container_cli!
+    res = Process.run(cli, ["ls", "--all", "--format", "json"])
     case res
     in ProcessResult
       unless res.success?
@@ -298,7 +349,7 @@ impl Driver for AppleContainerDriver
       targets = AppleContainerDriver.parse_reap_targets(res.stdout, live)!
       reaped = 0
       targets.each do |t|
-        del = Process.run("container", ["delete", "--force", t.container_id])
+        del = Process.run(cli, ["delete", "--force", t.container_id])
         unless del.is_a?(ProcessResult) && del.success?
           detail = if del.is_a?(ProcessResult)
                      del.stderr.strip.empty? ? del.stdout.strip : del.stderr.strip

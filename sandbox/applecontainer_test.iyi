@@ -9,6 +9,12 @@ test "container_name sanitizes lease ids" do
   assert AppleContainerDriver.container_name("") == "gr-0"
 end
 
+test "rejects unsupported or unrecognized Apple container versions" do
+  assert !AppleContainerDriver.supported_version?("container CLI version 0.4.1 (build: release)")
+  assert AppleContainerDriver.supported_version?("container CLI version 1.2.2 (build: release)")
+  assert !AppleContainerDriver.supported_version?("unknown")
+end
+
 test "build_run_args enforces no network card, no dns, no host mounts, and publish-socket" do
   spec = Spec.new("l-42", "linux", "arm64", "vm", "ghcr.io/good-runner-ci/good-runner-linux:latest", Limits.new(4, 4096, 20480, 3600))
   args = AppleContainerDriver.build_run_args(spec, "gr-l-42-abc", "/tmp/gr-sb-test/guest.sock")

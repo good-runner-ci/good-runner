@@ -52,11 +52,12 @@ pub class DriverRegistry
     end
   end
 
-  def probe_offers : Array(Offer)
+  def probe_offers(unavailable : Array(String) = [] of String) : Array(Offer)
     offers = [] of Offer
     seen = {} of String => Bool
     @entries.each do |entry|
       next unless entry.enabled
+      next if unavailable.includes?(entry.driver.name)
       probed = entry.driver.probe
       next if probed.is_a?(SandboxError)
       probed.each do |cap|
@@ -74,10 +75,11 @@ pub class DriverRegistry
     offers
   end
 
-  def select_driver(lease : Lease) : Driver | DriverPolicyError
+  def select_driver(lease : Lease, unavailable : Array(String) = [] of String) : Driver | DriverPolicyError
     target = "#{lease.os}-#{lease.arch}"
     @entries.each do |entry|
       next unless entry.enabled
+      next if unavailable.includes?(entry.driver.name)
       next unless entry.isolation == lease.isolation
       probed = entry.driver.probe
       next if probed.is_a?(SandboxError)
@@ -86,6 +88,23 @@ pub class DriverRegistry
       end
     end
     DriverPolicyError.new("no enabled driver matches #{target} with isolation #{lease.isolation}")
+  end
+
+  # Try every driver even if one fails, so one broken hypervisor does not
+  # prevent the others from recovering.
+  def reap_available(live_ids : Array(String), failures : Hash(String, String)) : Int32
+    total = 0
+    failures.clear
+    @entries.each do |entry|
+      next unless entry.enabled
+      result = entry.driver.reap(live_ids)
+      if result.is_a?(SandboxError)
+        failures[entry.driver.name] = result.message
+      else
+        total = total + result
+      end
+    end
+    total
   end
 
   def reap_all(live_ids : Array(String)) : Int32 | SandboxError

@@ -11,12 +11,15 @@ pub struct Offer
   getter arch : String
   getter isolation : String
   getter driver : String
+  @[JSON::Field(emit_null: false)]
+  getter image : String? = nil
 
   def initialize(
     @os : String,
     @arch : String,
     @isolation : String,
     @driver : String,
+    @image : String? = nil,
   )
   end
 

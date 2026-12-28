@@ -18,6 +18,9 @@ test "the status a person reads follows connection, pause, staleness and jobs" d
   assert summarise(true, false, busy, now).headline == "Running 2 jobs"
   assert summarise(true, true, busy, now).headline == "Paused"
   assert summarise(true, false, SyncStatus.new(now, 0, "timeout"), now).headline == "Can't reach Good Runner"
+  sandbox = summarise(true, false, SyncStatus.new(now, 0, "", "applecontainer: unavailable"), now)
+  assert sandbox.headline == "Sandbox unavailable"
+  assert sandbox.detail == "applecontainer: unavailable"
 end
 
 test "pausing stops new jobs and resuming restores the daily schedule" do
@@ -38,7 +41,7 @@ test "a written status reads back, and a missing one reads as none" do
   tmp = make_temp_dir("status")
   defer FileUtils.rm_rf(tmp)
   assert read_sync_status(tmp).nil?
-  write_sync_status(tmp, SyncStatus.new(42_i64, 3, "no route"))
+  write_sync_status(tmp, SyncStatus.new(42_i64, 3, "no route", "sandbox unavailable"))
   back = read_sync_status(tmp)
   if back.nil?
     assert false
@@ -46,5 +49,6 @@ test "a written status reads back, and a missing one reads as none" do
     assert back.at == 42_i64
     assert back.jobs == 3
     assert back.error == "no route"
+    assert back.driver_error == "sandbox unavailable"
   end
 end
