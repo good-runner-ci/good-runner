@@ -382,6 +382,14 @@ def run_test_webhook_to_lease(store : Store) : Nil
     assert poll2_parsed.state == EnrolState::Approved
     assert poll2_parsed.machine_id == mach.id
 
+    # Unrelated jobs are acknowledged without writing a delivery or creating a repo.
+    unrelated = workflow_job_webhook(2010_i64, "other/repo", false, 3010_i64, 8010_i64, 9010_i64, "queued", ["ubuntu-latest"])
+    ignored = post_signed_webhook(handler, webhook_secret, "deliv-unrelated", "workflow_job", unrelated)
+    assert ignored.status_code == 202
+    assert ignored.body.includes?("ignored")
+    assert store.db.scalar("SELECT count(*) FROM webhook_deliveries WHERE delivery_id = 'deliv-unrelated'").or_panic.to_s == "0"
+    assert store.db.scalar("SELECT count(*) FROM repos WHERE github_id = 2010").or_panic.to_s == "0"
+
     # Ingest queued webhook + test dedup
     wh_body = workflow_job_webhook(2001_i64, "good-runner-ci/good-runner", false, 3001_i64, 8001_i64, 9001_i64, "queued", ["good-runner/linux-arm64/9001/canary"])
     wh1 = post_signed_webhook(handler, webhook_secret, "deliv-1", "workflow_job", wh_body)
