@@ -7,8 +7,13 @@ arch=$1 version=$2 release=$3 out=$4
 packaging=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 . "$packaging/pins.env"
 case "$arch" in
-  amd64) node_arch=x64; node_sha=$NODE_SHA256_linux_x64 ;;
-  arm64) node_arch=arm64; node_sha=$NODE_SHA256_linux_arm64 ;;
+  amd64) node_arch=x64; node_sha=$NODE_SHA256_linux_x64
+    isolation=" By default, each job runs in its own Firecracker micro virtual machine, using
+ Linux's built-in KVM. None of your files are shared with it, and it is deleted
+ when the job ends. Running jobs without a sandbox is off unless you allow it." ;;
+  arm64) node_arch=arm64; node_sha=$NODE_SHA256_linux_arm64
+    isolation=" There is no sandbox for ARM Linux yet, so this computer takes no jobs unless
+ you allow them to run without one, directly on this computer." ;;
   *) echo "unknown architecture: $arch" >&2; exit 2 ;;
 esac
 work=$(mktemp -d)
@@ -56,8 +61,9 @@ Depends: curl, iproute2, e2fsprogs, pkexec | policykit-1, xdg-utils, libdbus-1-3
 Section: utils
 Priority: optional
 Description: Lend this computer to run GitHub Actions jobs
- good-runner runs jobs for the repositories you choose, in a sandbox unless
- you allow otherwise. Open "Good Runner" after installing to connect.
+ good-runner runs jobs for the repositories you choose.
+$isolation
+ Open "Good Runner" after installing to connect.
 EOF
 install -m 755 "$packaging/linux/postinst" "$packaging/linux/prerm" "$packaging/linux/postrm" "$root/DEBIAN/"
 dpkg-deb --root-owner-group --build "$root" "$out"

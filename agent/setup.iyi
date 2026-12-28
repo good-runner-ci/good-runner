@@ -9,6 +9,19 @@ import std/process::{ChildProcess, Process, ProcessStatus, Redirect}
 # String#gsub lives here; importing the module alone doesn't bring it.
 import std/text
 
+# Every installer ends on the connect page, so it says how jobs are isolated here.
+pub def isolation_summary : String
+  {% if flag?(:darwin) %}
+    "By default, jobs run in Apple containers: a fresh one for each job, with none of your files shared with it."
+  {% elsif flag?(:win32) %}
+    "By default, Windows jobs run in Windows containers and Linux jobs in a Hyper-V virtual machine, with none of your files shared. Windows Home has neither."
+  {% elsif flag?(:x86_64) %}
+    "By default, each job runs in its own Firecracker virtual machine, with none of your files shared with it."
+  {% else %}
+    "There is no sandbox for ARM Linux yet, so this computer takes no jobs unless you allowed them without one."
+  {% end %}
+end
+
 # A page shown on the donor's own screen, so the fingerprint it compares against
 # comes from this machine and not from the website.
 pub def connect_page(user_code : String, fingerprint : String, verify_url : String) : String
@@ -36,6 +49,7 @@ pub def connect_page(user_code : String, fingerprint : String, verify_url : Stri
     <p>Fingerprint</p><b class="print">#{escape_html(fingerprint)}</b>
     <p><a href="#{escape_html(verify_url)}">Connect</a></p>
     <p>The code lasts 15 minutes. If it runs out, start Good Runner setup again.</p>
+    <p>#{escape_html(isolation_summary)}</p>
   </main>
   </body>
   </html>
