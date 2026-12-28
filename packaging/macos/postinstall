@@ -16,11 +16,22 @@ as_user() { launchctl asuser "$uid" sudo -H -u "$user" "$@"; }
 
 bare=0
 if [ -f "$dir/options/bare-metal" ]; then bare=1; fi
-if [ -x /usr/local/bin/container ]; then
-  # Downloads the Linux kernel the first time.
-  as_user /usr/local/bin/container system start --enable-kernel-install ||
-    echo 'Apple container did not start; Linux jobs stay off until it does.' >&2
-fi
+for cli in /opt/homebrew/bin/container /usr/local/bin/container; do
+  [ -x "$cli" ] || continue
+  version=$("$cli" --version 2>/dev/null) || continue
+  case "$version" in
+    'container CLI version '*)
+      version=${version#container CLI version }
+      major=${version%%.*}
+      case "$major" in ''|*[!0-9]*) continue;; esac
+      [ "$major" -ge 1 ] || continue
+      # Downloads the Linux kernel the first time.
+      as_user "$cli" system start --enable-kernel-install ||
+        echo 'Apple container did not start; Linux jobs stay off until it does.' >&2
+      break
+      ;;
+  esac
+done
 GOOD_RUNNER_DONOR="$user" GOOD_RUNNER_BARE_METAL="$bare" "$dir/install.sh"
 if [ -f "$dir/options/macos-jobs" ]; then
   as_user open "$dir/Set up macOS jobs.command"

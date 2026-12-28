@@ -565,8 +565,8 @@ pub class Store
 
       offers_json = JSON.to_json(req.offers)
       _ = conn.exec(
-        "UPDATE machines SET last_seq = $1, last_seen_at = $2, observed_ip = $3, agent_version = $4, offers = $5::jsonb, updated_at = $2 WHERE id = $6",
-        header.seq, now, observed_ip, req.agent_version, offers_json, mach_id
+        "UPDATE machines SET last_seq = $1, last_seen_at = $2, observed_ip = $3, agent_version = $4, offers = $5::jsonb, updated_at = $2, driver_error = left($7, 1000) WHERE id = $6",
+        header.seq, now, observed_ip, req.agent_version, offers_json, mach_id, req.driver_error || ""
       )!
 
       outcome = SyncMachineContext.new(

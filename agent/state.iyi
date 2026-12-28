@@ -401,10 +401,15 @@ pub class StateStore
   # On startup after an abrupt termination (e.g. kill -9), convert started/running
   # leases into pending ended(machine_lost) reports and drop offered leases (their
   # JIT config was lost, so omitting them tells the coordinator to requeue).
-  def recover_crashed_leases : Array(LeaseReport) | StateError
+  def recover_crashed_leases(unavailable : Array(String) = [] of String, live : Array(String) = [] of String) : Array(LeaseReport) | StateError
     return [] of LeaseReport if @state.active_leases.empty?
     recovered = [] of LeaseReport
+    retained = [] of PersistedLease
     @state.active_leases.each do |l|
+      if unavailable.includes?(l.driver) || live.includes?(l.id)
+        retained << l
+        next
+      end
       case l.state
       when LeaseState::Started, LeaseState::Running
         rep = LeaseReport.new(l.id, LeaseState::Ended, end_reason_wire(EndReason::MachineLost))
@@ -424,7 +429,7 @@ pub class StateStore
         nil
       end
     end
-    @state.active_leases = [] of PersistedLease
+    @state.active_leases = retained
     save!
     recovered
   end

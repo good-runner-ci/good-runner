@@ -1,0 +1,15 @@
+#!/bin/sh
+# Exit zero only when no supported Apple container CLI is installed.
+for cli in /opt/homebrew/bin/container /usr/local/bin/container; do
+  [ -x "$cli" ] || continue
+  version=$($cli --version 2>/dev/null) || continue
+  case "$version" in
+    'container CLI version '*)
+      version=${version#container CLI version }
+      major=${version%%.*}
+      case "$major" in ''|*[!0-9]*) continue;; esac
+      [ "$major" -ge 1 ] && exit 1
+      ;;
+  esac
+done
+exit 0

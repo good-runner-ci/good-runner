@@ -167,6 +167,7 @@ pub class MachineView
   getter seen_at : Time?
   getter frozen_at : Time?
   getter hours_given : Float64
+  property driver_error : String = ""
   property running : Array(RunningJob) = [] of RunningJob
   property approved : Array(Int64) = [] of Int64
   property refused : Array(Int64) = [] of Int64

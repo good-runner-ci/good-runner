@@ -31,6 +31,9 @@
 </ul>
 <% end -%>
 </div>
+<% unless m.driver_error.empty? -%>
+<p>One sandbox is unavailable. Good Runner will retry: <%= t(m.driver_error) %></p>
+<% end -%>
 <% unless m.frozen? -%>
 <section class="panel"><h2>Limits</h2><div><div class="limits">
 <% limit_action = m.path + "/limits" -%>

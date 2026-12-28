@@ -1,5 +1,10 @@
 module sandbox/applecontainer_test
 
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{Process}
+import agent/stub::{make_temp_dir}
 import sandbox/applecontainer::{AppleContainerDriver, GUEST_ENTRYPOINT, GUEST_SOCKET_PATH, LEASE_LABEL}
 import sandbox/driver::{Driver, SandboxError, Spec}
 import wire/lease::{Limits}
@@ -7,6 +12,31 @@ import wire/lease::{Limits}
 test "container_name sanitizes lease ids" do
   assert AppleContainerDriver.container_name("lease_123/ABC") == "gr-lease_123-abc"
   assert AppleContainerDriver.container_name("") == "gr-0"
+end
+
+test "selects a supported CLI that can reach the running service" do
+  tmp = make_temp_dir("apple_cli")
+  defer FileUtils.rm_rf(tmp)
+  old = Path[tmp, "old"].to_s
+  broken = Path[tmp, "broken"].to_s
+  good = Path[tmp, "good"].to_s
+  _ = File.write?(old, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'container CLI version 0.4.1'; else exit 0; fi\n")
+  _ = File.write?(broken, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'container CLI version 1.1.0'; else echo 'XPC interrupted' >&2; exit 1; fi\n")
+  _ = File.write?(good, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'container CLI version 1.2.2'; else echo '[]'; fi\n")
+  _ = Process.run("chmod", ["+x", old, broken, good])
+  assert AppleContainerDriver.select_container_cli([old, broken, good]) == good
+  failed = AppleContainerDriver.select_container_cli([old, broken])
+  assert failed.is_a?(SandboxError)
+  if failed.is_a?(SandboxError)
+    assert failed.message.includes?("1.x or newer")
+    assert failed.message.includes?("XPC interrupted")
+  end
+end
+
+test "rejects unsupported or unrecognized Apple container versions" do
+  assert !AppleContainerDriver.supported_version?("container CLI version 0.4.1 (build: release)")
+  assert AppleContainerDriver.supported_version?("container CLI version 1.2.2 (build: release)")
+  assert !AppleContainerDriver.supported_version?("unknown")
 end
 
 test "build_run_args enforces no network card, no dns, no host mounts, and publish-socket" do

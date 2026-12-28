@@ -2,7 +2,7 @@
 <installer-gui-script minSpecVersion="2">
   <title>Good Runner</title>
   <organization>dev.goodrunner</organization>
-  <options customize="always" require-scripts="false" hostArchitectures="arm64"/>
+  <options customize="always" require-scripts="false" hostArchitectures="arm64" allow-external-scripts="yes"/>
   <domains enable_localSystem="true"/>
   <volume-check>
     <allowed-os-versions><os-version min="26.0"/></allowed-os-versions>
@@ -23,7 +23,7 @@
       description="Downloads macOS from Apple and needs about 30 GB free. Apple's licence limits running macOS virtual machines; read it before turning this on.">
     <pkg-ref id="dev.goodrunner.macosjobs"/>
   </choice>
-  <choice id="container" title="Apple container" visible="false" selected="!system.files.fileExistsAtPath('/usr/local/bin/container')">
+  <choice id="container" title="Apple container" visible="false" selected="system.run('needs-container') != 1">
     <pkg-ref id="com.apple.container-installer"/>
   </choice>
   <choice id="agent" title="Good Runner" enabled="false" start_selected="true">

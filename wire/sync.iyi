@@ -11,12 +11,15 @@ pub struct Offer
   getter arch : String
   getter isolation : String
   getter driver : String
+  @[JSON::Field(emit_null: false)]
+  getter image : String? = nil
 
   def initialize(
     @os : String,
     @arch : String,
     @isolation : String,
     @driver : String,
+    @image : String? = nil,
   )
   end
 
@@ -42,6 +45,8 @@ pub struct SyncRequest
   getter slots_free : Int32
   getter draining : Bool
   getter leases : Array(LeaseReport)
+  @[JSON::Field(emit_null: false)]
+  getter driver_error : String? = nil
 
   def initialize(
     @agent_version : String,
@@ -50,6 +55,7 @@ pub struct SyncRequest
     @draining : Bool,
     @leases : Array(LeaseReport),
     @proto : Int32 = PROTO_VERSION,
+    @driver_error : String? = nil,
   )
   end
 
