@@ -65,6 +65,15 @@ pub def process_webhook(
   end
 
   action = str_field(obj, "action")
+  if event == "workflow_job"
+    job = obj_field(obj, "workflow_job")
+    return WebhookError.new(400, "workflow_job payload missing repository or workflow_job") if job.nil? || obj_field(obj, "repository").nil?
+    labels = extract_labels(job)
+    return WebhookOutcome::Ignored unless labels.any? { |label| label == "good-runner" || label.starts_with?("good-runner/") }
+  elsif event != "installation" && event != "installation_repositories" && event != "repository"
+    return WebhookOutcome::Ignored
+  end
+
   _ = store.db.exec(
     "INSERT INTO webhook_deliveries (delivery_id, event, action, payload) VALUES ($1, $2, $3, $4) " \
     "ON CONFLICT (delivery_id) DO NOTHING",

@@ -49,7 +49,7 @@ def resolve_database_url : String
     enc_pass = URI.encode_www_form(db_pass)
     enc_db = URI.encode_path_segment(db_name)
     socket_dir = URI.encode_www_form("/cloudsql/#{conn}")
-    return "postgres://#{enc_user}:#{enc_pass}@/#{enc_db}?host=#{socket_dir}&sslmode=disable"
+    return "postgres://#{enc_user}:#{enc_pass}@/#{enc_db}?host=#{socket_dir}&sslmode=disable&max_pool_size=4&max_idle_pool_size=1"
   end
 
   STDERR.puts "missing DATABASE_URL or Cloud SQL variables (CLOUD_SQL_CONNECTION_NAME, DB_NAME, DB_USER, DB_PASSWORD)"
@@ -110,13 +110,18 @@ def main : Nil
   github_api_url = ENV["GOOD_RUNNER_GITHUB_API_URL"]? || GitHubApiClient::DEFAULT_API_URL
   kms_endpoint = ENV["GOOD_RUNNER_KMS_ENDPOINT"]? || CloudKmsSigner::DEFAULT_ENDPOINT
 
-  store = case opened = Store.open_and_migrate(db_url)
-          in Store
-            opened
-          in MiyrateError, DBError
-            STDERR.puts "coordinator database startup failed: #{opened.message}"
-            exit 1
-          end
+  store = loop do
+    case opened = Store.open_and_migrate(db_url)
+    in Store
+      break opened
+    in DBError
+      STDERR.puts "coordinator database startup failed, retrying: #{opened.message}"
+      _ = sleep(5000)
+    in MiyrateError
+      STDERR.puts "coordinator database migration failed: #{opened.message}"
+      exit 1
+    end
+  end
 
   signer = CloudKmsSigner.new(kms_key_version, endpoint: kms_endpoint)
   github = GitHubApiClient.new(app_id, signer, api_url: github_api_url)
