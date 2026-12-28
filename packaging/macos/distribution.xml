@@ -23,7 +23,7 @@
       description="Downloads macOS from Apple and needs about 30 GB free. Apple's licence limits running macOS virtual machines; read it before turning this on.">
     <pkg-ref id="dev.goodrunner.macosjobs"/>
   </choice>
-  <choice id="container" title="Apple container" visible="false" selected="system.run('needs-container') == 0">
+  <choice id="container" title="Apple container" visible="false" selected="system.run('needs-container') != 1">
     <pkg-ref id="com.apple.container-installer"/>
   </choice>
   <choice id="agent" title="Good Runner" enabled="false" start_selected="true">
