@@ -14,7 +14,7 @@ One download per system. A person who has never opened a terminal can install it
 | System | File | Signed by |
 |---|---|---|
 | macOS 26+ on Apple silicon | `good-runner-macos.pkg` | Developer ID Installer, notarized |
-| Windows 10/11 x64 | `good-runner-setup.exe` (Inno Setup) | Azure Artifact Signing, once configured |
+| Windows 10/11 x64 | `good-runner-setup.exe` (Inno Setup) | Azure Artifact Signing |
 | Ubuntu/Debian x64 and arm64 | `good-runner-linux-<arch>.deb` | release checksums |
 
 Names carry no version so `releases/latest/download/<name>` always works.
