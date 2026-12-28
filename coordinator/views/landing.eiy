@@ -28,7 +28,7 @@
 <section class="life"><div class="in"><h2>What happens to one job</h2><ol>
   <li>A workflow asks for a good-runner machine by its label.</li>
   <li>An idle machine checks in and gets a job from the highest repo on its owner’s list.</li>
-  <li>The machine starts a VM with no network card. Connections go through good-runner, which refuses your home network.</li>
+  <li>The machine starts a VM with no direct connection to the host network. Connections go through good-runner, which refuses your home network.</li>
   <li>The runner inside the VM runs the steps and sends the logs to GitHub. This site never sees them.</li>
   <li>The VM and its disk are destroyed, and the run is listed on your activity page.</li></ol></div></section>
 <section class="accept"><div class="in"><h2>What you accept as a donor</h2><ul>
