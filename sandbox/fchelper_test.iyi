@@ -7,7 +7,7 @@ import std/file::{File}
 import std/process::{Process, ProcessResult}
 import std/random::{Random}
 import sandbox/driver::{SandboxError}
-import sandbox/fchelper::{expected_guest, install_guest, installed_guest, sha256_file, valid_lease_id?}
+import sandbox/fchelper::{KERNEL_MARKER, ROOTFS_MARKER, expected_guest, install_guest, installed_guest, sha256_file, valid_lease_id?}
 
 SEED = "0123456789abcdef0123456789abcdef"
 
@@ -22,17 +22,22 @@ def stage(root : String, kernel : String, rootfs : String) : Nil
   _ = File.write?("#{root}/source/rootfs.ext4", rootfs)
   kernel_sha = sha256_file("#{root}/source/vmlinux") || ""
   rootfs_sha = sha256_file("#{root}/source/rootfs.ext4") || ""
-  manifest = "ghcr.io/example/job@sha256:1234\ngoodrunner.dev/linux-x64-kernel@sha256:#{kernel_sha}\ngoodrunner.dev/linux-x64-rootfs@sha256:#{rootfs_sha}\n"
+  manifest = "ghcr.io/example/job@sha256:1234\n#{KERNEL_MARKER}#{kernel_sha}\n#{ROOTFS_MARKER}#{rootfs_sha}\n"
   _ = File.write?("#{root}/source/images.manifest", manifest)
   _ = File.write?("#{root}/source/images.manifest.sig", Base64.encode(Ed25519.sign(SEED, "good-runner-images-v1\n#{manifest}")))
 end
 
 test "the manifest names a guest only with both digests" do
   sha = "a" * 64
-  both = "goodrunner.dev/linux-x64-kernel@sha256:#{sha}\ngoodrunner.dev/linux-x64-rootfs@sha256:#{sha}\n"
+  both = "#{KERNEL_MARKER}#{sha}\n#{ROOTFS_MARKER}#{sha}\n"
   assert expected_guest(both) == "#{sha} #{sha}"
-  assert expected_guest("goodrunner.dev/linux-x64-kernel@sha256:#{sha}\n") == ""
-  assert expected_guest("goodrunner.dev/linux-x64-kernel@sha256:../x\ngoodrunner.dev/linux-x64-rootfs@sha256:#{sha}\n") == ""
+  assert expected_guest("#{KERNEL_MARKER}#{sha}\n") == ""
+  assert expected_guest("#{KERNEL_MARKER}../x\n#{ROOTFS_MARKER}#{sha}\n") == ""
+  {% if flag?(:linux) && flag?(:aarch64) %}
+    assert expected_guest("goodrunner.dev/linux-x64-kernel@sha256:#{sha}\ngoodrunner.dev/linux-x64-rootfs@sha256:#{sha}\n") == ""
+  {% else %}
+    assert expected_guest("goodrunner.dev/linux-arm64-kernel@sha256:#{sha}\ngoodrunner.dev/linux-arm64-rootfs@sha256:#{sha}\n") == ""
+  {% end %}
 end
 
 test "lease ids cannot carry spaces, separators or paths" do

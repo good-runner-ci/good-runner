@@ -181,6 +181,18 @@ jobs:
           name: firecracker-rootfs
           path: ${{ runner.temp }}/guest.ext4.gz
           if-no-files-found: error
+      - name: Build Firecracker arm64 root filesystem
+        if: matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          images/linux/build-ext4.sh good-runner-guest:arm64 "$RUNNER_TEMP/guest.ext4" 8192
+          gzip -1 "$RUNNER_TEMP/guest.ext4"
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'arm64'
+        with:
+          name: firecracker-arm64-rootfs
+          path: ${{ runner.temp }}/guest.ext4.gz
+          if-no-files-found: error
       - name: Publish guest image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
@@ -238,6 +250,32 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: firecracker-kernel
+          path: ${{ runner.temp }}/vmlinux
+          if-no-files-found: error
+
+  arm64-kernel:
+    name: Build Firecracker arm64 kernel
+    runs-on: ubuntu-24.04-arm
+    env:
+      STOOP_ENV: |
+        GITHUB_RUN_ID
+        GITHUB_RUN_ATTEMPT
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kernel build dependencies
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y bc bison flex libelf-dev libssl-dev
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: firecracker-arm64-kernel
+      - name: Build Linux kernel
+        run: images/linux/build-kernel.sh "$RUNNER_TEMP/vmlinux"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firecracker-arm64-kernel
           path: ${{ runner.temp }}/vmlinux
           if-no-files-found: error
 

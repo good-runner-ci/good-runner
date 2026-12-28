@@ -235,7 +235,7 @@ Jobs also see the donor's public IP address. The donor UI states this.
 | # | Driver | Host | Jobs | Where it is proven |
 |---|---|---|---|---|
 | 1 | `applecontainer` | Apple silicon, macOS 26+ | Linux arm64 | Temporary Apple container on this Mac |
-| 2 | `firecracker` (jailer, vsock) | Linux with KVM | Linux x64 | GitHub-hosted Ubuntu x64 runner, which exposes `/dev/kvm`. Hosted arm64 does not |
+| 2 | `firecracker` (jailer, vsock) | Linux with KVM | Linux x64 or arm64 | GitHub-hosted Ubuntu x64, and an arm64 nested-virtualization container. Physical arm64 Linux remains untested |
 | 3 | `host` (bare metal, opt-in) | macOS, Windows, Linux | Native | GitHub-hosted macOS, Windows and Linux runners |
 | 4 | `hyperv` (HCS, hvsock) | Windows Pro+ | Linux x64 | Hosted Windows runner. Nested Hyper-V there is [INFERENCE]; spike it first |
 | 5 | `vz` macOS guest | Apple silicon | macOS | Needs a rented or donated Mac. Hosted arm64 Macs have no hypervisor |

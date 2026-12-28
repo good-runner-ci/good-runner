@@ -7,13 +7,13 @@ arch=$1 version=$2 release=$3 out=$4
 packaging=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 . "$packaging/pins.env"
 case "$arch" in
-  amd64) node_arch=x64; node_sha=$NODE_SHA256_linux_x64
+  amd64) node_arch=x64; node_sha=$NODE_SHA256_linux_x64; fc_arch=x86_64; fc_sha=$FIRECRACKER_SHA256
     isolation=" By default, each job runs in its own Firecracker micro virtual machine, using
  Linux's built-in KVM. None of your files are shared with it, and it is deleted
  when the job ends. Running jobs without a sandbox is off unless you allow it." ;;
-  arm64) node_arch=arm64; node_sha=$NODE_SHA256_linux_arm64
-    isolation=" There is no sandbox for ARM Linux yet, so this computer takes no jobs unless
- you allow them to run without one, directly on this computer." ;;
+  arm64) node_arch=arm64; node_sha=$NODE_SHA256_linux_arm64; fc_arch=aarch64; fc_sha=$FIRECRACKER_SHA256_ARM64
+    isolation=" With KVM available, each job runs in its own Firecracker micro virtual
+ machine. Running jobs without a sandbox is off unless you allow it." ;;
   *) echo "unknown architecture: $arch" >&2; exit 2 ;;
 esac
 work=$(mktemp -d)
@@ -37,13 +37,11 @@ tar -xzf "$work/node.tar.gz" -C "$work" "$node/bin/node" "$node/LICENSE"
 install -m 755 "$work/$node/bin/node" "$lib/node/node"
 install -m 644 "$work/$node/LICENSE" "$root/usr/share/doc/good-runner/LICENSE.node"
 
-if [ "$arch" = amd64 ]; then
-  fc="release-$FIRECRACKER_VERSION-x86_64"
-  fetch "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/firecracker-$FIRECRACKER_VERSION-x86_64.tgz" "$FIRECRACKER_SHA256" "$work/fc.tgz"
-  tar -xzf "$work/fc.tgz" -C "$work"
-  install -m 755 "$work/$fc/firecracker-$FIRECRACKER_VERSION-x86_64" "$lib/firecracker"
-  install -m 755 "$work/$fc/jailer-$FIRECRACKER_VERSION-x86_64" "$lib/jailer"
-fi
+fc="release-$FIRECRACKER_VERSION-$fc_arch"
+fetch "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/firecracker-$FIRECRACKER_VERSION-$fc_arch.tgz" "$fc_sha" "$work/fc.tgz"
+tar -xzf "$work/fc.tgz" -C "$work"
+install -m 755 "$work/$fc/firecracker-$FIRECRACKER_VERSION-$fc_arch" "$lib/firecracker"
+install -m 755 "$work/$fc/jailer-$FIRECRACKER_VERSION-$fc_arch" "$lib/jailer"
 
 install -m 644 "$packaging/linux/good-runner.desktop" "$root/usr/share/applications/good-runner.desktop"
 # The status icon at login, and a menu entry that opens its window.
