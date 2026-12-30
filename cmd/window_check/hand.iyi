@@ -67,6 +67,9 @@ pub class Hand
 
   # To *x*, *y* on the screen, with the button as it is.
   def move(x : Int32, y : Int32) : Nil
+    # X tells of a move without the button, which it never saw pressed, and that
+    # takes a press back.
+    return if x == @x && y == @y
     @x = x
     @y = y
     {% if flag?(:darwin) %}
@@ -212,11 +215,11 @@ pub class Hand
         @following = false
         full = [words[8], words[9]]
         if words[7] == 1
-          @from = place
+          @before = place
           LibX11.XChangeProperty(@dpy, @window, atom("_NET_WM_STATE"), 4_u64, 32, 0, full.to_unsafe.as(UInt8*), 2)
           LibHand.XMoveResizeWindow(@dpy, @window, 0, 0, 1000_u32, 760_u32)
         else
-          x, y, w, h = @from
+          x, y, w, h = @before
           LibX11.XChangeProperty(@dpy, @window, atom("_NET_WM_STATE"), 4_u64, 32, 0, full.to_unsafe.as(UInt8*), 0)
           LibHand.XMoveResizeWindow(@dpy, @window, x, y, w.to_u32, h.to_u32)
         end
@@ -238,6 +241,8 @@ pub class Hand
     @root : UInt64 = 0_u64
     @window : UInt64 = 0_u64
     @from : Tuple(Int32, Int32, Int32, Int32) = {0, 0, 0, 0}
+    # Where it was before it was made large.
+    @before : Tuple(Int32, Int32, Int32, Int32) = {0, 0, 0, 0}
     @hold : Tuple(Int32, Int32) = {0, 0}
     @time : UInt64 = 10_000_u64
   {% end %}

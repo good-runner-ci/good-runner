@@ -43,7 +43,7 @@ DEFAULT_WEBSITE = "https://goodrunner.dev"
 pub WIDTH           = 848
 # Tall enough for the longest thing the column says. The rest scrolls on a PC,
 # where a laptop's screen may have no more room than this.
-pub HEIGHT = {{ flag?(:darwin) ? 748 : 688 }}
+pub HEIGHT = {{ flag?(:darwin) ? 748 : flag?(:linux) ? 716 : 688 }}
 # kilim keeps this much of a scrolling area for its bar.
 SCROLLBAR = 6_f32
 REFRESH   =  2000
