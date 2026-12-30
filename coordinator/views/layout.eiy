@@ -5,7 +5,7 @@
 <%= render "_head.eiy" %></head>
 <body class="<%= frame.side %>"<% if frame.refresh > 0 %> data-refresh="<%= frame.refresh %>"<% end %>>
 <header class="band"><div class="in">
-  <a class="mark" href="<%= frame.side == "donor" ? "/repos" : "/setup" %>">good-runner</a>
+  <a class="mark" href="<%= frame.side == "donor" ? "/repos" : "/setup" %>"><%= render "_wordmark.eiy" %></a>
   <nav class="switch" aria-label="Side"><a href="/repos"<%= raw(frame.side == "donor" ? " aria-current=\"true\"" : "") %>>Donor</a><a href="/setup"<%= raw(frame.side == "maint" ? " aria-current=\"true\"" : "") %>>Maintainer</a></nav>
   <nav class="nav" aria-label="Pages">
 <% if frame.side == "donor" -%>

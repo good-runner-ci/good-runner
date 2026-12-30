@@ -4,7 +4,7 @@
 <%= render "_head.eiy" %>
 <%= render "_share.eiy" %></head>
 <body class="donor out">
-<header class="band"><div class="in"><a class="mark" href="/">good-runner</a><nav class="nav" aria-label="Pages"><a href="#machines">Which machines work</a><a href="#maintainers">For maintainers</a></nav><div class="who"><a class="link" href="/auth/github">Sign in</a></div></div></header>
+<header class="band"><div class="in"><a class="mark" href="/"><%= render "_wordmark.eiy" %></a><nav class="nav" aria-label="Pages"><a href="#machines">Which machines work</a><a href="#maintainers">For maintainers</a></nav><div class="who"><a class="link" href="/auth/github">Sign in</a></div></div></header>
 <main class="front">
 <div class="hero"><img src="/img/hero.webp" alt="A small desktop computer sitting idle on a bookshelf between old books, a jar of screws and a lamp">
   <div class="in"><h1>Dedicate your idle hardware to the repos you choose</h1>
