@@ -1,0 +1,4 @@
+<section class="shelf" id="shelf"><div class="in"><h2><%= title %></h2>
+  <p class="lede"><%= lede %></p>
+  <%= raw(drawn) %>
+  <p class="read" role="status" data-first="<%= first %>"><%= say %></p></div></section>

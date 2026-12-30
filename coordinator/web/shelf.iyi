@@ -1,0 +1,308 @@
+# The front page's graph: donated machine time as books on a shelf. It is worked
+# out in the background and kept in memory as finished markup, so opening the
+# page never waits on the database.
+module coordinator/web/shelf
+
+import std/mutex::{Mutex}
+import std/time::{Span, Time}
+import db/db/errors::{DBError}
+import db/db/serializable::{db_serializable}
+import web/iyi_web/templates::{raw, render}
+import coordinator/store::{Store}
+import coordinator/web/model::{os_name, outcome, plural}
+
+DAYS_SHOWN = 30
+# Below this many finished jobs, a spine is one job instead of one day.
+DAILY_FROM = 50
+# A shelf that missed this much refreshing is taken down.
+STALE_SECONDS = 1800_i64
+REFRESH_MS    =  300_000
+
+WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+MONTHS   = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+# Jobs whose repo is private now are in no number here: with few jobs, even a
+# total would say when that repo was busy.
+PUBLIC_LEASES = "FROM leases l JOIN repos r ON r.github_id = l.repo_id WHERE NOT r.private AND l.started_at IS NOT NULL " \
+                "AND l.ended_at <= $1::timestamptz "
+AGO     = "(($1::timestamptz AT TIME ZONE 'UTC')::date - (l.ended_at AT TIME ZONE 'UTC')::date)"
+SECONDS = "GREATEST(extract(epoch FROM l.ended_at - l.started_at), 0)::float8"
+
+# One UTC day, counted back from today.
+pub struct ShelfDay
+  getter ago : Int32
+  getter jobs : Int32
+  getter seconds : Float64
+
+  def initialize(@ago : Int32, @jobs : Int32, @seconds : Float64)
+  end
+
+  derive db_serializable
+end
+
+pub struct ShelfJob
+  getter platform : String
+  getter ended_at : Time
+  getter conclusion : String?
+  getter seconds : Float64
+
+  def initialize(@platform : String, @ended_at : Time, @conclusion : String?, @seconds : Float64)
+  end
+
+  derive db_serializable
+end
+
+pub struct ShelfData
+  getter days : Array(ShelfDay)
+  # Filled only while there are few enough to give each its own spine.
+  getter each : Array(ShelfJob)
+  # Whether public jobs finished before the days shown.
+  getter older : Bool
+
+  def initialize(@days : Array(ShelfDay), @each : Array(ShelfJob), @older : Bool)
+  end
+
+  pub def jobs : Int32
+    days.reduce(0) { |sum, d| sum + d.jobs }
+  end
+end
+
+pub def shelf_data(store : Store, now : Time) : ShelfData | DBError
+  days = store.db.query_all(
+    "SELECT #{AGO}::int AS ago, count(*) FILTER (WHERE l.end_reason = 'completed')::int AS jobs, sum(#{SECONDS})::float8 AS seconds " \
+    "#{PUBLIC_LEASES} AND l.end_reason IN ('completed', 'stopped') AND #{AGO} < #{DAYS_SHOWN} GROUP BY 1 ORDER BY 1 DESC",
+    now, as: ShelfDay
+  )!
+  data = ShelfData.new(days, [] of ShelfJob, false)
+  return data if data.jobs == 0 || data.jobs >= DAILY_FROM
+  each = store.db.query_all(
+    "SELECT l.os || '-' || l.arch AS platform, l.ended_at, " \
+    "(SELECT j.conclusion FROM jobs j WHERE j.github_job_id = COALESCE(l.actual_job_id, l.hinted_job_id)) AS conclusion, #{SECONDS} AS seconds " \
+    "#{PUBLIC_LEASES} AND l.end_reason = 'completed' AND #{AGO} < #{DAYS_SHOWN} ORDER BY l.ended_at, l.id",
+    now, as: ShelfJob
+  )!
+  older = store.db.query_one("SELECT EXISTS (SELECT 1 #{PUBLIC_LEASES} AND l.end_reason = 'completed' AND #{AGO} >= #{DAYS_SHOWN})", now, as: Bool)!
+  ShelfData.new(days, each, older)
+end
+
+# ---- Words ----
+
+def lasting(seconds : Float64) : String
+  s = seconds.round.to_i64
+  m = (s + 30) // 60
+  return "#{s} s" if s < 60
+  return s % 60 == 0 ? "#{s // 60} min" : "#{s // 60} min #{s % 60} s" if s < 600
+  return "#{m} min" if m < 60
+  m % 60 == 0 ? "#{m // 60} h" : "#{m // 60} h #{m % 60} min"
+end
+
+# For the heading, where "6 h 50 min" must not split over two lines.
+def unbroken(seconds : Float64) : String
+  lasting(seconds).gsub(" ", "\u{a0}")
+end
+
+def long_day(at : Time) : String
+  "#{WEEKDAYS[((at.to_unix // 86400 + 4) % 7).to_i]} #{at.day} #{MONTHS[at.month - 1]}"
+end
+
+def short_day(at : Time) : String
+  "#{at.day} #{MONTHS[at.month - 1][0, 3]}"
+end
+
+# ---- Drawing ----
+
+struct Spine
+  getter value : Float64
+  getter at : Time
+  getter say : String
+  getter open : Bool
+
+  def initialize(@value : Float64, @at : Time, @say : String, @open : Bool = false)
+  end
+end
+
+# The shelf is drawn twice, and the stylesheet shows one: they differ in height,
+# in how often a date is written, and in the room a spine gets. Heights are
+# pixels and widths are shares of the shelf, so each still fits its screen.
+struct Cut
+  getter name : String
+  getter height : Int32
+  # The shelf's usual width in pixels, then the narrowest at which every date
+  # is shown, then the narrowest of all.
+  getter usual : Float64
+  getter roomy : Float64
+  getter least : Float64
+
+  def initialize(@name : String, @height : Int32, @usual : Float64, @roomy : Float64, @least : Float64)
+  end
+
+  def narrow? : Bool
+    name == "narrow"
+  end
+end
+
+CUTS  = [Cut.new("wide", 270, 1152.0, 975.0, 532.0), Cut.new("narrow", 190, 314.0, 244.0, 244.0)]
+STEPS = [0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0, 60.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0]
+TOP   = 12
+
+def two(v : Float64) : String
+  (((v * 100).round) / 100).to_s
+end
+
+def pc(v : Float64) : String
+  two(v) + "%"
+end
+
+# How many spines go by between two dates, so that they never touch.
+def date_every(slot_px : Float64) : Int32
+  n = (48.0 / slot_px).ceil.to_i
+  n < 1 ? 1 : n
+end
+
+def draw(cut : Cut, spines : Array(Spine), each : Bool, label : String) : String
+  base = TOP + cut.height
+  most = spines.reduce(0.0) { |m, s| s.value > m ? s.value : m }
+  step = STEPS.find { |s| most / s <= 4.2 } || most
+  lines = (most / step).ceil.to_i
+  lines = 1 if lines < 1
+  share = 100.0 / spines.size
+  if each && share > 7400.0 / cut.usual
+    share = 7400.0 / cut.usual
+  end
+  width = share * (cut.narrow? && !each ? 0.8 : 0.74)
+  width = 4600.0 / cut.usual if each && width > 4600.0 / cut.usual
+  shown = date_every(share / 100 * cut.roomy)
+  kept = date_every(share / 100 * cut.least)
+  kept += shown - kept % shown if kept % shown != 0
+  dots = "url(#dots-#{cut.name})"
+
+  String.build do |io|
+    io << "<svg class=\"" << cut.name << "\" height=\"" << base + 36 << "\" tabindex=\"0\" role=\"img\" aria-label=\"" << label << "\">"
+    io << "<defs><pattern id=\"dots-" << cut.name << "\" width=\"5\" height=\"5\" patternUnits=\"userSpaceOnUse\" patternTransform=\"rotate(45)\">"
+    io << "<circle class=\"dots\" cx=\"2.5\" cy=\"2.5\" r=\"1.15\"/></pattern></defs>"
+    (1..lines).each do |i|
+      y = two(base - i.to_f / lines * cut.height)
+      mark = i * step
+      io << "<line class=\"grid\" x1=\"0\" x2=\"100%\" y1=\"" << y << "\" y2=\"" << y << "\"/>"
+      io << "<text class=\"scale\" x=\"0\" y=\"" << y << "\" dy=\"5\">" << (mark == mark.floor ? mark.to_i.to_s : mark.to_s)
+      io << (each ? (cut.narrow? ? " m" : " min") : " h") if i == lines
+      io << "</text>"
+    end
+    spines.each_with_index do |s, i|
+      left = i * share + (share - width) / 2
+      tall = s.value / (lines * step) * cut.height
+      if s.open
+        tall = 3.0 if tall < 3.0
+        io << "<rect class=\"open\" x=\"" << pc(left) << "\" y=\"" << two(base - tall) << "\" width=\"" << pc(width) << "\" height=\"" << two(tall + 3) << "\"/>"
+      elsif s.value > 0
+        y = base - tall
+        io << "<rect class=\"spine\" data-i=\"" << i << "\" x=\"" << pc(left) << "\" y=\"" << two(y) << "\" width=\"" << pc(width) << "\" height=\"" << two(tall) << "\"/>"
+        if width / 100 * cut.usual > 12
+          io << "<rect fill=\"" << dots << "\" x=\"" << pc(left + width * 0.52) << "\" y=\"" << two(y) << "\" width=\"" << pc(width * 0.48) << "\" height=\"" << two(tall) << "\"/>"
+        end
+        if tall > 44
+          {12 => 2, 17 => (cut.narrow? ? 2 : 5)}.each do |down, thick|
+            io << "<rect class=\"title\" x=\"" << pc(left) << "\" y=\"" << two(y + down) << "\" width=\"" << pc(width) << "\" height=\"" << thick << "\"/>"
+          end
+        end
+      end
+      dated = each ? i % shown == 0 : (cut.narrow? ? i % 14 == 0 && i < 28 : i % 7 == 0 && i < 27)
+      if s.open
+        io << "<text x=\"100%\" y=\"" << base + 30 << "\" text-anchor=\"end\">today</text>"
+      elsif dated
+        middle = left + width / 2
+        past = each && middle > 100 - 2400.0 / cut.usual
+        io << "<text" << (each && i % kept != 0 ? " class=\"roomy\"" : "") << " x=\"" << (past ? "100%" : pc(each ? middle : left)) << "\" y=\"" << base + 30 << "\""
+        io << (past ? " text-anchor=\"end\"" : " text-anchor=\"middle\"") if each
+        io << ">" << short_day(s.at) << "</text>"
+      end
+    end
+    io << "<rect class=\"plank\" y=\"" << base << "\" height=\"7\"/>"
+    # Laid over everything, so a short spine is as easy to point at as a tall one.
+    spines.each_with_index do |s, i|
+      io << "<rect class=\"hit\" data-hit=\"" << i << "\" data-say=\"" << s.say << "\" x=\"" << pc(i * share) << "\" y=\"0\" width=\"" << pc(share) << "\" height=\"" << base + 8 << "\"/>"
+    end
+    io << "</svg>"
+  end
+end
+
+# The section for the front page, or nothing when no public job has finished.
+pub def shelf_markup(data : ShelfData, now : Time) : String
+  n = data.jobs
+  return "" if n == 0
+  each = !data.each.empty?
+  if each
+    total = data.each.reduce(0.0) { |sum, j| sum + j.seconds }
+    spines = data.each.map do |j|
+      Spine.new(j.seconds / 60, j.ended_at, "#{long_day(j.ended_at)}: #{os_name(j.platform)}, ran #{lasting(j.seconds)}, #{outcome("completed", j.conclusion).words.downcase}.")
+    end
+    first = spines.size - 1
+    title = "#{plural(n, "job")} #{data.older ? "in the last #{DAYS_SHOWN} days" : "so far"}, #{unbroken(total)} of donated machine time"
+    lede = "Each spine is one job from a public repo. Its height is how long the job ran."
+    longest = data.each.reduce(0.0) { |m, j| j.seconds > m ? j.seconds : m }
+    label = "#{plural(n, "job")}, longest #{lasting(longest)}. Arrow keys read one at a time."
+  else
+    total = data.days.reduce(0.0) { |sum, d| sum + d.seconds }
+    spines = (0...DAYS_SHOWN).to_a.map do |i|
+      ago = DAYS_SHOWN - 1 - i
+      at = now - Span.seconds(ago.to_i64 * 86400)
+      day = data.days.find { |d| d.ago == ago } || ShelfDay.new(ago, 0, 0.0)
+      Spine.new(day.seconds / 3600, at, "#{ago == 0 ? "Today so far" : long_day(at)}: #{plural(day.jobs, "job")}, #{day.seconds > 0 ? lasting(day.seconds) : "no machine time"}.", ago == 0)
+    end
+    first = 0
+    spines.each_with_index { |s, i| first = i if s.value > spines[first].value }
+    title = "#{total < 36000 ? unbroken(total) : "#{(total / 3600).round.to_i} hours"} of donated machine time in the last #{DAYS_SHOWN} days"
+    lede = "#{n} jobs from public repos. Each spine is one day, and its height is the hours that machines spent on jobs."
+    label = "Hours a day for #{DAYS_SHOWN} days, highest #{lasting(spines[first].value * 3600)}. Arrow keys read one at a time."
+  end
+  say = spines[first].say
+  drawn = CUTS.map { |cut| draw(cut, spines, each, label) }.join("\n")
+  render "../views/_shelf.eiy"
+end
+
+# ---- Keeping it ----
+
+class Kept
+  property markup : String = ""
+  property at : Int64 = 0_i64
+
+  def initialize
+  end
+end
+
+pub class Shelf
+  @kept : Mutex(Kept)
+
+  def initialize
+    @kept = Mutex.new { Kept.new }
+  end
+
+  # Finished markup, or nothing. Never touches the database.
+  pub def markup(now : Time) : String
+    found = @kept.get { |k| now.to_unix - k.at > STALE_SECONDS ? "" : k.markup }
+    found.is_a?(String) ? found : ""
+  end
+
+  # A database that doesn't answer takes the shelf down until it does.
+  pub def refresh(store : Store, now : Time) : Nil
+    made = case data = shelf_data(store, now)
+           in ShelfData then shelf_markup(data, now)
+           in DBError
+             STDERR.puts "web: shelf: #{data.message}"
+             ""
+           end
+    _ = @kept.lock do |k|
+      k.markup = made
+      k.at = now.to_unix
+    end
+    nil
+  end
+
+  # Refreshes until the fiber it runs on is cancelled.
+  pub def keep(store : Store) : Nil
+    loop do
+      refresh(store, Time.utc)
+      break if sleep(REFRESH_MS).is_a?(Cancelled)
+    end
+  end
+end

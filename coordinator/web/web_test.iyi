@@ -3,7 +3,7 @@
 module coordinator/web/web_test
 
 import std/env::{ENV}
-import std/time::{Time}
+import std/time::{Span, Time}
 import std/uri::{URI}
 import web/iyi_web/harness::{dispatch, form_request, http_request}
 import web/iyi_web/router::{RouteHandler}
@@ -13,6 +13,7 @@ import coordinator/store::{Store, SyncMachineContext}
 import coordinator/web/data::{Maintained, PUBLIC_HELP_VERSION, WebStore}
 import coordinator/web/pages::{Pages}
 import coordinator/web/routes::{Site, web_routes}
+import coordinator/web/shelf::{shelf_data}
 import coordinator/web/signin::{Signin, WebConfig, own_path}
 
 OPEN   = 501_i64
@@ -83,6 +84,7 @@ class Rig
   getter web : WebStore
   getter github : AnswerGitHub
   getter signin : Signin
+  getter site : Site
   getter handler : RouteHandler
   getter now : Time
 
@@ -91,7 +93,8 @@ class Rig
     @web = WebStore.new(@store)
     @github = AnswerGitHub.new
     @signin = Signin.new(WebConfig.new("https://goodrunner.dev", "cid", "csecret", "0123456789abcdef0123456789abcdef"))
-    @handler = RouteHandler.new(web_routes(Site.new(@web, @signin, Pages.new("v1", "https://goodrunner.dev"), @github, FixedClock.new)))
+    @site = Site.new(@web, @signin, Pages.new("v1", "https://goodrunner.dev"), @github, FixedClock.new)
+    @handler = RouteHandler.new(web_routes(@site))
   end
 
   def sign_in(id : Int64, login : String) : Browser
@@ -348,6 +351,80 @@ def run_test_signing_out_ends_it(rig : Rig, keeper : Browser) : Nil
   assert rig.get(keeper, "/setup").body.includes?("href=\"/auth/github?to=%2Fsetup\"")
 end
 
+# `count` jobs that each ran `minutes` and ended at `ended`.
+def ran(rig : Rig, first : Int32, count : Int32, repo : Int64, ended : String, minutes : Int32, reason : String = "completed") : Nil
+  last = first + count - 1
+  rig.run("INSERT INTO jobs (github_job_id, repo_id, run_id, label, os, arch, status, conclusion) " \
+          "SELECT n, #{repo}, n, 'l', 'linux', 'x64', 'completed', 'success' FROM generate_series(#{first}, #{last}) n")
+  rig.run("INSERT INTO leases (id, machine_id, repo_id, hinted_job_id, os, arch, isolation, state, end_reason, ready_by, started_at, ended_at) " \
+          "SELECT 'shelf_' || n, 'm_donor', #{repo}, n, 'linux', 'x64', 'vm', 'ended', '#{reason}', '#{ended}', " \
+          "'#{ended}'::timestamptz - interval '#{minutes} minutes', '#{ended}' FROM generate_series(#{first}, #{last}) n")
+end
+
+def front(rig : Rig) : String
+  rig.site.shelf.refresh(rig.store, rig.now)
+  rig.get(nil, "/").body
+end
+
+def run_test_shelf(rig : Rig) : Nil
+  rig.run("TRUNCATE leases, jobs CASCADE")
+  bare = front(rig)
+  assert !bare.includes?("id=\"shelf\"")
+
+  # A private repo's jobs change nothing at all, and neither do leases no job ran on.
+  ran(rig, 1000, 60, CLOSED, "2026-12-20 10:00+00", 30)
+  ran(rig, 1100, 3, OPEN, "2026-12-20 10:00+00", 30, "no_job")
+  ran(rig, 1110, 3, OPEN, "2026-12-20 10:00+00", 30, "machine_lost")
+  assert front(rig) == bare
+
+  # Few jobs: a spine each. 23:59 and 00:01 UTC are different days.
+  ran(rig, 1, 1, OPEN, "2026-12-19 23:59+00", 5)
+  ran(rig, 2, 1, OPEN, "2026-12-20 00:01+00", 12)
+  few = shelf_data(rig.store, rig.now).or_panic
+  assert few.days.map { |d| {d.ago, d.jobs, d.seconds} } == [{2, 1, 300.0}, {1, 1, 720.0}]
+  assert few.each.map { |j| j.seconds } == [300.0, 720.0]
+  page = front(rig)
+  assert page.includes?("<h2>2 jobs so far, 17\u{a0}min of donated machine time</h2>")
+  assert page.includes?(">Sunday 20 December: Linux x64, ran 12 min, passed.</p>")
+  assert !page.includes?("keeper/") && !page.includes?("donor-box")
+
+  # Thirty UTC days, today included. Older jobs only change the wording.
+  ran(rig, 3, 1, OPEN, "2026-11-22 00:00+00", 60)
+  ran(rig, 4, 1, OPEN, "2026-11-21 23:59+00", 60)
+  edge = shelf_data(rig.store, rig.now).or_panic
+  assert edge.jobs == 3 && edge.older && edge.days[0].ago == 29
+  assert front(rig).includes?("<h2>3 jobs in the last 30 days, 1\u{a0}h\u{a0}17\u{a0}min of donated machine time</h2>")
+
+  # A stopped job's hours were given, but it isn't counted as finished.
+  ran(rig, 5, 1, OPEN, "2026-12-20 11:00+00", 60, "stopped")
+  ran(rig, 100, 46, OPEN, "2026-12-21 11:00+00", 60)
+  assert shelf_data(rig.store, rig.now).or_panic.each.size == 49
+  ran(rig, 200, 1, OPEN, "2026-12-21 11:00+00", 60)
+  many = shelf_data(rig.store, rig.now).or_panic
+  assert many.jobs == 50 && many.each.empty?
+  page = front(rig)
+  assert page.includes?("<h2>49 hours of donated machine time in the last 30 days</h2>")
+  assert page.includes?("50 jobs from public repos.")
+  assert page.includes?("Sunday 20 December: 1 job, 1 h 12 min.")
+  assert page.includes?(">Today so far: 47 jobs, 47 h.</p>")
+
+  # The page is served from memory, and an old copy comes down by itself.
+  rig.run("UPDATE repos SET private = true, public_help_accepted_at = NULL WHERE github_id = 501")
+  assert rig.get(nil, "/").body == page
+  assert front(rig) == bare
+  rig.run("UPDATE repos SET private = false WHERE github_id = 501")
+  rig.site.shelf.refresh(rig.store, rig.now - Span.minutes(31))
+  assert rig.get(nil, "/").body == bare
+
+  # A database that fails takes the shelf down and leaves the page.
+  assert front(rig).includes?("id=\"shelf\"")
+  rig.run("ALTER TABLE leases RENAME TO leases_away")
+  gone = front(rig)
+  rig.run("ALTER TABLE leases_away RENAME TO leases")
+  assert gone == bare
+  rig.run("TRUNCATE leases, jobs CASCADE")
+end
+
 test "sign-in only returns to this site" do
   assert own_path("/machines?x=1") == "/machines?x=1"
   ["https://evil.example", "//evil.example", "/\\evil.example", "", "/a|b", "/a\r\nSet-Cookie: x"].each do |path|
@@ -368,6 +445,7 @@ if rig = open_rig
   run_test_machines_are_their_owners(rig, keeper, donor)
   run_test_scheduler_keeps_to_limits(rig, donor)
   run_test_add_machine_offers_installers(rig, donor)
+  run_test_shelf(rig)
   run_test_suspended(rig, donor)
   run_test_signing_out_ends_it(rig, keeper)
 end

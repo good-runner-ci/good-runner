@@ -14,6 +14,7 @@ import coordinator/store::{MachineRecord, StoreError, StoreErrorKind}
 import coordinator/web/data::{Account, Kept, Maintained, PUBLIC_HELP_VERSION, WebStore}
 import coordinator/web/model::{ALL_HOURS, Donor, MachineView, NIGHT_HOURS, RepoView}
 import coordinator/web/pages::{Frame, LABEL_PLATFORMS, Pages, Share, system_named}
+import coordinator/web/shelf::{Shelf}
 import coordinator/web/signin::{Signin, own_path}
 
 CONTENT_SECURITY_POLICY = "default-src 'none'; img-src 'self' data:; style-src 'self'; style-src-attr 'unsafe-inline'; script-src 'self'; " \
@@ -34,6 +35,7 @@ pub class Site
   getter pages : Pages
   getter github : GitHubClient
   getter clock : Clock
+  getter shelf : Shelf = Shelf.new
 
   def initialize(@web : WebStore, @signin : Signin, @pages : Pages, @github : GitHubClient, @clock : Clock)
   end
@@ -279,7 +281,7 @@ private def front_door(site : Site, env : Context) : String | DBError | Nil
     env.redirect("/repos", 303)
     ""
     # The front door opens without the database.
-  in DBError, Nil then site.pages.landing
+  in DBError, Nil then site.pages.landing(site.shelf.markup(site.now))
   end
 end
 
