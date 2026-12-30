@@ -97,7 +97,7 @@ SYSTEMS = List.new([
   System.new("mac", "Mac", "A Mac with Apple silicon, on macOS 26 or later. By default, jobs run in containers using Apple’s own container system. On macOS 27 or later it can also run macOS jobs if you tick that box while installing.",
     "Open the downloaded file and follow the steps. A page opens with a code when it finishes, and a Good Runner icon in your menu bar shows what your Mac is doing.",
     List.new([Download.new("Download for Mac", "good-runner-macos.pkg")])),
-  System.new("windows", "Windows", "Windows 10 or 11 Pro, Enterprise or Education. By default, Windows jobs run in Windows containers and Linux jobs in a Hyper-V virtual machine. Setup turns on Hyper-V for this, which needs one restart. Windows Home has no Hyper-V, so it can only run jobs without a sandbox.",
+  System.new("windows", "Windows", "Windows 10 or 11, Home or Pro. By default, Linux jobs run in a virtual machine and Windows jobs in Windows containers. Windows Home is new and not yet tried on a Home PC, and would run only the Linux jobs. Setup turns on what this needs, with one restart.",
     "Run the downloaded file. If Windows says it protected your PC, choose <b>More info</b>, then <b>Run anyway</b>: Windows can do this for a new publisher, even a signed one. The publisher shown should be Jason Waldrip. If it asks to restart, the code page opens after you sign back in. A Good Runner icon by the clock shows what your PC is doing.",
     List.new([Download.new("Download for Windows", "good-runner-setup.exe")])),
   System.new("linux", "Linux", "Ubuntu or Debian on 64-bit Intel, AMD or ARM. By default, each job runs in its own Firecracker virtual machine, which needs KVM. Without KVM, jobs run only if you allow them to run without a sandbox.",

@@ -17,3 +17,12 @@ pub FIRECRACKER_SHA256_ARM64 = "9e3641071de140979afaac0c52fdc107baeba398bdb5709c
 pub GIT_VERSION       = "2.56.1.windows.2"
 pub GIT_ASSET_VERSION = "2.56.1.2"
 pub GIT_SHA256        = "61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391"
+
+# What the admin-level updater keeps current. PREVIOUS is where a failed update
+# of Apple's container goes back to.
+pub APPLE_CONTAINER_VERSION          = "1.8.0"
+pub APPLE_CONTAINER_SHA256           = "bfa054108ad09e93d338d5a1c3e78eb36b7520893e38650aad47ffefa984fe45"
+pub APPLE_CONTAINER_PREVIOUS_VERSION = "1.7.1"
+pub APPLE_CONTAINER_PREVIOUS_SHA256  = "b6739caf3d47ca53a78f1a7edf32521420a75c7941838c3cefa75f30b80f5a97"
+pub DOCKER_VERSION                   = "29.10.2"
+pub DOCKER_SHA256                    = "3438bfa948dbdc580c02d2f8679589a3ff18876192ee5ec999275b27a67b54bf"

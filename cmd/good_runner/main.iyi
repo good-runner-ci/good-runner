@@ -10,6 +10,7 @@ import std/json::{JSON}
 import std/path::{Path}
 import std/process::{ChildProcess, Process, ProcessResult, ProcessStatus, Redirect}
 import std/signal::{Signal}
+import std/time::{Time}
 import std/tls::{TlsConfig, TlsVersion}
 import agent/appdir::{app_root, current_app}
 import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, reload_launch_agent, supervise}
@@ -23,12 +24,13 @@ import agent/state::{StateError, StateStore}
 import agent/status::{ConnectInfo, remove_connect_info, write_connect_info}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import agent/update::{RELEASE_BASE, ReleaseError, fetch_release_artifact, fetch_release_metadata, note_agent_start, release_public_key, stage_macos_bundle, verify_macos_bundle}
+import agent/updater::{Component, UpdaterLayout, admin_only, grant_donor_write, host_updater, install_updater, probe_updater, read_updater_status, register_updater, run_updater, stop_updater, uninstall_updater, unregister_updater, updater_layout}
 import sandbox/applecontainer::{AppleContainerDriver}
 import sandbox/driver::{SandboxError}
 import sandbox/egress::{HostEgress}
 import sandbox/fchelper::{FC_GUEST_DIR, FC_HELPER_SOCKET, FC_JAIL_DIR, FC_LIB_DIR, FcHelperDriver, expected_guest, helper_tools, helper_update, helper_version, pull_linux_guest, run_firecracker_helper}
 import sandbox/firecracker::{FirecrackerDriver}
-import sandbox/hyperv::{HyperVDriver, hyperv_digest, pull_hyperv_image, run_hyperv_bridge}
+import sandbox/hyperv::{HyperVDriver, hyperv_expected_guest, hyperv_host_ready, pull_hyperv_image, run_hyperv_bridge}
 import sandbox/host::{HostDriver}
 import sandbox/vz::{VzDriver}
 import sandbox/wincontainer::{WinContainerDriver, run_wincontainer_bridge}
@@ -76,6 +78,8 @@ def main : Int32
     cmd_status(args)
   when "policy"
     cmd_policy(args)
+  when "updater"
+    cmd_updater(args)
   when "macos"
     cmd_macos(args)
   when "windows-image"
@@ -92,7 +96,7 @@ def main : Int32
     args.size == 3 ? run_wincontainer_bridge(args[1], args[2]) : 2
   when "hyperv-bridge"
     # Started by the hyperv driver for one job; not for direct use.
-    args.size == 3 ? run_hyperv_bridge(args[1], args[2]) : 2
+    run_hyperv_bridge(args)
   else
     print_err("unknown command #{cmd.inspect}")
     print_usage
@@ -813,12 +817,11 @@ private def hyperv_state_dir : String
   Path[Path[StateStore.default_path].parent, "hyperv"].to_s
 end
 
-# Does nothing on a PC without Hyper-V. Turning Hyper-V on needs a restart, so the
-# first run afterwards is what fetches the guest.
+# Does nothing on a PC that cannot run VMs. Turning the feature on needs a
+# restart, so the first run afterwards is what fetches the guest.
 private def refresh_hyperv_image : Nil | SandboxError
   {% if flag?(:win32) %}
-    system_root = ENV["SystemRoot"]? || "C:\\Windows"
-    return nil unless File.exists?("#{hyperv_state_dir}/base.vhdx") || File.exists?("#{system_root}\\System32\\vmms.exe")
+    return nil unless File.exists?("#{hyperv_state_dir}/installed") || hyperv_host_ready
     pull_hyperv_image_now
   {% else %}
     nil
@@ -928,7 +931,7 @@ private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
     state_dir = Path[Path[StateStore.default_path].parent, "wincontainer"].to_s
     registry.register_with_policy(WinContainerDriver.new(executable, state_dir, windows_job_image(executable)))
     manifest = File.read?(Path[agent_directory, "images.manifest"].to_s)
-    registry.register_with_policy(HyperVDriver.new(hyperv_state_dir, manifest.is_a?(String) ? hyperv_digest(manifest) : "", executable))
+    registry.register_with_policy(HyperVDriver.new(hyperv_state_dir, manifest.is_a?(String) ? hyperv_expected_guest(manifest) : "", executable))
   {% end %}
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
   engine_path = ENV["GOOD_RUNNER_ENGINE"]? || Path[Path[executable].parent, engine_name].to_s
@@ -952,8 +955,92 @@ private def parse_positive_int(text : String) : Int32?
   acc > 0 ? acc : nil
 end
 
+# The admin-level updater. Only an administrator can write what it changes, so
+# nothing here needs its own permission check.
+private def cmd_updater(args : Array(String)) : Int32
+  layout = updater_layout
+  if layout.nil?
+    print_err("there is no updater on Linux: your distribution and the sandbox helper update these")
+    return 2
+  end
+  action = args.size > 1 ? args[1] : ""
+  # Components are added by their platform's file.
+  components = [] of Component
+  pause = ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) }
+  case action
+  when "run", "probe"
+    release = ""
+    if action == "run" && args.size == 4 && args[2] == "--release" && !args[3].empty?
+      release = args[3]
+    elsif args.size != 2
+      return updater_usage
+    end
+    updater = host_updater(layout, pause, components)
+    if updater.is_a?(ReleaseError)
+      print_err(updater.message)
+      return 1
+    end
+    action == "run" ? run_updater(updater, release) : probe_updater(updater)
+  when "install"
+    donor = ""
+    managed = [] of String
+    i = 2
+    while i < args.size
+      if args[i] == "--donor" && i + 1 < args.size
+        donor = args[i + 1]
+        i = i + 2
+      elsif args[i] == "--manage-container"
+        managed << "container"
+        i = i + 1
+      elsif args[i] == "--manage-docker"
+        managed << "docker"
+        i = i + 1
+      else
+        return updater_usage
+      end
+    end
+    executable = Process.executable
+    return updater_usage if donor.empty? || executable.nil?
+    done = install_updater(layout, executable, donor, managed, -> : (Nil | ReleaseError) { admin_only(layout) }, ->(where : UpdaterLayout) { stop_updater(where) }, ->(path : String, user : String) { grant_donor_write(path, user) }, ->(where : UpdaterLayout) { register_updater(where) })
+    if done.is_a?(ReleaseError)
+      print_err("the updater was not installed: #{done.message}")
+      return 1
+    end
+    puts "The Good Runner updater is installed"
+    0
+  when "uninstall"
+    return updater_usage unless args.size == 2
+    done = uninstall_updater(layout, -> : (Nil | ReleaseError) { admin_only(layout) }, ->(where : UpdaterLayout) { unregister_updater(where) })
+    if done.is_a?(ReleaseError)
+      print_err(done.message)
+      return 1
+    end
+    puts "The Good Runner updater is removed"
+    0
+  when "status"
+    return updater_usage unless args.size == 2
+    status = read_updater_status(layout.folder)
+    if status.nil?
+      print_err("the updater has not run on this computer")
+      return 1
+    end
+    puts "state: #{status.state}"
+    puts "component: #{status.component} #{status.from} -> #{status.to}" unless status.component.empty?
+    puts "problem: #{status.error}" unless status.error.empty?
+    puts "checked: #{Time.unix(status.at)}"
+    0
+  else
+    updater_usage
+  end
+end
+
+private def updater_usage : Int32
+  print_err("usage: good-runner updater <install --donor ID [--manage-container] [--manage-docker]|run [--release vX.Y.Z]|uninstall|status>")
+  2
+end
+
 private def print_usage : Nil
-  puts "usage: good-runner <setup|enrol|run|reap|status|policy|bare-metal|app|macos|linux-image|hyperv-image|windows-image|version> [options]"
+  puts "usage: good-runner <setup|enrol|run|reap|status|policy|bare-metal|app|macos|linux-image|hyperv-image|windows-image|updater|version> [options]"
   puts "setup: connect this computer from your browser"
   puts "bare-metal: on or off, whether jobs may run without a sandbox"
   puts "macos: setup or verify"

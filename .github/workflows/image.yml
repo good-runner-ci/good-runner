@@ -350,11 +350,20 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\hv" | Out-Null
-          images/linux/build-hyperv-vhdx.ps1 -Kernel "$env:RUNNER_TEMP\kernel\BOOTX64.EFI" -RootfsGz "$env:RUNNER_TEMP\rootfs\guest.ext4.gz" -Output "$env:RUNNER_TEMP\hv\base.vhdx"
-          Set-Content -Path "$env:RUNNER_TEMP\hv\installed" -Value 'canary'
-          $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices\00000400-facb-11e6-bd58-64006a7986d3'
-          New-Item -Path $key -Force | Out-Null
-          Set-ItemProperty -Path $key -Name ElementName -Value 'good-runner guest'
+          # The installed layout: the canary stands for both digests.
+          $guest = "$env:RUNNER_TEMP\hv\images\canary-canary"
+          New-Item -ItemType Directory -Force $guest | Out-Null
+          images/linux/build-hyperv-vhdx.ps1 -Kernel "$env:RUNNER_TEMP\kernel\BOOTX64.EFI" -RootfsGz "$env:RUNNER_TEMP\rootfs\guest.ext4.gz" -Output "$guest\base.vhdx"
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP\kernel\BOOTX64.EFI" -Destination "$guest\kernel"
+          Set-Content -Path "$env:RUNNER_TEMP\hv\installed" -Value 'canary canary'
+      # Home has no Hyper-V Management Service: from here on the driver must work
+      # through the Host Compute Service alone.
+      - name: Stop the Hyper-V Management Service
+        shell: pwsh
+        run: |
+          Set-Service vmms -StartupType Disabled
+          Stop-Service vmms -Force
+          if ((Get-Service vmms).Status -ne 'Stopped') { throw 'vmms is still running' }
       - name: Run the canary
         shell: pwsh
         env:
@@ -362,8 +371,10 @@ jobs:
         run: |
           & "$env:RUNNER_TEMP\gr-hyperv-canary.exe"
           $code = $LASTEXITCODE
-          $left = @(Get-VM | Where-Object { $_.Name.StartsWith('grhv-') })
-          if ($left.Count -ne 0) { Write-Error "VMs remain: $($left.Name -join ', ')"; exit 1 }
+          if ((Get-Service vmms).Status -ne 'Stopped') { Write-Error 'vmms started'; exit 1 }
+          # Every per-VM grant on the base disk is revoked (S-1-5-83-1 is one VM).
+          $grants = @((Get-Acl "$env:GR_HV_STATE\images\canary-canary\base.vhdx").GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value.StartsWith('S-1-5-83-1-') })
+          if ($grants.Count -ne 0) { Write-Error "base disk keeps $($grants.Count) VM grants"; exit 1 }
           exit $code
       - name: Run a real job
         if: needs.canary-config.outputs.hyperv == 'true'
@@ -376,16 +387,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           scripts/hyperv-hosted.ps1
-          $left = @(Get-VM | Where-Object { $_.Name.StartsWith('grhv-') })
-          if ($left.Count -ne 0) { Write-Error "VMs remain: $($left.Name -join ', ')"; exit 1 }
+          if ((Get-Service vmms).Status -ne 'Stopped') { throw 'vmms started' }
       - name: Show VM state after a failure
         if: failure() || cancelled()
         timeout-minutes: 3
         shell: pwsh
         run: |
           Get-Process gr-hyperv-canary, powershell -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, StartTime, CPU | Out-String
-          $job = Start-Job { Get-VM | Format-Table Name, State, Status, Uptime -AutoSize | Out-String }
-          if (Wait-Job $job -Timeout 60) { Receive-Job $job } else { 'Get-VM did not answer in 60 seconds' }
+          Get-Service vmms, vmcompute | Format-Table Name, Status | Out-String
+          $job = Start-Job { hcsdiag list }
+          if (Wait-Job $job -Timeout 60) { Receive-Job $job } else { 'hcsdiag did not answer in 60 seconds' }
 
   canary-config:
     name: Check Firecracker canary configuration

@@ -1,6 +1,16 @@
 module sandbox/hyperv_test
 
-import sandbox/hyperv::{guid_bytes, hyperv_digest, hyperv_reap_targets, vm_name}
+import std/base64::{Base64}
+import std/curve25519::{Ed25519}
+import std/digest::{SHA256}
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/json::{Any, JSON}
+import std/random::{Random}
+import sandbox/hyperv::{HVSOCK_SERVICE, HYPERV_CMDLINE, Holder, guid_bytes, hcs_document, hcs_holder, hcs_owned, hcs_property, hcs_systems, hcs_vm_id, hyperv_expected_guest, hyperv_generation, hyperv_installed, hyperv_owner_prefix, hyperv_reap_targets, install_hyperv_image, prune_hyperv_images}
+
+SEED = "0123456789abcdef0123456789abcdef"
 
 test "a VM id is written in Windows struct order" do
   bytes = guid_bytes("00112233-4455-6677-8899-aabbccddeeff")
@@ -12,17 +22,109 @@ test "a VM id is written in Windows struct order" do
   end
   assert guid_bytes("00112233-4455-6677-8899-aabbccddee").nil?
   assert guid_bytes("zz112233-4455-6677-8899-aabbccddeeff").nil?
+  assert hcs_vm_id("00112233445566778899aabbccddeeff") == "00112233-4455-6677-8899-aabbccddeeff"
 end
 
-test "the manifest names a Hyper-V disk only with a full digest" do
-  sha = "0f" * 32
-  assert hyperv_digest("goodrunner.dev/linux-x64-hyperv@sha256:#{sha}\n") == sha
-  assert hyperv_digest("goodrunner.dev/linux-x64-hyperv@sha256:abc\n") == ""
-  assert hyperv_digest("ghcr.io/example/job@sha256:#{sha}\n") == ""
+test "the manifest names a Hyper-V guest only with both full digests" do
+  disk = "0f" * 32
+  kernel = "a1" * 32
+  disk_line = "goodrunner.dev/linux-x64-hyperv@sha256:#{disk}\n"
+  kernel_line = "goodrunner.dev/linux-x64-hyperv-kernel@sha256:#{kernel}\n"
+  assert hyperv_expected_guest(disk_line + kernel_line) == "#{disk} #{kernel}"
+  assert hyperv_expected_guest(disk_line) == ""
+  assert hyperv_expected_guest(kernel_line) == ""
+  assert hyperv_expected_guest("goodrunner.dev/linux-x64-hyperv@sha256:abc\n" + kernel_line) == ""
 end
 
-test "reap takes only this driver's VMs with no live lease" do
-  listing = "grhv-a-111 a\ngrhv-b-222 b\nmy-own-vm a\ngrhv-c-333 \n"
-  assert hyperv_reap_targets(listing, ["a"]) == ["grhv-b-222"]
-  assert vm_name("a b/../c", "f0") == "grhv-a-b----c-f0"
+def at(value : Any, key : String) : Any
+  value.as_h[key]
+end
+
+def keys(value : Any) : Array(String)
+  value.as_h.keys
+end
+
+test "the VM has one disk, no network card, no shares and a closed hvsock" do
+  text = hcs_document("good-runner:x:lease-1", "C:\\gr\\kernel", "C:\\gr\\vms\\x\\disk.vhdx", "S-1-5-21-1-2-3-1001", 4, 4097)
+  document = JSON.parse(text)
+  assert at(document, "Owner").as_s == "good-runner:x:lease-1"
+  assert at(document, "ShouldTerminateOnLastHandleClosed").as_bool == true
+  machine = at(document, "VirtualMachine")
+  devices = at(machine, "Devices")
+  assert keys(devices) == ["Scsi", "HvSocket"]
+  assert !text.includes?("NetworkAdapters")
+  assert !text.includes?("Plan9")
+  assert !text.includes?("VirtualSmb")
+  attachment = at(at(at(at(devices, "Scsi"), "0"), "Attachments"), "0")
+  assert at(attachment, "Path").as_s == "C:\\gr\\vms\\x\\disk.vhdx"
+  assert at(attachment, "Type").as_s == "VirtualDisk"
+  hvsocket = at(at(devices, "HvSocket"), "HvSocketConfig")
+  assert at(hvsocket, "DefaultBindSecurityDescriptor").as_s == "D:P"
+  assert at(hvsocket, "DefaultConnectSecurityDescriptor").as_s == "D:P"
+  table = at(hvsocket, "ServiceTable")
+  assert keys(table) == [HVSOCK_SERVICE]
+  assert at(at(table, HVSOCK_SERVICE), "ConnectSecurityDescriptor").as_s == "D:P(A;;FA;;;S-1-5-21-1-2-3-1001)"
+  assert at(at(table, HVSOCK_SERVICE), "BindSecurityDescriptor").as_s == "D:P"
+  boot = at(at(machine, "Chipset"), "LinuxKernelDirect")
+  assert at(boot, "KernelFilePath").as_s == "C:\\gr\\kernel"
+  assert at(boot, "KernelCmdLine").as_s == HYPERV_CMDLINE
+  topology = at(machine, "ComputeTopology")
+  assert at(at(topology, "Memory"), "SizeInMB").as_i == 4096
+  assert at(at(topology, "Processor"), "Count").as_i == 4
+end
+
+test "only this installation's VMs may be ended, and reap skips live leases" do
+  mine = hyperv_owner_prefix("C:\\Users\\A\\good-runner\\hyperv")
+  theirs = hyperv_owner_prefix("C:\\Users\\B\\good-runner\\hyperv")
+  assert mine != theirs
+  assert mine == hyperv_owner_prefix("c:\\users\\a\\good-runner\\HYPERV")
+  listing = "[{\"Id\":\"a\",\"Owner\":\"#{mine}live\"},{\"Id\":\"b\",\"Owner\":\"#{mine}gone\"},{\"Id\":\"c\",\"Owner\":\"WSL\"},{\"Id\":\"d\",\"Owner\":\"#{theirs}gone\"},{\"Id\":\"e\"}]"
+  systems = hcs_systems(listing)
+  if systems
+    assert hyperv_reap_targets(hcs_owned(systems, mine), ["live"]) == ["b"]
+    assert hcs_holder(systems, "B", mine) == Holder::Ours
+    assert hcs_holder(systems, "c", mine) == Holder::Another
+    assert hcs_holder(systems, "d", mine) == Holder::Another
+    assert hcs_holder(systems, "e", mine) == Holder::Another
+    assert hcs_holder(systems, "f", mine) == Holder::Nobody
+  else
+    assert false, "a well-formed listing was refused"
+  end
+  assert hcs_systems("{}").nil?
+  assert hcs_systems("not json").nil?
+  assert !hcs_systems("").nil?
+  assert hcs_property("{\"RuntimeId\":\"r\",\"State\":\"Running\"}", "State") == "Running"
+  assert hcs_property("not json", "State") == ""
+end
+
+# Downloads a disk and kernel holding *content* and installs them as a release
+# that names *named* would.
+def install(state : String, content : String, named : String) : Bool
+  manifest = "goodrunner.dev/linux-x64-hyperv@sha256:#{SHA256.hexdigest("disk " + named)}\ngoodrunner.dev/linux-x64-hyperv-kernel@sha256:#{SHA256.hexdigest("kernel " + named)}\n"
+  File.write("#{state}/download.vhdx", "disk " + content)
+  File.write("#{state}/download.kernel", "kernel " + content)
+  signature = Base64.encode(Ed25519.sign(SEED, "good-runner-images-v1\n#{manifest}"))
+  install_hyperv_image(Ed25519.public_key(SEED), manifest, signature, "#{state}/download.vhdx", "#{state}/download.kernel", state).nil?
+end
+
+test "the working guest stays until its replacement is verified and unused" do
+  state = "/tmp/gr-hyperv-test-#{Random::Secure.hex(16)}"
+  Dir.mkdir(state, 0o700)
+  assert install(state, "one", "one")
+  first = hyperv_installed(state)
+  assert first != ""
+  # A download that is not what the manifest names changes nothing.
+  assert !install(state, "broken", "two")
+  assert hyperv_installed(state) == first
+  # A VM is running: the new guest is installed beside the one it uses.
+  Dir.mkdir_p("#{state}/vms/x")
+  assert install(state, "two", "two")
+  second = hyperv_installed(state)
+  assert second != first
+  assert File.exists?("#{hyperv_generation(state, first)}/base.vhdx")
+  Dir.delete("#{state}/vms/x")
+  prune_hyperv_images(state)
+  assert !Dir.exists?(hyperv_generation(state, first))
+  assert File.exists?("#{hyperv_generation(state, second)}/kernel")
+  FileUtils.rm_rf(state)
 end

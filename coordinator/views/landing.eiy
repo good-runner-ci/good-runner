@@ -23,9 +23,9 @@
 <section class="in kinds" id="machines"><h2>What do you have?</h2><p class="lede">A Mac, a Linux PC or a Windows PC can all take jobs. Each job runs in a fresh VM or container that is thrown away afterwards.</p><div class="g">
   <figure class="ph k1"><img src="/img/mini.webp" loading="lazy" alt="A small desktop computer on a workbench"><figcaption><h3>A Mac with Apple silicon</h3><p>Runs Linux jobs, each in its own VM. Needs macOS 26 or later. It can run macOS jobs too, once you have read the Apple licence warning.</p></figcaption></figure>
   <figure class="ph k2"><img src="/img/tower.webp" loading="lazy" alt="A tower computer in a garage beside a bicycle wheel"><figcaption><h3>A Linux PC</h3><p>Runs Linux jobs, each in its own VM. Needs KVM, which most recent PCs have.</p></figcaption></figure>
-  <figure class="ph k3"><img src="/img/desk.webp" loading="lazy" alt="A gaming computer under a desk"><figcaption><h3>A Windows PC</h3><p>Runs Windows jobs in Windows containers and Linux jobs in a Hyper-V VM. Needs Windows Pro or better.</p></figcaption></figure>
+  <figure class="ph k3"><img src="/img/desk.webp" loading="lazy" alt="A gaming computer under a desk"><figcaption><h3>A Windows PC</h3><p>Runs Linux jobs, each in its own VM, and Windows jobs in Windows containers. Needs Pro or better; Home support is new and not yet tried on a Home PC.</p></figcaption></figure>
   <figure class="ph k4"><img src="/img/laptop.webp" loading="lazy" alt="An old laptop on a cardboard box"><figcaption><h3>An old Linux machine without KVM</h3><p>Only without a VM, and only after you accept the bare-metal warning.</p></figcaption></figure>
-  </div><p class="cant">Intel Macs and Windows Home can’t take part. good-runner doesn’t build for Intel Macs, and Windows Home has no Hyper-V.</p></section>
+  </div><p class="cant">Intel Macs can’t take part: good-runner doesn’t build for them.</p></section>
 <section class="life"><div class="in"><h2>What happens to one job</h2><ol>
   <li>A workflow asks for a good-runner machine by its label.</li>
   <li>An idle machine checks in and gets a job from the highest repo on its owner’s list.</li>

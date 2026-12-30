@@ -2,7 +2,7 @@ module agent/pins_test
 
 import std/file::{File}
 import std/text
-import agent/pins::{FIRECRACKER_SHA256, FIRECRACKER_SHA256_ARM64, FIRECRACKER_VERSION, GIT_ASSET_VERSION, GIT_SHA256, GIT_VERSION, NODE_SHA256_DARWIN_ARM64, NODE_SHA256_LINUX_ARM64, NODE_SHA256_LINUX_X64, NODE_SHA256_WIN_X64, NODE_VERSION}
+import agent/pins::{APPLE_CONTAINER_PREVIOUS_SHA256, APPLE_CONTAINER_PREVIOUS_VERSION, APPLE_CONTAINER_SHA256, APPLE_CONTAINER_VERSION, DOCKER_SHA256, DOCKER_VERSION, FIRECRACKER_SHA256, FIRECRACKER_SHA256_ARM64, FIRECRACKER_VERSION, GIT_ASSET_VERSION, GIT_SHA256, GIT_VERSION, NODE_SHA256_DARWIN_ARM64, NODE_SHA256_LINUX_ARM64, NODE_SHA256_LINUX_X64, NODE_SHA256_WIN_X64, NODE_VERSION}
 
 test "compiled pins match the installers' pins.env" do
   raw = File.read?("packaging/pins.env")
@@ -14,8 +14,6 @@ test "compiled pins match the installers' pins.env" do
       split = text.index('=')
       next if split.nil? || text.starts_with?("#")
       key = text[0, split]
-      # What the agent brings up to date; Docker and Apple container are not its to update.
-      next unless key.starts_with?("NODE_") || key.starts_with?("GIT_") || key.starts_with?("FIRECRACKER_")
       file[key] = text[split + 1, text.bytesize - split - 1]
     end
     compiled = {
@@ -30,6 +28,13 @@ test "compiled pins match the installers' pins.env" do
       "GIT_VERSION"              => GIT_VERSION,
       "GIT_ASSET_VERSION"        => GIT_ASSET_VERSION,
       "GIT_SHA256"               => GIT_SHA256,
+
+      "APPLE_CONTAINER_VERSION"          => APPLE_CONTAINER_VERSION,
+      "APPLE_CONTAINER_SHA256"           => APPLE_CONTAINER_SHA256,
+      "APPLE_CONTAINER_PREVIOUS_VERSION" => APPLE_CONTAINER_PREVIOUS_VERSION,
+      "APPLE_CONTAINER_PREVIOUS_SHA256"  => APPLE_CONTAINER_PREVIOUS_SHA256,
+      "DOCKER_VERSION"                   => DOCKER_VERSION,
+      "DOCKER_SHA256"                    => DOCKER_SHA256,
     }
     assert file.size == compiled.size
     compiled.each do |key, value|

@@ -17,5 +17,13 @@ if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'docker-installed')) {
     Remove-Item -LiteralPath (Join-Path $env:ProgramFiles 'docker') -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $PSScriptRoot 'docker-installed') -Force
 }
-# Hyper-V stays on: other things on this PC may use it.
+# Leave Hyper-V Administrators only where setup put the account there.
+$added = Join-Path $PSScriptRoot 'hyperv-admin-added'
+if (Test-Path -LiteralPath $added) {
+    foreach ($sid in @(Get-Content -LiteralPath $added | Where-Object { $_ })) {
+        Remove-LocalGroupMember -SID 'S-1-5-32-578' -Member $sid -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $added -Force
+}
+# Hyper-V and Virtual Machine Platform stay on: other things on this PC may use them.
 exit 0

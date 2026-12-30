@@ -317,8 +317,11 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           $disk = "$env:RUNNER_TEMP\linux-x64-hyperv.vhdx"
           images/linux/build-hyperv-vhdx.ps1 -Kernel inputs\BOOTX64.EFI -RootfsGz inputs\linux-x64-rootfs.ext4.gz -Output $disk
+          # The donor boots the kernel directly, so it ships as its own file.
+          Copy-Item -LiteralPath inputs\BOOTX64.EFI -Destination out\linux-x64-hyperv-kernel
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $disk).Hash.ToLower()
-          [IO.File]::WriteAllText("$PWD\out\linux-x64-hyperv.manifest", "goodrunner.dev/linux-x64-hyperv@sha256:$hash`n")
+          $kernel = (Get-FileHash -Algorithm SHA256 -LiteralPath out\linux-x64-hyperv-kernel).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD\out\linux-x64-hyperv.manifest", "goodrunner.dev/linux-x64-hyperv@sha256:$hash`ngoodrunner.dev/linux-x64-hyperv-kernel@sha256:$kernel`n")
           $in = [IO.File]::OpenRead($disk)
           $file = [IO.File]::Create("$PWD\out\linux-x64-hyperv.vhdx.gz")
           $gz = [IO.Compression.GZipStream]::new($file, [IO.Compression.CompressionLevel]::Optimal)
@@ -326,7 +329,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-hyperv
-          path: out/linux-x64-hyperv.*
+          path: out/linux-x64-hyperv*
           if-no-files-found: error
 
   sign-and-publish:

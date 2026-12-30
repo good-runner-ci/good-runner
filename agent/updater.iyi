@@ -1,0 +1,1154 @@
+# The admin-level updater: the same signed binary, installed where only an
+# administrator can change it and run as root or SYSTEM at boot and hourly. It
+# replaces itself from our signed release feed and keeps the third-party
+# software an administrator installed at the versions its own release pins.
+# Nothing can instruct it. The donor's one file, `ready`, is only ever compared.
+#
+# The installed program is never replaced by a run: a newer version lands beside
+# it, `selected` names it, and the installed program starts it, counting every
+# attempt until it has proved it works. So there is always something to start.
+module agent/updater
+
+import std/digest::{SHA256}
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File, FileIO, IOError}
+import std/file_utils::{FileUtils}
+import std/http::{HTTP, HTTPError, Response}
+import std/json::{Any, JSON}
+import std/path::{Path}
+import std/process::{ChildProcess, Process, ProcessResult, ProcessStatus, Redirect}
+import std/random::{Random}
+import std/socket::{SocketError}
+import std/text
+import std/time::{Time}
+import agent/components::{Pin}
+import agent/hours::{read_json_file}
+import agent/lock::{AgentLockError, acquire_agent_lock}
+import agent/pins::{APPLE_CONTAINER_PREVIOUS_SHA256, APPLE_CONTAINER_PREVIOUS_VERSION, APPLE_CONTAINER_SHA256, APPLE_CONTAINER_VERSION, DOCKER_SHA256, DOCKER_VERSION}
+import agent/sysinfo::{AGENT_VERSION, host_arch, host_os}
+import agent/update::{RELEASE_BASE, ReleaseError, check_staged_agent, guarded, newer_version?, release_file_sha256, release_public_key, swap_file, verify_component_metadata}
+import coordinator/releases::{RELEASE_FEED_URL, release_for_platform}
+
+# The launchd job and the installed binary on macOS share this name.
+private SERVICE = "dev.goodrunner.updater"
+
+# Runs a new updater may fail before the previous one comes back.
+private FAILED_RUNS_LIMIT = 3
+
+# No download may fill the disk before it has been checked.
+private FEED_LIMIT      =    1048576_i64
+private UPDATER_LIMIT   =  268435456_i64
+private COMPONENT_LIMIT = 2147483648_i64
+
+# Windows file rights that let an account change what is there, and the ones
+# that let it replace something below a parent folder.
+private WINDOWS_CHANGE  = 0x500D0156_i64
+private WINDOWS_REPLACE = 0x100D0040_i64
+
+# SYSTEM, Administrators, TrustedInstaller and the owner's own entry.
+private WINDOWS_TRUSTED = ["SY", "BA", "S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", "CO", "OW", "S-1-3-0", "S-1-3-4"]
+# Longer than the longest six-hour job.
+private READY_WAIT_SECONDS = 25200
+# For the agent to start the service and say whether it works.
+private ANSWER_WAIT_SECONDS = 7200
+
+private POLL_SECONDS = 5
+
+# Installs that may stop halfway before the previous version is put back.
+private INSTALL_ATTEMPTS = 2
+
+private WINDOWS = {% if flag?(:win32) %} true {% else %} false {% end %}
+
+# Where the updater lives. Only an administrator can write any of it, except
+# the contents of `ready`.
+pub struct UpdaterLayout
+  getter folder : String
+  getter program : String
+  # The launchd job; empty where the installer registers a task instead.
+  getter plist : String
+
+  def initialize(@folder : String, @program : String, @plist : String)
+  end
+end
+
+# Nil on Linux, where the distribution and the sandbox helper do this work.
+pub def updater_layout : UpdaterLayout?
+  {% if flag?(:darwin) %}
+    UpdaterLayout.new("/Library/Application Support/Good Runner/updater", "/Library/PrivilegedHelperTools/#{SERVICE}", "/Library/LaunchDaemons/#{SERVICE}.plist")
+  {% elsif flag?(:win32) %}
+    folder = "#{ENV["ProgramFiles"]? || "C:\\Program Files"}\\Good Runner\\updater"
+    UpdaterLayout.new(folder, "#{folder}\\good-runner.exe", "")
+  {% else %}
+    nil
+  {% end %}
+end
+
+pub def apple_container_pin : Pin
+  apple_container_release(APPLE_CONTAINER_VERSION, APPLE_CONTAINER_SHA256)
+end
+
+# What a failed update of Apple's container goes back to.
+pub def apple_container_previous_pin : Pin
+  apple_container_release(APPLE_CONTAINER_PREVIOUS_VERSION, APPLE_CONTAINER_PREVIOUS_SHA256)
+end
+
+private def apple_container_release(version : String, sha256 : String) : Pin
+  Pin.new("https://github.com/apple/container/releases/download/#{version}/container-#{version}-installer-signed.pkg", sha256)
+end
+
+pub def docker_pin : Pin
+  Pin.new("https://download.docker.com/win/static/stable/x86_64/docker-#{DOCKER_VERSION}.zip", DOCKER_SHA256)
+end
+
+# One piece of third-party software. The updater decides when; these say how.
+pub struct Component
+  getter name : String
+  # The version this release pins, and the file that installs it.
+  getter version : String
+  getter pin : Pin
+  # Downloaded before installing, and handed to `restore`.
+  getter previous : Pin?
+  # Refuses to cross a major version, whose data would not come back.
+  getter major_locked : Bool
+  # Only the agent, as the donor, can tell whether it works, so its "failed"
+  # restores the previous version. Where `verify` sees that itself, the donor's
+  # word is only reported.
+  getter agent_checks : Bool
+  # "" when it is not installed. An error leaves the computer as it is.
+  getter installed_version : Proc(String | ReleaseError)
+  # Gets the path of the checked download.
+  getter install : Proc(String, Nil | ReleaseError)
+  # Gets the version that should now be there.
+  getter verify : Proc(String, Nil | ReleaseError)
+  # Gets the path of the previous download, "" when there is none.
+  getter restore : Proc(String, Nil | ReleaseError)
+
+  def initialize(@name : String, @version : String, @pin : Pin, @previous : Pin?, @major_locked : Bool, @agent_checks : Bool, @installed_version : Proc(String | ReleaseError), @install : Proc(String, Nil | ReleaseError), @verify : Proc(String, Nil | ReleaseError), @restore : Proc(String, Nil | ReleaseError))
+  end
+end
+
+# What one run needs; everything that touches the outside is handed in.
+pub struct Updater
+  getter folder : String
+  getter current : String
+  getter os : String
+  getter arch : String
+  getter key : String
+  getter feed : String
+  # Refuses to work where someone other than an administrator could write.
+  getter guard : Proc(Nil | ReleaseError)
+  # Saves what is at a URL to a path, refusing more than the given bytes.
+  getter save : Proc(String, String, Int64, Nil | ReleaseError)
+  # Tries a downloaded updater, given its path and version, before it is selected.
+  getter trial : Proc(String, String, Nil | ReleaseError)
+  # Starts the selected version with these arguments; its exit code, nil when it
+  # cannot be started.
+  getter launch : Proc(String, Array(String), Int32?)
+  # Sleeps; false ends the wait.
+  getter pause : Proc(Int32, Bool)
+  getter now : Proc(Int64)
+  getter components : Array(Component)
+
+  def initialize(@folder : String, @current : String, @os : String, @arch : String, @key : String, @feed : String, @guard : Proc(Nil | ReleaseError), @save : Proc(String, String, Int64, Nil | ReleaseError), @trial : Proc(String, String, Nil | ReleaseError), @launch : Proc(String, Array(String), Int32?), @pause : Proc(Int32, Bool), @now : Proc(Int64), @components : Array(Component))
+  end
+
+  def stage : String
+    Path[@folder, "stage"].to_s
+  end
+
+  def suffix : String
+    @os == "windows" ? ".exe" : ""
+  end
+
+  # Where a downloaded version of the updater lives.
+  def image(version : String) : String
+    Path[@folder, "good-runner-#{version}#{suffix}"].to_s
+  end
+end
+
+# The updater as installed on this computer.
+pub def host_updater(layout : UpdaterLayout, pause : Proc(Int32, Bool), components : Array(Component)) : Updater | ReleaseError
+  key = release_public_key
+  return key if key.is_a?(ReleaseError)
+  Updater.new(
+    layout.folder,
+    AGENT_VERSION,
+    host_os,
+    host_arch,
+    key,
+    RELEASE_FEED_URL,
+    -> : (Nil | ReleaseError) { admin_only(layout) },
+    ->(url : String, path : String, limit : Int64) { save_url(url, path, limit) },
+    ->(path : String, version : String) { try_updater(path, version) },
+    ->(path : String, args : Array(String)) { launch_image(path, args) },
+    pause,
+    -> { Time.utc.to_unix },
+    components
+  )
+end
+
+private def launch_image(path : String, args : Array(String)) : Int32?
+  child = Process.spawn(path, args: args, input: Redirect::Null, output: Redirect::Inherit, error: Redirect::Inherit)
+  unless child.is_a?(ChildProcess)
+    STDERR.puts "cannot start #{path}"
+    return nil
+  end
+  status = child.wait
+  status.is_a?(ProcessStatus) ? status.exit_code : 1
+end
+
+# Why *path*, or a folder above it up to *top*, could be changed by someone other
+# than *owner*; nil when none of it can. What does not exist yet is passed over.
+pub def unsafe_path(path : String, owner : String, top : String = "/") : String?
+  current = path
+  loop do
+    if info = File.info?(current, follow_symlinks: false)
+      return "#{current} is a link" if info.symlink?
+      return "#{current} belongs to another account" unless info.owner_id == owner
+      return "other accounts can write to #{current}" if info.permissions.group_write? || info.permissions.other_write?
+    end
+    break if current == top
+    parent = Path[current].parent.to_s
+    break if parent == current
+    current = parent
+  end
+  nil
+end
+
+# The bits an SDDL rights field grants; nil when it says something unknown.
+private def sddl_rights(text : String) : Int64?
+  return text[2, text.bytesize - 2].to_i64?(16) if text.starts_with?("0x")
+  return nil unless text.bytesize % 2 == 0
+  mask = 0_i64
+  i = 0
+  while i < text.bytesize
+    bits = case text[i, 2]
+           when "GA" then 0x10000000_i64
+           when "GR" then 0x80000000_i64
+           when "GW" then 0x40000000_i64
+           when "GX" then 0x20000000_i64
+           when "RC" then 0x20000_i64
+           when "SD" then 0x10000_i64
+           when "WD" then 0x40000_i64
+           when "WO" then 0x80000_i64
+           when "CC" then 0x1_i64
+           when "DC" then 0x2_i64
+           when "LC" then 0x4_i64
+           when "SW" then 0x8_i64
+           when "RP" then 0x10_i64
+           when "WP" then 0x20_i64
+           when "DT" then 0x40_i64
+           when "LO" then 0x80_i64
+           when "CR" then 0x100_i64
+           when "FA" then 0x1F01FF_i64
+           when "FR" then 0x120089_i64
+           when "FW" then 0x120116_i64
+           when "FX" then 0x1200A0_i64
+           else           -1_i64
+           end
+    return nil if bits < 0
+    mask = mask | bits
+    i = i + 2
+  end
+  mask
+end
+
+# An entry that only hands rights to what is created inside says so with "IO".
+private def inherit_only?(flags : String) : Bool
+  i = 0
+  while i + 1 < flags.bytesize
+    return true if flags[i, 2] == "IO"
+    i = i + 2
+  end
+  false
+end
+
+# Why the security descriptor in *sddl* lets an ordinary account use any right
+# in *mask* on the object it describes; nil when only administrators can.
+pub def sddl_problem(sddl : String, mask : Int64) : String?
+  owner_at = sddl.index("O:")
+  dacl_at = sddl.index("D:")
+  return "its permissions cannot be read" if owner_at != 0 || dacl_at.nil?
+  group_at = sddl.index("G:")
+  owner_end = group_at.nil? || group_at > dacl_at ? dacl_at : group_at
+  owner = sddl[2, owner_end - 2]
+  return "it belongs to #{owner}" unless WINDOWS_TRUSTED.includes?(owner)
+  return "it has no access list" if sddl.index("NO_ACCESS_CONTROL")
+  depth = 0
+  start = 0
+  i = dacl_at + 2
+  while i < sddl.bytesize
+    b = sddl.byte_at(i)
+    if b == 40_u8
+      start = i + 1 if depth == 0
+      depth = depth + 1
+    elsif b == 41_u8
+      depth = depth - 1
+      if depth == 0
+        fields = sddl[start, i - start].split(';')
+        return "its permissions cannot be read" if fields.size < 6
+        # Anything but a deny entry grants.
+        unless fields[0].ends_with?("D") || inherit_only?(fields[1]) || WINDOWS_TRUSTED.includes?(fields[5])
+          rights = sddl_rights(fields[2])
+          return "its permissions cannot be read" if rights.nil?
+          return "#{fields[5]} can change it" unless (rights & mask) == 0
+        end
+      end
+    elsif depth == 0 && b == 83_u8
+      # "S:" starts the audit list.
+      break
+    end
+    i = i + 1
+  end
+  nil
+end
+
+private def windows_name(path : String) : String
+  path.gsub("/", "\\").downcase
+end
+
+# *listing* has one line for the first of *held* and each folder above it that
+# exists, "where|sddl", or "REPARSE where" for a link or junction. Nobody but an
+# administrator may change the *held* folders, or replace one above them.
+pub def unsafe_windows_listing(listing : String, held : Array(String)) : String?
+  path = held[0]
+  strict = held.map { |each| windows_name(each) }
+  seen = 0
+  lines = listing.split('\n')
+  lines.each do |line|
+    text = line.strip
+    next if text.empty?
+    return "#{text[8, text.bytesize - 8]} is a link" if text.starts_with?("REPARSE ")
+    split = text.index('|')
+    return "cannot read the permissions of #{path}" if split.nil?
+    where = text[0, split]
+    problem = sddl_problem(text[split + 1, text.bytesize - split - 1], strict.includes?(windows_name(where)) ? WINDOWS_CHANGE : WINDOWS_REPLACE)
+    return "#{where}: #{problem}" if problem
+    seen = seen + 1
+  end
+  seen == 0 ? "cannot read the permissions of #{path}" : nil
+end
+
+# Asks Windows itself, with a fixed PowerShell and module path.
+private def windows_listing(path : String) : String?
+  system = "#{ENV["SystemRoot"]? || "C:\\Windows"}\\System32\\WindowsPowerShell\\v1.0"
+  script = "$ErrorActionPreference='Stop'; $p='#{path.gsub("'", "''")}'; while($p){ if(Test-Path -LiteralPath $p){ $i=Get-Item -LiteralPath $p -Force; if($i.Attributes -band [IO.FileAttributes]::ReparsePoint){'REPARSE '+$p}else{$p+'|'+(Get-Acl -LiteralPath $p).Sddl} }; $p=Split-Path -Parent $p }"
+  result = Process.run("#{system}\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], env: {"PSModulePath" => "#{system}\\Modules"})
+  result.is_a?(ProcessResult) && result.success? ? result.stdout : nil
+end
+
+private def layout_problem(layout : UpdaterLayout) : String?
+  stage = Path[layout.folder, "stage"].to_s
+  {% if flag?(:win32) %}
+    listing = windows_listing(stage)
+    return "cannot read the permissions of #{stage}" if listing.nil?
+    problem = unsafe_windows_listing(listing, [stage, layout.folder])
+    return problem if problem
+  {% else %}
+    [stage, Path[layout.program].parent.to_s, layout.program, layout.plist].each do |path|
+      next if path.empty?
+      problem = unsafe_path(path, "0")
+      return problem if problem
+    end
+  {% end %}
+  nil
+end
+
+# Every folder a privileged run writes into or starts from must be one only an
+# administrator can change.
+pub def admin_only(layout : UpdaterLayout) : Nil | ReleaseError
+  problem = layout_problem(layout)
+  problem ? ReleaseError.new("refusing to work there: #{problem}") : nil
+end
+
+# Streams a download to disk; some are hundreds of megabytes. Nothing partial
+# stays behind.
+pub def save_url(url : String, path : String, limit : Int64) : Nil | ReleaseError
+  saved = stream_url(url, path, limit)
+  remove_path(path) if saved.is_a?(ReleaseError)
+  saved
+end
+
+private def stream_url(url : String, path : String, limit : Int64) : Nil | ReleaseError
+  file = File.open?(path, "w", perm: 0o600)
+  return ReleaseError.new("cannot save the download: #{file.message}") if file.is_a?(IOError)
+  defer file.close
+  got = HTTP.open("GET", url, timeout_ms: 60000) { |response| copy_body(response, file, limit) }
+  case got
+  in Cancelled
+    ReleaseError.new("download cancelled")
+  in SocketError
+    ReleaseError.new("download failed: #{got.message}")
+  in HTTPError
+    ReleaseError.new("download failed: #{got.message}")
+  in ReleaseError
+    got
+  in Nil
+    nil
+  end
+end
+
+private def copy_body(response : Response, file : FileIO, limit : Int64) : Nil | ReleaseError
+  return ReleaseError.new("download returned HTTP #{response.status}") unless response.status == 200
+  total = 0_i64
+  loop do
+    piece = response.body_io.read
+    return ReleaseError.new("download was cut off") unless piece.is_a?(String)
+    break if piece.empty?
+    total = total + piece.bytesize
+    return ReleaseError.new("the download is larger than #{limit} bytes") if total > limit
+    wrote = file.write?(piece)
+    return ReleaseError.new("cannot save the download: #{wrote.message}") if wrote.is_a?(IOError)
+  end
+  flushed = file.flush?
+  return ReleaseError.new("cannot save the download: #{flushed.message}") if flushed.is_a?(IOError)
+  nil
+end
+
+# It must run as the version it claims and reach the feed with its own code, or
+# it could never replace itself again.
+pub def try_updater(path : String, version : String) : Nil | ReleaseError
+  checked = check_staged_agent(path, version)
+  return checked if checked.is_a?(ReleaseError)
+  probed = Process.run(path, ["updater", "probe"])
+  return nil if probed.is_a?(ProcessResult) && probed.success?
+  ReleaseError.new("the new updater cannot read the release feed")
+end
+
+# `status.json`: what the updater is doing, readable by everyone.
+pub struct UpdaterStatus
+  getter id : String
+  # current, waiting, installing, check, done or failed.
+  getter state : String
+  getter component : String
+  getter from : String
+  getter to : String
+  getter error : String
+  getter at : Int64
+
+  def initialize(@id : String, @state : String, @component : String, @from : String, @to : String, @error : String, @at : Int64)
+  end
+end
+
+private def text_of(obj : Hash(String, Any), key : String) : String
+  value = obj[key]?
+  return "" if value.nil?
+  value.as_s? || ""
+end
+
+pub def read_updater_status(folder : String) : UpdaterStatus?
+  parsed = read_json_file(Path[folder, "status.json"].to_s)
+  obj = parsed ? parsed.as_h? : nil
+  return nil if obj.nil?
+  at = 0_i64
+  if value = obj["at"]?
+    at = value.as_i64? || 0_i64
+  end
+  UpdaterStatus.new(text_of(obj, "id"), text_of(obj, "state"), text_of(obj, "component"), text_of(obj, "from"), text_of(obj, "to"), text_of(obj, "error"), at)
+end
+
+private def write_updater_status(folder : String, status : UpdaterStatus) : Nil
+  text = JSON.build do |json|
+    json.object do
+      json.field("id", status.id)
+      json.field("state", status.state)
+      json.field("component", status.component)
+      json.field("from", status.from)
+      json.field("to", status.to)
+      json.field("error", status.error)
+      json.field("at", status.at)
+    end
+  end
+  STDERR.puts "cannot record the updater's status" unless save_file(Path[folder, "status.json"].to_s, text, 0o644)
+end
+
+# The donor's side of `ready`: word is "ready", "ok" or "failed", id the one in
+# the status. Root created the file and gave the donor its contents alone.
+pub def answer_updater(folder : String, word : String, id : String) : Nil | IOError
+  File.write?(Path[folder, "ready"].to_s, "#{word} #{id}\n")
+end
+
+# Root reads a little and only compares it.
+private def read_answer(folder : String) : String
+  io = File.open?(Path[folder, "ready"].to_s)
+  return "" if io.is_a?(IOError)
+  defer io.close
+  io.read_bytes(128).strip
+end
+
+# What the updater knows about one component it manages.
+pub class ComponentRecord
+  # What it last installed or found at the pin.
+  property installed : String
+  # A version that failed, not retried until a release pins another.
+  property refused : String
+  property error : String
+  # An install that has not been confirmed, and how often it was started.
+  property begun : String
+  property attempts : Int32
+
+  def initialize(@installed : String = "", @refused : String = "", @error : String = "", @begun : String = "", @attempts : Int32 = 0)
+  end
+end
+
+# `config.json`: whose computer it is, what is managed and what was installed.
+pub struct UpdaterConfig
+  getter donor : String
+  getter components : Hash(String, ComponentRecord)
+
+  def initialize(@donor : String, @components : Hash(String, ComponentRecord))
+  end
+end
+
+pub def read_updater_config(folder : String) : UpdaterConfig?
+  parsed = read_json_file(Path[folder, "config.json"].to_s)
+  obj = parsed ? parsed.as_h? : nil
+  return nil if obj.nil?
+  found = obj["components"]?
+  fields = found ? found.as_h? : nil
+  return nil if fields.nil?
+  components = {} of String => ComponentRecord
+  fields.each do |name, value|
+    record = value.as_h?
+    return nil if record.nil?
+    attempts = 0_i64
+    if count = record["attempts"]?
+      attempts = count.as_i64? || 0_i64
+    end
+    components[name] = ComponentRecord.new(text_of(record, "installed"), text_of(record, "refused"), text_of(record, "error"), text_of(record, "begun"), attempts.to_i32)
+  end
+  UpdaterConfig.new(text_of(obj, "donor"), components)
+end
+
+private def write_updater_config(folder : String, config : UpdaterConfig) : Bool
+  text = JSON.build do |json|
+    json.object do
+      json.field("donor", config.donor)
+      json.field("components") do
+        json.object do
+          config.components.each do |name, record|
+            json.field(name) do
+              json.object do
+                json.field("installed", record.installed)
+                json.field("refused", record.refused)
+                json.field("error", record.error)
+                json.field("begun", record.begun)
+                json.field("attempts", record.attempts)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  save_file(Path[folder, "config.json"].to_s, text, 0o644)
+end
+
+# Never a half-written file.
+private def save_file(path : String, text : String, mode : Int32) : Bool
+  tmp = "#{path}.tmp"
+  return false if File.write?(tmp, text).is_a?(IOError)
+  guarded do
+    File.chmod(tmp, mode)
+    File.rename(tmp, path)
+  end
+end
+
+private def remove_path(path : String) : Nil
+  _ = guarded { File.delete(path) } if File.exists?(path)
+end
+
+private def prepare_stage(stage : String) : Bool
+  guarded do
+    Dir.mkdir_p(stage, 0o700)
+    File.chmod(stage, 0o700)
+  end && Dir.exists?(stage)
+end
+
+private def copy_program(from : String, to : String) : Bool
+  remove_path(to)
+  guarded do
+    FileUtils.cp(from, to)
+    File.chmod(to, 0o755)
+  end
+end
+
+# `selected`: the downloaded version to run, the one before it ("" is the
+# installed program) and the starts that have not proved themselves, or "ok".
+private struct Selection
+  getter version : String
+  getter previous : String
+  getter attempts : Int32
+  getter healthy : Bool
+
+  def initialize(@version : String, @previous : String, @attempts : Int32 = 0, @healthy : Bool = false)
+  end
+end
+
+private def version_name?(text : String) : Bool
+  newer_version?(text, "0.0.0")
+end
+
+private def read_selection(folder : String) : Selection?
+  raw = File.read?(Path[folder, "selected"].to_s)
+  return nil unless raw.is_a?(String)
+  lines = raw.split('\n')
+  return nil if lines.size < 3 || !version_name?(lines[0]) || !(lines[1].empty? || version_name?(lines[1]))
+  Selection.new(lines[0], lines[1], lines[2].to_i? || 0, lines[2] == "ok")
+end
+
+# One file written whole, so an interruption leaves the old choice or the new.
+private def write_selection(folder : String, choice : Selection) : Bool
+  state = choice.healthy ? "ok" : choice.attempts.to_s
+  save_file(Path[folder, "selected"].to_s, "#{choice.version}\n#{choice.previous}\n#{state}\n", 0o644)
+end
+
+# What the installed program does before its own work: nil to do that work, a
+# path to start instead, or an exit code after giving up on a version.
+private def choose_image(u : Updater) : String | Int32 | Nil
+  choice = read_selection(u.folder)
+  # Nothing newer than this program is selected: it is the one to run.
+  return nil if choice.nil? || !newer_version?(choice.version, u.current)
+  return u.image(choice.version) if choice.healthy
+  if choice.attempts >= FAILED_RUNS_LIMIT
+    _ = save_file(Path[u.folder, "self.refused"].to_s, "#{choice.version}\n", 0o644)
+    back = choice.previous.empty? ? u.current : choice.previous
+    if newer_version?(back, u.current)
+      _ = write_selection(u.folder, Selection.new(back, "", 0, true))
+    else
+      remove_path(Path[u.folder, "selected"].to_s)
+    end
+    problem = "version #{choice.version} failed to run; restored #{back}"
+    STDERR.puts problem
+    write_updater_status(u.folder, UpdaterStatus.new("", "failed", "good-runner", choice.version, back, problem, u.now.call))
+    return 1
+  end
+  # An attempt that cannot be counted is not made.
+  return nil unless write_selection(u.folder, Selection.new(choice.version, choice.previous, choice.attempts + 1))
+  u.image(choice.version)
+end
+
+# This build got through to its components, so it stays.
+private def confirm_self(u : Updater) : Nil
+  choice = read_selection(u.folder)
+  return if choice.nil? || choice.healthy || choice.version != u.current
+  _ = write_selection(u.folder, Selection.new(choice.version, choice.previous, 0, true))
+end
+
+# Downloaded versions nothing selects any more.
+private def prune_images(u : Updater) : Nil
+  choice = read_selection(u.folder)
+  keep = [Path[u.image(u.current)].basename]
+  if choice
+    keep << Path[u.image(choice.version)].basename
+    keep << Path[u.image(choice.previous)].basename
+  end
+  Dir.children(u.folder).each do |name|
+    remove_path(Path[u.folder, name].to_s) if name.starts_with?("good-runner-") && !keep.includes?(name)
+  end
+end
+
+private struct SelfUpdate
+  getter replaced : Bool
+  getter problem : String
+  # A release was offered and turned down, rather than not reached.
+  getter refused : Bool
+
+  def initialize(@replaced : Bool = false, @problem : String = "", @refused : Bool = false)
+  end
+end
+
+private def turned_down(problem : String) : SelfUpdate
+  SelfUpdate.new(false, problem, true)
+end
+
+# Takes a newer signed release of this program; *release* names one as "vX.Y.Z"
+# for an administrator, with the same checks.
+private def update_self(u : Updater, release : String) : SelfUpdate
+  url = u.feed
+  unless release.empty?
+    unless release.starts_with?("v") && newer_version?(release[1, release.bytesize - 1], "0.0.0")
+      return turned_down("#{release} is not a release name")
+    end
+    url = "#{RELEASE_BASE}/#{release}/releases.json"
+  end
+  feed = Path[u.stage, "releases.json"].to_s
+  saved = u.save.call(url, feed, FEED_LIMIT)
+  return SelfUpdate.new(false, "cannot check for a new version: #{saved.message}") if saved.is_a?(ReleaseError)
+  document = File.read?(feed)
+  entry = document.is_a?(String) ? release_for_platform(document, u.os, u.arch) : nil
+  return turned_down("the release feed has nothing for #{u.os}-#{u.arch}") if entry.nil?
+  version = entry.version
+  return turned_down("the feed of #{release} describes #{version}") unless release.empty? || release == "v#{version}"
+  unless newer_version?(version, u.current)
+    return SelfUpdate.new if release.empty? || version == u.current
+    return turned_down("#{release} is not newer than #{u.current}")
+  end
+  refused = File.read?(Path[u.folder, "self.refused"].to_s)
+  if refused.is_a?(String) && !refused.strip.empty? && !newer_version?(version, refused.strip)
+    return turned_down("version #{version} failed to run and was rolled back")
+  end
+  asset = "#{RELEASE_BASE}/v#{version}/good-runner-#{u.os}-#{u.arch}#{u.suffix}"
+  checked = verify_component_metadata(u.key, version, asset, entry)
+  return turned_down(checked.message) if checked.is_a?(ReleaseError)
+  binary = Path[u.stage, "good-runner#{u.suffix}"].to_s
+  got = u.save.call(asset, binary, UPDATER_LIMIT)
+  return SelfUpdate.new(false, "version #{version} was not downloaded: #{got.message}") if got.is_a?(ReleaseError)
+  digest = release_file_sha256(binary)
+  return turned_down(digest.message) if digest.is_a?(ReleaseError)
+  return turned_down("update digest does not match") unless digest == entry.sha256
+  return turned_down("cannot make the new version runnable") unless guarded { File.chmod(binary, 0o755) }
+  tried = u.trial.call(binary, version)
+  return turned_down(tried.message) if tried.is_a?(ReleaseError)
+  # Beside the installed program, never over it; then one write selects it.
+  return turned_down("cannot put the new version in place") unless swap_file(binary, u.image(version), false).nil?
+  choice = read_selection(u.folder)
+  # Going back means to the last version that proved itself.
+  previous = ""
+  if choice && choice.version == u.current
+    previous = choice.healthy ? u.current : choice.previous
+  end
+  return turned_down("cannot select the new version") unless write_selection(u.folder, Selection.new(version, previous))
+  SelfUpdate.new(true)
+end
+
+private def download_path(u : Updater, pin : Pin) : String
+  slash = pin.url.rindex('/') || -1
+  Path[u.stage, pin.url[slash + 1, pin.url.bytesize - slash - 1]].to_s
+end
+
+# A download checked against its pin; one already here is used again.
+private def fetch_checked(u : Updater, pin : Pin) : String | ReleaseError
+  path = download_path(u, pin)
+  if File.exists?(path)
+    kept = release_file_sha256(path)
+    return path if kept.is_a?(String) && kept == pin.sha256
+  end
+  saved = u.save.call(pin.url, path, COMPONENT_LIMIT)
+  return saved if saved.is_a?(ReleaseError)
+  digest = release_file_sha256(path)
+  return digest if digest.is_a?(ReleaseError)
+  unless digest == pin.sha256
+    remove_path(path)
+    return ReleaseError.new("the download does not match its pinned checksum")
+  end
+  path
+end
+
+# The first of *answers* to appear in `ready`, or "" once *limit* seconds pass.
+private def wait_for(u : Updater, answers : Array(String), limit : Int32) : String
+  waited = 0
+  loop do
+    said = read_answer(u.folder)
+    return said if answers.includes?(said)
+    break if waited >= limit || !u.pause.call(POLL_SECONDS)
+    waited = waited + POLL_SECONDS
+  end
+  ""
+end
+
+private def report(u : Updater, c : Component, id : String, state : String, from : String, error : String) : UpdaterStatus
+  status = UpdaterStatus.new(id, state, c.name, from, c.version, error, u.now.call)
+  write_updater_status(u.folder, status)
+  status
+end
+
+private def major(version : String) : String
+  version.split('.')[0]
+end
+
+# Decides what one component needs, and does it.
+private def manage(u : Updater, config : UpdaterConfig, c : Component, record : ComponentRecord, prior : UpdaterStatus?) : UpdaterStatus
+  # Installed, and waiting to hear whether it works.
+  if prior && prior.state == "check" && prior.component == c.name && prior.to == c.version && record.begun == c.version
+    return await_check(u, config, c, record, prior.id, prior.from)
+  end
+  found = c.installed_version.call
+  from = found.is_a?(String) ? found : ""
+  # An install of this pin that stopped halfway is repeated whatever it now
+  # reports. One of an earlier pin gets every check a new install gets.
+  if record.begun != c.version
+    return UpdaterStatus.new("", "failed", c.name, from, c.version, record.error, u.now.call) if record.refused == c.version
+    if found.is_a?(ReleaseError)
+      return UpdaterStatus.new("", "failed", c.name, "", c.version, "cannot tell which #{c.name} is installed: #{found.message}", u.now.call)
+    end
+    current = UpdaterStatus.new("", "current", "", "", "", "", u.now.call)
+    ours = found == record.installed || (!record.begun.empty? && found == record.begun)
+    # One the donor moved past the pin is left alone; ours follows the pin down too.
+    if found == c.version || !(found.empty? || ours || newer_version?(c.version, found))
+      if found == c.version
+        record.installed = c.version
+      end
+      record.begun = ""
+      record.attempts = 0
+      _ = write_updater_config(u.folder, config)
+      return current
+    end
+    if c.major_locked
+      [found, record.begun].each do |other|
+        if !other.empty? && major(other) != major(c.version)
+          return UpdaterStatus.new("", "current", c.name, other, c.version, "#{c.name} #{other} is left alone: this release pins another major version", u.now.call)
+        end
+      end
+    end
+  end
+  give_up = record.begun == c.version && record.attempts >= INSTALL_ATTEMPTS
+  update(u, config, c, record, from, give_up)
+end
+
+# Downloads, waits for the agent to be idle, then installs or, after installs
+# that never finished, goes back.
+private def update(u : Updater, config : UpdaterConfig, c : Component, record : ComponentRecord, from : String, give_up : Bool) : UpdaterStatus
+  file = ""
+  # Going back needs only the previous version.
+  unless give_up
+    fetched = fetch_checked(u, c.pin)
+    return report(u, c, "", "failed", from, "#{c.name} was not updated: #{fetched.message}") if fetched.is_a?(ReleaseError)
+    file = fetched
+    if previous = c.previous
+      kept = fetch_checked(u, previous)
+      return report(u, c, "", "failed", from, "#{c.name} was not updated: #{kept.message}") if kept.is_a?(ReleaseError)
+    end
+  end
+  id = Random::Secure.hex(16)
+  _ = report(u, c, id, "waiting", from, "")
+  # Getting this far is a working run, however long the wait turns out to be.
+  confirm_self(u)
+  if wait_for(u, ["ready #{id}"], READY_WAIT_SECONDS).empty?
+    return report(u, c, "", "current", from, "#{c.name} #{c.version} is waiting for the computer to be idle")
+  end
+  _ = report(u, c, id, "installing", from, "")
+  return roll_back(u, config, c, record, id, from, "the update did not finish") if give_up
+  record.attempts = record.begun == c.version ? record.attempts + 1 : 1
+  record.begun = c.version
+  return report(u, c, id, "failed", from, "#{c.name} was not updated: cannot record the update") unless write_updater_config(u.folder, config)
+  installed = c.install.call(file)
+  return roll_back(u, config, c, record, id, from, installed.message) if installed.is_a?(ReleaseError)
+  verified = c.verify.call(c.version)
+  return roll_back(u, config, c, record, id, from, verified.message) if verified.is_a?(ReleaseError)
+  _ = report(u, c, id, "check", from, "")
+  await_check(u, config, c, record, id, from)
+end
+
+private def await_check(u : Updater, config : UpdaterConfig, c : Component, record : ComponentRecord, id : String, from : String) : UpdaterStatus
+  confirm_self(u)
+  said = wait_for(u, ["ok #{id}", "failed #{id}"], ANSWER_WAIT_SECONDS)
+  # No answer is not a failure: the agent may not be running.
+  return report(u, c, id, "check", from, "") if said.empty?
+  note = ""
+  if said.starts_with?("failed ")
+    return roll_back(u, config, c, record, id, from, "the agent could not use it") if c.agent_checks
+    note = "the agent reports that #{c.name} #{c.version} does not work"
+  end
+  record.installed = c.version
+  record.refused = ""
+  record.error = note
+  record.begun = ""
+  record.attempts = 0
+  _ = write_updater_config(u.folder, config)
+  remove_path(download_path(u, c.pin))
+  if previous = c.previous
+    remove_path(download_path(u, previous))
+  end
+  report(u, c, id, "done", from, note)
+end
+
+private def roll_back(u : Updater, config : UpdaterConfig, c : Component, record : ComponentRecord, id : String, from : String, why : String) : UpdaterStatus
+  path = ""
+  if previous = c.previous
+    fetched = fetch_checked(u, previous)
+    if fetched.is_a?(ReleaseError)
+      # Kept unfinished, so that the next run goes straight back here.
+      record.begun = c.version
+      record.attempts = INSTALL_ATTEMPTS
+      _ = write_updater_config(u.folder, config)
+      return report(u, c, id, "failed", from, "#{c.name} #{c.version} failed: #{why}; the previous version will be restored once it can be downloaded: #{fetched.message}")
+    end
+    path = fetched
+  end
+  restored = c.restore.call(path)
+  outcome = restored.is_a?(ReleaseError) ? "restoring the previous version also failed: #{restored.message}" : "the previous version was restored"
+  record.refused = c.version
+  record.error = "#{c.name} #{c.version} failed: #{why}; #{outcome}"
+  record.begun = ""
+  record.attempts = 0
+  now_there = c.installed_version.call
+  record.installed = now_there.is_a?(String) ? now_there : ""
+  _ = write_updater_config(u.folder, config)
+  report(u, c, id, "failed", from, record.error)
+end
+
+# Which of two components the status should end on.
+private def weight(status : UpdaterStatus) : Int32
+  case status.state
+  when "failed" then 3
+  when "done"   then 2
+  else
+    status.error.empty? ? 0 : 1
+  end
+end
+
+# One run: hand over to a newer downloaded version if one is selected,
+# otherwise replace itself if there is a newer release, otherwise bring each
+# managed component to this release's pin.
+pub def run_updater(u : Updater, release : String = "") : Int32
+  if refused = u.guard.call
+    STDERR.puts refused.message
+    return 1
+  end
+  lock = acquire_agent_lock(Path[u.folder, "lock"].to_s)
+  if lock.is_a?(AgentLockError)
+    STDERR.puts "cannot start: another updater run is active, or this is not an administrator"
+    return 1
+  end
+  chosen = choose_image(u)
+  if chosen.is_a?(String)
+    # The started version takes the lock itself.
+    lock.close
+    args = ["updater", "run"]
+    args.concat(["--release", release]) unless release.empty?
+    code = u.launch.call(chosen, args)
+    return code if code
+    # A version that had proved itself and will not start now is dropped, and
+    # this program downloads it again. An unproven one has had its attempt.
+    choice = read_selection(u.folder)
+    return 1 if choice.nil? || !choice.healthy
+    lock = acquire_agent_lock(Path[u.folder, "lock"].to_s)
+    return 1 if lock.is_a?(AgentLockError)
+    remove_path(Path[u.folder, "selected"].to_s)
+  end
+  if chosen.is_a?(Int32)
+    lock.close
+    return chosen
+  end
+  defer lock.close
+  run_own(u, release)
+end
+
+private def run_own(u : Updater, release : String) : Int32
+  unless prepare_stage(u.stage)
+    STDERR.puts "cannot prepare #{u.stage}"
+    return 1
+  end
+  config = read_updater_config(u.folder)
+  if config.nil?
+    STDERR.puts "the updater is not installed"
+    return 1
+  end
+
+  own = update_self(u, release)
+  # The next run is the new version's.
+  return 0 if own.replaced
+  STDERR.puts own.problem unless own.problem.empty?
+
+  prior = read_updater_status(u.folder)
+  outcome = UpdaterStatus.new("", "current", "", "", "", "", u.now.call)
+  u.components.each do |component|
+    record = config.components[component.name]?
+    next if record.nil?
+    status = manage(u, config, component, record, prior)
+    outcome = status if status.state == "check" || weight(status) > weight(outcome)
+    # Its answer is still owed, and the status carries the question.
+    break if status.state == "check"
+  end
+  confirm_self(u)
+  prune_images(u)
+
+  unless own.problem.empty?
+    if own.refused && outcome.state != "failed" && outcome.state != "check"
+      outcome = UpdaterStatus.new("", "failed", "good-runner", u.current, "", own.problem, u.now.call)
+    elsif outcome.state == "current" && outcome.error.empty?
+      outcome = UpdaterStatus.new("", "current", "", "", "", own.problem, u.now.call)
+    end
+  end
+  write_updater_status(u.folder, UpdaterStatus.new(outcome.id, outcome.state, outcome.component, outcome.from, outcome.to, outcome.error, u.now.call))
+  own.refused || outcome.state == "failed" ? 1 : 0
+end
+
+# What a new version is asked before it is selected: can it read the feed, and
+# the state it will inherit.
+pub def probe_updater(u : Updater) : Int32
+  if refused = u.guard.call
+    STDERR.puts refused.message
+    return 1
+  end
+  return 1 unless prepare_stage(u.stage)
+  return 1 if File.exists?(Path[u.folder, "config.json"].to_s) && read_updater_config(u.folder).nil?
+  feed = Path[u.stage, "probe.json"].to_s
+  saved = u.save.call(u.feed, feed, FEED_LIMIT)
+  if saved.is_a?(ReleaseError)
+    STDERR.puts saved.message
+    return 1
+  end
+  document = File.read?(feed)
+  remove_path(feed)
+  document.is_a?(String) && release_for_platform(document, u.os, u.arch) ? 0 : 1
+end
+
+# A macOS user id other than root, or a Windows account name or SID.
+private def donor?(donor : String) : Bool
+  return false if donor.empty? || donor == "0"
+  {% if flag?(:win32) %}
+    !donor.starts_with?("/") && donor.index(':').nil? && donor.index('"').nil?
+  {% else %}
+    i = 0
+    while i < donor.bytesize
+      b = donor.byte_at(i)
+      return false if b < 48_u8 || b > 57_u8
+      i = i + 1
+    end
+    true
+  {% end %}
+end
+
+# The one admin step: *source*, which the caller has already checked, becomes the
+# installed updater for *donor*, managing the named components. *stop* ends a
+# scheduled run first, *grant* gives the donor the contents of one file and
+# *register* starts the schedule.
+pub def install_updater(layout : UpdaterLayout, source : String, donor : String, managed : Array(String), guard : Proc(Nil | ReleaseError), stop : Proc(UpdaterLayout, Nil | ReleaseError), grant : Proc(String, String, Nil | ReleaseError), register : Proc(UpdaterLayout, Nil | ReleaseError)) : Nil | ReleaseError
+  return ReleaseError.new("#{donor.inspect} is not a donor account") unless donor?(donor)
+  if refused = guard.call
+    return refused
+  end
+  stage = Path[layout.folder, "stage"].to_s
+  made = guarded do
+    Dir.mkdir_p(layout.folder, 0o755)
+    File.chmod(layout.folder, 0o755)
+    Dir.mkdir_p(Path[layout.program].parent.to_s, 0o755)
+  end
+  return ReleaseError.new("cannot prepare #{layout.folder}; run this as an administrator") unless made && prepare_stage(stage)
+  if refused = guard.call
+    return refused
+  end
+  stopped = stop.call(layout)
+  return stopped if stopped.is_a?(ReleaseError)
+  lock = acquire_agent_lock(Path[layout.folder, "lock"].to_s)
+  return ReleaseError.new("the updater is running; stop it first") if lock.is_a?(AgentLockError)
+  defer lock.close
+  unless File.exists?(layout.program) && File.same?(source, layout.program)
+    staged = Path[stage, "install#{WINDOWS ? ".exe" : ""}"].to_s
+    return ReleaseError.new("cannot copy the updater") unless copy_program(source, staged)
+    # One rename: the old program or the new is always there.
+    return ReleaseError.new("cannot replace the updater; is it still running?") unless swap_file(staged, layout.program, false).nil?
+  end
+  # Only now is the installed program what should run.
+  remove_path(Path[layout.folder, "selected"].to_s)
+  remove_path(Path[layout.folder, "self.refused"].to_s)
+  before = read_updater_config(layout.folder)
+  components = {} of String => ComponentRecord
+  if before
+    # An administrator installing again retries what was refused.
+    before.components.each do |name, record|
+      record.refused = ""
+      record.error = ""
+      components[name] = record
+    end
+  end
+  managed.each do |name|
+    components[name] = ComponentRecord.new unless components.has_key?(name)
+  end
+  return ReleaseError.new("cannot record the settings") unless write_updater_config(layout.folder, UpdaterConfig.new(donor, components))
+  ready = Path[layout.folder, "ready"].to_s
+  return ReleaseError.new("cannot create #{ready}") unless File.exists?(ready) || save_file(ready, "", 0o644)
+  granted = grant.call(ready, donor)
+  return granted if granted.is_a?(ReleaseError)
+  register.call(layout)
+end
+
+# Leaves no job and no file of ours. Third-party software stays.
+pub def uninstall_updater(layout : UpdaterLayout, guard : Proc(Nil | ReleaseError), unregister : Proc(UpdaterLayout, Nil | ReleaseError)) : Nil | ReleaseError
+  if refused = guard.call
+    return refused
+  end
+  stopped = unregister.call(layout)
+  return stopped if stopped.is_a?(ReleaseError)
+  unless Dir.exists?(layout.folder)
+    remove_path(layout.program)
+    return nil
+  end
+  lock_path = Path[layout.folder, "lock"].to_s
+  lock = acquire_agent_lock(lock_path)
+  return ReleaseError.new("the updater is running; stop it first") if lock.is_a?(AgentLockError)
+  remove_path(layout.program)
+  Dir.children(layout.folder).each do |name|
+    path = Path[layout.folder, name].to_s
+    # A running program on Windows stays; its installer removes the folder.
+    _ = guarded { FileUtils.rm_rf(path) } unless name == "lock"
+  end
+  lock.close
+  remove_path(lock_path)
+  _ = guarded { Dir.delete(layout.folder) }
+  parent = Path[layout.folder].parent.to_s
+  _ = guarded { Dir.delete(parent) } if Dir.exists?(parent) && Dir.children(parent).empty?
+  return ReleaseError.new("some updater files could not be removed; run this as an administrator") if File.exists?(Path[layout.folder, "config.json"].to_s)
+  nil
+end
+
+private def ran(program : String, args : Array(String)) : Bool
+  result = Process.run(program, args)
+  result.is_a?(ProcessResult) && result.success?
+end
+
+# Lets *donor* write the contents of *path*; its folder stays closed to them.
+pub def grant_donor_write(path : String, donor : String) : Nil | ReleaseError
+  {% if flag?(:win32) %}
+    icacls = "#{ENV["SystemRoot"]? || "C:\\Windows"}\\System32\\icacls.exe"
+    return nil if ran(icacls, [path, "/grant", "#{donor}:(R,W)"])
+  {% else %}
+    return nil if ran("/usr/sbin/chown", [donor, path])
+  {% end %}
+  ReleaseError.new("cannot let the donor answer the updater")
+end
+
+pub def updater_plist(program : String, folder : String) : String
+  <<-PLIST
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key><string>#{SERVICE}</string>
+      <key>ProgramArguments</key>
+      <array><string>#{program}</string><string>updater</string><string>run</string></array>
+      <key>EnvironmentVariables</key>
+      <dict><key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+      <key>RunAtLoad</key><true/>
+      <key>StartInterval</key><integer>3600</integer>
+      <key>AssociatedBundleIdentifiers</key><string>dev.goodrunner.app</string>
+      <key>StandardErrorPath</key><string>#{folder}/updater.log</string>
+    </dict>
+    </plist>
+
+    PLIST
+end
+
+# Ends the scheduled job and any run of it. On Windows the installer ends its
+# task before calling here; the run lock catches one it missed.
+pub def stop_updater(layout : UpdaterLayout) : Nil | ReleaseError
+  return nil if layout.plist.empty?
+  service = "system/#{SERVICE}"
+  return nil unless ran("/bin/launchctl", ["print", service])
+  _ = ran("/bin/launchctl", ["bootout", service])
+  tries = 0
+  while ran("/bin/launchctl", ["print", service])
+    return ReleaseError.new("the running updater could not be stopped") if tries == 20
+    tries = tries + 1
+    _ = sleep(500)
+  end
+  nil
+end
+
+# Starts the schedule. On Windows the installer registers the task itself.
+pub def register_updater(layout : UpdaterLayout) : Nil | ReleaseError
+  return nil if layout.plist.empty?
+  return ReleaseError.new("cannot write #{layout.plist}") unless save_file(layout.plist, updater_plist(layout.program, layout.folder), 0o644)
+  return nil if ran("/bin/launchctl", ["bootstrap", "system", layout.plist])
+  ReleaseError.new("launchd did not take the updater")
+end
+
+pub def unregister_updater(layout : UpdaterLayout) : Nil | ReleaseError
+  stopped = stop_updater(layout)
+  return stopped if stopped.is_a?(ReleaseError)
+  remove_path(layout.plist) unless layout.plist.empty?
+  nil
+end

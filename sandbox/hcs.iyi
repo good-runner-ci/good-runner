@@ -1,0 +1,309 @@
+# The Host Compute Service (computecore.dll) and virtual disks (virtdisk.dll).
+# Both are loaded at run time: computecore.dll can be absent until Virtual
+# Machine Platform is on, and a linked import would stop the agent starting.
+@[Unsafe("calls Windows functions resolved at run time and reads what they return")]
+module sandbox/hcs
+
+import std/digest::{SHA256}
+import std/int
+import std/unicode::{Unicode}
+import sandbox/driver::{SandboxError}
+
+{% if flag?(:win32) %}
+  lib LibHcsHost
+    struct Guid
+      data1 : UInt32
+      data2 : UInt16
+      data3 : UInt16
+      data4_low : UInt32
+      data4_high : UInt32
+    end
+
+    struct StorageType
+      device_id : UInt32
+      vendor_id : Guid
+    end
+
+    # CREATE_VIRTUAL_DISK_PARAMETERS version 2. Its union is 8-byte aligned.
+    struct DiskParameters
+      version : UInt32
+      padding : UInt32
+      unique_id : Guid
+      maximum_size : UInt64
+      block_size : UInt32
+      sector_size : UInt32
+      physical_sector_size : UInt32
+      parent_path : UInt16*
+      source_path : UInt16*
+      open_flags : UInt32
+      parent_type : StorageType
+      source_type : StorageType
+      resiliency_id : Guid
+    end
+
+    fun LoadLibraryExW(name : UInt16*, file : Void*, flags : UInt32) : Void*
+    fun GetProcAddress(module_handle : Void*, name : UInt8*) : Void*
+    fun CreateMutexW(security : Void*, initial_owner : Int32, name : UInt16*) : Void*
+    fun ReleaseMutex(mutex : Void*) : Int32
+    fun LocalFree(memory : Void*) : Void*
+  end
+
+  @[Link("advapi32")]
+  lib LibHcsToken
+    fun ConvertStringSidToSidW(text : UInt16*, sid : Void**) : Int32
+    fun CheckTokenMembership(token : Void*, sid : Void*, member : Int32*) : Int32
+  end
+
+  private def wide(text : String) : Array(UInt16)
+    units = Unicode.encode_utf16(text)
+    units << 0_u16
+    units
+  end
+
+  private def from_wide(text : UInt16*) : String
+    return "" if text.address == 0_u64
+    size = __iyi_utf8_size_from_wide(text)
+    return "" if size <= 0
+    String.new(size - 1) { |target| __iyi_utf8_bytes_from_wide(text, target, size) }
+  end
+
+  private def symbol(module_handle : Void*, name : String) : UInt64
+    LibHcsHost.GetProcAddress(module_handle, name.to_unsafe).address
+  end
+
+  # A proc is its function and its closure; with none, calling it calls the function.
+  private def function(address : UInt64, kind : P.class) : P forall P
+    cell = {address, 0_u64}
+    pointerof(cell).as(Pointer(P)).value
+  end
+
+  # An HRESULT's bits, unsigned, as Windows documents them.
+  private def unsigned(hr : Int32) : UInt32
+    value = hr
+    pointerof(value).as(UInt32*).value
+  end
+
+  # HCS_E_SYSTEM_NOT_FOUND and HCS_E_SYSTEM_ALREADY_STOPPED, as computecore and
+  # vmcompute write them.
+  private def gone?(hr : Int32) : Bool
+    code = unsigned(hr)
+    code == 0x8037010e_u32 || code == 0xc037010e_u32 || code == 0x80370110_u32 || code == 0xc0370110_u32
+  end
+
+  private def failure(what : String, hr : Int32, detail : String) : SandboxError
+    message = "#{what} failed: 0x#{unsigned(hr).to_s(16)}"
+    message = "#{message} #{detail.split('\n').join(" ")}" unless detail.empty?
+    SandboxError.new(message)
+  end
+
+  # Whether this process's token may manage compute systems: Hyper-V
+  # Administrators, or an elevated administrator.
+  pub def hcs_allowed? : Bool
+    ["S-1-5-32-578", "S-1-5-32-544"].any? do |text|
+      units = wide(text)
+      sid = Pointer(Void).new(0_u64)
+      next false if LibHcsToken.ConvertStringSidToSidW(units.to_unsafe, pointerof(sid)) == 0
+      member = 0
+      checked = LibHcsToken.CheckTokenMembership(Pointer(Void).new(0_u64), sid, pointerof(member))
+      LibHcsHost.LocalFree(sid)
+      checked != 0 && member != 0
+    end
+  end
+
+  pub class HcsApi
+    def initialize(
+      @create_operation : Proc(Void*, Void*, Void*),
+      @close_operation : Proc(Void*, Nil),
+      @wait_operation : Proc(Void*, UInt32, UInt16**, Int32),
+      @create_system : Proc(UInt16*, UInt16*, Void*, Void*, Void**, Int32),
+      @start_system : Proc(Void*, Void*, UInt16*, Int32),
+      @terminate_system : Proc(Void*, Void*, UInt16*, Int32),
+      @close_system : Proc(Void*, Nil),
+      @open_system : Proc(UInt16*, UInt32, Void**, Int32),
+      @get_properties : Proc(Void*, Void*, UInt16*, Int32),
+      @enumerate_systems : Proc(UInt16*, Void*, Int32),
+      @grant_access : Proc(UInt16*, UInt16*, Int32),
+      @revoke_access : Proc(UInt16*, UInt16*, Int32),
+      @create_disk : Proc(LibHcsHost::StorageType*, UInt16*, UInt32, Void*, UInt32, UInt32, LibHcsHost::DiskParameters*, Void*, Void**, UInt32),
+    )
+    end
+
+    pub def self.load : HcsApi | SandboxError
+      # LOAD_LIBRARY_SEARCH_SYSTEM32: never a copy beside the agent.
+      name = wide("computecore.dll")
+      core = LibHcsHost.LoadLibraryExW(name.to_unsafe, Pointer(Void).new(0_u64), 0x800_u32)
+      return SandboxError.new("computecore.dll is missing; turn on Virtual Machine Platform and restart") if core.address == 0_u64
+      name = wide("virtdisk.dll")
+      disks = LibHcsHost.LoadLibraryExW(name.to_unsafe, Pointer(Void).new(0_u64), 0x800_u32)
+      return SandboxError.new("virtdisk.dll is missing") if disks.address == 0_u64
+      names = ["HcsCreateOperation", "HcsCloseOperation", "HcsWaitForOperationResult", "HcsCreateComputeSystem", "HcsStartComputeSystem",
+               "HcsTerminateComputeSystem", "HcsCloseComputeSystem", "HcsOpenComputeSystem", "HcsGetComputeSystemProperties",
+               "HcsEnumerateComputeSystems", "HcsGrantVmAccess", "HcsRevokeVmAccess"]
+      at = names.map { |function_name| symbol(core, function_name) }
+      create_disk = symbol(disks, "CreateVirtualDisk")
+      return SandboxError.new("this Windows lacks a Host Compute Service function") if create_disk == 0_u64 || at.includes?(0_u64)
+      HcsApi.new(
+        function(at[0], Proc(Void*, Void*, Void*)),
+        function(at[1], Proc(Void*, Nil)),
+        function(at[2], Proc(Void*, UInt32, UInt16**, Int32)),
+        function(at[3], Proc(UInt16*, UInt16*, Void*, Void*, Void**, Int32)),
+        function(at[4], Proc(Void*, Void*, UInt16*, Int32)),
+        function(at[5], Proc(Void*, Void*, UInt16*, Int32)),
+        function(at[6], Proc(Void*, Nil)),
+        function(at[7], Proc(UInt16*, UInt32, Void**, Int32)),
+        function(at[8], Proc(Void*, Void*, UInt16*, Int32)),
+        function(at[9], Proc(UInt16*, Void*, Int32)),
+        function(at[10], Proc(UInt16*, UInt16*, Int32)),
+        function(at[11], Proc(UInt16*, UInt16*, Int32)),
+        function(create_disk, Proc(LibHcsHost::StorageType*, UInt16*, UInt32, Void*, UInt32, UInt32, LibHcsHost::DiskParameters*, Void*, Void**, UInt32)),
+      )
+    end
+
+    # Runs one asynchronous HCS call to its end: the HRESULT and result document.
+    private def operation(&started : Void* -> Int32) : {Int32, String}
+      op = @create_operation.call(Pointer(Void).new(0_u64), Pointer(Void).new(0_u64))
+      return {-2147024882, ""} if op.address == 0_u64 # E_OUTOFMEMORY
+      hr = started.call(op)
+      document = Pointer(UInt16).new(0_u64)
+      hr = @wait_operation.call(op, 60000_u32, pointerof(document)) if hr >= 0
+      text = from_wide(document)
+      LibHcsHost.LocalFree(document.as(Void*)) if document.address != 0_u64
+      @close_operation.call(op)
+      {hr, text}
+    end
+
+    # A differencing VHDX over *parent*: the job's writes stay out of the base.
+    pub def create_differencing(child : String, parent : String) : SandboxError?
+      # VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT.
+      vendor = LibHcsHost::Guid.new
+      vendor.data1 = 0xec984aec_u32
+      vendor.data2 = 0xa0f9_u16
+      vendor.data3 = 0x47e9_u16
+      vendor.data4_low = 0x41711f90_u32
+      vendor.data4_high = 0x5b34665a_u32
+      vhdx = LibHcsHost::StorageType.new
+      vhdx.device_id = 3_u32
+      vhdx.vendor_id = vendor
+      child_path = wide(child)
+      parent_path = wide(parent)
+      parameters = LibHcsHost::DiskParameters.new
+      parameters.version = 2_u32
+      parameters.parent_path = parent_path.to_unsafe
+      parameters.parent_type = vhdx
+      handle = Pointer(Void).new(0_u64)
+      code = @create_disk.call(pointerof(vhdx), child_path.to_unsafe, 0_u32, Pointer(Void).new(0_u64), 0_u32, 0_u32, pointerof(parameters), Pointer(Void).new(0_u64), pointerof(handle))
+      return SandboxError.new("CreateVirtualDisk failed: error #{code}") if code != 0_u32
+      _ = LibC.CloseHandle(handle)
+      nil
+    end
+
+    pub def grant(id : String, path : String) : SandboxError?
+      change_access(@grant_access, "HcsGrantVmAccess", id, path)
+    end
+
+    pub def revoke(id : String, path : String) : SandboxError?
+      change_access(@revoke_access, "HcsRevokeVmAccess", id, path)
+    end
+
+    # Windows rewrites the whole access list, so every process changing one
+    # file's list takes turns, in any session. Without the lock it is left as is.
+    private def change_access(call : Proc(UInt16*, UInt16*, Int32), what : String, id : String, path : String) : SandboxError?
+      mutex_name = wide("Global\\good-runner-access-#{SHA256.hexdigest(path.downcase)}")
+      mutex = LibHcsHost.CreateMutexW(Pointer(Void).new(0_u64), 0, mutex_name.to_unsafe)
+      return SandboxError.new("#{what}: cannot make the access lock") if mutex.address == 0_u64
+      # WAIT_OBJECT_0, or WAIT_ABANDONED from a holder that died.
+      held = LibC.WaitForSingleObject(mutex, 60000)
+      unless held == 0 || held == 0x80
+        _ = LibC.CloseHandle(mutex)
+        return SandboxError.new("#{what}: cannot take the access lock")
+      end
+      vm = wide(id)
+      file = wide(path)
+      hr = call.call(vm.to_unsafe, file.to_unsafe)
+      _ = LibHcsHost.ReleaseMutex(mutex)
+      _ = LibC.CloseHandle(mutex)
+      return failure(what, hr, "") if hr < 0
+      nil
+    end
+
+    pub def create(id : String, document : String) : HcsSystem | SandboxError
+      name = wide(id)
+      text = wide(document)
+      handle = Pointer(Void).new(0_u64)
+      hr, detail = operation { |op| @create_system.call(name.to_unsafe, text.to_unsafe, op, Pointer(Void).new(0_u64), pointerof(handle)) }
+      if hr < 0
+        @close_system.call(handle) if handle.address != 0_u64
+        return failure("HcsCreateComputeSystem", hr, detail)
+      end
+      HcsSystem.new(self, handle)
+    end
+
+    # The system with this id, or nil when HCS no longer knows it.
+    pub def open(id : String) : HcsSystem? | SandboxError
+      name = wide(id)
+      handle = Pointer(Void).new(0_u64)
+      # GENERIC_ALL
+      hr = @open_system.call(name.to_unsafe, 0x10000000_u32, pointerof(handle))
+      return nil if gone?(hr)
+      return failure("HcsOpenComputeSystem", hr, "") if hr < 0
+      HcsSystem.new(self, handle)
+    end
+
+    # Every compute system the caller may see, as HCS's JSON.
+    pub def enumerate : String | SandboxError
+      query = wide("{}")
+      hr, document = operation { |op| @enumerate_systems.call(query.to_unsafe, op) }
+      return failure("HcsEnumerateComputeSystems", hr, document) if hr < 0
+      document
+    end
+
+    pub def start_handle(handle : Void*) : SandboxError?
+      hr, detail = operation { |op| @start_system.call(handle, op, Pointer(UInt16).new(0_u64)) }
+      return failure("HcsStartComputeSystem", hr, detail) if hr < 0
+      nil
+    end
+
+    pub def terminate_handle(handle : Void*) : SandboxError?
+      hr, detail = operation { |op| @terminate_system.call(handle, op, Pointer(UInt16).new(0_u64)) }
+      return failure("HcsTerminateComputeSystem", hr, detail) if hr < 0 && !gone?(hr)
+      nil
+    end
+
+    pub def properties_of(handle : Void*) : String | SandboxError
+      query = wide("{\"PropertyTypes\":[]}")
+      hr, document = operation { |op| @get_properties.call(handle, op, query.to_unsafe) }
+      return failure("HcsGetComputeSystemProperties", hr, document) if hr < 0
+      document
+    end
+
+    pub def close_handle(handle : Void*) : Nil
+      @close_system.call(handle)
+    end
+  end
+
+  # One open handle to a compute system. A system made with
+  # ShouldTerminateOnLastHandleClosed ends when its last handle does.
+  pub class HcsSystem
+    def initialize(@api : HcsApi, @handle : Void*)
+      @closed = false
+    end
+
+    pub def start : SandboxError?
+      @api.start_handle(@handle)
+    end
+
+    pub def terminate : SandboxError?
+      @api.terminate_handle(@handle)
+    end
+
+    pub def properties : String | SandboxError
+      @api.properties_of(@handle)
+    end
+
+    pub def close : Nil
+      return if @closed
+      @closed = true
+      @api.close_handle(@handle)
+    end
+  end
+{% end %}

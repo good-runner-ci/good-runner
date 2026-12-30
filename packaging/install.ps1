@@ -3,7 +3,7 @@
 param([switch]$Package, [switch]$BareMetal)
 $ErrorActionPreference = 'Stop'
 # Started from PowerShell 7, Windows PowerShell inherits its module path and then
-# can't load its own modules (Get-FileHash, Hyper-V and the rest).
+# can't load its own modules (Get-FileHash, DISM and the rest).
 if ($PSVersionTable.PSVersion.Major -le 5) {
     $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine') + ';' + (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules')
 }
@@ -102,35 +102,45 @@ if ($BareMetal) {
     if ($LASTEXITCODE -ne 0) { throw 'Could not record the no-sandbox choice.' }
 }
 
-# Linux jobs run in a Hyper-V Linux VM. Windows Home has no Hyper-V.
+# Linux jobs run in a Hyper-V Linux VM, made through the Host Compute Service.
+# Windows clients need only Virtual Machine Platform, which Home has too.
 $version = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $homeEdition = $version.EditionID -like 'Core*'
 # Administrator decisions read the package's manifest, not the donor's copy.
 $manifest = Join-Path $PSScriptRoot 'images.manifest'
 $hasLinux = Select-String -LiteralPath $manifest -SimpleMatch 'goodrunner.dev/linux-x64-hyperv@sha256:' -Quiet
 $restartNeeded = $false
-if ($hasLinux -and -not $homeEdition) {
+if ($hasLinux) {
     try {
-        if (-not (Get-Command New-VM, New-VHD -ErrorAction SilentlyContinue)) {
-            Write-Host 'Turning on Hyper-V for sandboxed jobs...'
-            if ($version.InstallationType -eq 'Client') {
-                $result = Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -All -NoRestart -WarningAction SilentlyContinue
+        if ($version.InstallationType -eq 'Client') {
+            # A PC with the Hyper-V role already has what it needs. Home has no
+            # such role to ask about.
+            $features = @('VirtualMachinePlatform')
+            if (-not $homeEdition) { $features += 'Microsoft-Hyper-V' }
+            $on = $features | Where-Object { (Get-WindowsOptionalFeature -Online -FeatureName $_).State -eq 'Enabled' }
+            if (-not $on) {
+                Write-Host 'Turning on Virtual Machine Platform for sandboxed jobs...'
+                $result = Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -All -NoRestart -WarningAction SilentlyContinue
                 $restartNeeded = $result.RestartNeeded
-            } else {
-                $result = Install-WindowsFeature -Name Hyper-V -IncludeManagementTools -WarningAction SilentlyContinue
-                $restartNeeded = $result.RestartNeeded -ne 'No'
             }
+        } elseif (-not (Get-WindowsFeature -Name Hyper-V).Installed) {
+            Write-Host 'Turning on Hyper-V for sandboxed jobs...'
+            $result = Install-WindowsFeature -Name Hyper-V -IncludeManagementTools -WarningAction SilentlyContinue
+            $restartNeeded = $result.RestartNeeded -ne 'No'
         }
-        $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices\00000400-facb-11e6-bd58-64006a7986d3'
-        New-Item -Path $key -Force | Out-Null
-        Set-ItemProperty -Path $key -Name ElementName -Value 'good-runner guest'
+        # Members may manage virtual machines without administrator rights.
         $hyperVAdmins = Get-LocalGroup -SID 'S-1-5-32-578'
         if (-not (Get-LocalGroupMember -Group $hyperVAdmins -Member $identity.Name -ErrorAction SilentlyContinue)) {
             Add-LocalGroupMember -Group $hyperVAdmins -Member $identity.Name
+            # Only what setup added is removed on uninstall. Kept where only
+            # administrators can write.
+            $records = Join-Path $env:ProgramFiles 'Good Runner'
+            New-Item -ItemType Directory -Force -Path $records | Out-Null
+            Add-Content -LiteralPath (Join-Path $records 'hyperv-admin-added') -Value $identity.User.Value
         }
         # After a restart the agent fetches the guest itself, as a newer agent does
         # when it starts.
-        if (-not $keep -and -not $restartNeeded -and (Get-Command New-VM -ErrorAction SilentlyContinue)) {
+        if (-not $keep -and -not $restartNeeded -and (Get-Service vmcompute -ErrorAction SilentlyContinue)) {
             Invoke-Donor $packaged 'hyperv-image pull'
             if ($LASTEXITCODE -ne 0) { Write-Warning 'Linux guest not downloaded yet; the agent will try again when it starts.' }
         }
@@ -140,10 +150,23 @@ if ($hasLinux -and -not $homeEdition) {
 }
 $global:LASTEXITCODE = 0
 
+$hasImage = Select-String -LiteralPath $manifest -SimpleMatch '-job:windows@sha256:' -Quiet
+# Hyper-V isolated Windows containers need the Hyper-V role on a client too;
+# Home has neither.
+if ($hasImage -and -not $homeEdition -and $version.InstallationType -eq 'Client') {
+    try {
+        if ((Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V).State -ne 'Enabled') {
+            Write-Host 'Turning on Hyper-V for Windows container jobs...'
+            $result = Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All -NoRestart -WarningAction SilentlyContinue
+            if ($result.RestartNeeded) { $restartNeeded = $true }
+        }
+    } catch {
+        Write-Warning "Windows container jobs on this PC are off: $($_.Exception.Message)"
+    }
+}
 # Windows container jobs need Docker Engine: it starts containers through the same
 # Windows service containerd would, without Docker Desktop. An existing Docker is
 # left as it is.
-$hasImage = Select-String -LiteralPath $manifest -SimpleMatch '-job:windows@sha256:' -Quiet
 if ($hasImage -and -not $homeEdition -and -not (Get-Service docker, com.docker.service -ErrorAction SilentlyContinue)) {
     try {
         Write-Host 'Installing Docker Engine for Windows container jobs...'

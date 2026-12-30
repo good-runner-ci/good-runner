@@ -1,13 +1,13 @@
 Good Runner lends this PC to run GitHub Actions jobs for repos you choose.
 
-BY DEFAULT, JOBS RUN ISOLATED, USING WINDOWS' OWN CONTAINERS AND HYPER-V
+BY DEFAULT, JOBS RUN ISOLATED, USING WINDOWS' OWN VIRTUALIZATION
 
-- Windows jobs run in a Windows container with Hyper-V isolation.
-- Linux jobs run in a small Linux virtual machine on Hyper-V.
+- Linux jobs run in a small Linux virtual machine.
+- Windows jobs run in a Windows container with Hyper-V isolation. Windows Home cannot run these.
 
 Each job gets a fresh one, none of your files are shared with it, and it is deleted when the job ends.
 
-Setup turns on Hyper-V for this and installs Docker Engine to manage the Windows containers (not Docker Desktop). It needs one restart. Windows Home has no Hyper-V, so it has neither.
+Setup turns on Virtual Machine Platform (Hyper-V on Windows Server) and adds your account to Hyper-V Administrators, whose members can manage any virtual machine on this PC. Except on Windows Home, it also turns on Hyper-V and installs Docker Engine to manage the Windows containers (not Docker Desktop). It may need one restart.
 
 Running jobs without a sandbox, directly on this PC, is a separate box on a later page. It is off unless you tick it.
 
