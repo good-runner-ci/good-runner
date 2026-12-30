@@ -10,6 +10,7 @@ import std/path::{Path}
 import std/random::{Random}
 import agent/update::{RELEASE_BASE, ReleaseError, ReleaseFile, UpdateGate, confirm_update, install_release, note_agent_start, parse_update_metadata, prune_release_leftovers, stage_macos_bundle, swap_file, update_refused?, update_signed_bytes, validate_macos_artifact_hashes, verify_component_metadata, verify_macos_bundle, verify_update}
 import wire/sync::{UpdateInfo}
+import agent/stub::{make_temp_dir}
 
 SEED = "0123456789abcdef0123456789abcdef"
 
@@ -120,9 +121,7 @@ test "component metadata names exactly one artifact of one release" do
 end
 
 private def fresh_dir(label : String) : String
-  dir = "/tmp/gr-#{label}-#{Random::Secure.hex(8)}"
-  Dir.mkdir(dir, 0o700)
-  dir
+  make_temp_dir(label)
 end
 
 private def text(dir : String, name : String) : String
