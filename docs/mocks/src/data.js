@@ -98,7 +98,7 @@ const SYSTEMS = {
     m: { code: "HTPC3N8V", name: "spare-mini", os: "macOS 26.1", platform: "macos-arm64", cpus: 8, mem: 16, disk: 180, offers: ["linux-arm64"], driver: "Apple container", fp: "a30d 71ce 5f82 0b94 e6c1 38fa d247 9e05 1cb8 64f3 802a d75e 49b0 c61f 0e93 b52d" },
   },
   windows: {
-    name: "Windows", needs: "Windows 11 Pro, Enterprise or Education with Hyper-V turned on. Windows Home has no Hyper-V, so it can't take part.",
+    name: "Windows", needs: "Windows 10 or 11 Pro or better. It runs Linux jobs, each in its own VM. Windows Home is new and untested.",
     install: "irm https://goodrunner.dev/install.ps1 | iex",
     m: { code: "RGXB5J2K", name: "study-pc", os: "Windows 11 Pro", platform: "windows-x64", cpus: 12, mem: 32, disk: 400, offers: ["linux-x64"], driver: "Hyper-V", fp: "9b46 e80f 17ad c253 f971 6e0c 3da8 b514 720b 8fe6 c139 5ad4 0e67 d2f8 41bc a905" },
   },

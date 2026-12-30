@@ -1,8 +1,15 @@
 module sandbox/wincontainer_test
 
 import sandbox/driver::{Spec}
-import sandbox/wincontainer::{WinContainerDriver}
+import sandbox/wincontainer::{WinContainerDriver, windows_home_edition?}
 import wire/lease::{Limits}
+
+test "Windows Home editions are offered no Windows containers" do
+  assert windows_home_edition?("Core")
+  assert windows_home_edition?("CoreSingleLanguage")
+  assert !windows_home_edition?("Professional")
+  assert !windows_home_edition?("ServerStandard")
+end
 
 test "the container gets Hyper-V isolation, no network and no mounts" do
   spec = Spec.new("lease_1", "windows", "x64", "vm", "ghcr.io/x/y-job:windows@sha256:abc", Limits.new(2, 4096, 20480, 600))

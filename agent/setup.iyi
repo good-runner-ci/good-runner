@@ -14,7 +14,7 @@ pub def isolation_summary : String
   {% if flag?(:darwin) %}
     "By default, jobs run in Apple containers: a fresh one for each job, with none of your files shared with it."
   {% elsif flag?(:win32) %}
-    "By default, Windows jobs run in Windows containers and Linux jobs in a Hyper-V virtual machine, with none of your files shared. Windows Home has neither."
+    "By default, Linux jobs run in a virtual machine and Windows jobs in a Windows container, with none of your files shared. Windows Home is new and untested, and would run only the Linux jobs."
   {% elsif flag?(:linux) %}
     if File.exists?("/dev/kvm")
       "By default, each job runs in its own Firecracker virtual machine, with none of your files shared with it."

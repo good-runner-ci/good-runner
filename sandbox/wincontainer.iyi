@@ -1,7 +1,7 @@
 # Hyper-V isolated Windows container with no network card and no host mounts.
 # The host reaches the guest only by piping `docker exec -i` into `gr-engine relay`,
 # through a bridge process that turns that pipe into the unix socket `dial` expects.
-@[Unsafe("reads this process's stdin and copies pipe bytes between buffers")]
+@[Unsafe("reads this process's stdin, the registry's edition, and copies pipe bytes between buffers")]
 module sandbox/wincontainer
 
 import std/dir::{Dir}
@@ -12,6 +12,7 @@ import std/process::{ChildProcess, Process, ProcessError, ProcessResult, Process
 import std/random::{Random}
 import std/slice::{Bytes}
 import std/text
+import std/unicode::{Unicode}
 import std/socket::{IyiSocket, SocketError}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 
@@ -24,6 +25,39 @@ pub WIN_IMAGE_MARKER = "-job:windows@sha256:"
 # Docker's Go templates, kept outside macro blocks, which would read their braces.
 private OS_TYPE_FORMAT   = "{{.OSType}}"
 private REAP_LIST_FORMAT = "{{.Names}} {{.Label \"good-runner.lease\"}}"
+
+# Windows Home editions are Core, CoreN, CoreSingleLanguage and so on. They
+# cannot run Windows containers, with or without Docker Desktop.
+pub def windows_home_edition?(edition : String) : Bool
+  edition.starts_with?("Core")
+end
+
+{% if flag?(:win32) %}
+  @[Link("advapi32")]
+  lib LibEdition
+    fun RegGetValueW(key : Void*, subkey : UInt16*, value : UInt16*, flags : UInt32, kind : UInt32*, data : Void*, size : UInt32*) : Int32
+  end
+
+  # The registry's EditionID, or "" when it cannot be read.
+  private def windows_edition : String
+    subkey = registry_text("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+    value = registry_text("EditionID")
+    buffer = Pointer(UInt16).malloc(128_u64)
+    size = 256_u32
+    # HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ
+    key = Pointer(Void).new(0xffffffff80000002_u64)
+    return "" if LibEdition.RegGetValueW(key, subkey.to_unsafe, value.to_unsafe, 2_u32, Pointer(UInt32).new(0_u64), buffer.as(Void*), pointerof(size)) != 0
+    bytes = __iyi_utf8_size_from_wide(buffer)
+    return "" if bytes <= 0
+    String.new(bytes - 1) { |target| __iyi_utf8_bytes_from_wide(buffer, target, bytes) }
+  end
+
+  private def registry_text(text : String) : Array(UInt16)
+    units = Unicode.encode_utf16(text)
+    units << 0_u16
+    units
+  end
+{% end %}
 
 pub class WinContainerSandbox
   getter container_id : String
@@ -141,7 +175,7 @@ impl Driver for WinContainerDriver
     {% unless flag?(:win32) %}
       return [] of String
     {% else %}
-      return [] of String if @image.empty?
+      return [] of String if @image.empty? || windows_home_edition?(windows_edition)
       res = Process.run("docker", ["info", "--format", OS_TYPE_FORMAT])
       case res
       in ProcessResult

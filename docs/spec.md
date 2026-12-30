@@ -31,7 +31,6 @@ A donor signs in, picks and ranks repos, and enrols a machine. A maintainer's wo
 8. **Linux arm64 has no iyi compiler release, but the target works.** **Measured:** an object cross-compiled on the Mac, linked `-static` in a Linux container, ran and reached GitHub.
 9. **Some donors are out of scope:**
    - Intel Macs: `std/process` refuses that target.
-   - Windows Home: no Hyper-V.
    - Linux without `/dev/kvm`: bare-metal opt-in only.
 
 ---
@@ -262,7 +261,7 @@ Jobs also see the donor's public IP address. The donor UI states this.
 | 1 | `applecontainer` | Apple silicon, macOS 26+ | Linux arm64 | Temporary Apple container on this Mac |
 | 2 | `firecracker` (jailer, vsock) | Linux with KVM | Linux x64 or arm64 | GitHub-hosted Ubuntu x64, and an arm64 nested-virtualization container. Physical arm64 Linux remains untested |
 | 3 | `host` (bare metal, opt-in) | macOS, Windows, Linux | Native | GitHub-hosted macOS, Windows and Linux runners |
-| 4 | `hyperv` (HCS, hvsock) | Windows Pro+ | Linux x64 | Hosted Windows runner. Nested Hyper-V there is [INFERENCE]; spike it first |
+| 4 | `hyperv` (HCS, hvsock) | Windows, Home included | Linux x64 | Hosted `windows-2022` runner with the Hyper-V Management Service stopped. A real Home PC is not yet tried |
 | 5 | `vz` macOS guest | Apple silicon | macOS | Needs a rented or donated Mac. Hosted arm64 Macs have no hypervisor |
 | 6 | `wincontainer` (Hyper-V-isolated Windows container) | Windows Pro, Enterprise, Education | Windows x64 | Hosted `windows-2022` runner: a real job in a Hyper-V container (`scripts/path-windows.sh`) |
 
@@ -274,7 +273,9 @@ No gVisor or QEMU fallback in this plan.
 |---|---|---|
 | Linux | Linux, `firecracker` | the same |
 | macOS | macOS VM, `vz` | Linux container, `applecontainer` |
-| Windows | Windows container, `wincontainer` | Linux VM, `hyperv` |
+| Windows | Windows container, `wincontainer` (not Home) | Linux VM, `hyperv` |
+
+`hyperv` asks the Host Compute Service (`computecore.dll`, loaded at run time) for each VM, so it needs Virtual Machine Platform and not the Hyper-V Management Service. The kernel boots directly (`LinuxKernelDirect`) and ships as its own release file named in the signed image manifest; the disk is a differencing VHDX over the released one. The VM has no network adapter and no shared folder, and its hvsock table allows one service to one account. A bridge process per job holds the only handle, so the VM ends when the bridge does.
 
 `wincontainer` has no network card, so its transport differs from the VM drivers. The host runs one bridge per job that pipes each `dial` through `docker exec -i` into `gr-engine relay`, and the guest serves `gr-guest/1` on loopback. There is no packet redirect: the guest runs an HTTP CONNECT proxy, set in `HTTP_PROXY`/`HTTPS_PROXY`, that resolves names through the host, so the host's egress policy decides every dial and tools that ignore the proxy get no network. Windows cannot check certificate revocation without a network card, so the image uses OpenSSL for git and `ssl-no-revoke` for the system curl, matching what the Linux guest does.
 

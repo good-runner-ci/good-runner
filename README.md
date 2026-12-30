@@ -31,9 +31,9 @@ A small Good Runner icon sits in your menu bar (the notification area on Windows
 
 **It keeps itself up to date.** Once a release is promoted, your computer finishes the jobs it has and moves to it: the agent, the icon and the tools the installer brought. Updates must be signed with the project's release key, and a new version that keeps failing to start is rolled back. Docker Engine on Windows and Apple's `container` on a Mac are not updated. If you installed 0.0.23 or earlier on Windows or Linux, run a newer installer once. [How updates work](docs/installers.md#updates).
 
-**By default, jobs run sandboxed with your system's own technology, and none of your files are shared with them:** Apple's `container` on a Mac, Windows containers and Hyper-V on Windows, and Firecracker virtual machines on Linux hosts with KVM. Running a job directly on your computer is off unless you turn it on.
+**By default, jobs run sandboxed with your system's own technology, and none of your files are shared with them:** Apple's `container` on a Mac, Linux virtual machines and Windows containers on Windows, and Firecracker virtual machines on Linux hosts with KVM. Running a job directly on your computer is off unless you turn it on.
 
-The installer brings what jobs need: Apple's `container` on a Mac, Hyper-V and Docker Engine on Windows, Firecracker on Linux, plus Node, and Git on Windows. Windows needs one restart. Windows Home has no Hyper-V, so it can only run jobs without a sandbox.
+The installer brings what jobs need: Apple's `container` on a Mac, Virtual Machine Platform and, except on Home, Docker Engine on Windows, Firecracker on Linux, plus Node, and Git on Windows. Windows needs one restart. Windows Home support is new and not yet tried on a Home PC; it would run Linux jobs only, as Windows container jobs need Pro or better.
 
 To remove it, use **Uninstall Good Runner** in Applications on a Mac, **Apps** in Windows Settings, or your software centre on Linux.
 
@@ -97,7 +97,7 @@ The aim is for every kind of machine to run jobs for its own system, and Linux j
 | `macos-arm64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159680772) | Mac with Apple silicon | Directly on the Mac, with no sandbox |
 | `windows-x64` | **Built.** The engine has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51159898705) | Windows PC | Directly on Windows, with no sandbox |
 | `linux-x64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51465002390) through the donor's helper service | Linux PC with KVM | Linux VM, through Firecracker |
-| `linux-x64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51511141410) on a hosted Windows runner | Windows 10 or 11 Pro, Enterprise or Education, with Hyper-V | Linux VM, through Hyper-V, with no network card |
+| `linux-x64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51511141410) on a hosted Windows runner | Windows 10 or 11, Home or Pro. Not yet run on a Home PC | Linux VM, through the Host Compute Service, with no network card |
 | `macos-arm64` | **Built.** One [hosted VM job](https://github.com/good-runner-ci/good-runner/actions/runs/51401199473) has passed | Mac with Apple silicon, macOS 27 or later | Donor-built macOS VM, after accepting the Apple license warning and choosing repos |
 | `windows-x64` | **Built.** It has run [a real GitHub job](https://github.com/good-runner-ci/good-runner/actions/runs/51442091404) on a hosted runner | Windows 10 or 11 Pro, Enterprise or Education, with Docker in Windows containers mode | Windows Server Core container, isolated by Hyper-V, with no network card |
 

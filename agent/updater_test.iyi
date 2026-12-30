@@ -1,0 +1,547 @@
+module agent/updater_test
+
+import std/base64::{Base64}
+import std/curve25519::{Ed25519}
+import std/digest::{SHA256}
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/http::{HTTP, Request, Response, Server}
+import std/path::{Path}
+import std/socket::{IyiSocket}
+import agent/components::{Pin}
+import agent/lock::{AgentLockError, acquire_agent_lock}
+import agent/stub::{make_temp_dir}
+import agent/update::{RELEASE_BASE, ReleaseError, update_signed_bytes}
+import agent/updater::{Component, Updater, UpdaterLayout, UpdaterStatus, admin_only, answer_updater, install_updater, read_updater_config, read_updater_status, run_updater, save_url, sddl_problem, try_updater, uninstall_updater, unsafe_path, unsafe_windows_listing}
+import wire/sync::{UpdateInfo}
+
+SEED = "0123456789abcdef0123456789abcdef"
+FEED = "https://feed.test/releases.json"
+
+private def asset(version : String, name : String) : String
+  "#{RELEASE_BASE}/v#{version}/#{name}"
+end
+
+private def package(version : String) : String
+  "https://vendor.test/tool-#{version}.pkg"
+end
+
+private def pin(version : String) : Pin
+  Pin.new(package(version), SHA256.hexdigest("tool #{version}"))
+end
+
+private def feed(version : String, url : String, body : String) : String
+  digest = SHA256.hexdigest(body)
+  signature = Base64.encode(Ed25519.sign(SEED, update_signed_bytes(UpdateInfo.new(version, url, digest, ""))))
+  %({"macos-arm64":{"version":"#{version}","url":"#{url}","sha256":"#{digest}","signature":"#{signature.strip}"}})
+end
+
+# One computer: its updater folder, what the network serves, the software the
+# updater manages and an agent that answers while the updater waits.
+private class Computer
+  getter folder : String
+  getter served : Hash(String, String)
+  # The tool's version now, "" when absent.
+  property tool : String
+  # What the agent writes: to `waiting`, and then to `check`.
+  property ready : Bool
+  property verdict : String
+  # A `ready` for some other update.
+  property stale : Bool
+  # What happened to the tool, in order.
+  getter changes : Array(String)
+  # A started version runs as itself, dies at once or cannot be started.
+  property crashes : Bool
+  property unstartable : Bool
+  getter started : Array(String)
+  # Whether only the agent can tell that the tool works.
+  property agent_checks : Bool
+  # Why the folders are not an administrator's alone; "" when they are.
+  property exposed : String
+
+  def initialize(label : String)
+    root = make_temp_dir(label)
+    @folder = "#{root}/updater"
+    Dir.mkdir_p(@folder)
+    @served = {} of String => String
+    ["1.0.0", "2.0.0", "3.0.0"].each { |version| @served[package(version)] = "tool #{version}" }
+    @tool = "1.0.0"
+    @ready = true
+    @verdict = "ok"
+    @stale = false
+    @changes = [] of String
+    @crashes = false
+    @unstartable = false
+    @started = [] of String
+    @agent_checks = true
+    @exposed = ""
+    configure("1.0.0", "", 0)
+  end
+
+  def configure(installed : String, begun : String, attempts : Int32) : Nil
+    File.write("#{@folder}/config.json", %({"donor":"501","components":{"tool":{"installed":"#{installed}","refused":"","error":"","begun":"#{begun}","attempts":#{attempts}}}}))
+  end
+
+  def fetch(url : String, path : String, limit : Int64) : Nil | ReleaseError
+    body = @served[url]?
+    return ReleaseError.new("unreachable") if body.nil?
+    return ReleaseError.new("too large") if body.bytesize > limit
+    File.write(path, body)
+    nil
+  end
+
+  def answer : Bool
+    status = read_updater_status(@folder)
+    return false if status.nil?
+    if status.state == "waiting" && @stale
+      @stale = false
+      _ = answer_updater(@folder, "ready", "00000000000000000000000000000000")
+      return true
+    end
+    if status.state == "waiting" && @ready
+      _ = answer_updater(@folder, "ready", status.id)
+      return true
+    end
+    if status.state == "check" && !@verdict.empty?
+      _ = answer_updater(@folder, @verdict, status.id)
+      return true
+    end
+    false
+  end
+
+  def install(path : String) : Nil | ReleaseError
+    body = File.read?(path)
+    return ReleaseError.new("no package") unless body.is_a?(String)
+    @tool = body[5, body.bytesize - 5]
+    @changes << "install #{@tool}"
+    nil
+  end
+
+  def restore(path : String) : Nil | ReleaseError
+    body = File.read?(path)
+    return ReleaseError.new("no package") unless body.is_a?(String)
+    @tool = body[5, body.bytesize - 5]
+    @changes << "restore #{@tool}"
+    nil
+  end
+
+  def component(wanted : Pin, major_locked : Bool) : Component
+    version = "2.0.0"
+    Component.new("tool", version, wanted, pin("1.0.0"), major_locked, @agent_checks,
+      -> : (String | ReleaseError) { @tool },
+      ->(path : String) { install(path) },
+      ->(expected : String) : (Nil | ReleaseError) { @tool == expected ? nil : ReleaseError.new("wrong version") },
+      ->(path : String) { restore(path) })
+  end
+
+  def updater(current : String, components : Array(Component)) : Updater
+    Updater.new(@folder, current, "macos", "arm64", Ed25519.public_key(SEED), FEED,
+      -> : (Nil | ReleaseError) { @exposed.empty? ? nil : ReleaseError.new(@exposed) },
+      ->(url : String, path : String, limit : Int64) { fetch(url, path, limit) },
+      ->(path : String, version : String) : (Nil | ReleaseError) { nil },
+      ->(path : String, args : Array(String)) { start(path) },
+      ->(seconds : Int32) { answer },
+      -> { 1000_i64 },
+      components)
+  end
+
+  # Stands in for running the program at *path*, which holds its version.
+  def start(path : String) : Int32?
+    return nil if @unstartable
+    raw = File.read?(path)
+    version = raw.is_a?(String) ? raw : ""
+    @started << version
+    @crashes ? 134 : run_updater(updater(version, [] of Component))
+  end
+
+  # The feed offers *version*, whose program is its own name.
+  def offer(version : String) : Nil
+    url = asset(version, "good-runner-macos-arm64")
+    @served[FEED] = feed(version, url, version)
+    @served[url] = version
+  end
+
+  # What a run of the installed 1.0.0 program does.
+  def launcher : Int32
+    run_updater(updater("1.0.0", [] of Component))
+  end
+
+  def selected : String
+    raw = File.read?("#{@folder}/selected")
+    raw.is_a?(String) ? raw : ""
+  end
+
+  def run(major_locked : Bool = false) : Int32
+    run_updater(updater("1.0.0", [component(pin("2.0.0"), major_locked)]))
+  end
+
+  def status : String
+    found = read_updater_status(@folder)
+    found.nil? ? "" : found.state
+  end
+
+  def problem : String
+    found = read_updater_status(@folder)
+    found.nil? ? "" : found.error
+  end
+
+  def recorded : String
+    config = read_updater_config(@folder)
+    return "" if config.nil?
+    record = config.components["tool"]?
+    record.nil? ? "" : record.installed
+  end
+end
+
+test "only a newer, correctly signed release of its own asset replaces the updater" do
+  url = asset("1.1.0", "good-runner-macos-arm64")
+  other = asset("1.1.0", "good-runner-linux-x64")
+  forged = feed("1.1.0", url, "new").gsub("1.1.0", "1.2.0")
+  # Feed document, what the asset serves, the named release, whether it is an error.
+  cases = [
+    {feed("0.9.0", asset("0.9.0", "good-runner-macos-arm64"), "new"), "new", "", "quiet"},
+    {feed("0.9.0", asset("0.9.0", "good-runner-macos-arm64"), "new"), "new", "v0.9.0", "refused"},
+    {feed("1.1.0", other, "new"), "new", "", "refused"},
+    {feed("1.1.0", url, "new"), "tampered", "", "refused"},
+    {forged, "new", "", "refused"},
+  ]
+  cases.each do |document, body, release, outcome|
+    computer = Computer.new("updater-refuse")
+    computer.tool = "2.0.0"
+    computer.served[release.empty? ? FEED : "#{RELEASE_BASE}/#{release}/releases.json"] = document
+    computer.served[asset("0.9.0", "good-runner-macos-arm64")] = body
+    computer.served[url] = body
+    computer.served[other] = body
+    computer.served[asset("1.2.0", "good-runner-macos-arm64")] = body
+    code = run_updater(computer.updater("1.0.0", [] of Component), release)
+    assert computer.selected == ""
+    assert code == (outcome == "refused" ? 1 : 0), "#{outcome}: #{computer.problem}"
+    assert computer.status == (outcome == "refused" ? "failed" : "current"), computer.problem
+  end
+end
+
+test "a new version is selected beside the installed one and started by it" do
+  computer = Computer.new("updater-select")
+  computer.offer("1.1.0")
+  assert computer.launcher == 0
+  assert computer.selected == "1.1.0\n\n0\n"
+  assert computer.started.empty?
+
+  assert computer.launcher == 0
+  assert computer.started == ["1.1.0"]
+  assert computer.selected == "1.1.0\n\nok\n"
+
+  # The new version takes the next one itself, and may go back to where it was.
+  computer.offer("1.2.0")
+  assert computer.launcher == 0
+  assert computer.selected == "1.2.0\n1.1.0\n0\n"
+  computer.crashes = true
+  3.times { assert computer.launcher == 134 }
+  assert computer.launcher == 1
+  assert computer.selected == "1.1.0\n\nok\n"
+  assert computer.problem.includes?("restored 1.1.0")
+end
+
+test "a version that never gets through a run is given up for the installed one" do
+  # It dies at once, or it starts and cannot use what it finds.
+  [true, false].each do |dies|
+    computer = Computer.new("updater-self")
+    computer.offer("1.1.0")
+    assert computer.launcher == 0
+    computer.crashes = dies
+    File.delete("#{computer.folder}/config.json") unless dies
+    3.times { assert computer.launcher != 0 }
+    assert computer.started.size == 3
+    assert computer.selected.starts_with?("1.1.0\n")
+    assert computer.launcher == 1
+    assert computer.selected == ""
+    assert computer.problem.includes?("restored 1.0.0")
+
+    computer.configure("", "", 0)
+    assert computer.launcher == 1
+    assert computer.started.size == 3
+    assert computer.selected == ""
+    assert computer.problem.includes?("rolled back")
+  end
+end
+
+test "the installed program still runs when the selection is unusable" do
+  computer = Computer.new("updater-garbled")
+  File.write("#{computer.folder}/selected", "1.1")
+  assert computer.launcher == 0
+  assert computer.started.empty?
+
+  # A proven version that will not start now is fetched again.
+  computer.offer("1.1.0")
+  File.write("#{computer.folder}/selected", "1.1.0\n\nok\n")
+  computer.unstartable = true
+  assert computer.launcher == 0
+  assert computer.selected == "1.1.0\n\n0\n"
+  # An unproven one that will not start has used an attempt.
+  assert computer.launcher == 1
+  assert computer.selected == "1.1.0\n\n1\n"
+end
+
+test "nothing is written where someone other than an administrator could write" do
+  computer = Computer.new("updater-exposed")
+  computer.exposed = "exposed"
+  computer.offer("1.1.0")
+  assert computer.launcher == 1
+  assert Dir.children(computer.folder) == ["config.json"]
+end
+
+test "a download over its limit is refused and leaves nothing" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{listener.local_port}/file"
+  target = "#{make_temp_dir("updater-limit")}/file"
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(listener, workers: 1) { |request| Response.new(200, "0123456789") }
+      0
+    end
+    assert save_url(url, target, 9_i64).is_a?(ReleaseError)
+    assert !File.exists?(target)
+    assert save_url(url, target, 10_i64).nil?
+    assert File.read?(target) == "0123456789"
+    listener.close
+  end
+end
+
+TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+PROGRAM_FILES     = "O:#{TRUSTED_INSTALLER}G:#{TRUSTED_INSTALLER}D:PAI(A;;FA;;;#{TRUSTED_INSTALLER})(A;CIIO;GA;;;#{TRUSTED_INSTALLER})(A;;0x1301bf;;;SY)(A;OICIIO;GA;;;SY)(A;;0x1200a9;;;BU)(A;OICIIO;GXGR;;;BU)(A;OICIIO;GA;;;CO)"
+SYSTEM_DRIVE      = "O:#{TRUSTED_INSTALLER}G:SYD:PAI(A;;LC;;;AU)(A;OICIIO;SDGXGWGR;;;AU)(A;;FA;;;SY)(A;OICIIO;GA;;;BA)(A;;0x1200a9;;;BU)S:(ML;;NW;;;HI)"
+
+test "only folders an ordinary Windows account cannot change pass" do
+  path = "C:\\Program Files\\Good Runner\\updater"
+  good = "#{path}|#{PROGRAM_FILES}\r\nC:\\Program Files|#{PROGRAM_FILES}\r\nC:\\|#{SYSTEM_DRIVE}\r\n"
+  assert unsafe_windows_listing(good, ["#{path}\\stage", path]).nil?
+  # Adding beside a folder is harmless above it, and not in the folder itself.
+  assert unsafe_windows_listing("#{path}|#{SYSTEM_DRIVE}", ["#{path}\\stage", path]) != nil
+  bad = [
+    "O:S-1-5-21-1-2-3-1001G:SYD:(A;;FA;;;SY)",
+    "O:BAG:SYD:(A;;FA;;;SY)(A;OICI;0x1301bf;;;BU)",
+    "O:BAG:SYD:(A;;FA;;;SY)(A;CIOI;GW;;;S-1-5-21-1-2-3-1001)",
+    "O:BAG:SYD:(A;;DC;;;AU)",
+    "O:BAG:SYD:(XA;;FA;;;WD;(Member_of {SID(BA)}))",
+    "O:BAG:SYD:(A;;ZZ;;;BU)",
+    "O:BAG:SYD:NO_ACCESS_CONTROL",
+    "",
+  ]
+  bad.each { |sddl| assert sddl_problem(sddl, 0x500D0156_i64) != nil, sddl }
+  assert sddl_problem("O:BAG:SYD:(D;;FA;;;BU)(A;;0x1200a9;;;BU)", 0x500D0156_i64).nil?
+  assert unsafe_windows_listing("REPARSE #{path}", [path]) != nil
+  assert unsafe_windows_listing("", [path]) != nil
+end
+
+{% if flag?(:win32) %}
+  test "Windows reports Program Files as safe and a user's temp folder as not" do
+    installed = "#{ENV["ProgramFiles"]? || "C:\\Program Files"}\\Good Runner\\updater"
+    assert admin_only(UpdaterLayout.new(installed, "#{installed}\\good-runner.exe", "")).nil?
+    temp = make_temp_dir("updater-acl")
+    assert admin_only(UpdaterLayout.new(temp, "#{temp}\\good-runner.exe", "")).is_a?(ReleaseError)
+  end
+{% end %}
+
+{% unless flag?(:win32) %}
+  test "a folder another account can change, or a link, is refused" do
+    top = make_temp_dir("updater-paths")
+    folder = "#{top}/support/updater"
+    Dir.mkdir_p(folder)
+    File.chmod("#{top}/support", 0o755)
+    File.chmod(folder, 0o755)
+    File.chmod(top, 0o755)
+    me = File.info(top).owner_id
+    assert unsafe_path(folder, me, top).nil?
+    assert unsafe_path("#{folder}/stage", me, top).nil?
+    assert unsafe_path(folder, "#{me}0", top) != nil
+    File.chmod("#{top}/support", 0o775)
+    assert unsafe_path(folder, me, top) != nil
+    File.chmod("#{top}/support", 0o755)
+    File.symlink(folder, "#{top}/linked")
+    assert unsafe_path("#{top}/linked", me, top) != nil
+  end
+{% end %}
+
+{% unless flag?(:win32) %}
+  test "a downloaded updater must run as its version and read the feed" do
+    dir = make_temp_dir("updater-trial")
+    path = "#{dir}/good-runner"
+    File.write(path, "#!/bin/sh\n[ \"$1\" = version ] && echo 'good-runner 1.1.0 (test)' && exit 0\n[ \"$1 $2\" = 'updater probe' ]\n")
+    File.chmod(path, 0o755)
+    assert try_updater(path, "1.1.0").nil?
+    assert try_updater(path, "1.2.0").is_a?(ReleaseError)
+    File.write(path, "#!/bin/sh\n[ \"$1\" = version ] && echo 'good-runner 1.1.0 (test)' && exit 0\nexit 1\n")
+    assert try_updater(path, "1.1.0").is_a?(ReleaseError)
+  end
+{% end %}
+
+test "an update waits for a ready naming it, then installs and records" do
+  computer = Computer.new("updater-wait")
+  computer.ready = false
+  computer.stale = true
+  assert computer.run == 0
+  assert computer.changes.empty?
+  assert computer.status == "current"
+  assert computer.problem.includes?("waiting")
+
+  computer.ready = true
+  assert computer.run == 0
+  assert computer.changes == ["install 2.0.0"]
+  assert computer.status == "done"
+  assert computer.recorded == "2.0.0"
+end
+
+test "a version that fails its check is restored and not tried again" do
+  computer = Computer.new("updater-rollback")
+  computer.verdict = "failed"
+  assert computer.run == 1
+  assert computer.changes == ["install 2.0.0", "restore 1.0.0"]
+  assert computer.status == "failed"
+  assert computer.recorded == "1.0.0"
+
+  computer.verdict = "ok"
+  assert computer.run == 1
+  assert computer.changes.size == 2
+  assert computer.status == "failed"
+  assert computer.problem.includes?("previous version was restored")
+end
+
+test "the donor's word restores nothing the updater checked itself" do
+  computer = Computer.new("updater-advisory")
+  computer.agent_checks = false
+  computer.verdict = "failed"
+  assert computer.run == 0
+  assert computer.changes == ["install 2.0.0"]
+  assert computer.status == "done"
+  assert computer.recorded == "2.0.0"
+  assert computer.problem.includes?("agent reports")
+end
+
+test "a download that does not match its pin installs nothing" do
+  computer = Computer.new("updater-hash")
+  computer.served[package("2.0.0")] = "tampered"
+  assert computer.run == 1
+  assert computer.changes.empty?
+  assert computer.status == "failed"
+  assert computer.problem.includes?("checksum")
+end
+
+test "the pin moves what the updater installed and leaves the donor's newer one" do
+  # Installed, recorded, whether it installs, whether the major version is locked.
+  cases = [
+    {"2.0.0", "", false, false},
+    {"3.0.0", "1.0.0", false, false},
+    {"3.0.0", "3.0.0", true, false},
+    {"1.5.0", "1.0.0", true, false},
+    {"", "", true, false},
+    {"1.0.0", "1.0.0", false, true},
+  ]
+  cases.each do |installed, recorded, moves, locked|
+    computer = Computer.new("updater-pin")
+    computer.tool = installed
+    computer.configure(recorded, "", 0)
+    assert computer.run(locked) == 0
+    assert computer.changes == (moves ? ["install 2.0.0"] : [] of String), "#{installed.inspect} #{recorded.inspect} #{locked}"
+    assert computer.status == (moves ? "done" : "current")
+    assert computer.recorded == (installed == "2.0.0" || moves ? "2.0.0" : recorded)
+  end
+end
+
+test "a run that stopped mid update repeats it, then goes back" do
+  # The receipt may already name the new version.
+  computer = Computer.new("updater-resume")
+  computer.tool = "2.0.0"
+  computer.configure("1.0.0", "2.0.0", 1)
+  assert computer.run == 0
+  assert computer.changes == ["install 2.0.0"]
+
+  # Going back needs the previous package alone.
+  computer = Computer.new("updater-give-up")
+  computer.tool = "2.0.0"
+  computer.configure("1.0.0", "2.0.0", 2)
+  computer.served.delete(package("2.0.0"))
+  assert computer.run == 1
+  assert computer.changes == ["restore 1.0.0"]
+
+  # Without the previous package it stays unfinished, and goes back once it can.
+  computer = Computer.new("updater-no-previous")
+  computer.tool = "2.0.0"
+  computer.configure("1.0.0", "2.0.0", 2)
+  computer.served.delete(package("1.0.0"))
+  assert computer.run == 1
+  assert computer.changes.empty?
+  computer.served[package("1.0.0")] = "tool 1.0.0"
+  assert computer.run == 1
+  assert computer.changes == ["restore 1.0.0"]
+
+  # Installed and unanswered: the next run asks again without reinstalling.
+  computer = Computer.new("updater-check")
+  computer.verdict = ""
+  assert computer.run == 0
+  assert computer.status == "check"
+  computer.verdict = "ok"
+  assert computer.run == 0
+  assert computer.changes == ["install 2.0.0"]
+  assert computer.status == "done"
+end
+
+test "an unfinished update of an earlier pin does not cross a major version" do
+  [true, false].each do |locked|
+    computer = Computer.new("updater-stale")
+    computer.tool = "1.5.0"
+    computer.configure("1.0.0", "1.5.0", 2)
+    assert computer.run(locked) == 0
+    assert computer.changes == (locked ? [] of String : ["install 2.0.0"])
+  end
+end
+
+test "install and uninstall wait their turn and leave the donor one file" do
+  root = make_temp_dir("updater-install")
+  source = "#{root}/source"
+  File.write(source, "agent")
+  layout = UpdaterLayout.new("#{root}/support/updater", "#{root}/helpers/dev.goodrunner.updater", "")
+  granted = [] of String
+  allowed = -> : (Nil | ReleaseError) { nil }
+  refused = -> : (Nil | ReleaseError) { ReleaseError.new("exposed") }
+  quiet = ->(where : UpdaterLayout) : (Nil | ReleaseError) { nil }
+  grant = ->(path : String, donor : String) : (Nil | ReleaseError) {
+    granted << "#{donor} #{path}"
+    nil
+  }
+
+  assert install_updater(layout, source, "0", ["container"], allowed, quiet, grant, quiet).is_a?(ReleaseError)
+  assert install_updater(layout, source, "501", ["container"], refused, quiet, grant, quiet).is_a?(ReleaseError)
+  assert !Dir.exists?("#{root}/support")
+  assert install_updater(layout, source, "501", ["container"], allowed, quiet, grant, quiet).nil?
+  assert File.read?(layout.program) == "agent"
+  assert granted == ["501 #{Path[layout.folder, "ready"]}"]
+  config = read_updater_config(layout.folder)
+  assert !config.nil?
+  if config
+    assert config.donor == "501"
+    assert config.components.has_key?("container")
+  end
+
+  # A run in progress is not written over.
+  File.write(source, "newer agent")
+  File.write("#{layout.folder}/selected", "1.1.0\n\nok\n")
+  running = acquire_agent_lock("#{layout.folder}/lock")
+  assert !running.is_a?(AgentLockError)
+  assert install_updater(layout, source, "501", [] of String, allowed, quiet, grant, quiet).is_a?(ReleaseError)
+  assert uninstall_updater(layout, allowed, quiet).is_a?(ReleaseError)
+  assert File.read?(layout.program) == "agent"
+  assert File.exists?("#{layout.folder}/selected")
+  running.close unless running.is_a?(AgentLockError)
+
+  # Installing again puts the installed program back in charge.
+  assert install_updater(layout, source, "501", [] of String, allowed, quiet, grant, quiet).nil?
+  assert File.read?(layout.program) == "newer agent"
+  assert !File.exists?("#{layout.folder}/selected")
+
+  assert uninstall_updater(layout, refused, quiet).is_a?(ReleaseError)
+  assert File.exists?(layout.program)
+  assert uninstall_updater(layout, allowed, quiet).nil?
+  assert !File.exists?(layout.program)
+  assert !Dir.exists?("#{root}/support")
+end

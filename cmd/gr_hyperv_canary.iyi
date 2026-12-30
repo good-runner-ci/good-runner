@@ -1,18 +1,22 @@
 # Boots the Hyper-V Linux guest through the donor driver, connects the pool of
-# hvsock connections a job uses, and checks reap and destroy. Given a JIT
+# hvsock connections a job uses, and checks reap, destroy and that a killed
+# bridge takes its VM with it. Given a JIT
 # configuration on stdin it runs that one GitHub job through the production
 # egress relay instead. CI only.
 @[Unsafe("copies the guest's greeting bytes into a string")]
 module cmd/gr_hyperv_canary
 
+import std/dir::{Dir}
 import std/env::{ENV}
-import std/process::{Process}
+import std/file::{File}
+import std/process::{ChildProcess, Process, Redirect}
+import std/random::{Random}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
 import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import sandbox/egress::{HostEgress}
-import sandbox/hyperv::{HyperVDriver, run_hyperv_bridge}
+import sandbox/hyperv::{HyperVDriver, hcs_vm_id, hyperv_listing, hyperv_vms, run_hyperv_bridge}
 import wire/lease::{Lease, Limits}
 
 def progress(message : String) : Nil
@@ -110,8 +114,84 @@ def pool_checks(driver : Driver, lease : String) : Int32
       progress("reap did not remove the orphan")
       failures = failures + 1
     end
+    ended = orphan.destroy
+    if ended.is_a?(SandboxError)
+      progress("orphan cleanup failed: #{ended.message}")
+      failures = failures + 1
+    end
   end
   failures
+end
+
+def listed?(state : String, id : String) : Bool
+  vms = hyperv_vms(state)
+  return true if vms.is_a?(SandboxError)
+  vms.any? { |vm| vm[0] == id }
+end
+
+# A bridge that dies without cleaning up, as in a crash, takes its VM with it,
+# and reap removes the files it left.
+def crash_checks(driver : Driver, state : String) : Int32
+  id = hcs_vm_id(Random::Secure.hex(16))
+  directory = "#{state}/vms/#{id}"
+  Dir.mkdir_p(directory)
+  return 1 if File.write?("#{directory}/lease", "canary-crash").is_a?(Error)
+  args = ["hyperv-bridge", state, id, "canary-crash", "2", "2048", "#{state}/crash.sock"]
+  bridge = Process.spawn(Process.executable || "", args: args, input: Redirect::Pipe, output: Redirect::Pipe, error: Redirect::Inherit)
+  unless bridge.is_a?(ChildProcess)
+    progress("the bridge did not spawn")
+    return 1
+  end
+  line = bridge.stdout.read_line
+  unless line.is_a?(String) && line.strip == "ready" && listed?(state, id)
+    progress("the bridge started no VM: #{line.is_a?(String) ? line : "no answer"}")
+    bridge.kill
+    _ = bridge.wait
+    return 1
+  end
+  bridge.kill
+  _ = bridge.wait
+  waited = 0
+  while listed?(state, id) && waited < 60
+    _ = sleep(500)
+    waited = waited + 1
+  end
+  failures = 0
+  if listed?(state, id)
+    progress("a killed bridge left its VM")
+    failures = failures + 1
+  end
+  progress("HCS after the kill: #{hyperv_listing}")
+  progress("the killed VM's files: #{Dir.exists?(directory) ? Dir.children(directory).join(", ") : "none"}")
+  removed = driver.reap([] of String)
+  if removed.is_a?(SandboxError) || Dir.exists?(directory)
+    progress("reap left the killed VM's files: #{removed.is_a?(SandboxError) ? removed.message : directory}")
+    progress("HCS after reap: #{hyperv_listing}")
+    progress("files after reap: #{Dir.exists?(directory) ? Dir.children(directory).join(", ") : "none"}")
+    failures = failures + 1
+  else
+    progress("a killed bridge left no VM and no files")
+  end
+  failures
+end
+
+# No VM and no per-VM file may outlast the canary.
+def leftover_checks(state : String) : Int32
+  vms = hyperv_vms(state)
+  if vms.is_a?(SandboxError)
+    progress("cannot list VMs: #{vms.message}")
+    return 1
+  end
+  unless vms.empty?
+    progress("VMs remain: #{vms.map { |vm| vm[0] }.join(", ")}")
+    return 1
+  end
+  directory = "#{state}/vms"
+  if Dir.exists?(directory) && !Dir.children(directory).empty?
+    progress("VM files remain: #{Dir.children(directory).join(", ")}")
+    return 1
+  end
+  0
 end
 
 def run_job(driver : Driver, lease_id : String, jit : String) : Int32
@@ -160,12 +240,12 @@ def run_job(driver : Driver, lease_id : String, jit : String) : Int32
 end
 
 args = Program.args
-if args.size == 3 && args[0] == "hyperv-bridge"
-  exit run_hyperv_bridge(args[1], args[2])
+if !args.empty? && args[0] == "hyperv-bridge"
+  exit run_hyperv_bridge(args)
 end
 
 state = required("GR_HV_STATE")
-driver = HyperVDriver.new(state, "canary", Process.executable || "")
+driver = HyperVDriver.new(state, "canary canary", Process.executable || "")
 offered = driver.probe
 if offered.is_a?(SandboxError) || !offered.includes?("linux-x64")
   progress("the driver offers no linux-x64: #{offered.is_a?(SandboxError) ? offered.message : "nothing"}")
@@ -173,6 +253,7 @@ if offered.is_a?(SandboxError) || !offered.includes?("linux-x64")
 end
 jit = (ENV["GR_HV_JIT"]? || "").strip
 lease = "canary-#{ENV["GITHUB_RUN_ID"]? || "local"}-#{ENV["GITHUB_RUN_ATTEMPT"]? || "1"}"
-failures = jit.empty? ? pool_checks(driver, lease) : run_job(driver, lease, jit)
+failures = jit.empty? ? pool_checks(driver, lease) + crash_checks(driver, state) : run_job(driver, lease, jit)
+failures = failures + leftover_checks(state)
 progress(failures == 0 ? "Hyper-V canary passed" : "Hyper-V canary failed")
 exit(failures == 0 ? 0 : 1)

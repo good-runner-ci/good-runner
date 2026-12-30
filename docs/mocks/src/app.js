@@ -167,9 +167,9 @@ function landing() {
   <section class="in kinds" id="machines"><h2>What do you have?</h2><div class="g">
       <figure class="ph k1"><img src="${IMG.mini}" alt="A small desktop computer on a workbench"><figcaption><h3>A Mac with Apple silicon</h3><p>Runs Linux jobs, each in its own VM. Needs macOS 26 or later. It can run macOS jobs too, once you have read the Apple licence warning.</p></figcaption></figure>
       <figure class="ph k2"><img src="${IMG.tower}" alt="A tower computer in a garage beside a bicycle wheel"><figcaption><h3>A Linux PC</h3><p>Runs Linux jobs, each in its own VM. Needs KVM, which most recent PCs have.</p></figcaption></figure>
-      <figure class="ph k3"><img src="${IMG.desk}" alt="A gaming computer under a desk"><figcaption><h3>A Windows PC</h3><p>Runs Linux jobs, each in its own VM. Needs Windows Pro or better, with Hyper-V.</p></figcaption></figure>
+      <figure class="ph k3"><img src="${IMG.desk}" alt="A gaming computer under a desk"><figcaption><h3>A Windows PC</h3><p>Runs Linux jobs, each in its own VM. Needs Windows Pro or better; Home is new and untested.</p></figcaption></figure>
       <figure class="ph k4"><img src="${IMG.laptop}" alt="An old laptop on a cardboard box"><figcaption><h3>An old Linux machine without KVM</h3><p>Only without a VM, and only after you accept the bare-metal warning.</p></figcaption></figure>
-    </div><p class="cant">Intel Macs and Windows Home can't take part. good-runner doesn't build for Intel Macs, and Windows Home has no Hyper-V.</p></section>
+    </div><p class="cant">Intel Macs can't take part: good-runner doesn't build for them.</p></section>
   <section class="life"><div class="in"><h2>What happens to one job</h2><ol>
       <li>A workflow asks for a good-runner machine by its label.</li>
       <li>An idle machine checks in and gets a job from the highest repo on its owner's list.</li>
@@ -308,7 +308,7 @@ function donorNotice(repo) {
 const given = (n) => S.runs.filter((r) => r.machine === n && r.reason !== "no_job").reduce((a, r) => a + r.dur, 0) + (S.machines[n] ? jobsOf(S.machines[n]).reduce((a, j) => a + j.mins / 60, 0) : 0);
 function machines() {
   const names = Object.keys(S.machines), add = S.suspended ? "" : `<a class="btn" href="#/machines/add">Add a machine</a>`;
-  if (!names.length) return `${head("You haven't added a machine yet", "Any Apple silicon Mac, Linux PC or Windows Pro PC that sits idle for part of the day will do. Each one gets its own key, limits and hours.", add)}<figure class="ph wide"><img src="${IMG.desk}" alt="A computer switched off under a desk"></figure>`;
+  if (!names.length) return `${head("You haven't added a machine yet", "Any Apple silicon Mac, Linux PC or Windows PC that sits idle for part of the day will do. Each one gets its own key, limits and hours.", add)}<figure class="ph wide"><img src="${IMG.desk}" alt="A computer switched off under a desk"></figure>`;
   const groups = [["Needs you", (k) => k === "stop" || k === "ask"], ["Taking jobs", (k) => k === "run" || k === "idle"], ["Not taking jobs", (k) => k === "off"]];
   const up = names.filter((n) => live(S.machines[n])).length;
   return `${head(S.suspended ? "Your machines are stopped" : up ? `${up} of ${plural(names.length, "machine")} taking jobs` : "None of your machines is taking jobs", "", add)}

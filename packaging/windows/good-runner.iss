@@ -25,7 +25,7 @@ Compression=lzma2
 WizardStyle=modern
 
 [Tasks]
-Name: "baremetal"; Description: "Also run jobs without a sandbox, directly on this PC (they can read and change your files)"; GroupDescription: "By default, jobs run in Windows containers and Hyper-V virtual machines."; Flags: unchecked
+Name: "baremetal"; Description: "Also run jobs without a sandbox, directly on this PC (they can read and change your files)"; GroupDescription: "By default, jobs run in virtual machines and, except on Windows Home, Windows containers."; Flags: unchecked
 
 [Files]
 Source: "{#Release}\good-runner.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -52,7 +52,7 @@ Filename: "{localappdata}\good-runner\bin\good-runner.exe"; Parameters: "setup";
 Filename: "{app}\good-runner-app.exe"; Flags: nowait runasoriginaluser
 
 [Registry]
-; Turning Hyper-V on needs a restart; the connect page then opens at next sign-in.
+; Turning virtualization on needs a restart; the connect page then opens at next sign-in.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\RunOnce"; ValueType: string; ValueName: "GoodRunnerSetup"; ValueData: """{localappdata}\good-runner\bin\good-runner.exe"" setup"; Flags: uninsdeletevalue; Check: NeedRestart
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "GoodRunnerApp"; ValueData: """{app}\good-runner-app.exe"""; Flags: uninsdeletevalue
 
@@ -66,23 +66,6 @@ Type: filesandordirs; Name: "{app}\git"
 var
   RestartRequired: Boolean;
   Download: TDownloadWizardPage;
-
-function IsHomeEdition: Boolean;
-var
-  Edition: String;
-begin
-  Result := RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'EditionID', Edition)
-    and (Pos('Core', Edition) = 1);
-end;
-
-function InitializeSetup: Boolean;
-begin
-  Result := True;
-  if IsHomeEdition then
-    Result := SuppressibleMsgBox('This PC runs Windows Home, which cannot run jobs in a sandbox.' + #13#10 +
-      'Good Runner would only take jobs if you also allow them without a sandbox.' + #13#10#13#10 +
-      'Continue?', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDYES) = IDYES;
-end;
 
 procedure InitializeWizard;
 begin

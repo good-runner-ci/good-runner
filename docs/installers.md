@@ -23,12 +23,12 @@ Names carry no version so `releases/latest/download/<name>` always works.
 
 | | macOS | Windows | Linux |
 |---|---|---|---|
-| Linux jobs | Apple `container` 1.8.0 package, embedded | Hyper-V feature, guest disk | x64 and arm64: Firecracker and jailer, embedded; `curl iproute2 e2fsprogs` as package dependencies. KVM is required |
+| Linux jobs | Apple `container` 1.8.0 package, embedded | Virtual Machine Platform (Hyper-V on Server), guest disk and kernel | x64 and arm64: Firecracker and jailer, embedded; `curl iproute2 e2fsprogs` as package dependencies. KVM is required |
 | Native jobs | Node 24 beside the engine | Node 24 and Git for Windows (downloaded, checksum pinned) | Node 24 beside the engine |
-| Extra | macOS VM setup if ticked | Docker Engine for Windows container jobs with Hyper-V isolation, unless Docker is already there | |
+| Extra | macOS VM setup if ticked | Except on Home: Hyper-V, and Docker Engine for Windows container jobs unless Docker is already there | |
 | Remove | Uninstall Good Runner in Applications | Windows Settings, Apps | the software centre or `apt remove` |
 
-Windows Home has no Hyper-V, so it can only run jobs without a sandbox. The installer says that before installing.
+Windows Home support is new and not yet tried on a Home PC; it would run Linux jobs only. The installer adds the account to Hyper-V Administrators, whose members can manage any virtual machine on the PC; on Windows that is close to administrator access, and the job itself runs inside the VM, not as that account.
 
 Docker Engine and containerd drive Windows containers through the same Windows Host Compute Service, so switching to containerd would not make jobs faster. The overhead worth avoiding is Docker Desktop, which the installer never brings.
 
@@ -97,6 +97,7 @@ Installed agents build these URLs themselves, so renaming or removing one strand
 | `gr-app-<p>.tar.gz` and `.update.json` | Menu app. macOS: `Good Runner.app/`; Linux: `good-runner-app`, `good-runner.png`; Windows: `good-runner-app.exe`, `good-runner.ico` |
 | `images.manifest`, `images.manifest.sig` | Signed image references |
 | `macos-recipe.json`, `gr-vz-macos-arm64`, `macos-tools.img` | macOS jobs |
+| `linux-x64-hyperv.vhdx.gz`, `linux-x64-hyperv-kernel` | Linux guest on Windows; the manifest names both digests |
 | `releases.json` | The feed |
 
 ## Release
