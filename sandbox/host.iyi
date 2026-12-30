@@ -52,7 +52,9 @@ pub class HostDriver
   @root : String
   @engine : String
 
-  def initialize(@engine : String, @root : String)
+  # *root* holds each engine's record and socket; *work_root*, which may be on
+  # another drive, is for the jobs' work and tools.
+  def initialize(@engine : String, @root : String, @work_root : String)
   end
 end
 

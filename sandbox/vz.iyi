@@ -129,7 +129,9 @@ pub def vz_has_room?(df_output : String, growth_mb : Int32) : Bool
 end
 
 pub struct VzDriver
-  def initialize(@helper : String, @recipe : String, @tools : String, @state : String, @growth_mb : Int32 = 20480)
+  # *state* holds the images and running VMs and may be on another drive; *lock*,
+  # which serialises VM admission, stays on this one.
+  def initialize(@helper : String, @recipe : String, @tools : String, @state : String, @lock : String, @growth_mb : Int32 = 20480)
   end
 
   def base_dir : String | SandboxError

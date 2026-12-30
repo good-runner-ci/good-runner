@@ -1,0 +1,8 @@
+# `good-runner firecracker-storage`: an administrator chooses the drive the root
+# helper keeps microVM disks on. Not built yet: the disks stay where they are.
+module sandbox/fcstorage
+
+pub def run_firecracker_storage(args : Array(String)) : Int32
+  STDERR.puts "choosing where microVM disks are kept is not supported yet"
+  2
+end

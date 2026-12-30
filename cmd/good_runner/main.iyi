@@ -21,7 +21,8 @@ import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
 import agent/policy::{valid_policy}
 import agent/setup::{bare_metal_allowed?, connect_page, open_in_browser, write_bare_metal}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateError, StateStore}
-import agent/status::{ConnectInfo, remove_connect_info, write_connect_info}
+import agent/status::{ConnectInfo, read_sync_status, remove_connect_info, write_connect_info}
+import agent/storage::{ProbeFailure, ProbeKind, Storage, StorageConfig, StorageRequest, StorageTools, Volume, command_probe, erase_storage, host_work_root, hyperv_data_dir, local_volume, make_storage_dir, read_storage_config, storage_drivers, storage_request_text, parse_storage_request, storage_root_problem, storage_vm_targets, vz_data_dir, write_storage_request}
 import agent/system_update::{host_system_update}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import agent/update::{RELEASE_BASE, ReleaseError, fetch_release_artifact, fetch_release_metadata, note_agent_start, release_public_key, stage_macos_bundle, verify_macos_bundle}
@@ -32,13 +33,15 @@ import sandbox/applecontainer::{AppleContainerDriver}
 import sandbox/driver::{SandboxError}
 import sandbox/egress::{HostEgress}
 import sandbox/fchelper::{FC_GUEST_DIR, FC_HELPER_SOCKET, FC_JAIL_DIR, FC_LIB_DIR, FcHelperDriver, expected_guest, helper_tools, helper_update, helper_version, pull_linux_guest, run_firecracker_helper}
+import sandbox/fcstorage::{run_firecracker_storage}
 import sandbox/firecracker::{FirecrackerDriver}
-import sandbox/hyperv::{HyperVDriver, hyperv_expected_guest, hyperv_host_ready, pull_hyperv_image, run_hyperv_bridge}
+import sandbox/hyperv::{HyperVDriver, hyperv_expected_guest, hyperv_host_ready, hyperv_installed, pull_hyperv_image, run_hyperv_bridge}
 import sandbox/host::{HostDriver}
 import sandbox/vz::{VzDriver}
 import sandbox/wincontainer::{WinContainerDriver, run_wincontainer_bridge}
 import agent/image::{ImageError, validate_approved_image}
 import wire/sign::{fingerprint_groups}
+import wire/sync::{Offer}
 
 DEFAULT_COORDINATOR_URL = "https://goodrunner.dev"
 
@@ -83,6 +86,11 @@ def main : Int32
     cmd_status(args)
   when "policy"
     cmd_policy(args)
+  when "storage"
+    cmd_storage(args)
+  when "firecracker-storage"
+    # Run as root through pkexec, to choose the drive the helper keeps VMs on.
+    run_firecracker_storage(args)
   when "updater"
     cmd_updater(args)
   when "macos"
@@ -384,16 +392,21 @@ private def cmd_run(args : Array(String)) : Int32
   # A new release names a new Linux guest; fetch it before offering Linux work.
   refreshed = refresh_linux_guest(state_path)
   print_err("linux guest not updated: #{refreshed.message}") if refreshed.is_a?(SandboxError)
-  refreshed = refresh_hyperv_image
-  print_err("Hyper-V guest not updated: #{refreshed.message}") if refreshed.is_a?(SandboxError)
+  state_dir = Path[state_path].parent.to_s
+  storage = open_storage(state_dir)
+  # Nothing is fetched for a drive that is away.
+  unless storage.lost?
+    refreshed = refresh_hyperv_image(state_dir)
+    print_err("Hyper-V guest not updated: #{refreshed.message}") if refreshed.is_a?(SandboxError)
+  end
 
   donor_path = ENV["PATH"]? || ""
   add_bundled_tools_to_path(donor_path)
   refresh_windows_image
   # The agent reads the donor's recorded choice again on every sync.
-  drivers = build_drivers(allow_bare_metal || bare_metal_allowed?(state_path))
+  drivers = build_drivers(allow_bare_metal || bare_metal_allowed?(state_path), state_dir)
   cfg = AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms, allow_bare_metal: allow_bare_metal)
-  agent = RunnerAgent.new(store, drivers, cfg, HostEgress.new, host_system_update)
+  agent = RunnerAgent.new(store, drivers, cfg, HostEgress.new, host_system_update, storage)
   stop_ch = Channel(Bool).new(1)
 
   group do |g|
@@ -411,7 +424,7 @@ private def cmd_run(args : Array(String)) : Int32
       helper = helper_steps(state_path)
       # Once before any job, so the helper is not replaced under one.
       converge(helper, report, ->(seconds : Int32) { false })
-      steps = helper.concat(component_steps(bin, donor_path))
+      steps = helper.concat(component_steps(bin, donor_path, storage, state_path))
       g.spawn(unit: :same) do
         converge(steps, report, ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) })
         0
@@ -421,7 +434,7 @@ private def cmd_run(args : Array(String)) : Int32
     res = agent.run(stop_ch)
     g.cancel_children
     if res.is_a?(AgentError)
-      if res.kind == AgentErrorKind::Updated
+      if res.kind == AgentErrorKind::Updated || res.kind == AgentErrorKind::Restart
         puts res.message
       else
         print_err("agent stopped: #{res.message}")
@@ -471,7 +484,7 @@ private def helper_step(state_dir : String) : Unfinished?
 end
 
 # Everything else an installer may have left beside the agent.
-private def component_steps(bin : String, donor_path : String) : Array(Proc(Unfinished?))
+private def component_steps(bin : String, donor_path : String, storage : Storage, state_path : String) : Array(Proc(Unfinished?))
   steps = [] of Proc(Unfinished?)
   steps << -> : Unfinished? { app_step(bin) }
   steps << -> : Unfinished? { converge_node(bin, host_os, node_pin(host_os, host_arch), ->(url : String) { download(url) }) }
@@ -484,7 +497,7 @@ private def component_steps(bin : String, donor_path : String) : Array(Proc(Unfi
   {% end %}
   # Last: building a VM base takes hours.
   {% if flag?(:darwin) && flag?(:aarch64) %}
-    steps << -> : Unfinished? { macos_base_step(bin) }
+    steps << -> : Unfinished? { macos_base_step(bin, storage, state_path) }
   {% end %}
   steps
 end
@@ -626,8 +639,9 @@ private def cmd_reap(args : Array(String)) : Int32
   end
   allow_bare_metal = true if bare_metal_allowed?(state_path)
 
-  drivers = build_drivers(allow_bare_metal)
-  agent = RunnerAgent.new(store, drivers)
+  state_dir = Path[state_path].parent.to_s
+  drivers = build_drivers(allow_bare_metal, state_dir)
+  agent = RunnerAgent.new(store, drivers, storage: open_storage(state_dir))
   rec = agent.startup_recover
   case rec
   in AgentError
@@ -668,8 +682,16 @@ private def cmd_status(args : Array(String)) : Int32
   fp_str = fp.is_a?(String) ? fp : "invalid"
 
   allow_bare_metal = true if bare_metal_allowed?(state_path)
-  drivers = build_drivers(allow_bare_metal)
-  offers = drivers.probe_offers
+  state_dir = Path[state_path].parent.to_s
+  config = read_storage_config(state_dir)
+  # Only the agent looks at a chosen drive, so no second program asks macOS for
+  # it: what it last offered stands.
+  offers = if config.is_a?(StorageConfig) && !config.external?
+             build_drivers(allow_bare_metal, state_dir).probe_offers
+           else
+             last = read_sync_status(state_dir)
+             last ? last.offers : [] of Offer
+           end
 
   puts "machine_id: #{store.machine_id.empty? ? "(not enrolled)" : store.machine_id}"
   puts "not connected: this computer was removed from your account" if store.state.removed == REMOVED_BY_ACCOUNT
@@ -685,8 +707,192 @@ private def cmd_status(args : Array(String)) : Int32
   0
 end
 
-private def macos_state_dir : String
-  Path[Path[StateStore.default_path].parent, "vz"].to_s
+# Where job data is while no drive was chosen.
+private def data_home : String
+  Path[StateStore.default_path].parent.to_s
+end
+
+private def command_state_path : String
+  ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+end
+
+private def vz_growth_mb : Int32
+  raw = ENV["GOOD_RUNNER_VZ_GROWTH_MB"]?
+  raw ? (parse_positive_int(raw) || 0) : 20480
+end
+
+# *bundle* is the verified release folder; *state_dir* holds storage.json.
+private def vz_driver(bundle : String, state_dir : String, data : String) : VzDriver
+  VzDriver.new(Path[bundle, "gr-vz"].to_s, Path[bundle, "macos-recipe.json"].to_s, Path[bundle, "macos-tools.img"].to_s,
+    data, Path[state_dir, "vz-admission.lock"].to_s, vz_growth_mb)
+end
+
+private def macos_image_name(recipe : String) : String
+  "goodrunner.dev/macos-arm64@sha256:#{SHA256.hexdigest(recipe)}"
+end
+
+# macOS answers through the signed helper; elsewhere this program answers.
+private def storage_probe : Proc(String, Int32, Volume | ProbeFailure)
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    bundle = verify_macos_install(agent_directory)
+    return command_probe(Path[bundle, "gr-vz"].to_s, ["volume"]) if bundle.is_a?(String)
+  {% end %}
+  {% if flag?(:darwin) %}
+    ->(path : String, seconds : Int32) : Volume | ProbeFailure { ProbeFailure.new(ProbeKind::Failed, "this release's macOS VM helper is not installed") }
+  {% else %}
+    command_probe(Process.executable || "good-runner", ["storage", "volume"])
+  {% end %}
+end
+
+# A move to or from a drive fetches the signed guest again where VMs run.
+private def fetch_moved_guest(root : String, old : String) : String?
+  {% if flag?(:win32) %}
+    return nil unless File.exists?("#{old}/hyperv/installed") || hyperv_host_ready
+    failed = pull_hyperv_image_now("#{root}/hyperv")
+    return failed.message if failed.is_a?(SandboxError)
+  {% end %}
+  nil
+end
+
+# What is wrong with the images under *root* that were under *old*, or nil.
+private def verify_moved(state_dir : String, root : String, old : String) : String?
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    bundle = verify_macos_install(agent_directory)
+    return bundle.message if bundle.is_a?(ReleaseError)
+    recipe = File.read?(Path[bundle, "macos-recipe.json"].to_s)
+    return "cannot read the macOS recipe" unless recipe.is_a?(String)
+    driver = vz_driver(bundle, state_dir, "#{root}/vz")
+    base = driver.base_dir
+    return base.message if base.is_a?(SandboxError)
+    unless Dir.exists?(base)
+      return Dir.exists?("#{old}/vz/base/#{Path[base].basename}") ? "the macOS image is missing" : nil
+    end
+    checked = driver.verify(macos_image_name(recipe), base)
+    return checked.message if checked.is_a?(SandboxError)
+  {% end %}
+  {% if flag?(:win32) %}
+    if File.exists?("#{old}/hyperv/installed") && hyperv_installed("#{root}/hyperv").empty?
+      return "the Linux guest is not installed there"
+    end
+  {% end %}
+  nil
+end
+
+private def move_blocked : String?
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    return "The macOS image is being built. Choose again when it is done." if base_build_running?
+  {% end %}
+  nil
+end
+
+# Where the donor keeps job data, looked at once.
+private def open_storage(state_dir : String) : Storage
+  tools = StorageTools.new(storage_probe,
+    fetch: ->(root : String, old : String) : String? { fetch_moved_guest(root, old) },
+    verify: ->(root : String, old : String) : String? { verify_moved(state_dir, root, old) },
+    busy: -> : String? { move_blocked })
+  storage = Storage.new(state_dir, host_os, storage_drivers(host_os), storage_vm_targets(host_os, host_arch), tools, data_home)
+  storage.start
+  storage
+end
+
+private def ask_storage(state_dir : String, request : StorageRequest) : Int32
+  Dir.mkdir_p(state_dir)
+  wrote = write_storage_request(state_dir, request)
+  if wrote.is_a?(IOError)
+    print_err("cannot ask Good Runner: #{wrote.message}")
+    return 1
+  end
+  puts "Asked Good Runner. Nothing moves until no job is running: good-runner storage status"
+  0
+end
+
+private def storage_usage : Int32
+  print_err("usage: good-runner storage [status|set FOLDER|builtin|abandon --yes|erase]")
+  2
+end
+
+private def print_storage(state_dir : String) : Int32
+  config = read_storage_config(state_dir)
+  if config.is_a?(String)
+    print_err(config)
+    return 1
+  end
+  last = read_sync_status(state_dir)
+  status = last ? last.storage : nil
+  state = status ? status.state : (config.external? ? "unknown" : "builtin")
+  puts "Job data: #{config.external? ? config.path : "on this computer's own disk"}"
+  puts "state: #{state}"
+  if status
+    puts "size: #{status.bytes // 1073741824_i64} GB"
+    puts status.detail unless status.detail.empty?
+    puts "waiting: #{status.waiting.join(", ")}" unless status.waiting.empty?
+  end
+  sent = storage_request_text(state_dir)
+  if sent
+    if request = parse_storage_request(sent)
+      puts "asked for: #{request.action} #{request.folder}".strip
+    end
+  end
+  0
+end
+
+private def cmd_storage(args : Array(String)) : Int32
+  state_dir = Path[command_state_path].parent.to_s
+  action = args.size > 1 ? args[1] : "status"
+  case action
+  when "status"
+    return storage_usage if args.size > 2
+    print_storage(state_dir)
+  when "set"
+    return storage_usage unless args.size == 3 && !args[2].empty?
+    folder = File.expand_path(args[2])
+    code = ask_storage(state_dir, StorageRequest.new("set", folder))
+    {% if flag?(:linux) %}
+      if code == 0 && File.exists?(FC_HELPER_SOCKET)
+        puts "To keep microVM disks there too, an administrator runs:"
+        puts "pkexec /usr/local/lib/good-runner/good-runner firecracker-storage set '#{folder}'"
+      end
+    {% end %}
+    code
+  when "builtin"
+    return storage_usage unless args.size == 2
+    ask_storage(state_dir, StorageRequest.new("builtin"))
+  when "abandon"
+    unless args.size == 3 && args[2] == "--yes"
+      print_err("this gives up the job data on the drive; to go ahead: good-runner storage abandon --yes")
+      return 2
+    end
+    ask_storage(state_dir, StorageRequest.new("abandon"))
+  when "erase"
+    # For the uninstaller: the agent is stopped, so nothing is using the data.
+    return storage_usage unless args.size == 2
+    lock = acquire_agent_lock(host_lock_path)
+    if lock.is_a?(AgentLockError)
+      print_err("stop Good Runner first: #{lock.message}")
+      return 1
+    end
+    defer lock.close
+    lines = erase_storage(state_dir, host_os)
+    if lines.is_a?(String)
+      print_err(lines)
+      return 1
+    end
+    lines.each { |line| puts line }
+    0
+  when "volume"
+    # Started by the agent to look at a drive; not for direct use.
+    return storage_usage unless args.size == 4 && args[2] == "--path"
+    volume = local_volume(host_os, args[3])
+    if volume.is_a?(ProbeFailure)
+      print_err(volume.message)
+      return 1
+    end
+    puts volume.to_json
+    0
+  else
+    storage_usage
+  end
 end
 
 private def verify_macos_install(bin : String) : String | ReleaseError
@@ -695,8 +901,11 @@ private def verify_macos_install(bin : String) : String | ReleaseError
   stage_macos_bundle(key, bin)
 end
 
-# A release naming a new macOS base rebuilds it where one was built before.
-private def macos_base_step(bin : String) : Unfinished?
+# A release naming a new macOS base rebuilds it where one was built before, as
+# does giving up the drive that held it.
+private def macos_base_step(bin : String, storage : Storage, state_path : String) : Unfinished?
+  # Looked at again later: the drive is away or the data is on the move.
+  return Unfinished.new("") if storage.lost? || storage.holding_jobs? || storage.moving?
   recipe = File.read?(Path[bin, "macos-recipe.json"].to_s)
   return nil unless recipe.is_a?(String)
   parsed = JSON.parse?(recipe)
@@ -707,12 +916,17 @@ private def macos_base_step(bin : String) : Unfinished?
   base_key = key ? key.as_s? : nil
   xcode_build = xcode ? xcode.as_s? : nil
   return nil if base_key.nil? || xcode_build.nil? || base_key.empty? || base_key.includes?("/")
-  image = "goodrunner.dev/macos-arm64@sha256:#{SHA256.hexdigest(recipe)}"
-  converge_macos_base(Path[macos_state_dir, "base"].to_s, base_key, xcode_build,
+  image = macos_image_name(recipe)
+  state_dir = Path[state_path].parent.to_s
+  rebuild = storage.rebuild_macos?
+  left = converge_macos_base(Path[vz_data_dir(state_dir, data_home), "base"].to_s, base_key, xcode_build,
     -> { installed_xcode_build },
     -> { base_build_running? },
-    -> { run_macos_setup(bin) },
-    -> { verify_macos_base(bin, image) })
+    -> { run_macos_setup(bin, state_path) },
+    -> { verify_macos_base(bin, image, state_dir) },
+    rebuild)
+  storage.rebuilt_macos if rebuild && left.nil?
+  left
 end
 
 private def installed_xcode_build : String
@@ -726,18 +940,19 @@ private def base_build_running? : Bool
   !result.is_a?(ProcessResult) || result.success?
 end
 
-private def run_macos_setup(bin : String) : Bool
-  child = Process.spawn(Path[bin, "good-runner"].to_s, args: ["macos", "setup"], input: Redirect::Null, output: Redirect::Inherit, error: Redirect::Inherit)
+private def run_macos_setup(bin : String, state_path : String) : Bool
+  # A child of the agent, so macOS knows it as the agent when it opens a drive.
+  child = Process.spawn(Path[bin, "good-runner"].to_s, args: ["macos", "setup", "--agent", "--state", state_path], input: Redirect::Null, output: Redirect::Inherit, error: Redirect::Inherit)
   return false unless child.is_a?(ChildProcess)
   status = child.wait
   status.is_a?(ProcessStatus) && status.success?
 end
 
 # What is wrong with the base this release names, or nil.
-private def verify_macos_base(bin : String, image : String) : String?
+private def verify_macos_base(bin : String, image : String, state_dir : String) : String?
   bundle = verify_macos_install(bin)
   return bundle.message if bundle.is_a?(ReleaseError)
-  driver = VzDriver.new(Path[bundle, "gr-vz"].to_s, Path[bundle, "macos-recipe.json"].to_s, Path[bundle, "macos-tools.img"].to_s, macos_state_dir)
+  driver = vz_driver(bundle, state_dir, vz_data_dir(state_dir, data_home))
   base = driver.base_dir
   return base.message if base.is_a?(SandboxError)
   checked = driver.verify(image, base)
@@ -749,7 +964,9 @@ private def cmd_macos(args : Array(String)) : Int32
     print_err("macOS VM setup requires Apple Silicon macOS")
     return 1
   {% else %}
-    unless args.size == 2 && (args[1] == "setup" || args[1] == "verify")
+    # The agent's own build passes --agent and its state file.
+    by_agent = args.size == 5 && args[1] == "setup" && args[2] == "--agent" && args[3] == "--state"
+    unless by_agent || (args.size == 2 && (args[1] == "setup" || args[1] == "verify"))
       print_err("usage: good-runner macos <setup|verify>")
       return 2
     end
@@ -780,18 +997,40 @@ private def cmd_macos(args : Array(String)) : Int32
     helper = Path[checked, "gr-vz"].to_s
     recipe = Path[checked, "macos-recipe.json"].to_s
     tools = Path[checked, "macos-tools.img"].to_s
-    state = macos_state_dir
-    driver = VzDriver.new(helper, recipe, tools, state)
+    state_dir = Path[by_agent ? args[4] : command_state_path].parent.to_s
+    config = read_storage_config(state_dir)
+    if config.is_a?(String)
+      print_err(config)
+      return 1
+    end
+    # On a chosen drive only the agent builds, so macOS asks about one program.
+    return ask_storage(state_dir, StorageRequest.new("rebuild")) if config.external? && !by_agent
+    driver = vz_driver(checked, state_dir, vz_data_dir(state_dir, data_home))
     base = driver.base_dir
     if base.is_a?(SandboxError)
       print_err(base.message)
       return 1
     end
+    if config.external?
+      if problem = storage_root_problem(config.path, config.id)
+        print_err("the drive is not usable: #{problem}")
+        return 1
+      end
+    end
     if Dir.exists?(base)
       puts "macOS base already installed: #{base}"
       return 0
     end
-    Dir.mkdir_p(Path[base].parent.to_s)
+    if config.external?
+      # One level at a time, under a root that is there.
+      failed = make_storage_dir("#{config.path}/vz") || make_storage_dir("#{config.path}/vz/base")
+      if failed
+        print_err(failed)
+        return 1
+      end
+    else
+      Dir.mkdir_p(Path[base].parent.to_s)
+    end
     key = release_public_key
     if key.is_a?(ReleaseError)
       print_err("macOS release verification failed: #{key.message}")
@@ -892,24 +1131,25 @@ private def refresh_linux_guest(state_path : String) : Nil | SandboxError
 end
 
 private def hyperv_state_dir : String
-  Path[Path[StateStore.default_path].parent, "hyperv"].to_s
+  Path[data_home, "hyperv"].to_s
 end
 
 # Does nothing on a PC that cannot run VMs. Turning the feature on needs a
 # restart, so the first run afterwards is what fetches the guest.
-private def refresh_hyperv_image : Nil | SandboxError
+private def refresh_hyperv_image(state_dir : String) : Nil | SandboxError
   {% if flag?(:win32) %}
-    return nil unless File.exists?("#{hyperv_state_dir}/installed") || hyperv_host_ready
-    pull_hyperv_image_now
+    data = hyperv_data_dir(state_dir, data_home)
+    return nil unless File.exists?("#{data}/installed") || hyperv_host_ready
+    pull_hyperv_image_now(data)
   {% else %}
     nil
   {% end %}
 end
 
-private def pull_hyperv_image_now : Nil | SandboxError
+private def pull_hyperv_image_now(data : String) : Nil | SandboxError
   key = release_public_key
   return SandboxError.new(key.message) if key.is_a?(ReleaseError)
-  pull_hyperv_image(key, agent_directory, "#{RELEASE_BASE}/v#{AGENT_VERSION}", hyperv_state_dir)
+  pull_hyperv_image(key, agent_directory, "#{RELEASE_BASE}/v#{AGENT_VERSION}", data)
 end
 
 private def cmd_hyperv_image(args : Array(String)) : Int32
@@ -918,7 +1158,19 @@ private def cmd_hyperv_image(args : Array(String)) : Int32
     return 2
   end
   {% if flag?(:win32) %}
-    failed = pull_hyperv_image_now
+    state_dir = Path[command_state_path].parent.to_s
+    config = read_storage_config(state_dir)
+    if config.is_a?(String)
+      print_err(config)
+      return 1
+    end
+    if config.external?
+      if problem = storage_root_problem(config.path, config.id)
+        print_err("the drive is not usable: #{problem}")
+        return 1
+      end
+    end
+    failed = pull_hyperv_image_now(hyperv_data_dir(state_dir, data_home))
     if failed.is_a?(SandboxError)
       print_err(failed.message)
       return 1
@@ -986,7 +1238,7 @@ private def cmd_firecracker_helper(args : Array(String)) : Int32
 end
 
 # Only cmd/* wires concrete sandbox drivers together (section 4.1).
-private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
+private def build_drivers(allow_bare_metal : Bool, state_dir : String) : DriverRegistry
   registry = DriverRegistry.new
   registry.register_with_policy(AppleContainerDriver.new)
   executable = Process.executable || ""
@@ -994,10 +1246,7 @@ private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
     bin = Path[executable].parent.to_s
     verified = verify_macos_install(bin)
     if verified.is_a?(String)
-      raw_growth = ENV["GOOD_RUNNER_VZ_GROWTH_MB"]?
-      growth = raw_growth ? (parse_positive_int(raw_growth) || 0) : 20480
-      driver = VzDriver.new(Path[verified, "gr-vz"].to_s, Path[verified, "macos-recipe.json"].to_s, Path[verified, "macos-tools.img"].to_s, macos_state_dir, growth)
-      registry.register_with_policy(driver)
+      registry.register_with_policy(vz_driver(verified, state_dir, vz_data_dir(state_dir, data_home)))
     end
   {% end %}
   {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
@@ -1006,15 +1255,15 @@ private def build_drivers(allow_bare_metal : Bool) : DriverRegistry
     registry.register_with_policy(FcHelperDriver.new(FC_HELPER_SOCKET, expected))
   {% end %}
   {% if flag?(:win32) %}
-    state_dir = Path[Path[StateStore.default_path].parent, "wincontainer"].to_s
-    registry.register_with_policy(WinContainerDriver.new(executable, state_dir, windows_job_image(executable)))
+    containers = Path[data_home, "wincontainer"].to_s
+    registry.register_with_policy(WinContainerDriver.new(executable, containers, windows_job_image(executable)))
     manifest = File.read?(Path[agent_directory, "images.manifest"].to_s)
-    registry.register_with_policy(HyperVDriver.new(hyperv_state_dir, manifest.is_a?(String) ? hyperv_expected_guest(manifest) : "", executable))
+    registry.register_with_policy(HyperVDriver.new(hyperv_state_dir, hyperv_data_dir(state_dir, data_home), manifest.is_a?(String) ? hyperv_expected_guest(manifest) : "", executable))
   {% end %}
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
   engine_path = ENV["GOOD_RUNNER_ENGINE"]? || Path[Path[executable].parent, engine_name].to_s
-  root = Path[Path[StateStore.default_path].parent, "host"].to_s
-  registry.register_with_policy(HostDriver.new(engine_path, root), allow_bare_metal)
+  records = Path[data_home, "host"].to_s
+  registry.register_with_policy(HostDriver.new(engine_path, records, host_work_root(state_dir, data_home, host_os)), allow_bare_metal)
   registry
 end
 
@@ -1127,7 +1376,8 @@ private def updater_usage : Int32
 end
 
 private def print_usage : Nil
-  puts "usage: good-runner <setup|enrol|disconnect|run|reap|status|policy|bare-metal|app|macos|linux-image|hyperv-image|windows-image|updater|version> [options]"
+  puts "usage: good-runner <setup|enrol|disconnect|run|reap|status|policy|bare-metal|storage|app|macos|linux-image|hyperv-image|windows-image|updater|version> [options]"
+  puts "storage: keep job data on another drive (set FOLDER), move it back (builtin), or show where it is"
   puts "setup: connect this computer from your browser; --relink to connect it again with a new key"
   puts "disconnect: remove this computer from your account"
   puts "bare-metal: on or off, whether jobs may run without a sandbox"

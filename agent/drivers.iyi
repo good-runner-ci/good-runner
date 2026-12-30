@@ -66,7 +66,9 @@ pub class DriverRegistry
     end
   end
 
-  def probe_offers(unavailable : Array(String) = [] of String) : Array(Offer)
+  # *unavailable* drivers are not asked. *no_bare_metal* lists the "os-arch"
+  # whose jobs must not be offered without a sandbox now.
+  def probe_offers(unavailable : Array(String) = [] of String, no_bare_metal : Array(String) = [] of String) : Array(Offer)
     offers = [] of Offer
     seen = {} of String => Bool
     @entries.each do |entry|
@@ -80,6 +82,7 @@ pub class DriverRegistry
         os_val = OS.parse?(parts[0])
         arch_val = Arch.parse?(parts[1])
         next if os_val.nil? || arch_val.nil?
+        next if entry.isolation == ISOLATION_HOST && no_bare_metal.includes?(cap)
         key = "#{parts[0]}|#{parts[1]}|#{entry.isolation}|#{entry.driver.name}"
         next if seen.has_key?(key)
         seen[key] = true
@@ -89,12 +92,13 @@ pub class DriverRegistry
     offers
   end
 
-  def select_driver(lease : Lease, unavailable : Array(String) = [] of String) : Driver | DriverPolicyError
+  def select_driver(lease : Lease, unavailable : Array(String) = [] of String, no_bare_metal : Array(String) = [] of String) : Driver | DriverPolicyError
     target = "#{lease.os}-#{lease.arch}"
     @entries.each do |entry|
       next unless entry.enabled
       next if unavailable.includes?(entry.driver.name)
       next unless entry.isolation == lease.isolation
+      next if entry.isolation == ISOLATION_HOST && no_bare_metal.includes?(target)
       probed = entry.driver.probe
       next if probed.is_a?(SandboxError)
       if probed.includes?(target)
@@ -106,12 +110,14 @@ pub class DriverRegistry
 
   # Try every driver even if one fails, so one broken hypervisor does not
   # prevent the others from recovering. Jobs left without a sandbox are
-  # cleared even after the donor has turned them off.
-  def reap_available(live_ids : Array(String), failures : Hash(String, String)) : Int32
+  # cleared even after the donor has turned them off. *held* drivers are not
+  # asked: their files are on a drive that cannot be used now.
+  def reap_available(live_ids : Array(String), failures : Hash(String, String), held : Array(String) = [] of String) : Int32
     total = 0
     failures.clear
     @entries.each do |entry|
       next unless entry.enabled || entry.needs_consent
+      next if held.includes?(entry.driver.name)
       result = entry.driver.reap(live_ids)
       if result.is_a?(SandboxError)
         failures[entry.driver.name] = result.message

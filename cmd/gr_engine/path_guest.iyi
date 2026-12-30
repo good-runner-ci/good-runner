@@ -96,7 +96,7 @@ sandbox = if macos
             tools = ENV["GOOD_RUNNER_VZ_TOOLS"]? || ""
             state = ENV["GOOD_RUNNER_VZ_STATE"]? || ""
             growth = (ENV["GOOD_RUNNER_VZ_GROWTH_MB"]? || "20480").to_i? || 0
-            VzDriver.new(helper, recipe, tools, state, growth).start(spec)
+            VzDriver.new(helper, recipe, tools, state, "#{state}/vz-admission.lock", growth).start(spec)
           elsif windows
             bridge = ENV["GOOD_RUNNER_BRIDGE"]? || ""
             state = ENV["GOOD_RUNNER_WINCONTAINER_STATE"]? || ""

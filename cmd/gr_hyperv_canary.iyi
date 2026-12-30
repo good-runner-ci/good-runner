@@ -245,7 +245,7 @@ if !args.empty? && args[0] == "hyperv-bridge"
 end
 
 state = required("GR_HV_STATE")
-driver = HyperVDriver.new(state, "canary canary", Process.executable || "")
+driver = HyperVDriver.new(state, state, "canary canary", Process.executable || "")
 offered = driver.probe
 if offered.is_a?(SandboxError) || !offered.includes?("linux-x64")
   progress("the driver offers no linux-x64: #{offered.is_a?(SandboxError) ? offered.message : "nothing"}")

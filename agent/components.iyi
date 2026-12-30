@@ -451,10 +451,11 @@ end
 # macOS: a release with a new VM base rebuilds it, on machines that had one. The
 # old base goes only once the new one verifies. *xcode* is the installed build,
 # *busy* whether a base is being built, *build* runs the setup, and *verify*
-# answers what is wrong with the new base, or nil.
-pub def converge_macos_base(root : String, key : String, needed_xcode : String, xcode : Proc(String), busy : Proc(Bool), build : Proc(Bool), verify : Proc(String?)) : Unfinished?
-  old = other_bases(root, key)
-  return nil if old.empty?
+# answers what is wrong with the new base, or nil. *rebuild* asks for the base
+# where there is no older one: the drive that held it was given up.
+pub def converge_macos_base(root : String, key : String, needed_xcode : String, xcode : Proc(String), busy : Proc(Bool), build : Proc(Bool), verify : Proc(String?), rebuild : Bool = false) : Unfinished?
+  old = Dir.exists?(root) ? other_bases(root, key) : [] of String
+  return nil if old.empty? && !rebuild
   base = "#{root}/#{key}"
   unless base_complete?(base)
     if Dir.exists?(base)

@@ -661,9 +661,10 @@ end
 {% end %}
 
 pub struct HyperVDriver
-  # *bridge_exe* runs `hyperv-bridge`. *ready* remembers that this account can
-  # manage VMs.
-  def initialize(@state_dir : String, @expected : String, @bridge_exe : String)
+  # *state_dir* names this installation's VMs and holds its sockets; *data_dir*
+  # holds the guest images and VM files and may be on another drive. *bridge_exe*
+  # runs `hyperv-bridge`. *ready* remembers that this account can manage VMs.
+  def initialize(@state_dir : String, @data_dir : String, @expected : String, @bridge_exe : String)
     @ready = [] of Bool
   end
 end
