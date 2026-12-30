@@ -40,7 +40,7 @@ import sandbox/fchelper::{FC_HELPER_SOCKET}
 import wire/sync::{ZoneHours}
 
 DEFAULT_WEBSITE = "https://goodrunner.dev"
-pub WIDTH       = 848
+pub WIDTH           = 848
 # Tall enough for the longest thing the column says. The rest scrolls on a PC,
 # where a laptop's screen may have no more room than this.
 pub HEIGHT = {{ flag?(:darwin) ? 748 : 688 }}

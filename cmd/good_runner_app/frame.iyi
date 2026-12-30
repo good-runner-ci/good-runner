@@ -43,8 +43,8 @@ CAPTION_H = 32_f32
   WM_NCCALCSIZE      = 0x0083_u32
   WM_NCLBUTTONDOWN   = 0x00A1_u32
   WM_NCLBUTTONDBLCLK = 0x00A3_u32
-  HTCAPTION          = 2_u64
-  SW_MINIMIZE        = 6
+  HTCAPTION          =      2_u64
+  SW_MINIMIZE        =          6
 {% elsif flag?(:linux) %}
   @[Link("X11")]
   lib ::LibGrFrame
