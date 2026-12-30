@@ -144,6 +144,13 @@ private def glob_segment?(segment : String) : Bool
   segment.includes?("*") || segment.includes?("?") || segment.includes?("[")
 end
 
+# The one name a segment spells, or nil when it can match several. A
+# bracketed metacharacter, as the workspace is escaped below, is a literal.
+private def literal_segment(segment : String) : String?
+  return nil if glob_segment?(segment.gsub("[?]", "").gsub("[*]", "").gsub("[[]", ""))
+  segment.gsub("[?]", "?").gsub("[*]", "*").gsub("[[]", "[")
+end
+
 private def parse_patterns(workspace : String, inputs : Array(String)) : Array(HashPattern) | HashFilesError
   result = [] of HashPattern
   inputs.each do |input|
@@ -180,8 +187,9 @@ private def parse_patterns(workspace : String, inputs : Array(String)) : Array(H
       segments = path.split('/').reject { |s| s.empty? }
       root_parts = [] of String
       segments.each do |segment|
-        break if glob_segment?(segment)
-        root_parts << segment
+        literal = literal_segment(segment)
+        break unless literal
+        root_parts << literal
       end
       root = if path.starts_with?("//")
                "//" + root_parts.join("/")
@@ -227,8 +235,11 @@ private def visit_hash_path(path : String, workspace : String, patterns : Array(
   key = comparable_path(path)
   return 0 if seen.has_key?(key)
   seen[key] = true
-  return 0 unless File.exists?(path) || File.symlink?(path)
-  link = File.symlink?(path)
+  # Stat, never open: `File.exists?` opens the path on macOS, and opening a
+  # FIFO waits for a writer that may never come.
+  info = File.info?(path, follow_symlinks: false)
+  return 0 unless info
+  link = info.symlink?
   is_dir = Dir.exists?(path) && (!link || follow)
   if is_dir
     segments = path.split('/').reject { |s| s.empty? }
@@ -247,7 +258,10 @@ private def visit_hash_path(path : String, workspace : String, patterns : Array(
     return count
   end
   return 0 unless comparable_path(path).starts_with?(comparable_path(workspace + "/")) && pattern_matches?(path, false, patterns)
-  return 0 if Dir.exists?(path)
+  # A directory, FIFO or socket has no contents to hash. A broken link has no
+  # target here and fails at the open below.
+  target = link ? File.info?(path) : info
+  return 0 if target && (target.directory? || target.type.pipe? || target.type.socket?)
   io = File.open?(path)
   return HashFilesError.new(io.message) if io.is_a?(IOError)
   defer io.close

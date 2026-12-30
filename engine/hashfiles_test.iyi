@@ -4,6 +4,7 @@ import std/dir::{Dir}
 import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
+import std/process::{Process}
 import engine/hashfiles::{hash_files}
 
 {% if !flag?(:win32) %}
@@ -38,13 +39,28 @@ import engine/hashfiles::{hash_files}
     FileUtils.rm_rf(root)
   end
 
-  test "hashFiles treats metacharacters in the workspace as literal" do
-    root = Path[File.real_path("/tmp"), "gr_hashfiles_[workspace]"].to_s
+  test "hashFiles skips FIFOs instead of waiting for a writer" do
+    root = "/tmp/gr_hashfiles_fifo"
     FileUtils.rm_rf(root)
     Dir.mkdir_p(root)
     File.write?(Path[root, "alpha.txt"].to_s, "alpha").or_panic
+    Process.run("mkfifo", [Path[root, "pipe.txt"].to_s]).or_panic
+    File.symlink(Path[root, "pipe.txt"].to_s, Path[root, "link.txt"].to_s)
     assert hash_files(root, ["*.txt"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
     FileUtils.rm_rf(root)
+  end
+
+  test "hashFiles treats metacharacters in the workspace as literal" do
+    parent = Path[File.real_path("/tmp"), "gr_hashfiles_parent"].to_s
+    root = Path[parent, "[workspace]"].to_s
+    FileUtils.rm_rf(parent)
+    Dir.mkdir_p(root)
+    File.write?(Path[root, "alpha.txt"].to_s, "alpha").or_panic
+    # A parent that cannot be listed: the search must start at the workspace.
+    File.chmod(parent, 0o111)
+    assert hash_files(root, ["*.txt"]) == "aa86be763e41db7eaae266afc79ab46d02343c5d3b05da171d351afbd25c1525"
+    File.chmod(parent, 0o755)
+    FileUtils.rm_rf(parent)
   end
 {% else %}
   test "hashFiles handles Windows paths and case-insensitive patterns" do
