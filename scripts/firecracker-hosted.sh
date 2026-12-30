@@ -250,3 +250,87 @@ if sudo test -e "$config"; then fail 'builtin kept the record of a drive that wa
 canary 2> "$run_dir/builtin.log" || fail 'the guest pool failed back on the internal disk'
 no_leftovers
 echo 'Back on the internal disk, with the drive present and with it away.'
+
+# Stand-ins that act at one exact moment, around the real program.
+shims="$run_dir/shims"
+flags="$run_dir/flags"
+mkdir "$shims" "$flags"
+shim() { # PROGRAM BEFORE AFTER
+  local real
+  real=$(sudo sh -c "command -v $1")
+  printf '#!/bin/sh\n%s\n%s "$@"\nstatus=$?\n%s\nexit "$status"\n' "$2" "$real" "$3" > "$shims/$1"
+  chmod 755 "$shims/$1"
+}
+# The mount path changes after `set` has read it, before root writes anything.
+shim blkid '' "if [ -f '$flags/swap' ]; then sh '$flags/swap' >&2; rm -f '$flags/swap'; fi"
+swapped_set() {
+  if sudo env "PATH=$shims:$PATH" "$lib_dir/good-runner" firecracker-storage set "$drive"; then
+    fail "set accepted a drive that $1"
+  fi
+  test ! -e "$flags/swap" || fail 'the mount path was never changed'
+  if sudo test -e "$config"; then fail "set recorded a drive that $1"; fi
+}
+attach
+printf 'umount -l "%s"\n' "$drive" > "$flags/swap"
+swapped_set 'went away'
+test -z "$(sudo ls -A "$drive")" || fail 'root wrote where the drive had been'
+attach
+elsewhere="$jail_base/elsewhere"
+mkdir "$elsewhere"
+printf 'umount -l "%s" && rmdir "%s" && ln -s "%s" "%s"\n' "$drive" "$drive" "$elsewhere" "$drive" > "$flags/swap"
+swapped_set 'a link replaced'
+test -z "$(sudo ls -A "$elsewhere")" || fail 'root wrote through a link put in place of the mount'
+rm "$drive"
+mkdir "$drive"
+echo 'A mount path changed under `set` was refused with nothing written.'
+
+# A stop that fails on a lost drive while another VM is starting.
+attach
+storage set "$drive"
+shim resize2fs "if [ -f '$flags/hold' ]; then : > '$flags/held'; while [ -f '$flags/hold' ]; do sleep 0.1; done; fi" ''
+shim ip "if [ -f '$flags/keep-netns' ] && [ \"\$1 \$2\" = 'netns delete' ]; then exit 1; fi" ''
+rm "$shims/blkid"
+sudo pkill -TERM -P "$helper_pid" || true
+wait "$helper_pid" 2>/dev/null || true
+socket="$jail_base/held.sock"
+sudo env "PATH=$shims:$PATH" "$lib_dir/good-runner" firecracker-helper --owner "$(id -u)" --vm-uid "$uid" --vm-gid "$gid" \
+  --socket "$socket" --guest "$guest_dir" --jail "$jail" --lib "$lib_dir" > "$run_dir/held-helper.log" 2>&1 &
+helper_pid=$!
+for _ in $(seq 100); do
+  if [ -S "$socket" ] && [ -O "$socket" ]; then break; fi
+  sleep 0.1
+done
+ask() {
+  node -e 'const s = require("net").connect(process.argv[1]); let said = ""; s.setTimeout(120000, () => process.exit(1)); s.on("data", (d) => { said += d }); s.on("end", () => process.stdout.write(said)); s.write(process.argv[2] + "\n")' "$socket" "$1"
+}
+reply=$(ask 'start held-a 1 512 8192')
+test "$reply" = ok || fail "the first VM did not start: $reply"
+touch "$flags/hold"
+ask 'start held-b 1 512 8192' > "$run_dir/held-b.reply" &
+second=$!
+for _ in $(seq 600); do
+  [ -f "$flags/held" ] && break
+  sleep 0.1
+done
+test -f "$flags/held" || fail 'the second start was never held'
+sudo umount -l "$drive"
+touch "$flags/keep-netns"
+reply=$(ask 'stop held-a')
+case $reply in
+  err*) ;;
+  *) fail "the stop was meant to fail, and said $reply" ;;
+esac
+jail_mounted || fail 'a failed stop let the drive go under a starting VM'
+storage builtin
+jail_mounted || fail 'builtin let the drive go under a starting VM'
+rm "$flags/keep-netns" "$flags/hold"
+wait "$second" || fail 'the held start never answered'
+test "$(cat "$run_dir/held-b.reply")" = ok || fail "the held start failed: $(cat "$run_dir/held-b.reply")"
+for lease in held-a held-b; do
+  reply=$(ask "stop $lease")
+  test "$reply" = ok || fail "$lease did not stop: $reply"
+done
+if jail_mounted; then fail 'the lost drive was not let go once nothing ran'; fi
+test -z "$(sudo ls -A "$jail")" || fail 'the internal jail folder was written'
+no_leftovers
+echo 'A failed stop on a lost drive left the mount under the start in flight.'

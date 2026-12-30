@@ -26,7 +26,7 @@ import agent/status::{ConnectInfo, StorageStatus, SyncStatus, set_paused, write_
 import agent/storage::{StorageConfig, StorageRequest, parse_storage_request, storage_request_text, write_storage_config, write_storage_request}
 import cmd/good_runner_app/first_run::{FirstRun, Setup, Task}
 import cmd/good_runner_app/look::{AMBER, STOP, Tones, palette}
-import cmd/good_runner_app/window::{Outcome, StatusScreen}
+import cmd/good_runner_app/window::{Outcome, StatusScreen, admin_step}
 import wire/sync::{Offer, ZoneHours}
 
 # 21:32 on a January Friday, seven hours behind UTC.
@@ -483,6 +483,22 @@ def check_storage(check : Check, work : String, out_dir : String) : Nil
   screen.window.close
 
   check_storage_questions(check, work, out_dir, waiting)
+  check_admin_step(check)
+end
+
+# On Linux nothing is changed as root until the agent has recorded the move.
+def check_admin_step(check : Check) : Nil
+  set = StorageRequest.new("set", PICKED)
+  back = StorageRequest.new("builtin")
+  own = StorageConfig.new("", "")
+  moved = StorageConfig.new(ROOT, "0123456789abcdef0123456789abcdef")
+  check.that(admin_step(set, set, own) == "wait", "the password is asked before the agent has moved")
+  check.that(admin_step(set, nil, own) == "drop", "a move the agent refused is still carried out as root")
+  check.that(admin_step(set, back, own) == "drop", "a replaced move is still carried out as root")
+  check.that(admin_step(set, nil, moved) == "run", "a recorded move never asks for the password")
+  check.that(admin_step(back, back, moved) == "wait", "moving back asks before the agent has moved")
+  check.that(admin_step(back, nil, own) == "run", "a recorded move back never asks for the password")
+  check.that(admin_step(set, nil, "storage.json cannot be read") == "wait", "an unreadable record is taken as an answer")
 end
 
 # Every question is refused first, by Enter alone, and then agreed to.

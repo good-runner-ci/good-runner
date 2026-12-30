@@ -8,8 +8,9 @@
 # bind goes over the jail folder, so every path the jailer sees stays the same.
 module sandbox/fcstorage
 
+import agent/lock::{AgentLockError, acquire_agent_lock}
 import std/dir::{Dir}
-import std/file::{File, IOError}
+import std/file::{File, FileIO, IOError}
 import std/process::{Process, ProcessResult}
 import std/random::{Random}
 import std/text
@@ -21,7 +22,9 @@ pub FC_STORAGE_JAIL   = "/var/lib/good-runner/jail"
 pub FC_VM_FOLDER = "good-runner-vm"
 # The command line mounts the folder here to write to it or remove it.
 private STAGING = "/run/good-runner-storage"
-private MARKER  = "storage-id"
+# And the drive's own root here, to make or remove the folder in it.
+private PINNED = "/run/good-runner-storage-root"
+private MARKER = "storage-id"
 
 # What FC_STORAGE_CONFIG records: the filesystem, the directory of it its mount
 # shows ("/" but for a subvolume), and what the folder's marker must say.
@@ -157,6 +160,13 @@ private def unmount(point : String, lazy : Bool = false) : Bool
   lazy && run?("umount", ["-l", "--", point])
 end
 
+# The helper holds this while a VM is in the jail or going into it, so the
+# command line never unmounts under one.
+private def jail_lock(jail : String) : FileIO | AgentLockError
+  _ = run?("mkdir", ["-p", "--", File.dirname(jail)])
+  acquire_agent_lock("#{jail}.lock")
+end
+
 # What `stat` says of *path* itself, never of where a link leads: {owner, mode, kind}.
 private def inspect_path(path : String) : {String, String, String}?
   said = output("stat", ["-c", "%u %a %F", "--", path])
@@ -233,6 +243,8 @@ end
 # The helper's side. It binds before the first VM and unbinds after the last, so
 # an idle drive ejects. The caller makes sure only one of these runs at a time.
 pub class FcStorage
+  @held : FileIO? = nil
+
   def initialize(@jail : String, @config : String = FC_STORAGE_CONFIG)
   end
 
@@ -240,6 +252,19 @@ pub class FcStorage
   # says no VM is in it. Answers why no VM may start: the folder underneath is
   # never used in place of a drive that was chosen.
   def prepare(idle : Bool) : String?
+    return place_jail(idle) unless @held.nil?
+    lock = jail_lock(@jail)
+    return "the drive is being changed; try again" if lock.is_a?(AgentLockError)
+    refused = place_jail(idle)
+    if refused
+      lock.close
+    else
+      @held = lock
+    end
+    refused
+  end
+
+  private def place_jail(idle : Bool) : String?
     point = canonical(@jail)
     mounts = read_mounts
     top = mount_at(mounts, point)
@@ -268,12 +293,17 @@ pub class FcStorage
     "cannot clear #{folder}"
   end
 
-  # Unbinds, once no VM is in the jail.
+  # Unbinds, once no VM is in the jail or going into it.
   def release : Nil
     point = canonical(@jail)
     top = mount_at(read_mounts, point)
-    return unless top && vm_mount?(top)
-    STDERR.puts("good-runner helper: cannot let go of #{@jail}; it stays mounted") unless unmount(point, lost?)
+    if top && vm_mount?(top)
+      STDERR.puts("good-runner helper: cannot let go of #{@jail}; it stays mounted") unless unmount(point, lost?)
+    end
+    if lock = @held
+      lock.close
+      @held = nil
+    end
   end
 
   # The jail is still mounted from a disk that has gone.
@@ -283,11 +313,6 @@ pub class FcStorage
     return false unless top && vm_mount?(top)
     record = read_record(@config)
     !record.nil? && drive_mount(mounts, record).nil?
-  end
-
-  # Lets go of a disk that has gone, whatever still holds it.
-  def drop : Nil
-    _ = unmount(canonical(@jail), true)
   end
 end
 
@@ -302,15 +327,34 @@ private def unstage : Nil
   _ = run?("rmdir", ["--", STAGING])
 end
 
+# Binds the root of *drive* at PINNED and checks it is that: the mount path may
+# have been swapped, or the drive gone, since the mount table was read. What root
+# then makes or removes below PINNED is on the chosen drive.
+private def pin(drive : FcMount) : Bool
+  return false unless run?("mkdir", ["-p", "-m", "700", "--", PINNED])
+  return false unless run?("mount", ["--bind", "--", drive.point, PINNED])
+  bound = mount_at(read_mounts, canonical(PINNED))
+  return true if bound && bound.device == drive.device && bound.root == drive.root
+  unpin
+  false
+end
+
+private def unpin : Nil
+  _ = unmount(PINNED, true)
+  _ = run?("rmdir", ["--", PINNED])
+end
+
 # Removes the folder of a drive no longer used, unless a VM still runs from it.
 private def forget_folder(record : FcStorageRecord) : Nil
   drive = drive_mount(read_mounts, record)
-  return if drive.nil?
-  folder = below(drive.point, FC_VM_FOLDER)
-  return if stage(folder, drive, record.id)
-  removed = !vm_running?(STAGING) && empty_folder(STAGING, false)
-  unstage
-  _ = run?("rmdir", ["--", folder]) if removed
+  return if drive.nil? || !pin(drive)
+  folder = "#{PINNED}/#{FC_VM_FOLDER}"
+  unless stage(folder, drive, record.id)
+    removed = !vm_running?(STAGING) && empty_folder(STAGING, false)
+    unstage
+    _ = run?("rmdir", ["--", folder]) if removed
+  end
+  unpin
 end
 
 private def say(message : String) : Int32
@@ -334,9 +378,12 @@ private def set_storage(path : String, jail : String, config : String) : Int32
   same = old && old.uuid == uuid && old.fsroot == drive.root
   kept = old && same ? old.id : nil
   folder = below(drive.point, FC_VM_FOLDER)
+  return say("#{path} changed while it was being set. Try again.") unless pin(drive)
+  pinned = "#{PINNED}/#{FC_VM_FOLDER}"
   # Fails if anything is there, a link included; what is there is checked next.
-  _ = run?("mkdir", ["-m", "700", "--", folder])
-  why = stage(folder, drive, kept)
+  _ = run?("mkdir", ["-m", "700", "--", pinned])
+  why = stage(pinned, drive, kept)
+  unpin
   return say("#{folder} #{why}. Move it away and try again.") if why
   id = kept || Random::Secure.hex(16)
   marker = "#{STAGING}/#{MARKER}"
@@ -354,6 +401,11 @@ private def set_storage(path : String, jail : String, config : String) : Int32
   0
 end
 
+private def later : Int32
+  puts "MicroVM disks go back to this computer's own disk when the running jobs finish."
+  0
+end
+
 private def builtin_storage(jail : String, config : String) : Int32
   record = read_record(config)
   return say("cannot remove #{config}.") unless run?("rm", ["-f", "--", config])
@@ -361,10 +413,11 @@ private def builtin_storage(jail : String, config : String) : Int32
   top = mount_at(read_mounts, point)
   if top && vm_mount?(top)
     present = record && !drive_mount(read_mounts, record).nil?
-    if present && vm_running?(point)
-      puts "MicroVM disks go back to this computer's own disk when the running jobs finish."
-      return 0
-    end
+    lock = jail_lock(jail)
+    # Held by the helper: it lets go itself once nothing runs or starts.
+    return later if lock.is_a?(AgentLockError)
+    defer lock.close
+    return later if present && vm_running?(point)
     return say("cannot let go of #{jail}.") unless unmount(point, !present)
   end
   if record

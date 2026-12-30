@@ -69,6 +69,8 @@ pkexec /usr/local/lib/good-runner/good-runner firecracker-storage set FOLDER
 pkexec /usr/local/lib/good-runner/good-runner firecracker-storage builtin
 ```
 
+The window asks for the password after the agent has recorded the move, so a move it refuses changes nothing for root. From the command line, run the step once `good-runner storage status` shows the new folder.
+
 Root writes only to `good-runner-vm` at the drive's mount point, which it owns, and bind-mounts it over `/var/lib/good-runner/jail`.
 
 **Removing Good Runner** deletes the known folders under the `good-runner` folder that carries this installation's marker, and leaves everything else. It runs `good-runner storage erase` as the donor. On Windows, setup and removal read, write and delete everything under the donor's profile through one-off tasks without administrator rights, so a junction there leads them nowhere the donor couldn't go; the setup log is `%ProgramFiles%\Good Runner\install.log`. On Linux it also empties `good-runner-vm` and lets the drive go before anything is removed. If the drive is away, the uninstaller says which folder is left (on Linux, `good-runner-vm` is not named: only the drive's identity is recorded).

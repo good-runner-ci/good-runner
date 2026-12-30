@@ -80,4 +80,30 @@ for unit in good-runner.service good-runner-firecracker.service; do
 done
 test ! -e "$HOME/.local/share/good-runner"
 test ! -e /usr/lib/good-runner
+
+# Links a donor's job can plant in the middle of the paths removal takes, into
+# folders only root can write. Removing and purging must leave all behind them.
+victim=$(sudo mktemp -d /var/lib/gr-victim.XXXXXXXX)
+sudo chmod 755 "$victim"
+sudo mkdir -p "$victim/share/bin" "$victim/share/app" "$victim/state/good-runner"
+sudo touch "$victim/share/bin/keep" "$victim/share/app/keep" "$victim/state/good-runner/keep"
+survived() {
+  for kept in share/bin share/app state/good-runner; do
+    sudo test -e "$victim/$kept/keep" || { echo "$1 deleted $victim/$kept through the donor's link" >&2; exit 1; }
+  done
+}
+sudo apt-get install -y "$work/good-runner.deb"
+sudo install -d /etc/good-runner
+id -un | sudo tee /etc/good-runner/donor >/dev/null
+mkdir -p "$HOME/.local/share"
+ln -s "$victim/share" "$HOME/.local/share/good-runner"
+if [ -e "$HOME/.local/state" ]; then mv "$HOME/.local/state" "$work/state.aside"; fi
+ln -s "$victim/state" "$HOME/.local/state"
+sudo apt-get remove -y good-runner
+survived remove
+sudo apt-get purge -y good-runner
+survived purge
+rm "$HOME/.local/share/good-runner" "$HOME/.local/state"
+if [ -e "$work/state.aside" ]; then mv "$work/state.aside" "$HOME/.local/state"; fi
+sudo rm -rf "$victim"
 echo 'Debian package installs, waits to be connected and removes cleanly.'
