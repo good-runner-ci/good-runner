@@ -9,6 +9,24 @@ import wire/sync::{Offer, SyncRequest}
 import coordinator/github::{GitHubClient, GitHubError, JitConfigResult, RemoteRunner, RemoteWorkflowJob}
 import coordinator/store::{ClaimedLease, Store, SyncMachineContext}
 import coordinator/webhook::{process_webhook}
+import wire/lease::{LeaseState}
+
+# How many repos a tick asks GitHub the visibility of.
+VISIBILITY_CHECKS_PER_TICK = 30
+
+# Withdraws the offers on repos no longer open to every donor, and deletes their
+# runners at once rather than at the next tick, so a configuration a machine
+# already holds stops registering. A runner GitHub won't delete, because it has
+# taken a job or GitHub is away, stays queued for the tick.
+pub def withdraw_closed_help(store : Store, github : GitHubClient, now : Time) : Nil | DBError
+  store.withdraw_closed_leases(now)!.each do |r|
+    result = github.delete_runner(r.repo_full_name, r.installation_id, r.repo_id, r.github_runner_id)
+    unless result.is_a?(GitHubError)
+      store.confirm_runner_deleted(r.repo_id, r.github_runner_id)!
+    end
+  end
+  nil
+end
 
 pub struct SchedulerConfig
   getter runner_version : String
@@ -102,7 +120,25 @@ pub class Scheduler
     to_delete.each do |r|
       _ = @github.delete_runner(r.repo_full_name, r.installation_id, r.repo_id, r.github_runner_id)
     end
-    @store.list_stop_leases_for_machine(ctx.machine_id)
+    held = req.leases.select { |l| l.state != LeaseState::Ended }.map { |l| l.id }
+    @store.list_stop_leases_for_machine(ctx.machine_id, held)
+  end
+
+  pub def withdraw_closed(now : Time = Time.utc) : Nil | DBError
+    withdraw_closed_help(@store, @github, now)
+  end
+
+  # Whether GitHub says, now, that the repo is as private or as public as it was
+  # when its maintainer opened it to every donor.
+  private def visibility_stands?(claimed : ClaimedLease, now : Time) : Bool | DBError
+    case open = @github.repository_public?(claimed.repo_full_name, claimed.installation_id, claimed.repo_id)
+    in GitHubError then false
+    in Bool
+      return true if open != claimed.is_private
+      @store.set_repo_visibility(claimed.repo_id, !open, now)!
+      withdraw_closed_help(@store, @github, now)!
+      false
+    end
   end
 
   pub def assign_leases(
@@ -120,13 +156,9 @@ pub class Scheduler
       claimed = @store.claim_next_lease(ctx, now, !@config.macos_arm64_image.empty?, !@config.windows_x64_image.empty?)!
       break if claimed.nil?
 
-      unless claimed.approved_lease
-        visibility = @github.repository_public?(claimed.repo_full_name, claimed.installation_id, claimed.repo_id)
-        unless visibility == true
-          @store.mark_repo_private(claimed.repo_id, now)! if visibility == false
-          @store.fail_lease_assignment(claimed.lease_id, claimed.repo_id, "visibility_unavailable_or_private", now)!
-          next
-        end
+      unless claimed.approved_lease || visibility_stands?(claimed, now)!
+        @store.fail_lease_assignment(claimed.lease_id, claimed.repo_id, "visibility_unavailable_or_changed", now)!
+        next
       end
       runner_name = "gr-#{claimed.lease_id}"
       jit_res = @github.generate_jitconfig(
@@ -140,15 +172,15 @@ pub class Scheduler
       in GitHubError
         @store.fail_lease_assignment(claimed.lease_id, claimed.repo_id, jit_res.message, now)!
       in JitConfigResult
-        unless claimed.approved_lease
-          visibility = @github.repository_public?(claimed.repo_full_name, claimed.installation_id, claimed.repo_id)
-          if visibility != true
-            @store.mark_repo_private(claimed.repo_id, now)! if visibility == false
-            @store.fail_lease_assignment(claimed.lease_id, claimed.repo_id, "visibility_unavailable_or_private", now)!
-          end
+        unless claimed.approved_lease || visibility_stands?(claimed, now)!
+          @store.fail_lease_assignment(claimed.lease_id, claimed.repo_id, "visibility_unavailable_or_changed", now)!
         end
         authorized = @store.mark_lease_github_runner(ctx, claimed.lease_id, claimed.repo_id, jit_res.runner_id, now)!
         unless authorized
+          result = @github.delete_runner(claimed.repo_full_name, claimed.installation_id, claimed.repo_id, jit_res.runner_id)
+          unless result.is_a?(GitHubError)
+            @store.confirm_runner_deleted(claimed.repo_id, jit_res.runner_id)!
+          end
           next
         end
         wall_seconds = claimed.approved_lease ? 21600 : 3600
@@ -184,6 +216,16 @@ pub class Scheduler
       return result if result.is_a?(DBError)
     end
     expired = @store.expire_stale_leases(now)!
+    # Visibility only reaches a page or an offer once it is recorded here, and a
+    # webhook can be lost or late.
+    @store.list_repos_to_check(VISIBILITY_CHECKS_PER_TICK)!.each do |repo|
+      case open = @github.repository_public?(repo.full_name, repo.installation_id, repo.github_id)
+      in Bool        then @store.set_repo_visibility(repo.github_id, !open, now)!
+      in GitHubError then nil
+      end
+      @store.stamp_visibility_checked(repo.github_id, now)!
+    end
+    _ = @store.withdraw_closed_leases(now)!
     pending = @store.pending_runner_deletions!
     pending.each do |r|
       result = @github.delete_runner(r.repo_full_name, r.installation_id, r.repo_id, r.github_runner_id)

@@ -915,7 +915,7 @@ const HOURS = { all: [...Array(24).keys()], nights: [0, 1, 2, 3, 4, 5, 6, 19, 20
 const hoursOf = (m) => m.set || HOURS[m.hours];
 const onHours = (m) => hoursOf(m).includes(HOUR);
 const live = (m) => !S.suspended && !m.offline && m.state === "active" && !m.paused && !m.draining && m.offers.length > 0 && onHours(m);
-const allowed = (repo, name) => (S.repos[repo].help === "public" && !S.repos[repo].private) || !!(S.ok[repo] || {})[name];
+const allowed = (repo, name) => S.repos[repo].help === "public" || !!(S.ok[repo] || {})[name];
 const queued = (repo) => Object.values(S.repos[repo].queue).reduce((a, b) => a + b, 0);
 const waitingOn = (repo) => S.repos[repo].invitedBy || "a maintainer";
 const jobsOf = (m) => (S.suspended ? [] : m.running);
@@ -1133,7 +1133,7 @@ function results() {
   const q = S.query.trim().toLowerCase();
   const hit = Object.entries(S.repos).filter(([r, d]) => !d.private && !S.blocked.includes(r) && (r + " " + d.about).toLowerCase().includes(q) && (!S.onlyMine || runners(r).length)).map(([r]) => r);
   const fresh = hit.filter((r) => !S.order.includes(r)).sort((a, b) => !!S.mine[a] - !!S.mine[b] || !!runners(b).length - !!runners(a).length || queued(b) - queued(a)), have = S.order.filter((r) => hit.includes(r));
-  return `${fresh.length ? `<ul class="found">${fresh.map(foundRow).join("")}</ul>` : `<div class="nothing"><h3>${have.length ? "Every match is already on your list" : `No public repo matches${q ? ` "${esc(S.query)}"` : ""}`}</h3><p>Private repos never appear in search. Ask the maintainer to invite you by your GitHub login.</p></div>`}
+  return `${fresh.length ? `<ul class="found">${fresh.map(foundRow).join("")}</ul>` : `<div class="nothing"><h3>${have.length ? "Every match is already on your list" : `No public repo matches${q ? ` "${esc(S.query)}"` : ""}`}</h3><p>Private repos never appear in search. Ask the maintainer for their donate link, or to invite you by your GitHub login.</p></div>`}
     ${have.length ? `<h2 class="sub">Already on your list</h2><ul class="found">${have.map(foundRow).join("")}</ul>` : ""}`;
 }
 function find() {
@@ -1143,17 +1143,17 @@ function find() {
     <div class="search"><label class="field">Search public repos<input type="search" id="q" data-f="q" value="${esc(S.query)}" placeholder="Name or what it does"></label>
       ${any ? `<label class="tick"><input type="checkbox" data-act="onlymine" ${S.onlyMine ? "checked" : ""}><span>Only show repos my machines can help now</span></label>` : ""}</div>
     <div id="found">${results()}</div>
-    <p class="soft">Private repos are never listed or searchable. A maintainer has to invite ${T(S.me)} by name.</p>`;
+    <p class="soft">Private repos are never listed or searchable. You need the maintainer's donate link, or an invitation to ${T(S.me)}.</p>`;
 }
 function repoPage(r) {
-  const d = S.repos[r]; if (!d || (d.private && !S.order.includes(r) && !S.invites.includes(r))) return missing();
+  const d = S.repos[r]; if (!d || (d.private && d.help !== "public" && !S.order.includes(r) && !S.invites.includes(r))) return missing();
   const rank = S.order.indexOf(r), ran = S.runs.filter((x) => x.repo === r), now = Object.entries(S.machines).flatMap(([n, m]) => jobsOf(m).filter((j) => j.repo === r).map((j) => [n, j]));
   return `<a class="back" href="${rank >= 0 ? "#/repos" : "#/find"}">${rank >= 0 ? "Back to my repos" : "Back to find repos"}</a>
     ${head(`${T(wbr(r))}`, `${d.about}. ${d.private ? "Private repo." : github(r, "See it on GitHub")}`, `<div class="acts">${action(r)}</div>`)}
     ${S.invites.includes(r) ? `<p class="note">${T(waitingOn(r))} invited you by name. If you accept, they still approve each of your machines before it gets a job.</p>` : ""}
     <div class="cols"><section><h2>What it needs</h2>
       ${queued(r) ? `<table class="need"><tbody>${Object.entries(d.queue).map(([o, n]) => { const who = runners(r, o).map(T); return `<tr><th>${plural(n, "job")}</th><td>${OS_NAMES[o]}</td><td>${who.length ? `${list(who)} can run ${n === 1 ? "it" : "these"}` : Object.keys(S.machines).length ? `None of your machines can run ${n === 1 ? "it" : "these"} now` : o === "macos-arm64" ? "Needs a Mac" : o === "windows-x64" ? "No donated machine offers this yet" : o === "linux-arm64" ? "Needs an Apple silicon Mac" : "Needs a Linux or Windows PC"}</td></tr>`; }).join("")}</tbody></table><p>The oldest has waited ${d.oldest}. A job here usually takes ${plural(d.mins, "minute")}.</p>` : `<p>No jobs are waiting. A job here usually takes ${plural(d.mins, "minute")}.</p>`}
-      </section><section><h2>Who helps</h2><p>${plural(d.donors, "donor")}. ${d.help === "public" ? "The maintainer has turned on public help, so any donor can add this repo." : "The maintainer approves each machine by name."}</p>
+      </section><section><h2>Who helps</h2><p>${plural(d.donors, "donor")}. ${d.help === "public" ? "The maintainer lets any donor add this repo." : "The maintainer approves each machine by name."}</p>
       <p>${d.help === "public" ? "A job is stopped after 60 minutes on a machine the maintainer hasn't approved, and after 360 on one they have." : "Approved machines may run a job for up to 360 minutes."}</p></section></div>
     ${rank >= 0 ? `<section class="sec"><h2>What your machines did for it</h2>${now.length || ran.length ? `<ul class="plain-list">${now.map(([n, j]) => `<li><mark class="typed">${n}</mark> is running ${j.job}. ${runLink(j)}</li>`).join("")}${ran.map((x) => `<li>${T(x.end)} ${x.machine} ${x.reason === "no_job" ? "was offered" : "ran"} ${x.job}. ${OUTCOME(x)[1]}. ${x.reason === "no_job" ? "" : runLink(x)}</li>`).join("")}</ul>` : "<p>Nothing yet.</p>"}</section>` : ""}
     ${S.suspended || S.mine[r] ? "" : `<section class="sec last"><h2>${rank >= 0 ? "Leave or block" : "Block"}</h2><div class="row">${rank >= 0 ? `<button type="button" class="btn plain" data-act="leave" data-v="${r}">Stop helping</button>` : ""}<button type="button" class="btn stop" data-act="block" data-v="${r}">Block this repo</button><button type="button" class="link" data-act="report" data-v="${r}">Report it</button></div></section>`}`;
@@ -1168,8 +1168,8 @@ function donorNotice(repo) {
       <li><h2>Jobs run code you haven't read</h2><p>good-runner puts each job in a VM with no network card and destroys the VM afterwards.</p></li>
       <li><h2>There are no guarantees</h2><p>good-runner sandboxes jobs as well as it can. There are no guarantees, for you or for the project.</p></li>
       <li><h2>Jobs use your connection</h2><p>They can reach public addresses on ports 80 and 443, and they can see your public IP address. good-runner refuses connections to your home network. You see a link to every run and can block a repo at any time.</p></li>
-      <li><h2>You can see what the job sees</h2><p>As the machine's owner you can read the code and secrets of the jobs it runs. ${d.private ? "The maintainer is told this before approving your machine." : "The maintainer was told this before turning on public help."}</p></li>
-      ${d.private ? `<li><h2>This repo is private</h2><p>${T(waitingOn(repo))} approves each machine separately. good-runner's connection to GitHub uses iyi's own TLS, which has not been independently audited.</p></li>` : ""}</ul>
+      <li><h2>You can see what the job sees</h2><p>As the machine's owner you can read the code and secrets of the jobs it runs. ${d.help === "public" ? "The maintainer was told this before letting any donor help." : "The maintainer is told this before approving your machine."}</p></li>
+      ${d.private ? `<li><h2>This repo is private</h2><p>${d.help === "public" ? "Its maintainer lets any donor run its jobs." : `${T(waitingOn(repo))} approves each machine separately.`} good-runner's connection to GitHub uses iyi's own TLS, which has not been independently audited.</p></li>` : ""}</ul>
     <div class="sign"><label class="tick"><input type="checkbox" data-gate="go"><span>I have read this and I accept it for my machines.</span></label>
       <div class="row"><button type="button" class="btn" id="go" disabled data-act="acceptdonor" data-v="${repo}">Add ${repo} to my list</button><a class="link" href="#/repo/${repo}">Don't add it</a></div></div></div>`;
 }
@@ -1349,22 +1349,46 @@ function setup(repo) {
         <p class="soft">The run id has to be there. It ties the runner to one run, so a donated machine can't be handed a different one.</p>
       </${used ? "details" : "div"}>`}</div></li>
     <li class="${!d.installed || (now < 3 && !who) ? "later" : now === 3 ? "now" : "done"}">${n(3, d.installed && who)}<div><h2>${d.publicHelp ? "Any donor may help" : who ? "Only machines you approve may help" : d.private ? "Invite a donor and approve a machine" : "Choose who may help"}</h2>
-      ${!d.installed ? "<p>Only machines you approve, or any donor who picks the repo.</p>" : d.private ? `
-        <p>Public help isn't available for private repos. You invite donors by name, then approve each of their machines.</p>
+      ${!d.installed ? "<p>Only machines you approve, or any donor who picks the repo.</p>" : d.private && !d.publicHelp ? `
+        <p>You invite donors by name, then approve each of their machines.</p>
         <p class="note caution">A donor can read this repo's code and secrets. good-runner uses iyi's own TLS, which has not been independently audited. Signing keys do not belong on donated hardware.</p>
         <div class="labels two"><label class="field">Invite a donor by GitHub login<input type="text" id="login" data-f="login" autocomplete="off" autocapitalize="off" spellcheck="false"></label><button type="button" class="btn" data-act="invite" data-v="${repo}">Send invitation</button></div>
-        ${x.invited.length ? `<p>Invited, no answer yet: ${list(x.invited.map(T))}</p>` : ""}${okd ? `<p>You have approved ${plural(okd, "machine")}. <a href="#/donors">See ${okd > 1 ? "them" : "it"}</a></p>` : ""}`
-      : d.publicHelp ? `<p>${T(d.publicHelp.by)} accepted public help notice version ${d.publicHelp.version} on ${d.publicHelp.at}. Every job that asks for a good-runner label may go to any donor who chose this repo.</p>
+        ${x.invited.length ? `<p>Invited, no answer yet: ${list(x.invited.map(T))}</p>` : ""}${okd ? `<p>You have approved ${plural(okd, "machine")}. <a href="#/donors">See ${okd > 1 ? "them" : "it"}</a></p>` : ""}
+        <p>You can also let any donor help, with no approval. Strangers would then read this repo's private code and secrets.</p><a class="btn plain" href="#/setup/${repo}/public-help">Read the open help notice</a>`
+      : d.publicHelp ? `<p>${T(d.publicHelp.by)} accepted ${helpName(d).toLowerCase()} notice version ${d.publicHelp.version} on ${d.publicHelp.at}. Every job that asks for a good-runner label may go to any donor who chose this repo.${d.private ? " They can read its private code and secrets, and anyone with its name can join." : ""}</p>
         <div class="limits"><div><span class="lab">Jobs at once on machines you haven't approved</span><div class="step"><button type="button" data-act="maxjobs" data-v="${repo}|-5" data-f="mj-" aria-label="Fewer jobs">${icon.less}</button><output>${d.maxJobs}</output><button type="button" data-act="maxjobs" data-v="${repo}|5" data-f="mj+" aria-label="More jobs">${icon.more}</button></div></div></div>
-        <button type="button" class="btn stop" data-act="helpoff" data-v="${repo}">Turn off public help</button>`
+        <button type="button" class="btn stop" data-act="helpoff" data-v="${repo}">Turn off ${helpName(d).toLowerCase()}</button>`
       : `<p>${okd ? `You have approved ${plural(okd, "machine")}. <a href="#/donors">See them</a>` : "You haven't approved any machine. Requests appear here when a donor asks to help."}</p>
         <p>You can also take help from any donor who picks this repo. You get more machines, but strangers run your jobs.</p><a class="btn plain" href="#/setup/${repo}/public-help">Read the public help notice</a>`}</div></li>
     <li class="${d.jobs.length ? "done" : now === 4 ? "now" : "later"}">${n(4, d.jobs.length)}<div><h2>${d.jobs.length ? "Jobs on donated machines" : "Your first donated job"}</h2>
       ${d.jobs.length ? `<table class="runs"><tbody>${d.jobs.map((j) => { const o = j.live ? null : OUTCOME({ result: j.result, reason: "completed" }); return `<tr><td>${o ? `<span class="res ${o[0]}">${icon[o[0]]}${o[1]}</span>` : "<mark>Running</mark>"}</td><td>${B(j.job)}<span>${j.when}</span></td><td>${T(j.machine)}<span>${j.who}</span></td><td>${runLink({ ...j, repo })}</td></tr>`; }).join("")}</tbody></table><p class="soft">A result from a donated machine is not release evidence. Rerun on a runner you trust before you ship.</p>`
       : `<p role="status">${d.installed && used && who ? "Waiting for a donor's machine to take it. It appears here when one does." : "It appears here once the steps above are done."}</p>`}</div></li></ol>`;
 }
+// A private repo has a notice of its own, numbered apart from the public one.
+const helpName = (d) => (d.private ? "Open help" : "Public help");
+function openHelp(repo) {
+  const must = (words) => `<label class="tick"><input type="checkbox" data-gate="go" data-must><span>${words}</span></label>`;
+  return `<div class="notice warn"><a class="back" href="#/setup/${repo}">Back to setup</a>
+    ${head("Open help lets strangers read this private repo", `For ${T(repo)}. This is open help notice version 1, for private repos only.`)}
+    <ul class="terms">
+      <li><h2>They can read your private code</h2><p>Any donor can run this repo's jobs, with no approval from you. The machine's owner can read all the code a job checks out.</p></li>
+      <li><h2>They can read every secret the job sees</h2><p>That is the job's ${T("GITHUB_TOKEN")} and every secret it is given.</p></li>
+      <li><h2>They can keep copies</h2><p>Turning this off stops new jobs. It doesn't take back anything a donor has already read or saved.</p></li>
+      <li><h2>Anyone with the name can join</h2><p>good-runner doesn't list the repo or show it in search. But anyone who knows or guesses ${T(repo)} can see that it exists and donate to it.</p></li>
+      <li><h2>They can fake a result or poison a cache</h2><p>good-runner can't detect it. Rerun on a runner you trust before you ship.</p></li>
+      <li><h2>The connection hasn't been audited</h2><p>good-runner uses iyi's own TLS, which has not been independently audited. Signing keys do not belong on donated hardware.</p></li>
+      <li><h2>There are no guarantees</h2><p>good-runner sandboxes jobs as well as it can. There are no guarantees, for the project or for the donor.</p></li></ul>
+    <div class="sign">
+      ${must("I understand that strangers can read this repo's private code and every secret its jobs see.")}
+      ${must("I understand that they can keep copies after I turn this off.")}
+      ${must("I understand that anyone who knows or guesses the name can join.")}
+      ${must(`I accept this risk for ${T(repo)}.`)}
+      <div class="row"><button type="button" class="btn stop solid" id="go" disabled data-act="helpon" data-v="${repo}">Accept and open it to any donor</button><a class="link" href="#/setup/${repo}">Leave it off</a></div>
+      <p class="soft">Your login, the date and the notice version are recorded. You can turn it off at any time. If the repo becomes public, it turns off by itself.</p></div></div>`;
+}
 function publicHelp(repo) {
-  const d = S.mine[repo]; if (!d || d.private) return missing();
+  const d = S.mine[repo]; if (!d) return missing();
+  if (d.private) return openHelp(repo);
   return `<div class="notice"><a class="back" href="#/setup/${repo}">Back to setup</a>
     ${head("Public help means strangers run your jobs", `For ${T(repo)}. This is public help notice version 1.`)}
     <ul class="terms">
@@ -1504,8 +1528,8 @@ const ACT = {
   label(v, el) { S.label = el.value; render(); },
   copylabel(v) { clip($("#label").value, "Label copied"); const who = S, d = S.mine[v]; if (!d.seen && !d.jobs.length && !d.bad) later(() => { if (S !== who) return; d.seen = true; if (location.hash.endsWith(v) && !$("#ask").open) render(); toast("A workflow run asked for this label"); soonJob(v); }, 3400); },
   invite(v) { const l = $("#login").value.trim().replace(/^@/, ""); if (!/^[a-z\d](?:[a-z\d-]{0,38})$/i.test(l)) { toast("Type a GitHub login"); $("#login").focus(); return; } S.donors[v].invited.push(esc(l)); render(); toast(`${l} is invited`); },
-  helpon(v) { S.mine[v].publicHelp = { by: S.me, at: TODAY, version: 1 }; go("#/setup/" + v); toast("Public help is on"); soonJob(v); },
-  helpoff(v) { ask({ title: "Turn off public help?", body: `<p>Only machines you approved get new jobs. Jobs already running finish. Donors keep whatever they have already read.</p>`, yes: "Turn off public help", danger: true, done() { S.mine[v].publicHelp = null; render(); } }); },
+  helpon(v) { S.mine[v].publicHelp = { by: S.me, at: TODAY, version: 1 }; go("#/setup/" + v); toast(helpName(S.mine[v]) + " is on"); soonJob(v); },
+  helpoff(v) { ask({ title: `Turn off ${helpName(S.mine[v]).toLowerCase()}?`, body: `<p>Only machines you approved get new jobs. Jobs already running finish. Donors keep whatever they have already read.</p>`, yes: "Turn off " + helpName(S.mine[v]).toLowerCase(), danger: true, done() { S.mine[v].publicHelp = null; render(); } }); },
   maxjobs(v) { const [r, by] = v.split("|"); S.mine[r].maxJobs = Math.min(100, Math.max(5, S.mine[r].maxJobs + +by)); render(); },
   approve(v) { const [r, i] = v.split("|"), p = S.donors[r].pending[i], priv = S.mine[r].private; ask({ title: `Approve ${p.machine}?`, body: `<p>${T(p.who)} will be able to read the code of ${T(r)} and every secret its jobs are given.${p.isolation === "host" ? " This machine has no VM, so one job can read what another left behind." : ""}${priv ? " iyi's TLS has not been independently audited." : ""} There are no guarantees.</p><p>Fingerprint ${T(p.fp)}</p>`, need: priv ? `I trust ${p.who} with this repo's code and secrets, and no signing keys reach these jobs.` : `I trust ${p.who} with this repo's code and secrets.`, yes: "Approve", done() { S.donors[r].pending.splice(i, 1); S.donors[r].approved.push({ ...p, since: TODAY, by: S.me }); render(); toast(`${p.machine} is approved`); soonJob(r); } }); },
   refuse(v) { const [r, i] = v.split("|"), p = S.donors[r].pending.splice(i, 1)[0]; render(); toast(`${p.machine} is refused`); },

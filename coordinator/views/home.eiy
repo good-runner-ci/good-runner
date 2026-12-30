@@ -6,6 +6,7 @@
 <% elsif list.empty? -%>
 <div class="head"><div><h1>Your machines have nothing to do</h1><p class="lede">They only take jobs from repos on your list, and your list is empty.</p></div><a class="btn" href="/find">Find a repo</a></div>
 <%= render "_alerts.eiy" %>
+<%= render "_closed.eiy" %>
 <% elsif machines.empty? -%>
 <div class="head"><div><h1>Now add a machine</h1><p class="lede"><%= t(list[0].name) %> has <%= list[0].waiting > 0 ? plural(list[0].waiting, "job") + " waiting" : "no jobs waiting right now" %>.</p></div></div>
 <%= render "_alerts.eiy" %>
@@ -14,6 +15,7 @@
 <% else -%>
 <div class="head"><div><h1><%= title %></h1><p class="lede"><%= raw(lede) %></p></div></div>
 <%= render "_alerts.eiy" %>
+<%= render "_closed.eiy" %>
 <div class="split"><section><div class="sh"><h2>Your repos, in order</h2><a class="btn plain" href="/find">Add a repo</a></div>
   <p class="soft">A free machine takes the oldest job it can run from the highest repo.</p>
   <ol class="rank" id="ranked" data-token="<%= frame.form_token %>">

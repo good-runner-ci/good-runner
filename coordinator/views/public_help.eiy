@@ -6,7 +6,7 @@
   <li><h2>They can poison caches</h2><p>A cache saved by a donated job can be restored later by your release job.</p></li>
   <li><h2>There is no check per job</h2><p>Every job in this repo that asks for a good-runner label may go to any donor who chose the repo.</p></li>
   <li><h2>There are no guarantees</h2><p>good-runner sandboxes jobs as well as it can. There are no guarantees, for the project or for the donor.</p></li></ul>
-<form class="sign" method="post" action="<%= k.path %>/public-help"><%= frame.token %><input type="hidden" name="notice_version" value="<%= PUBLIC_HELP_VERSION %>">
+<form class="sign" method="post" action="<%= k.path %>/public-help"><%= frame.token %><input type="hidden" name="notice" value="<%= help_notice(false) %>">
   <label class="tick"><input type="checkbox" name="reads" value="yes" required><span>I understand that any donor can read what these jobs can read, including secrets.</span></label>
   <label class="tick"><input type="checkbox" name="evidence" value="yes" required><span>I won’t treat a donated result as release evidence.</span></label>
   <label class="tick"><input type="checkbox" name="risk" value="yes" required><span>I accept this risk for <%= t(k.full_name) %>.</span></label>

@@ -1,0 +1,55 @@
+<body class="maint">
+<header class="band"><div class="in">
+  <a class="mark" href="/setup"><svg viewBox="0 0 100 17" role="img" aria-label="good-runner">
+<path transform="translate(3 1) skewX(-10)" d="M7 11H3.5a3.5 3.5 0 0 1 0-7H6a1 1 0 0 1 1 1v7a3 3 0 0 1-3 3H0.7M14 4a3.5 3.5 0 0 1 0 7a3.5 3.5 0 0 1 0-7zM23.9 4a3.5 3.5 0 0 1 0 7a3.5 3.5 0 0 1 0-7zM37.6 4H34.1a3.5 3.5 0 0 0 0 7H36.6a1 1 0 0 0 1-1V0M40.9 7.5h2.6M46.9 11V6.5A2.5 2.5 0 0 1 49.4 4h.7M53.6 4v4.5A2.5 2.5 0 0 0 56.1 11h1A2.5 2.5 0 0 0 59.6 8.5V4M63.4 11V6.5A2.5 2.5 0 0 1 65.9 4h1A2.5 2.5 0 0 1 69.4 6.5V11M73.2 11V6.5A2.5 2.5 0 0 1 75.7 4h1A2.5 2.5 0 0 1 79.2 6.5V11M82.7 7.5h7a3.5 3.5 0 1 0-1.4 2.8M93.4 11V6.5A2.5 2.5 0 0 1 95.9 4h.7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+</a>
+  <nav class="switch" aria-label="Side"><a href="/repos">Donor</a><a href="/setup" aria-current="true">Maintainer</a></nav>
+  <nav class="nav" aria-label="Pages">
+    <a href="/setup" aria-current="page">Your repos</a>
+    <a href="/donors">Requests</a>
+  </nav>
+  <div class="who"><span class="typed">hollis-tan</span><form method="post" action="/signout"><button class="link">Sign out</button></form></div>
+</div></header>
+<main class="in"><a class="back" href="/setup">Back to your repos</a>
+<div class="head"><div><h1><span class="typed">northpier/<wbr>tide-tables</span></h1><p class="lede"><span class="state idle">Next: change one line in a workflow</span></p></div></div>
+<ol class="setup">
+<li class="done"><span class="n"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10l5 5 9-10"></path></svg></span><div><h2>The GitHub App is installed</h2>
+  <details><summary>What the App can do</summary><p>The App asks for the <span class="typed">Administration: write</span> permission, because GitHub requires that to register a runner. The same permission can delete the repo, edit branch protection and manage collaborators. good-runner keeps the App’s key in Google Cloud KMS and uses it only to register and remove runners.</p>
+</details>
+</div></li>
+<li class="now"><span class="n">2</span><div><h2>Change one line in a workflow</h2>
+  <div class="labels"><form class="field" method="get" action="/setup/northpier/tide-tables" data-pick=""><label for="platform">Run on</label><select id="platform" name="on" data-f="label"><option value="linux-arm64" selected="">Linux arm64</option><option value="linux-x64">Linux x64</option><option value="macos-arm64">macOS arm64</option><option value="windows-x64">Windows x64</option></select><noscript><button class="btn plain">Show</button></noscript></form>
+<label class="field">Use this for runs-on<textarea id="label" readonly="" rows="1" spellcheck="false">good-runner/linux-arm64/${{ github.run_id }}</textarea></label><button type="button" class="btn" data-copy="good-runner/linux-arm64/${{ github.run_id }}" data-said="Label copied" data-f="copy">Copy</button></div>
+<div class="yaml typed" tabindex="0" aria-label="Workflow example">jobs:
+  test:
+    runs-on: <mark class="next">good-runner/<wbr>linux-arm64/<wbr>${{ github.run_id }}</mark>
+    steps:
+      - uses: actions/checkout@v5</div>
+<p class="soft">The run id has to be there. It ties the runner to one run, so a donated machine can’t be handed a different one.</p>
+
+</div></li>
+<li class="done"><span class="n"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10l5 5 9-10"></path></svg></span><div><h2>Any donor may help</h2>
+  <p><span class="typed">hollis-tan</span> accepted open help notice version 1 on <time datetime="2026-12-28T19:56:43Z" data-show="day">28 Dec 2026</time>. Every job that asks for a good-runner label may go to any donor who chose this repo. They can read its private code and secrets, and anyone with its name can join.</p>
+  <div class="limits">
+<div><span class="lab">Jobs at once on machines you haven’t approved</span><form class="step" method="post" action="/setup/northpier/tide-tables/public-jobs"><input type="hidden" name="limit" value="public"><button name="step" value="down" data-f="public-" aria-label="Less: Jobs at once on machines you haven’t approved"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12"></path></svg></button><output>20</output><button name="step" value="up" data-f="public+" aria-label="More: Jobs at once on machines you haven’t approved"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12M10 4v12"></path></svg></button></form></div>
+
+  </div>
+  <button type="button" class="btn stop" command="show-modal" commandfor="help-off">Turn off open help</button>
+  <dialog id="help-off" aria-labelledby="help-off-t"><form method="post" action="/setup/northpier/tide-tables/public-help-off"><h2 id="help-off-t">Turn off open help?</h2><p>Only machines you approved get new jobs. Jobs already running finish. Donors keep whatever they have already read.</p><div class="row"><button class="btn stop solid">Turn off open help</button><button type="button" class="link" command="close" commandfor="help-off">Cancel</button></div></form></dialog>
+</div></li>
+<li class="later"><span class="n">4</span><div><h2>Your first donated job</h2>
+  <p role="status">It appears here once the steps above are done.</p>
+</div></li></ol>
+<section class="sec badge" id="badge"><h2>Put a donate button in your README</h2>
+<p><img src="/badge/northpier/tide-tables.svg" alt="The badge: Donate idle time" height="20"></p>
+<p>Open help is on. Whoever clicks it starts right away, with no approval from you. The badge never shows a number, because the repo is private.</p>
+<div class="yaml typed" tabindex="0" aria-label="Markdown for the badge">[![Donate idle time with good-runner](https://goodrunner.dev/badge/northpier/tide-tables.svg)](https://goodrunner.dev/donate/northpier/tide-tables)</div>
+<div class="row"><button type="button" class="btn" data-copy="[![Donate idle time with good-runner](https://goodrunner.dev/badge/northpier/tide-tables.svg)](https://goodrunner.dev/donate/northpier/tide-tables)" data-said="Badge copied" data-f="copy-badge">Copy the Markdown</button><a class="link" href="/donate/northpier/tide-tables">See the page it opens</a></div></section>
+</main>
+<footer class="foot"><div class="in"><span>Signed in as <span class="typed">hollis-tan</span></span><form method="post" action="/signout"><button class="link">Sign out</button></form><button type="button" class="link" command="show-modal" commandfor="write">Report abuse</button><a href="https://github.com/good-runner-ci/good-runner">Source on GitHub</a></div></footer>
+<dialog id="write" aria-labelledby="write-t"><form method="post" action="/write"><h2 id="write-t">Write to the maintainer of good-runner</h2><p>Abuse reports and suspensions are read by a person.</p><label class="field">Message<input type="text" name="message" autocomplete="off" maxlength="2000" required=""></label><div class="row"><button class="btn">Send</button><button type="button" class="link" command="close" commandfor="write">Cancel</button></div></form></dialog>
+<div id="toast" role="status" class=""></div>
+
+
+</body>

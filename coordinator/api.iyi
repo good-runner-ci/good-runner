@@ -412,6 +412,9 @@ pub def api_routes(
     in DBError
       res
     in WebhookOutcome
+      # After the delivery commits: it may have closed a repo with offers out.
+      withdrawn = scheduler.withdraw_closed(clock.utc_now)
+      log_line "webhook: withdrawing offers: #{withdrawn.message}" if withdrawn.is_a?(DBError)
       env.response.status_code = 202
       status_label = case res
                      in .processed? then "processed"

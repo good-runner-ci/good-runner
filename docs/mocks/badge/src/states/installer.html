@@ -1,0 +1,38 @@
+<body class="donor">
+<header class="band"><div class="in">
+  <a class="mark" href="/repos"><svg viewBox="0 0 100 17" role="img" aria-label="good-runner">
+<path transform="translate(3 1) skewX(-10)" d="M7 11H3.5a3.5 3.5 0 0 1 0-7H6a1 1 0 0 1 1 1v7a3 3 0 0 1-3 3H0.7M14 4a3.5 3.5 0 0 1 0 7a3.5 3.5 0 0 1 0-7zM23.9 4a3.5 3.5 0 0 1 0 7a3.5 3.5 0 0 1 0-7zM37.6 4H34.1a3.5 3.5 0 0 0 0 7H36.6a1 1 0 0 0 1-1V0M40.9 7.5h2.6M46.9 11V6.5A2.5 2.5 0 0 1 49.4 4h.7M53.6 4v4.5A2.5 2.5 0 0 0 56.1 11h1A2.5 2.5 0 0 0 59.6 8.5V4M63.4 11V6.5A2.5 2.5 0 0 1 65.9 4h1A2.5 2.5 0 0 1 69.4 6.5V11M73.2 11V6.5A2.5 2.5 0 0 1 75.7 4h1A2.5 2.5 0 0 1 79.2 6.5V11M82.7 7.5h7a3.5 3.5 0 1 0-1.4 2.8M93.4 11V6.5A2.5 2.5 0 0 1 95.9 4h.7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+</a>
+  <nav class="switch" aria-label="Side"><a href="/repos" aria-current="true">Donor</a><a href="/setup">Maintainer</a></nav>
+  <nav class="nav" aria-label="Pages">
+    <a href="/repos">My repos</a>
+    <a href="/find">Find repos</a>
+    <a href="/machines" aria-current="page">Machines</a>
+    <a href="/activity">Activity</a>
+  </nav>
+  <div class="who"><span class="typed">mara-quill</span><form method="post" action="/signout"><button class="link">Sign out</button></form></div>
+</div></header>
+<main class="in"><a class="back" href="/machines">Back to your machines</a>
+<div class="head"><div><h1>Add a machine</h1></div></div>
+<nav class="tabs" aria-label="What system does it run?">
+  <a href="/machines/add?on=mac" aria-current="true">Mac</a>
+  <a href="/machines/add?on=windows">Windows</a>
+  <a href="/machines/add?on=linux">Linux</a>
+</nav>
+<p class="needs">A Mac with Apple silicon, on macOS 26 or later. By default, jobs run in containers using Apple’s own container system. On macOS 27 or later it can also run macOS jobs if you tick that box while setting up.</p>
+<ol class="do">
+  <li><div><h2>Install Good Runner on the new computer</h2><p>Open this page on that computer and press the button.</p>
+    <p><a class="btn" href="https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-macos.dmg">Download for Mac</a></p>
+    <p>Open the downloaded file, drag Good Runner to Applications and open it there. It sets itself up, then your browser opens so you can sign in. A Good Runner icon in your menu bar shows what your Mac is doing.</p></div>
+    <div class="screen"><p>Connect this computer</p><p>Code</p><b>KWDR-7Q4M</b><p>Fingerprint: 2c97 f06b 8e14 d3a5 610f</p><small>Example of the page it opens</small></div></li>
+  <li><form method="post" action="/machines/add"><input type="hidden" name="on" value="mac"><h2>Press Connect there, or type its code here</h2><label class="field code"><span class="vh">Code from the machine</span><input type="text" id="code" name="code" value="" maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="codeerr" required=""></label>
+    <p class="err" id="codeerr" role="alert"></p><button class="btn">Look up this machine</button></form></li>
+  <li><div><h2>Check that the fingerprints match</h2><p>That is the next page. Keep the other computer’s page in view.</p></div></li></ol>
+</main>
+<footer class="foot"><div class="in"><span>Signed in as <span class="typed">mara-quill</span></span><form method="post" action="/signout"><button class="link">Sign out</button></form><button type="button" class="link" command="show-modal" commandfor="write">Report abuse</button><a href="https://github.com/good-runner-ci/good-runner">Source on GitHub</a></div></footer>
+<dialog id="write" aria-labelledby="write-t"><form method="post" action="/write"><h2 id="write-t">Write to the maintainer of good-runner</h2><p>Abuse reports and suspensions are read by a person.</p><label class="field">Message<input type="text" name="message" autocomplete="off" maxlength="2000" required=""></label><div class="row"><button class="btn">Send</button><button type="button" class="link" command="close" commandfor="write">Cancel</button></div></form></dialog>
+<div id="toast" role="status" class=""></div>
+
+
+</body>

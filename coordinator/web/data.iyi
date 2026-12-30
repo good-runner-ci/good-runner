@@ -11,13 +11,22 @@ import db/db/core::{Connection}
 import db/db/errors::{DBError}
 import db/db/serializable::{db_serializable}
 import wire/sync::{Offer}
-import coordinator/store::{Store}
-import coordinator/notice::{APPLE_NOTICE_VERSION}
-import coordinator/web/model::{ALL_HOURS, Donor, MachineView, RepoView, RunningJob}
+import coordinator/store::{RepoTarget, Store}
+import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
+import coordinator/web/model::{ALL_HOURS, CLOSED_NAME, Donor, MachineView, RepoView, RunningJob}
 
-pub DONOR_NOTICE_VERSION =          1
 pub PUBLIC_HELP_VERSION  =          1
+pub PRIVATE_HELP_VERSION =          1
 pub SESSION_SECONDS      = 604800_i64
+
+# Machines out of touch for longer than this aren't counted as helping.
+HELPING_DAYS = 7
+
+# Which notice a form accepts. The two are numbered apart, and a form for one
+# never passes for the other.
+pub def help_notice(is_private : Bool) : String
+  is_private ? "private-#{PRIVATE_HELP_VERSION}" : "public-#{PUBLIC_HELP_VERSION}"
+end
 
 pub struct Account
   getter id : String
@@ -79,6 +88,7 @@ pub struct RepoRow
   getter oldest : Time?
   getter minutes : Int32
   getter queue : String
+  getter private_notice : Int32
 
   derive db_serializable
 end
@@ -189,6 +199,9 @@ pub struct Kept
   getter ran : Int32
   getter pending : Int32
   getter approved : Int32
+  # Read before anything is checked, so an enable that began before help was
+  # withdrawn is refused.
+  getter consent_revision : Int64
   # The last job good-runner had to ignore, when nothing newer was good.
   getter bad_run : Int64?
   getter bad_label : String?
@@ -198,7 +211,12 @@ pub struct Kept
   end
 
   pub def open? : Bool
-    !help_at.nil? && !is_private
+    !help_at.nil?
+  end
+
+  # What letting any donor in is called: a private repo's version isn't public.
+  pub def help_name : String
+    is_private ? "Open help" : "Public help"
   end
 
   pub def helped? : Bool
@@ -260,6 +278,7 @@ REPO_COLUMNS = "SELECT r.github_id AS id, r.full_name, r.description, r.private 
                "(k.repo_id IS NOT NULL) AS asked, (b.repo_id IS NOT NULL) AS blocked, " \
                "(v.login IS NOT NULL AND v.accepted_at IS NULL) AS invited, COALESCE(v.invited_by, '') AS invited_by, " \
                "(mr.github_id IS NOT NULL) AS mine, " \
+               "COALESCE(c.private_notice_version, 0) AS private_notice, " \
                "(SELECT count(*) FROM commitments x WHERE x.repo_id = r.github_id)::int AS donors, " \
                "q.oldest, " \
                "COALESCE((SELECT round(avg(extract(epoch FROM j.completed_at - j.started_at)) / 60) FROM jobs j " \
@@ -277,9 +296,20 @@ REPO_COLUMNS = "SELECT r.github_id AS id, r.full_name, r.description, r.private 
                "WHERE l.state <> 'ended' AND COALESCE(l.actual_job_id, l.hinted_job_id) = j.github_job_id) GROUP BY 1) s) q ON TRUE "
 
 # A private repo's name reaches the people invited to it and the donors whose
-# machines it approved. Everyone else gets the page for a repo that isn't there.
+# machines it approved. While it is open to any donor, it also answers to anyone
+# who already has its name. Otherwise it is the page for a repo that isn't there.
 VISIBLE = "(NOT r.private OR v.login IS NOT NULL OR EXISTS (SELECT 1 FROM approvals a JOIN machines m ON m.id = a.machine_id " \
-          "WHERE a.repo_id = r.github_id AND a.state = 'approved' AND m.account_id = $1)) "
+          "WHERE a.repo_id = r.github_id AND a.state = 'approved' AND m.account_id = $1) " \
+          "OR (r.public_help_accepted_at IS NOT NULL AND (c.repo_id IS NOT NULL OR (r.state = 'active' AND i.state = 'active')))) "
+
+# Whether account $1 may still be told what repo r is called. A lease or a
+# commitment doesn't earn the name of a repo that has since gone private: an
+# invitation, an approved machine, or the private notice accepted while the repo
+# is open to every donor does.
+NAMEABLE = "(NOT r.private " \
+           "OR EXISTS (SELECT 1 FROM invitations ni JOIN accounts na ON ni.login = lower(na.login) WHERE ni.repo_id = r.github_id AND na.id = $1) " \
+           "OR EXISTS (SELECT 1 FROM approvals np JOIN machines nm ON nm.id = np.machine_id WHERE np.repo_id = r.github_id AND np.state = 'approved' AND nm.account_id = $1) " \
+           "OR (r.public_help_accepted_at IS NOT NULL AND EXISTS (SELECT 1 FROM commitments nc WHERE nc.repo_id = r.github_id AND nc.account_id = $1 AND nc.private_notice_version >= #{DONOR_NOTICE_VERSION}))) "
 
 LEASE_JOB = "JOIN jobs j ON j.github_job_id = COALESCE(l.actual_job_id, l.hinted_job_id) "
 
@@ -292,6 +322,7 @@ KEPT_COLUMNS = "SELECT mr.github_id, COALESCE(r.full_name, mr.full_name) AS full
                "r.suspended_at, COALESCE(r.suspended_reason, '') AS suspended_reason, " \
                "r.public_help_accepted_at AS help_at, COALESCE(r.public_help_accepted_by, '') AS help_by, " \
                "COALESCE(r.notice_version, 0) AS notice_version, COALESCE(r.max_public_jobs, 20) AS max_public_jobs, " \
+               "COALESCE(r.consent_revision, 0) AS consent_revision, " \
                "EXISTS (SELECT 1 FROM jobs j WHERE j.repo_id = mr.github_id) AS seen, " \
                "(SELECT count(*) FROM leases l WHERE l.repo_id = mr.github_id AND l.state = 'running')::int AS running, " \
                "(SELECT count(*) FROM leases l WHERE l.repo_id = mr.github_id AND l.end_reason = 'completed')::int AS ran, " \
@@ -385,8 +416,29 @@ pub class WebStore
   # ---- Repos, as a donor sees them ----
 
   pub def donor(me : Account, now : Time) : Donor | DBError
-    rows = @store.db.query_all(REPO_COLUMNS + "WHERE c.rank IS NOT NULL AND " + VISIBLE + "ORDER BY c.rank", me.id, me.login, as: RepoRow)!
-    Donor.new(rows.map { |r| repo_view(r) }, machines(me.id, now)!, me.suspended?, now)
+    rows = @store.db.query_all(REPO_COLUMNS + "WHERE c.rank IS NOT NULL AND " + VISIBLE + "AND " + NAMEABLE + "ORDER BY c.rank", me.id, me.login, as: RepoRow)!
+    closed = @store.db.query_one(
+      "SELECT count(*)::int FROM commitments c JOIN repos r ON r.github_id = c.repo_id WHERE c.account_id = $1 AND NOT " + NAMEABLE,
+      me.id, as: Int32
+    )!
+    Donor.new(rows.map { |r| repo_view(r) }, machines(me.id, now)!, me.suspended?, now, closed)
+  end
+
+  # Takes the repos whose names the donor may no longer read off their list,
+  # without saying which they were.
+  pub def drop_closed(me : Account, now : Time) : Nil | DBError
+    done = @store.db.transaction do |tx|
+      conn = tx.connection
+      ids = conn.query_all(
+        "SELECT c.repo_id FROM commitments c JOIN repos r ON r.github_id = c.repo_id WHERE c.account_id = $1 AND NOT " + NAMEABLE,
+        me.id, as: Int64
+      )!
+      ids.each do |repo_id|
+        drop_repo(conn, me.id, repo_id)!
+        @store.record_audit(me.login, "commitment.removed", "repo:#{repo_id}", "{}", now, conn)!
+      end
+    end
+    done.is_a?(DBError) ? done : nil
   end
 
   pub def invitations(me : Account) : Array(RepoView) | DBError
@@ -412,6 +464,38 @@ pub class WebStore
     row ? repo_view(row) : nil
   end
 
+  # What anyone may see of a repo, signed in or not.
+  pub def repo_for_anyone(full_name : String) : RepoView? | DBError
+    row = @store.db.query_one?(REPO_COLUMNS + "WHERE lower(r.full_name) = lower($3) AND " + VISIBLE, "", "", full_name, as: RepoRow)!
+    row ? repo_view(row) : nil
+  end
+
+  # Machines that chose a public repo, may run its jobs, offer a way to run them
+  # and are still in touch, counted once per donor: enrolling more keys doesn't
+  # raise the number. A private repo counts none, so its badge is the one an
+  # unknown repo gets.
+  pub def helping(full_name : String, now : Time) : Int32 | DBError
+    @store.db.query_one(
+      "SELECT count(DISTINCT d.id)::int FROM repos r JOIN installations i ON i.github_id = r.installation_id " \
+      "JOIN commitments c ON c.repo_id = r.github_id JOIN accounts d ON d.id = c.account_id JOIN machines m ON m.account_id = d.id " \
+      "WHERE lower(r.full_name) = lower($1) AND NOT r.private AND r.state = 'active' AND i.state = 'active' " \
+      "AND d.status = 'active' AND m.state = 'active' AND NOT m.paused AND m.last_seq > 0 AND m.last_seen_at > $2 " \
+      "AND EXISTS (SELECT 1 FROM jsonb_array_elements(m.offers) o WHERE o->>'isolation' = 'vm' OR m.bare_metal_accepted_at IS NOT NULL) " \
+      "AND (r.public_help_accepted_at IS NOT NULL OR EXISTS (SELECT 1 FROM approvals a WHERE a.repo_id = r.github_id AND a.machine_id = m.id AND a.state = 'approved'))",
+      full_name, now - Span.seconds(HELPING_DAYS * 86400), as: Int32
+    )
+  end
+
+  # The repo stored as public under this name, which GitHub is asked about
+  # before it is named to a stranger.
+  pub def public_target(full_name : String) : RepoTarget? | DBError
+    @store.db.query_one?(
+      "SELECT r.github_id, r.installation_id, r.full_name FROM repos r JOIN installations i ON i.github_id = r.installation_id " \
+      "WHERE lower(r.full_name) = lower($1) AND NOT r.private AND r.state = 'active' AND i.state = 'active'",
+      full_name, as: RepoTarget
+    )
+  end
+
   # The name of a repo whose maintainer turned on public help, for someone who
   # isn't signed in.
   pub def open_repo(full_name : String) : String? | DBError
@@ -429,7 +513,7 @@ pub class WebStore
       queue[pieces[0]] = pieces[1].to_i? || 0 if pieces.size == 2
     end
     RepoView.new(row.id, row.full_name, row.description, row.is_private, row.state, row.public_help, row.rank, row.asked, row.blocked,
-      row.invited, row.invited_by, row.mine, row.donors, row.oldest, row.minutes, queue)
+      row.invited, row.invited_by, row.mine, row.donors, row.oldest, row.minutes, queue, row.private_notice)
   end
 
   # ---- The donor's list ----
@@ -443,12 +527,15 @@ pub class WebStore
 
   # Puts a repo at the end of the list and answers its place there. A private
   # repo, or one whose maintainer approves each machine, also gets a request
-  # for each machine.
-  pub def add_repo(me : Account, repo_id : Int64, now : Time) : Int32 | DBError
+  # for each machine. *private_notice* is the version of the private notice the
+  # donor just accepted, or 0. Answers 0, having added nothing, for a repo the
+  # donor blocked.
+  pub def add_repo(me : Account, repo_id : Int64, now : Time, private_notice : Int32 = 0) : Int32 | DBError
     place = 0
     done = @store.db.transaction do |tx|
       conn = tx.connection
-      place = append_commitment(conn, me.id, repo_id)!
+      place = append_commitment(conn, me.id, repo_id, private_notice)!
+      next if place == 0
       _ = conn.exec("UPDATE invitations SET accepted_at = COALESCE(accepted_at, $1) WHERE repo_id = $2 AND login = lower($3)", now, repo_id, me.login)!
       request_for_account(conn, me.id)!
       @store.record_audit(me.login, "commitment.added", "repo:#{repo_id}", "{}", now, conn)!
@@ -456,14 +543,21 @@ pub class WebStore
     done.is_a?(DBError) ? done : place
   end
 
-  private def append_commitment(conn : Connection, account_id : String, repo_id : Int64) : Int32 | DBError
+  # Every write that puts a repo on a donor's side takes the account's lock and
+  # then looks for a block, so a block can't land between the two.
+  private def blocked?(conn : Connection, account_id : String, repo_id : Int64) : Bool | DBError
     _ = conn.query_one?("SELECT id FROM accounts WHERE id = $1 FOR UPDATE", account_id, as: String)!
+    !conn.query_one?("SELECT repo_id FROM blocks WHERE account_id = $1 AND repo_id = $2", account_id, repo_id, as: Int64)!.nil?
+  end
+
+  private def append_commitment(conn : Connection, account_id : String, repo_id : Int64, private_notice : Int32 = 0) : Int32 | DBError
+    return 0 if blocked?(conn, account_id, repo_id)!
     _ = conn.exec("DELETE FROM asks WHERE account_id = $1 AND repo_id = $2", account_id, repo_id)!
     _ = conn.exec(
-      "INSERT INTO commitments (id, account_id, repo_id, rank) " \
-      "SELECT $1, $2, $3, COALESCE(max(rank), 0) + 1 FROM commitments WHERE account_id = $2 " \
-      "ON CONFLICT (account_id, repo_id) DO NOTHING",
-      "cmt_" + Random::Secure.hex(12), account_id, repo_id
+      "INSERT INTO commitments (id, account_id, repo_id, rank, private_notice_version) " \
+      "SELECT $1, $2, $3, COALESCE(max(rank), 0) + 1, $4 FROM commitments WHERE account_id = $2 " \
+      "ON CONFLICT (account_id, repo_id) DO UPDATE SET private_notice_version = GREATEST(commitments.private_notice_version, EXCLUDED.private_notice_version)",
+      "cmt_" + Random::Secure.hex(12), account_id, repo_id, private_notice
     )!
     conn.query_one(
       "SELECT count(*)::int FROM commitments WHERE account_id = $1 AND rank <= (SELECT rank FROM commitments WHERE account_id = $1 AND repo_id = $2)",
@@ -478,14 +572,18 @@ pub class WebStore
     nil
   end
 
-  pub def ask_to_help(me : Account, repo_id : Int64, now : Time) : Nil | DBError
+  # False, having asked nothing, for a repo the donor blocked.
+  pub def ask_to_help(me : Account, repo_id : Int64, now : Time) : Bool | DBError
+    asked = false
     done = @store.db.transaction do |tx|
       conn = tx.connection
+      next if blocked?(conn, me.id, repo_id)!
+      asked = true
       _ = conn.exec("INSERT INTO asks (account_id, repo_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", me.id, repo_id, now)!
       request_for_account(conn, me.id)!
       @store.record_audit(me.login, "help.asked", "repo:#{repo_id}", "{}", now, conn)!
     end
-    done.is_a?(DBError) ? done : nil
+    done.is_a?(DBError) ? done : asked
   end
 
   pub def leave_repo(me : Account, repo_id : Int64, now : Time) : Nil | DBError
@@ -509,6 +607,7 @@ pub class WebStore
   pub def block_repo(me : Account, repo_id : Int64, now : Time) : Nil | DBError
     done = @store.db.transaction do |tx|
       conn = tx.connection
+      _ = conn.query_one?("SELECT id FROM accounts WHERE id = $1 FOR UPDATE", me.id, as: String)!
       drop_repo(conn, me.id, repo_id)!
       _ = conn.exec("INSERT INTO blocks (account_id, repo_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", me.id, repo_id, now)!
       @store.record_audit(me.login, "repo.blocked", "repo:#{repo_id}", "{}", now, conn)!
@@ -567,8 +666,9 @@ pub class WebStore
       account_id, now, as: MachineRow
     )!
     live = @store.db.query_all(
-      "SELECT l.id AS lease_id, m.id AS machine_id, m.name AS machine_name, l.repo_id, r.full_name AS repo, j.name AS job, j.run_id, l.started_at " \
-      "FROM leases l JOIN machines m ON m.id = l.machine_id JOIN repos r ON r.github_id = l.repo_id " + LEASE_JOB +
+      "SELECT l.id AS lease_id, m.id AS machine_id, m.name AS machine_name, l.repo_id, " \
+      "CASE WHEN " + NAMEABLE + "THEN r.full_name ELSE '#{CLOSED_NAME}' END AS repo, j.name AS job, j.run_id, l.started_at " \
+                                "FROM leases l JOIN machines m ON m.id = l.machine_id JOIN repos r ON r.github_id = l.repo_id " + LEASE_JOB +
       "WHERE m.account_id = $1 AND l.state IN ('started', 'running') ORDER BY l.created_at",
       account_id, as: LiveRow
     )!
@@ -595,10 +695,13 @@ pub class WebStore
     end
   end
 
-  pub def repo_names(ids : Array(Int64)) : Array(String) | DBError
+  pub def repo_names(account_id : String, ids : Array(Int64)) : Array(String) | DBError
     names = [] of String
     ids.each do |id|
-      name = @store.db.query_one?("SELECT full_name FROM repos WHERE github_id = $1", id, as: String)!
+      name = @store.db.query_one?(
+        "SELECT CASE WHEN " + NAMEABLE + "THEN r.full_name ELSE '#{CLOSED_NAME}' END FROM repos r WHERE r.github_id = $2",
+        account_id, id, as: String
+      )!
       names << name if name
     end
     names.sorted
@@ -724,10 +827,11 @@ pub class WebStore
   # An offer that was withdrawn before the machine took it isn't a job.
   pub def runs(account_id : String, repo_id : Int64 = 0_i64, limit : Int32 = 100) : Array(Run) | DBError
     @store.db.query_all(
-      "SELECT l.id AS lease_id, m.id AS machine_id, m.name AS machine_name, m.state AS machine_state, r.full_name AS repo, j.name AS job, j.run_id, " \
-      "l.end_reason, CASE WHEN l.end_reason = 'completed' THEN j.conclusion END AS conclusion, COALESCE(l.detail, '') AS detail, " \
-      "COALESCE(l.started_at, l.created_at) AS started_at, l.ended_at " \
-      "FROM leases l JOIN machines m ON m.id = l.machine_id JOIN repos r ON r.github_id = l.repo_id " + LEASE_JOB +
+      "SELECT l.id AS lease_id, m.id AS machine_id, m.name AS machine_name, m.state AS machine_state, " \
+      "CASE WHEN " + NAMEABLE + "THEN r.full_name ELSE '#{CLOSED_NAME}' END AS repo, j.name AS job, j.run_id, " \
+                                "l.end_reason, CASE WHEN l.end_reason = 'completed' THEN j.conclusion END AS conclusion, COALESCE(l.detail, '') AS detail, " \
+                                "COALESCE(l.started_at, l.created_at) AS started_at, l.ended_at " \
+                                "FROM leases l JOIN machines m ON m.id = l.machine_id JOIN repos r ON r.github_id = l.repo_id " + LEASE_JOB +
       "WHERE m.account_id = $1 AND l.state = 'ended' AND ($2::bigint = 0 OR l.repo_id = $2) " \
       "AND (l.started_at IS NOT NULL OR l.end_reason IN ('no_job', 'expired', 'machine_lost')) " \
       "ORDER BY l.ended_at DESC LIMIT $3",
@@ -823,10 +927,10 @@ pub class WebStore
   end
 
   # Donors who already picked the repo now need its maintainer's word.
-  pub def stop_public_help(me : Account, repo_id : Int64, now : Time) : Nil | DBError
-    @store.revoke_public_help(repo_id, now)!
-    _ = @store.db.exec(REQUEST_APPROVALS + "AND r.github_id = $1 ON CONFLICT (repo_id, machine_id) DO NOTHING", repo_id)!
-    @store.record_audit(me.login, "public_help.off", "repo:#{repo_id}", "{}", now)
+  pub def stop_help(me : Account, k : Kept, now : Time) : Nil | DBError
+    @store.revoke_public_help(k.github_id, now)!
+    _ = @store.db.exec(REQUEST_APPROVALS + "AND r.github_id = $1 ON CONFLICT (repo_id, machine_id) DO NOTHING", k.github_id)!
+    @store.record_audit(me.login, k.is_private ? "private_help.off" : "public_help.off", "repo:#{k.github_id}", "{}", now)
   end
 
   pub def step_public_jobs(repo_id : Int64, up : Bool) : Nil | DBError
@@ -841,4 +945,4 @@ REQUEST_APPROVALS = "INSERT INTO approvals (repo_id, machine_id, state) " \
                     "SELECT r.github_id, m.id, 'pending' FROM machines m " \
                     "JOIN (SELECT account_id, repo_id FROM commitments UNION SELECT account_id, repo_id FROM asks) w ON w.account_id = m.account_id " \
                     "JOIN repos r ON r.github_id = w.repo_id " \
-                    "WHERE m.state IN ('active', 'draining') AND (r.private OR r.public_help_accepted_at IS NULL) "
+                    "WHERE m.state IN ('active', 'draining') AND r.public_help_accepted_at IS NULL "

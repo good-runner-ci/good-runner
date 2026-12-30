@@ -1,0 +1,2 @@
+<div class="head"><div><h1><%= t_repo(r.name) %> isn’t taking donated machines</h1><p class="lede"><%= r.state == "suspended" ? "It is suspended after a report, so none of its jobs run on donated machines." : "Its maintainer has removed good-runner, so it sends no jobs." %></p></div></div>
+<a class="btn" href="/find">Find another repo</a>

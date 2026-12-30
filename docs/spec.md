@@ -17,7 +17,7 @@ A donor signs in, picks and ranks repos, and enrols a machine. A maintainer's wo
    - "Highest-ranked repo with queued work" is only enforceable per repo, unless the label is tied to a run. `github` is available in `runs-on` (GitHub contexts reference), so every label carries `${{ github.run_id }}`.
 2. **Public repos have the same secret exposure as private ones.**
    - A donor's machine can read the job's `GITHUB_TOKEN` and secrets. It can also poison caches that later release jobs restore.
-   - A maintainer who opts a repo into public help accepts that risk, stated plainly before they can turn it on. There are no guarantees (section 5).
+   - A maintainer who opens a repo to any donor accepts that risk, stated plainly before they can turn it on. A private repo has its own, plainer notice. There are no guarantees (section 5).
 3. **Administration: write is far more than runner registration.**
    - The same permission deletes repos, edits branch protection and manages collaborators (GitHub permissions reference).
    - The App key is therefore the most dangerous secret in the system. It goes in Cloud KMS and never into the process.
@@ -171,7 +171,7 @@ The host keeps 8 idle connections open to the guest. The guest claims one by wri
 |---|---|
 | `accounts` | github_id unique, login, status |
 | `web_sessions` | token_hash, account_id, expires_at |
-| `installations`, `repos` | GitHub ids as keys; private, state, public_help_accepted_at, public_help_accepted_by, notice_version, max_public_jobs |
+| `installations`, `repos` | GitHub ids as keys; private, state, public_help_accepted_at, public_help_accepted_by, accepted_as_private, notice_version, max_public_jobs. A check keeps an acceptance only while `accepted_as_private = private` |
 | `machines` | account_id, public_key unique, last_seq, state (`active\|draining\|frozen\|revoked`), offers, bare_metal_accepted_at, apple_notice_version, last_seen_at |
 | `enrolments` | user_code, poll_secret_hash, public_key, facts, expires_at |
 | `commitments` | account_id, repo_id, rank; unique on (account, repo) and (account, rank) |
@@ -189,7 +189,7 @@ In one transaction, for machine M with a free slot:
 ```
 job.status = queued AND no live lease AND (os, arch, isolation) in M.offers
 AND repo in M.owner's commitments AND repo active
-AND ( repo public AND public help accepted  OR  approval(repo, M) = approved )
+AND ( help accepted for the repo's present visibility  OR  approval(repo, M) = approved )
 AND unapproved live leases for repo < max_public_jobs (default 20)
 ORDER BY commitment.rank, job.queued_at  LIMIT 1  FOR UPDATE SKIP LOCKED
 ```
@@ -229,13 +229,33 @@ ORDER BY commitment.rank, job.queued_at  LIMIT 1  FOR UPDATE SKIP LOCKED
 - The coordinator can't run code on a donor's host. It can only start jobs inside signed images, and updates are signed by a separate release key.
 - On a Mac, the dragged-in app and everything it installs belong to the donor, and installing needs no password. Root runs only a copy of the agent that passed a signature check (the one password step) and the updater that step installs.
 
-**Public help (work an unapproved donor may receive).** Public repos only, and only after a maintainer turns it on. There is no per-job gate: every job in the repo that asks for a good-runner label may go to any donor who chose the repo. Before turning it on the maintainer accepts a versioned notice:
+**Public help (work an unapproved donor may receive).** Only after a maintainer turns it on. A private repo has its own version, below. There is no per-job gate: every job in the repo that asks for a good-runner label may go to any donor who chose the repo. Before turning it on the maintainer accepts a versioned notice:
 - The machine's owner can read the code, the job's `GITHUB_TOKEN` and its secrets, and can fake results or poison caches.
 - good-runner sandboxes jobs as well as it can. There are no guarantees, for the project or for the donor.
 
 Without that acceptance, only donors the maintainer approves by name get the repo's jobs. Donors see the matching notice for their side before their first commitment.
 
-**Private repos.** Approved donors only. The setup and approval screens say that the donor can read code and secrets, that iyi's TLS has not been independently audited, and that signing keys do not belong on donated hardware.
+**Private repos.** Approved donors only, unless the maintainer opens the repo to any donor. The setup and approval screens say that the donor can read code and secrets, that iyi's TLS has not been independently audited, and that signing keys do not belong on donated hardware.
+
+**Open help (a private repo any donor may join).** Off by default and turned on per repo. The maintainer accepts a notice of its own, numbered apart from the public one:
+- Strangers can read the repo's private code and every secret its jobs see.
+- They can keep copies after it is turned off.
+- Anyone who knows or guesses the repo's name can see that it exists, and join.
+- The public notice's risks, the unaudited TLS and the signing-key warning apply too.
+
+**Withdrawal.** Turning help off, or a change of visibility, ends every offer to an unapproved machine whose runner GitHub has given no job, and deletes its runner at once. The machine is told to stop it at its next sync. What remains: a configuration already on a machine can take a job until GitHub has processed the delete, and longer if GitHub refuses it or is away, when the tick retries. A job already taken is not recalled.
+
+**Visibility.** A webhook or sign-in snapshot can make a repo private but never public. Only a lookup on GitHub publishes one: the tick's, at up to 30 repos a minute, the least recently checked first. The donate page, the badge and the named link preview also ask GitHub before naming a repo stored as public, keep a yes for 60 s, and name nothing without an answer.
+
+**Consent is current.** Enabling help is refused if it was withdrawn, or the repo, its installation or its visibility changed, after the request began. A private repo sends a donor nothing until that donor accepted its private notice for that repo, whatever they chose while it was public. A donor no longer told a private repo's name sees "a private repo" in their history and can still take it off their list. A block is checked when a commitment is written, when a lease is claimed and before it is sent.
+
+Accepting one notice never counts for the other, and a change of visibility in either direction clears the acceptance. An unapproved lease asks GitHub for the repo's visibility before the offer and again before it is sent, and is refused unless it is what the maintainer accepted. The repo stays out of every list, search, count and link preview. The per-repo cap on unapproved jobs and the 60 min limit apply. The donor reads the private donor notice, with the TLS warning, before every private repo.
+
+**Donating from a badge.** `GET /badge/<owner>/<repo>.svg` is the picture for a README and `GET /donate/<owner>/<repo>` the page it links to.
+- Neither GET changes anything. The change is a POST carrying a token bound to the session or, signed out, to a cookie only this site can set. Signed out, the wish travels in the sign-in's own state cookie and is finished once, on return.
+- The button states which repo, by GitHub id, and which donor notice it accepts, and the server refuses any other. It does only what the page offered: if the repo has changed, or another took over its name, nothing is added and the page shows what is there now.
+- The badge counts machines of a public repo that chose it, may run its jobs, offer a way to run them and were in touch within 7 days, one per donor. At zero there is no number. The coordinator keeps a count for 60 s and tells caches the same, so a badge can be about two minutes behind, including after a repo goes private.
+- A closed private repo and an unknown one get the same page and status. Every private repo, open or closed, gets the bytes and headers of an unknown one's badge.
 
 | Threat | Control | What remains |
 |---|---|---|
@@ -249,7 +269,8 @@ Without that acceptance, only donors the maintainer approves by name get the rep
 | Stolen machine key | Sequence check freezes both copies; approval is per key; one-click revoke | Jobs taken before the real machine next syncs |
 | Forged or bad update | Release-key signature, exact URL, newer versions only; an unattended update is proven before promotion; a version that keeps dying rolls back | Whoever can sign with the release key can ship code to every donor. A fault that survives one sync is not rolled back |
 | Coordinator breach | App key in KMS; tokens cover one repo and are discarded | An attacker inside can call KMS until revoked. KMS use is alerted |
-| Private repo names leak | Never listed or searchable; joined only by an invite naming a GitHub login | None known |
+| Private repo names leak | Never listed or searchable, and no badge or page tells a closed one from an unknown one. Joined by an invite naming a GitHub login, or by name once its maintainer opens it | Opening a private repo lets anyone who guesses its name confirm it exists. The notice says so |
+| Another site makes a visitor donate | A GET changes nothing; the POST needs a token bound to a `SameSite=Lax`, `__Host-` cookie | None known |
 | A program the donor can write runs as root (the Mac password step) | The step's script is compiled into the app and handed to the shell inline. It copies the agent into a root-only folder without following links and runs that copy only if it carries the publisher's identifier and team | Whoever holds the publisher's certificate |
 | The updater, running as root or SYSTEM, is made to do something else | Nothing instructs it. It takes a signed feed and pinned checksums, runs nothing the donor can write, and only compares the one file the donor writes (`ready`) | Whoever can sign with the release key; the vendors' packages at the pinned checksums |
 | The Mac app is changed after it was dragged in | It is notarized and checked when first opened. It installs as the donor, and root runs nothing from it | A process already running as the donor can alter the app and ask for a password under its name, as with any dragged-in app |
@@ -376,7 +397,7 @@ CI in every slice: one project and one role per job, run through `jwaldrip/stoop
   6. Bare-metal opt-in warning.
   7. Apple licence warning.
   8. Activity with run links.
-  9. Maintainer setup: install the App, copy the label, turn on public help after accepting the risk notice.
+  9. Maintainer setup: install the App, copy the label, turn on public help, or open a private repo, after accepting that repo's risk notice.
   10. Donor approvals, with "this person can read your code and secrets" and the unaudited-TLS warning for private repos.
   11. Empty, offline and suspended states.
 
@@ -388,7 +409,7 @@ CI in every slice: one project and one role per job, run through `jwaldrip/stoop
 
 **S4 Coordinator core.**
 - Owns: `coordinator/` except `web/`, `views/` and `admission.iyi`; `db/migrations/`; `cmd/coordinator/`.
-- Accept: a real webhook from this repo becomes a lease through a signed sync, and that JIT config passes Path A. An unapproved machine gets nothing from a private repo. A replayed `seq` freezes the machine. Limited to allowlisted pilot accounts.
+- Accept: a real webhook from this repo becomes a lease through a signed sync, and that JIT config passes Path A. An unapproved machine gets nothing from a private repo its maintainer hasn't opened. A replayed `seq` freezes the machine. Limited to allowlisted pilot accounts.
 
 **S5 Agent.**
 - Owns: `agent/`, `cmd/good_runner/`.
@@ -445,7 +466,7 @@ Feature gaps found in review are separate work.
 - The runner is written in iyi. GitHub's official runner is not wrapped.
 - Sandbox per job by default; bare metal only when the donor opts a machine in.
 - Public help is the maintainer's explicit, informed risk acceptance. No per-job gate and no guarantees.
-- Private repos are open to any maintainer, limited to donors approved by name, with a warning that iyi's TLS is unaudited.
+- Private repos are open to any maintainer, limited to donors approved by name unless the maintainer accepts the risk of opening the repo to any donor, with a warning that iyi's TLS is unaudited.
 - One hosted service, in a new dedicated Google Cloud project with a $100 monthly budget alert.
 - Domain `goodrunner.dev`, bought once the price is confirmed. GitHub App `goodrunner-app`. Abuse reports go to the maintainer of good-runner.
 - Donated Macs may run macOS jobs for chosen repos after the donor accepts an Apple licence warning.

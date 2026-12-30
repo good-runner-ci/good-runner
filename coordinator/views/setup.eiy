@@ -32,8 +32,19 @@
 <li class="<%= !k.installed || (now_at < 3 && !k.helped?) ? "later" : (now_at == 3 ? "now" : "done") %>"><span class="n"><%= k.installed && k.helped? ? icon("pass") : 3 %></span><div><h2><%= k.open? ? "Any donor may help" : (k.helped? ? "Only machines you approve may help" : (k.is_private ? "Invite a donor and approve a machine" : "Choose who may help")) %></h2>
 <% if !k.installed -%>
   <p>Only machines you approve, or any donor who picks the repo.</p>
+<% elsif at = k.help_at -%>
+  <p><%= t(k.help_by) %> accepted <%= k.help_name.downcase %> notice version <%= k.notice_version %> on <%= moment(at, "day") %>. Every job that asks for a good-runner label may go to any donor who chose this repo.<% if k.is_private %> They can read its private code and secrets, and anyone with its name can join.<% end %></p>
+  <div class="limits">
+<% limit_action = k.path + "/public-jobs" -%>
+<% limit_key = "public" -%>
+<% limit_label = "Jobs at once on machines you haven’t approved" -%>
+<% limit_value = k.max_public_jobs.to_s -%>
+<%= render "_limit.eiy" %>
+  </div>
+  <%= asks("help-off", "Turn off #{k.help_name.downcase}", "btn stop") %>
+  <%= question(frame, "help-off", "Turn off #{k.help_name.downcase}?", "<p>Only machines you approved get new jobs. Jobs already running finish. Donors keep whatever they have already read.</p>", k.path + "/public-help-off", "Turn off #{k.help_name.downcase}", danger: true) %>
 <% elsif k.is_private -%>
-  <p>Public help isn’t available for private repos. You invite donors by name, then approve each of their machines.</p>
+  <p>You invite donors by name, then approve each of their machines.</p>
   <p class="note caution">A donor can read this repo’s code and secrets. good-runner uses iyi’s own TLS, which has not been independently audited. Signing keys do not belong on donated hardware.</p>
   <form class="labels two" method="post" action="<%= k.path %>/invite"><%= frame.token %><label class="field">Invite a donor by GitHub login<input type="text" name="login" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" required></label><button class="btn">Send invitation</button></form>
 <% unless invited.empty? -%>
@@ -42,17 +53,7 @@
 <% if k.approved > 0 -%>
   <p>You have approved <%= plural(k.approved, "machine") %>. <a href="/donors">See <%= k.approved > 1 ? "them" : "it" %></a></p>
 <% end -%>
-<% elsif at = k.help_at -%>
-  <p><%= t(k.help_by) %> accepted public help notice version <%= k.notice_version %> on <%= moment(at, "day") %>. Every job that asks for a good-runner label may go to any donor who chose this repo.</p>
-  <div class="limits">
-<% limit_action = k.path + "/public-jobs" -%>
-<% limit_key = "public" -%>
-<% limit_label = "Jobs at once on machines you haven’t approved" -%>
-<% limit_value = k.max_public_jobs.to_s -%>
-<%= render "_limit.eiy" %>
-  </div>
-  <%= asks("help-off", "Turn off public help", "btn stop") %>
-  <%= question(frame, "help-off", "Turn off public help?", "<p>Only machines you approved get new jobs. Jobs already running finish. Donors keep whatever they have already read.</p>", k.path + "/public-help-off", "Turn off public help", danger: true) %>
+  <p>You can also let any donor help, with no approval. Strangers would then read this repo’s private code and secrets.</p><a class="btn plain" href="<%= k.path %>/public-help">Read the open help notice</a>
 <% else -%>
   <p><% if k.approved > 0 %>You have approved <%= plural(k.approved, "machine") %>. <a href="/donors">See <%= k.approved > 1 ? "them" : "it" %></a><% else %>You haven’t approved any machine. Requests appear here when a donor asks to help.<% end %></p>
   <p>You can also take help from any donor who picks this repo. You get more machines, but strangers run your jobs.</p><a class="btn plain" href="<%= k.path %>/public-help">Read the public help notice</a>
@@ -69,4 +70,6 @@
   </tbody></table><p class="soft">A result from a donated machine is not release evidence. Rerun on a runner you trust before you ship.</p>
 <% end -%>
 </div></li></ol>
+<% if k.installed -%>
+<%= render "_badge.eiy" %><% end -%>
 <% end -%>

@@ -94,7 +94,26 @@ good-runner/<os>-<arch>/<run_id>[/<name>]
 
 **If you maintain a public repo,** nobody's machine gets your jobs until you say so. You can approve machines one at a time, or turn on public help, which lets any donor who picks your repo run its jobs. Turning it on means accepting the risks below first.
 
-**If you maintain a private repo,** public help isn't offered. Only machines you have approved get its jobs, and the repo is never listed or searchable.
+**If you maintain a private repo,** it is closed to begin with: only machines you have approved get its jobs. You can open it to any donor as well, after accepting a separate and plainer notice. Strangers can then read its code and every secret its jobs see, they can keep copies after you turn it off, and anyone who knows or guesses the repo's name can join. A private repo is never listed or searchable, open or not. If its visibility changes on GitHub, it closes again.
+
+### A donate button for your README
+
+[![Donate idle time with good-runner](https://goodrunner.dev/badge/good-runner-ci/good-runner.svg)](https://goodrunner.dev/donate/good-runner-ci/good-runner)
+
+One click on the badge opens a page with one button. Pressing it signs the visitor in with GitHub if it has to, accepts the donor notice shown there, and puts your repo at the end of their list. Copy it from your repo's page on [goodrunner.dev](https://goodrunner.dev/setup), or write it yourself:
+
+```markdown
+[![Donate idle time with good-runner](https://goodrunner.dev/badge/OWNER/REPO.svg)](https://goodrunner.dev/donate/OWNER/REPO)
+```
+
+| Your repo | What a click does |
+|---|---|
+| Public, with public help on | The donor starts right away |
+| Public, with public help off | You get a request, and approve each machine |
+| Private, opened to any donor | The donor starts right away |
+| Private, closed | People you have invited can accept. Everyone else gets the page an unknown repo gets |
+
+On a public repo the badge says how many machines are helping, once there is one: machines whose owner chose the repo, that may run its jobs, and that have been in touch within the last 7 days. It can be a few minutes behind, because GitHub caches images. A private repo's badge never has a number. It is the same file an unknown repo gets.
 
 ## Platforms
 

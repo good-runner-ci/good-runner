@@ -1,0 +1,30 @@
+<% if r.listed? -%>
+<div class="head"><div><h1><%= working ? "You are donating to" : "On your list:" %> <%= t_repo(r.name) %></h1><p class="lede"><% if machines.empty? %><%= r.open? ? "Add a machine and it can take this repo’s jobs." : "Add a machine. Its maintainer approves each one before it gets a job." %><% else %><%= raw(standing) %>.<% end %></p>
+<% if helping > 0 -%>
+<p class="helping"><b><%= helping %></b> <%= helping == 1 ? "machine is" : "machines are" %> helping</p>
+<% end -%>
+</div></div>
+<% if machines.empty? -%>
+<%= render "_donate_add.eiy" %>
+<% end -%>
+<section class="sec"><h2>Your repos, in order</h2><p>A free machine takes the oldest job it can run from the highest repo.</p>
+<ol class="rank placed">
+<% list.each_with_index do |x, i| -%>
+  <li<%= raw(x.id == r.id ? " class=\"here\"" : "") %>><span class="n"><%= i + 1 %></span><h3><a href="<%= x.path %>"><%= repo_name(x.name) %></a></h3><% if x.id == r.id && place > 1 && !frame.me.suspended? %><%= post_button(frame, "/donate/#{r.name}/top", "Move to the top", "btn plain") %><% end %></li>
+<% end -%>
+</ol><p><a href="/repos">Change the order or take a repo off</a></p></section>
+<% elsif r.blocked -%>
+<div class="head"><div><h1>You blocked <%= t_repo(r.name) %></h1><p class="lede">None of your machines takes its jobs. Unblock it first if you want to donate to it.</p></div></div>
+<div class="row"><%= post_button(frame, r.path + "/unblock", "Unblock", "btn") %><a class="link" href="/find">Find another repo</a></div>
+<% elsif r.asked -%>
+<div class="head"><div><h1>The maintainer has your request</h1><p class="lede">You offered to help <%= t(r.name) %>. <%= machines.empty? ? "There is no machine to approve yet. Add one, and the maintainer is asked about it." : "It joins your list when they approve one of your machines." %></p></div></div>
+<% if machines.empty? -%>
+<%= render "_donate_add.eiy" %>
+<% else -%>
+<a class="btn plain" href="/repos">Go to my repos</a>
+<% end -%>
+<% elsif r.state != "active" -%>
+<%= render "donate_off.eiy" %>
+<% else -%>
+<div class="head"><div><h1><%= t_repo(r.name) %> can’t be added now</h1><p class="lede">Your account is suspended, so nothing can join your list.</p></div></div>
+<% end -%>

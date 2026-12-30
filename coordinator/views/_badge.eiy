@@ -1,0 +1,13 @@
+<section class="sec badge" id="badge"><h2>Put a donate button in your README</h2>
+<p><img src="/badge/<%= k.full_name %>.svg" alt="The badge: Donate idle time" height="20"></p>
+<% if k.open? && k.is_private -%>
+<p>Open help is on. Whoever clicks it starts right away, with no approval from you. The badge never shows a number, because the repo is private.</p>
+<% elsif k.open? -%>
+<p>Public help is on. Whoever clicks it starts right away, with no approval from you. Once a machine is helping, the badge says how many.</p>
+<% elsif k.is_private -%>
+<p>Only people you have invited get past it, and each of their machines waits for your approval. Everyone else is told nothing, not even that the repo exists. To let any donor start right away, <a href="<%= k.path %>/public-help">read the open help notice</a>.</p>
+<% else -%>
+<p>Whoever clicks it can ask to help, and each of their machines waits for your approval. To let any donor start right away, <a href="<%= k.path %>/public-help">read the public help notice</a>.</p>
+<% end -%>
+<div class="yaml typed" tabindex="0" aria-label="Markdown for the badge"><%= snippet %></div>
+<div class="row"><button type="button" class="btn" data-copy="<%= snippet %>" data-said="Badge copied" data-f="copy-badge">Copy the Markdown</button><a class="link" href="/donate/<%= k.full_name %>">See the page it opens</a></div></section>
