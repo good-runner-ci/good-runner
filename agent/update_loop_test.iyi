@@ -1,0 +1,128 @@
+# The agent keeps checking in while it verifies a large release.
+module agent/update_loop_test
+
+import std/base64::{Base64}
+import std/curve25519::{Ed25519}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/shared_proc::{SharedProc}
+import std/time::{Time}
+import wire/sync::{SyncRequest, UpdateInfo}
+import agent/drivers::{DriverRegistry}
+import agent/enrol::{EnrolConfig, enrol}
+import agent/loop::{AgentConfig, RunnerAgent}
+import agent/state::{StateStore}
+import agent/status::{read_sync_status}
+import agent/stub::{CoordinatorStub, make_temp_dir}
+import agent/update::{RELEASE_BASE, ReleaseError, UpdateGate, release_file_sha256, update_signed_bytes}
+
+private SEED = "0123456789abcdef0123456789abcdef"
+
+# Hashes *artifact* without ever yielding, as verifying a release does, until
+# *release* appears or ten seconds pass. *started* and *finished* mark its run.
+private def verify_until_released(artifact : String, started : String, release : String, finished : String) : SharedProc(UpdateInfo, Nil | ReleaseError)
+  SharedProc(UpdateInfo, Nil | ReleaseError).of do |update|
+    File.write(started, "")
+    deadline = Time.monotonic.total_seconds + 10.0
+    failure = "nobody asked it to stop"
+    while Time.monotonic.total_seconds < deadline
+      digest = release_file_sha256(artifact)
+      if digest.is_a?(ReleaseError)
+        failure = digest.message
+        break
+      end
+      if File.exists?(release)
+        failure = "released by the test"
+        break
+      end
+    end
+    File.write(finished, "")
+    ReleaseError.new(failure).as(Nil | ReleaseError)
+  end
+end
+
+test "check-ins and status writes continue while a release is verified" do
+  tmp = make_temp_dir("update_loop")
+  defer FileUtils.rm_rf(tmp)
+  artifact = Path[tmp, "tools.img"].to_s
+  File.write(artifact, "x" * (16 * 1024 * 1024))
+  started = Path[tmp, "started"].to_s
+  release = Path[tmp, "release"].to_s
+  finished = Path[tmp, "finished"].to_s
+
+  url = "#{RELEASE_BASE}/v9.9.9/good-runner"
+  signature = Base64.encode(Ed25519.sign(SEED, update_signed_bytes(UpdateInfo.new("9.9.9", url, "00", ""))))
+  offer = UpdateInfo.new("9.9.9", url, "00", signature)
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 20)
+  # The coordinator names the release on every check-in.
+  stub.on_sync = ->(req : SyncRequest) do
+    stub.next_update = offer
+    nil
+  end
+  state_path = Path[tmp, "state.json"].to_s
+
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(state_path, stub.base_url, "update-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "update-runner", poll_interval_ms: 10))
+    gate = UpdateGate.new(Ed25519.public_key(SEED), "0.0.1", tmp)
+    agent = RunnerAgent.new(store, DriverRegistry.new, AgentConfig.new(install_dir: tmp),
+      updates: gate, install: verify_until_released(artifact, started, release, finished))
+    stop = Channel(Bool).new(1)
+    g.spawn(unit: :same) do
+      _ = agent.run(stop)
+      0
+    end
+
+    waited = 0
+    while !File.exists?(started) && waited < 15000
+      _ = sleep(10)
+      waited = waited + 10
+    end
+    assert File.exists?(started)
+
+    before = stub.syncs.size
+    first_status = read_sync_status(tmp)
+    while stub.syncs.size < before + 3 && !File.exists?(finished) && waited < 15000
+      _ = sleep(10)
+      waited = waited + 10
+    end
+    # Three check-ins arrived while the release was still being hashed.
+    assert !File.exists?(finished)
+    assert stub.syncs.size >= before + 3
+    assert stub.syncs.last.req.slots_free == 0
+    # status.json says so, and was written after the hashing began.
+    while waited < 15000
+      status = read_sync_status(tmp)
+      break if status && first_status && status.updating && status.at > first_status.at
+      _ = sleep(50)
+      waited = waited + 50
+    end
+    now = read_sync_status(tmp)
+    assert !now.nil? && !first_status.nil?
+    if now && first_status
+      assert now.updating
+      assert now.at > first_status.at
+    end
+    assert !File.exists?(finished)
+
+    File.write(release, "")
+    while waited < 30000
+      status = read_sync_status(tmp)
+      break if status && !status.updating && !status.update_error.empty?
+      _ = sleep(20)
+      waited = waited + 20
+    end
+    after = read_sync_status(tmp)
+    assert !after.nil?
+    if after
+      assert !after.updating
+      assert after.update_error == "update to 9.9.9 failed: released by the test"
+    end
+
+    stop.send(true)
+    stub.close
+    g.cancel_children
+  end
+end

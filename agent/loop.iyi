@@ -5,6 +5,7 @@ import std/dns::{DnsError, ResolvConf}
 import std/file::{File}
 import std/path::{Path}
 import std/process::{Process}
+import std/shared_proc::{SharedProc}
 import std/http::{HTTPClient, HTTPError, Response}
 import std/json::{JSON}
 import std/socket::{IPv4Address, IPAddress, Resolver, SocketError}
@@ -14,7 +15,7 @@ import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import wire/guest::{GuestEvent, GuestEventKind}
 import wire/lease::{EndReason, ISOLATION_HOST, Lease, LeaseState}
 import wire/sign::{SignError, sign_header}
-import wire/sync::{DESCRIBE_MAX, Hours, JobInfo, LeaseReport, MachineInfo, Offer, SyncRequest, SyncResponse, ZoneHours}
+import wire/sync::{DESCRIBE_MAX, Hours, JobInfo, LeaseReport, MachineInfo, Offer, SyncRequest, SyncResponse, UpdateInfo, ZoneHours}
 import agent/drivers::{DriverPolicyError, DriverRegistry}
 import agent/guest::{GuestEgress, GuestSessionOutcomeKind, run_guest_session}
 import agent/image::{ImageError, validate_lease_image, validate_approved_image}
@@ -260,6 +261,22 @@ private def unnamed_jobs(jobs : Array(Job), now : Int64) : Array(String)
   ids
 end
 
+# Installs *update*; what went wrong, or "" once it is in place. A panic (a full
+# disk) is a failed update, not the end of the agent.
+private def run_install(install : SharedProc(UpdateInfo, Nil | ReleaseError), update : UpdateInfo) : String
+  group do |g|
+    task = g.spawn(unit: :same) { install.call(update) }
+    case value = task.value
+    in Panicked
+      "the update stopped: #{value.message}"
+    in ReleaseError
+      value.message
+    in Nil
+      ""
+    end
+  end
+end
+
 pub class RunnerAgent
   getter store : StateStore
   getter drivers : DriverRegistry
@@ -274,6 +291,12 @@ pub class RunnerAgent
   @recovery_failures : Hash(String, String)
   @install_dir : String
   @updates : UpdateGate
+  # Downloads, verifies and installs one release.
+  @install : SharedProc(UpdateInfo, Nil | ReleaseError)
+  # Set while a release is being installed on another thread, which sends what
+  # went wrong, or "". No job starts and nothing else changes the machine then.
+  @applying : Channel(String)?
+  @applying_version : String
   # Third-party software the admin-level updater replaces; nil where there is none.
   @software : SystemUpdate?
   # Where job data is kept; nil where it cannot be moved. Its owner has called
@@ -301,6 +324,8 @@ pub class RunnerAgent
     @egress : GuestEgress? = nil,
     @software : SystemUpdate? = nil,
     @storage : Storage? = nil,
+    updates : UpdateGate? = nil,
+    install : SharedProc(UpdateInfo, Nil | ReleaseError)? = nil,
   )
     @active = {} of String => ActiveLease
     @last_observed_ip = ""
@@ -311,7 +336,10 @@ pub class RunnerAgent
     executable = Process.executable
     @install_dir = @cfg.install_dir || (executable ? Path[executable].parent.to_s : "")
     key = release_public_key
-    @updates = UpdateGate.new(key.is_a?(String) ? key : "", AGENT_VERSION, @install_dir)
+    @updates = updates || UpdateGate.new(key.is_a?(String) ? key : "", AGENT_VERSION, @install_dir)
+    @install = install || SharedProc(UpdateInfo, Nil | ReleaseError).of { |update| apply_update(update, AGENT_VERSION) }
+    @applying = nil
+    @applying_version = ""
     @startup_error = ""
     @update_confirmed = false
     @dir = Path[@store.path].parent.to_s
@@ -348,7 +376,7 @@ pub class RunnerAgent
   def slots_free : Int32
     now = Time.utc.to_unix
     # Draining for an update, so a busy machine still gets one.
-    return 0 unless !stopped_by_donor? && !holding_for_software? && !holding_for_storage? && in_hours?(now) && @updates.due(now).nil?
+    return 0 unless @applying.nil? && !stopped_by_donor? && !holding_for_software? && !holding_for_storage? && in_hours?(now) && @updates.due(now).nil?
     rem = @max_slots - @active.size
     rem > 0 ? rem : 0
   end
@@ -541,7 +569,7 @@ pub class RunnerAgent
     note = software ? software.note : ""
     write_sync_status(@dir, SyncStatus.new(now, @active.size, error, driver_error, update_error,
       @trouble_since, @offers, @said_slots, @cpus, @memory_mb, @hold, @host_accepted,
-      read_hours_request(@dir) || @hours, @updates.waiting_version, note, holding_for_software?,
+      read_hours_request(@dir) || @hours, @updates.waiting_version, note, holding_for_software? || !@applying.nil?,
       storage_status))
   end
 
@@ -556,9 +584,12 @@ pub class RunnerAgent
   def sync_once(g : IyiGroup) : SyncStepResult | AgentError
     # The donor can change this choice while the agent runs.
     @drivers.set_bare_metal(@cfg.allow_bare_metal || bare_metal_allowed?(@store.path))
-    # First, so what follows finds Apple's container started again.
-    tend_software
-    tend_storage(g)
+    # First, so what follows finds Apple's container started again. Neither
+    # third-party software nor job data moves under an update being installed.
+    if @applying.nil?
+      tend_software
+      tend_storage(g)
+    end
     unless @recovery_failures.empty?
       recovered = startup_recover
       return recovered if recovered.is_a?(AgentError)
@@ -703,6 +734,9 @@ pub class RunnerAgent
           backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
           next
         end
+        if finish_update
+          return AgentError.new(AgentErrorKind::Updated, "signed update installed; restart required")
+        end
         record_status(step)
         if storage && storage.restart_due?(@active.empty?)
           return AgentError.new(AgentErrorKind::Restart, "job data moved or its drive came back; restarting")
@@ -724,11 +758,9 @@ pub class RunnerAgent
           backoff_ms = next_b > @cfg.max_backoff_ms ? @cfg.max_backoff_ms : next_b
         in SyncStepResult
           # An update restarts the agent, so it waits for a move to finish.
-          if @active.empty? && !(storage && storage.moving?)
+          if @applying.nil? && @active.empty? && !(storage && storage.moving?)
             if update = @updates.due(Time.utc.to_unix)
-              applied = apply_update(update, AGENT_VERSION)
-              return AgentError.new(AgentErrorKind::Updated, "signed update installed; restart required") if applied.nil?
-              @updates.failed(applied.message, Time.utc.to_unix)
+              start_update(g, update)
               record_status(step)
             end
           end
@@ -755,6 +787,9 @@ pub class RunnerAgent
           break
         end
       end
+      # Stopping: an unfinished download is given up. An install that is past it
+      # survives being cut short, as `install_release` keeps the old version.
+      g.cancel_children unless @applying.nil?
       0
     end
 
@@ -773,7 +808,7 @@ pub class RunnerAgent
         end
       end
       # No jobs here, so an update need not wait for a connection.
-      tend_software
+      tend_software if @applying.nil?
       select
       when stop_ch.receive
         return false
@@ -901,7 +936,7 @@ pub class RunnerAgent
   private def start_lease(g : IyiGroup, lease : Lease) : Bool
     return false if @active.has_key?(lease.id)
 
-    if stopped_by_donor? || holding_for_software? || holding_for_storage? || @active.size >= @max_slots
+    if !@applying.nil? || stopped_by_donor? || holding_for_software? || holding_for_storage? || @active.size >= @max_slots
       return refuse_lease(lease.id, "the agent is paused, draining, or has no free slot")
     end
     unless in_hours?(Time.utc.to_unix)
@@ -993,6 +1028,44 @@ pub class RunnerAgent
     end
 
     true
+  end
+
+  # Downloading, hashing and unpacking a release take minutes on a busy machine,
+  # so they get a thread of their own and check-ins carry on here.
+  private def start_update(g : IyiGroup, update : UpdateInfo) : Nil
+    done = Channel(String).new(1)
+    install = @install
+    wake = @wake_ch
+    g.spawn(unit: :new) do
+      done.send(run_install(install, update))
+      _ = wake.send(true) if !wake.closed? && wake.send_ready?
+      0
+    end
+    @applying = done
+    @applying_version = update.version
+  end
+
+  # Takes up the result of a finished update; true once it is installed.
+  private def finish_update : Bool
+    done = @applying
+    return false if done.nil?
+    failure = nil.as(String?)
+    select
+    when result = done.receive
+      case result
+      in String
+        failure = result
+      in Cancelled, ChannelClosed
+        nil
+      end
+    else
+    end
+    return false if failure.nil?
+    @applying = nil
+    return true if failure.empty?
+    # The offer may have changed meanwhile; only the release that failed backs off.
+    @updates.failed(failure, Time.utc.to_unix) if @updates.waiting_version == @applying_version
+    false
   end
 
   private def signal_wake : Nil
