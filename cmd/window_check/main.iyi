@@ -413,7 +413,11 @@ def storage_screen(check : Check, work : String, name : String, storage : Storag
   end
   # What needs the drive is not offered while it is away.
   offers = nothing ? [] of Offer : [Offer.new("linux", "arm64", "vm", "applecontainer")]
-  offers << Offer.new("macos", "arm64", "vm", "vz") if storage.waiting.empty?
+  {% if flag?(:darwin) %}
+    offers << Offer.new("macos", "arm64", "vm", "vz") if storage.waiting.empty?
+  {% elsif flag?(:win32) %}
+    offers << Offer.new("windows", "x64", "vm", "docker") if storage.waiting.empty?
+  {% end %}
   write_sync_status(dir, status(storage: storage, offers: offers))
   {open(dark, setup: mac(macos_jobs: true)), dir}
 end

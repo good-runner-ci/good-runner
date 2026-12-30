@@ -577,7 +577,7 @@ pub class StatusScreen
       space(4_f32),
       @host_words,
     ] of Widget, spacing: 0_f32, sizing: Sizing.fixed(204_f32))
-    Kilim.row([Kilim.column(jobs, spacing: 0_f32, sizing: Sizing.fill), mac] of Widget, spacing: 16_f32, style: "padding 16 #{24 - SCROLLBAR} 14 16")
+    Kilim.row([Kilim.column(jobs, spacing: 0_f32, sizing: Sizing.fill), mac] of Widget, spacing: 16_f32, style: "padding 16 #{24 - SCROLLBAR} 10 16")
   end
 
   private def halves(left : Array(Widget)) : Widget
