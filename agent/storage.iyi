@@ -546,8 +546,15 @@ pub def linked_path(path : String) : String?
   nil
 end
 
+# Whether *path* is *root* or below it, however its separators are written.
 private def within?(path : String, root : String) : Bool
-  path == root || path.starts_with?("#{root}/") || path.starts_with?("#{root}\\")
+  inner = path
+  outer = root
+  {% if flag?(:win32) %}
+    inner = path.gsub("\\", "/")
+    outer = root.gsub("\\", "/")
+  {% end %}
+  inner == outer || inner.starts_with?("#{outer}/")
 end
 
 # Why a driver may not make, change or remove anything at *path* now, or nil.
