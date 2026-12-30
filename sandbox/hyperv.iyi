@@ -195,6 +195,14 @@ pub def hcs_holder(systems : Array({String, String}), id : String, prefix : Stri
   Holder::Nobody
 end
 
+# The owner tag *id* is listed with, or "" when it has none or is not listed.
+pub def hcs_owner(systems : Array({String, String}), id : String) : String
+  systems.each do |system|
+    return system[1] if system[0].downcase == id.downcase
+  end
+  ""
+end
+
 # Ids of this installation's systems whose lease is not live.
 pub def hyperv_reap_targets(owned : Array({String, String}), live : Array(String)) : Array(String)
   targets = [] of String
@@ -305,17 +313,29 @@ end
 {% end %}
 
 # Ends this installation's VM if HCS still runs it, takes its access off the
-# disks and removes its files. A system tagged otherwise is left alone. The
+# disks and removes its files. A system tagged otherwise is left alone. A VM
+# whose last handle just closed may stay listed without its tag while HCS ends
+# it, so an untagged one is waited for. The
 # files stay, so that reap tries again, until the access is gone. Safe to call
 # again.
 private def remove_vm(state_dir : String, id : String) : Nil | SandboxError
   {% if flag?(:win32) %}
     api = HcsApi.load
     return api if api.is_a?(SandboxError)
-    systems = systems_now(api)
-    return systems if systems.is_a?(SandboxError)
-    holder = hcs_holder(systems, id, hyperv_owner_prefix(state_dir))
-    return SandboxError.new("VM #{id} is not this installation's; left alone") if holder == Holder::Another
+    holder = Holder::Nobody
+    waited = 0
+    while true
+      systems = systems_now(api)
+      return systems if systems.is_a?(SandboxError)
+      holder = hcs_holder(systems, id, hyperv_owner_prefix(state_dir))
+      break unless holder == Holder::Another
+      owner = hcs_owner(systems, id)
+      if !owner.empty? || waited >= 30000
+        return SandboxError.new("VM #{id} is listed with owner #{owner.inspect}, not this installation's; left alone")
+      end
+      _ = sleep(200)
+      waited = waited + 200
+    end
     ended = false
     if holder == Holder::Ours
       system = api.open(id)
@@ -351,7 +371,7 @@ private def remove_vm(state_dir : String, id : String) : Nil | SandboxError
       file = "#{directory}/#{name}"
       File.delete(file) if File.exists?(file)
     end
-    _ = Dir.delete?(directory)
+    return SandboxError.new("cannot remove #{directory}: it holds #{Dir.children(directory).join(", ")}") unless Dir.delete?(directory)
     nil
   {% else %}
     nil
@@ -367,6 +387,18 @@ pub def hyperv_host_ready : Bool
     api.enumerate.is_a?(String)
   {% else %}
     false
+  {% end %}
+end
+
+# Every compute system the caller may see, as HCS lists them, for diagnostics.
+pub def hyperv_listing : String
+  {% if flag?(:win32) %}
+    api = HcsApi.load
+    return api.message if api.is_a?(SandboxError)
+    listing = api.enumerate
+    listing.is_a?(SandboxError) ? listing.message : listing
+  {% else %}
+    ""
   {% end %}
 end
 
@@ -712,10 +744,9 @@ impl Driver for HyperVDriver
           reaped = reaped + 1
         end
       end
-      # Left behind when the PC or agent stopped. Only for systems HCS no longer has.
+      # Left behind when the PC or agent stopped.
       if Dir.exists?(vms)
         Dir.children(vms).each do |id|
-          next if systems.any? { |entry| entry[0].downcase == id.downcase }
           lease = File.read?("#{vms}/#{id}/lease")
           next unless lease.is_a?(String) && !live.includes?(lease)
           removed = remove_vm(@state_dir, id)

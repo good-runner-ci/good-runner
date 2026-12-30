@@ -374,7 +374,7 @@ jobs:
           if ((Get-Service vmms).Status -ne 'Stopped') { Write-Error 'vmms started'; exit 1 }
           # Every per-VM grant on the base disk is revoked (S-1-5-83-1 is one VM).
           $grants = @((Get-Acl "$env:GR_HV_STATE\images\canary-canary\base.vhdx").GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value.StartsWith('S-1-5-83-1-') })
-          if ($grants.Count -ne 0) { Write-Error "base disk keeps $($grants.Count) VM grants"; exit 1 }
+          if ($grants.Count -ne 0) { Write-Error "base disk keeps $($grants.Count) VM grants: $($grants.IdentityReference.Value -join ', ')"; exit 1 }
           exit $code
       - name: Run a real job
         if: needs.canary-config.outputs.hyperv == 'true'

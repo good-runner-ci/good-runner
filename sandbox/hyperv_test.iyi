@@ -8,7 +8,7 @@ import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/json::{Any, JSON}
 import std/random::{Random}
-import sandbox/hyperv::{HVSOCK_SERVICE, HYPERV_CMDLINE, Holder, guid_bytes, hcs_document, hcs_holder, hcs_owned, hcs_property, hcs_systems, hcs_vm_id, hyperv_expected_guest, hyperv_generation, hyperv_installed, hyperv_owner_prefix, hyperv_reap_targets, install_hyperv_image, prune_hyperv_images}
+import sandbox/hyperv::{HVSOCK_SERVICE, HYPERV_CMDLINE, Holder, guid_bytes, hcs_document, hcs_holder, hcs_owned, hcs_owner, hcs_property, hcs_systems, hcs_vm_id, hyperv_expected_guest, hyperv_generation, hyperv_installed, hyperv_owner_prefix, hyperv_reap_targets, install_hyperv_image, prune_hyperv_images}
 
 SEED = "0123456789abcdef0123456789abcdef"
 
@@ -87,6 +87,8 @@ test "only this installation's VMs may be ended, and reap skips live leases" do
     assert hcs_holder(systems, "d", mine) == Holder::Another
     assert hcs_holder(systems, "e", mine) == Holder::Another
     assert hcs_holder(systems, "f", mine) == Holder::Nobody
+    assert hcs_owner(systems, "D") == "#{theirs}gone"
+    assert hcs_owner(systems, "e") == ""
   else
     assert false, "a well-formed listing was refused"
   end

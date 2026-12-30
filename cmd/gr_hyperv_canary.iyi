@@ -16,7 +16,7 @@ import std/socket::{IyiSocket, SocketError}
 import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import sandbox/egress::{HostEgress}
-import sandbox/hyperv::{HyperVDriver, hcs_vm_id, hyperv_vms, run_hyperv_bridge}
+import sandbox/hyperv::{HyperVDriver, hcs_vm_id, hyperv_listing, hyperv_vms, run_hyperv_bridge}
 import wire/lease::{Lease, Limits}
 
 def progress(message : String) : Nil
@@ -161,9 +161,13 @@ def crash_checks(driver : Driver, state : String) : Int32
     progress("a killed bridge left its VM")
     failures = failures + 1
   end
+  progress("HCS after the kill: #{hyperv_listing}")
+  progress("the killed VM's files: #{Dir.exists?(directory) ? Dir.children(directory).join(", ") : "none"}")
   removed = driver.reap([] of String)
   if removed.is_a?(SandboxError) || Dir.exists?(directory)
     progress("reap left the killed VM's files: #{removed.is_a?(SandboxError) ? removed.message : directory}")
+    progress("HCS after reap: #{hyperv_listing}")
+    progress("files after reap: #{Dir.exists?(directory) ? Dir.children(directory).join(", ") : "none"}")
     failures = failures + 1
   else
     progress("a killed bridge left no VM and no files")
