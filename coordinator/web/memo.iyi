@@ -1,0 +1,48 @@
+# Numbers this process keeps for a short while, so that asking the same thing
+# again costs neither a query nor a call to GitHub. It is bounded: a full one
+# starts over.
+module coordinator/web/memo
+
+import std/mutex::{Mutex}
+import std/time::{Span, Time}
+
+MEMO_ENTRIES = 1000
+
+struct Entry
+  getter value : Int32
+  getter ends : Time
+
+  def initialize(@value : Int32, @ends : Time)
+  end
+end
+
+class Book
+  getter entries : Hash(String, Entry) = {} of String => Entry
+
+  def initialize
+  end
+end
+
+pub class Memo
+  @book : Mutex(Book)
+
+  def initialize
+    @book = Mutex.new { Book.new }
+  end
+
+  pub def read(key : String, now : Time) : Int32?
+    got = @book.get do |book|
+      entry = book.entries[key]?
+      entry && now < entry.ends ? entry.value : nil
+    end
+    got.is_a?(Int32) ? got : nil
+  end
+
+  pub def write(key : String, value : Int32, now : Time, seconds : Int64) : Nil
+    _ = @book.lock do |book|
+      book.entries.clear if book.entries.size >= MEMO_ENTRIES && !book.entries.has_key?(key)
+      book.entries[key] = Entry.new(value, now + Span.seconds(seconds))
+    end
+    nil
+  end
+end

@@ -243,12 +243,18 @@ Without that acceptance, only donors the maintainer approves by name get the rep
 - Anyone who knows or guesses the repo's name can see that it exists, and join.
 - The public notice's risks, the unaudited TLS and the signing-key warning apply too.
 
+**Withdrawal.** Turning help off, or a change of visibility, ends every offer to an unapproved machine whose runner GitHub has given no job, and deletes its runner at once. The machine is told to stop it at its next sync. What remains: a configuration already on a machine can take a job until GitHub has processed the delete, and longer if GitHub refuses it or is away, when the tick retries. A job already taken is not recalled.
+
+**Visibility.** A webhook or sign-in snapshot can make a repo private but never public. Only a lookup on GitHub publishes one: the tick's, at up to 30 repos a minute, the least recently checked first. The donate page, the badge and the named link preview also ask GitHub before naming a repo stored as public, keep a yes for 60 s, and name nothing without an answer.
+
+**Consent is current.** Enabling help is refused if it was withdrawn, or the repo, its installation or its visibility changed, after the request began. A private repo sends a donor nothing until that donor accepted its private notice for that repo, whatever they chose while it was public. A donor no longer told a private repo's name sees "a private repo" in their history and can still take it off their list. A block is checked when a commitment is written, when a lease is claimed and before it is sent.
+
 Accepting one notice never counts for the other, and a change of visibility in either direction clears the acceptance. An unapproved lease asks GitHub for the repo's visibility before the offer and again before it is sent, and is refused unless it is what the maintainer accepted. The repo stays out of every list, search, count and link preview. The per-repo cap on unapproved jobs and the 60 min limit apply. The donor reads the private donor notice, with the TLS warning, before every private repo.
 
 **Donating from a badge.** `GET /badge/<owner>/<repo>.svg` is the picture for a README and `GET /donate/<owner>/<repo>` the page it links to.
 - Neither GET changes anything. The change is a POST carrying a token bound to the session or, signed out, to a cookie only this site can set. Signed out, the wish travels in the sign-in's own state cookie and is finished once, on return.
-- The button states which donor notice it accepts, and the server refuses any other. It does only what the page offered: if the repo has changed since, nothing is added and the page shows the repo as it is now.
-- The badge counts machines of a public repo that chose it, may run its jobs and were in touch within 7 days. At zero there is no number.
+- The button states which repo, by GitHub id, and which donor notice it accepts, and the server refuses any other. It does only what the page offered: if the repo has changed, or another took over its name, nothing is added and the page shows what is there now.
+- The badge counts machines of a public repo that chose it, may run its jobs, offer a way to run them and were in touch within 7 days, one per donor. At zero there is no number. The coordinator keeps a count for 60 s and tells caches the same, so a badge can be about two minutes behind, including after a repo goes private.
 - A closed private repo and an unknown one get the same page and status. Every private repo, open or closed, gets the bytes and headers of an unknown one's badge.
 
 | Threat | Control | What remains |

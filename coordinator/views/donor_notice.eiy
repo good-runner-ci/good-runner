@@ -1,6 +1,6 @@
 <div class="notice"><a class="back" href="<%= r.path %>">Back to <%= r.name %></a>
 <div class="head"><div><h1><%= r.is_private ? "Before jobs from a private repo run" : "Before your first job runs" %></h1><p class="lede">You are <%= asking ? "asking to help" : "adding" %> <%= t(r.name) %>. This is donor notice version <%= DONOR_NOTICE_VERSION %>.</p></div></div>
-<%= render "_donor_terms.eiy" %><form class="sign" method="post" action="<%= r.path %>/notice"><%= frame.token %>
+<%= render "_donor_terms.eiy" %><form class="sign" method="post" action="<%= r.path %>/notice"><%= frame.token %><input type="hidden" name="repo" value="<%= r.id %>"><input type="hidden" name="notice" value="<%= r.notice %>">
 <% if asking -%>
   <p>The maintainer sees your GitHub login and, for each machine, its name, size and key fingerprint.</p>
 <% end -%>

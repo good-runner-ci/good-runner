@@ -505,7 +505,7 @@ def run_test_private_repo_and_gates(store : Store) : Nil
     # Queue job on a PRIVATE repo
     priv_wh = workflow_job_webhook(3001_i64, "org/secret-repo", true, 4001_i64, 7001_i64, 9101_i64, "queued", ["good-runner/linux-arm64/9101"])
     assert post_signed_webhook(handler, webhook_secret, "d-priv-1", "workflow_job", priv_wh).status_code == 202
-    store.set_commitment(donor.id, 3001_i64, 1).or_panic
+    store.set_commitment(donor.id, 3001_i64, 1, 1).or_panic
 
     # Accepting the public notice does nothing for a private repo
     bad_help = store.accept_public_help(3001_i64, "jwaldrip", 1, clock.utc_now)
@@ -618,6 +618,69 @@ def run_test_private_repo_and_gates(store : Store) : Nil
     gh_listener.close
   end
   puts "  ok - unapproved machine gets nothing from private repo, and public help / allowlist / bare-metal gates hold"
+end
+
+def run_test_closing_help_reaches_the_machine(store : Store) : Nil
+  reset_db(store)
+
+  signer = LocalRsaSigner.generate.or_panic
+  gh_state = Mutex.new { StubGitHubState.new }
+  gh_listener, gh_base = start_stub_github(gh_state)
+  clock = MutableClock.new
+  secret = "whsec_close"
+
+  group do |g|
+    g.spawn(unit: :same) do
+      serve_stub_github(gh_listener, gh_state)
+      0
+    end
+
+    github = GitHubApiClient.new("1001", signer, gh_base)
+    scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "img@sha256:1", "img@sha256:2"))
+    handler = RouteHandler.new(api_routes(store, scheduler, CoordinatorConfig.new("https://goodrunner.dev", secret, long_poll_ms: 0), TestTickAuth.new, clock))
+
+    donor = store.upsert_account(101_i64, "donor", clock.utc_now).or_panic
+    seed = "66666666666666666666666666666666"
+    offers = [Offer.new("linux", "x64", "vm", "firecracker")]
+    enr = store.create_enrolment(EnrolRequest.new(encode_public_key(Ed25519.public_key(seed)).or_panic, "box", "linux", "x64", 8, 16384, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
+    mach = store.approve_enrolment(enr.user_code, donor.id, offers, clock.utc_now).or_panic
+
+    queued = workflow_job_webhook(6601_i64, "org/open", false, 6700_i64, 6801_i64, 6901_i64, "queued", ["good-runner/linux-x64/6901"])
+    assert post_signed_webhook(handler, secret, "d-close-1", "workflow_job", queued).status_code == 202
+    store.set_commitment(donor.id, 6601_i64, 1).or_panic
+    store.accept_public_help(6601_i64, "jwaldrip", 1, clock.utc_now).or_panic
+
+    idle = SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport)
+    given = SyncResponse.from_json(dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 1_i64, idle)).response.body).start
+    assert given.size == 1
+
+    # GitHub says it went private, after the configuration reached the machine.
+    gone = %({"action":"privatized","installation":{"id":6700},"repository":{"id":6601,"full_name":"org/open","private":true}})
+    _ = gh_state.lock { |s| s.repo_private = true }
+    assert post_signed_webhook(handler, secret, "d-close-2", "repository", gone).status_code == 202
+    assert gh_state.get { |s| s.deleted_runners.size } == 1
+    started = SyncRequest.new("0.1.0", offers, 0, false, [LeaseReport.new(given[0].id, LeaseState::Started, "")])
+    told = SyncResponse.from_json(dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 2_i64, started)).response.body)
+    assert told.stop == [given[0].id]
+    assert store.db.query_one("SELECT state = 'ended' FROM leases WHERE id = $1", given[0].id, as: Bool).or_panic
+
+    # A delivery from before the change can't publish it again.
+    stale = workflow_job_webhook(6601_i64, "org/open", false, 6700_i64, 6802_i64, 6902_i64, "queued", ["good-runner/linux-x64/6902"])
+    assert post_signed_webhook(handler, secret, "d-close-3", "workflow_job", stale).status_code == 202
+    assert store.db.query_one("SELECT private FROM repos WHERE github_id = 6601", as: Bool).or_panic
+
+    # The tick asks GitHub, which is what opens it again and what closes it
+    # when the webhook never arrives.
+    _ = gh_state.lock { |s| s.repo_private = false }
+    _ = scheduler.tick(clock.utc_now).or_panic
+    assert store.db.query_one("SELECT NOT private FROM repos WHERE github_id = 6601", as: Bool).or_panic
+    _ = gh_state.lock { |s| s.repo_private = true }
+    _ = scheduler.tick(clock.utc_now).or_panic
+    assert store.db.query_one("SELECT private FROM repos WHERE github_id = 6601", as: Bool).or_panic
+
+    gh_listener.close
+  end
+  puts "  ok - closing help stops offers already sent, and only GitHub's own answer publishes a repo"
 end
 
 def run_test_replay_freeze(store : Store) : Nil
@@ -1444,6 +1507,7 @@ if store = setup_pg_store
   run_test_macos_notice_and_capacity(store)
   run_test_webhook_to_lease(store)
   run_test_private_repo_and_gates(store)
+  run_test_closing_help_reaches_the_machine(store)
   run_test_replay_freeze(store)
   run_test_webhook_security(store)
   run_test_omitted_lease_tick_and_backoff(store)

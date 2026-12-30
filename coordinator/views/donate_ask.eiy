@@ -5,7 +5,7 @@
 <p class="helping"><b><%= helping %></b> <%= helping == 1 ? "machine is" : "machines are" %> helping</p>
 <% end -%>
 <p>good-runner turns a machine you aren’t using into a GitHub Actions runner for the repos you pick.<% if asking %> This repo’s maintainer approves each machine first. They see your GitHub login and, for each machine, its name, size and key fingerprint.<% elsif r.offer == "accept" %> <%= raw(r.approver) %> invited you by name and still approves each of your machines before it gets a job.<% end %></p>
-<form class="sign" method="post" action="/donate/<%= r.name %>" data-away><input type="hidden" name="form_token" value="<%= token %>"><input type="hidden" name="offer" value="<%= r.offer %>"><input type="hidden" name="notice" value="<%= notice ? r.notice : "" %>">
+<form class="sign" method="post" action="/donate/<%= r.name %>" data-away><input type="hidden" name="form_token" value="<%= token %>"><input type="hidden" name="repo" value="<%= r.id %>"><input type="hidden" name="offer" value="<%= r.offer %>"><input type="hidden" name="notice" value="<%= notice ? r.notice : "" %>">
 <% if notice -%>
 <p class="note">With this button you accept donor notice version <%= DONOR_NOTICE_VERSION %> for your machines. Jobs run code you haven’t read, they use your internet connection, and there are no guarantees.<% if r.is_private %> The repo is private, and good-runner’s TLS has not been independently audited.<% end %> <a href="#notice">Read the whole notice</a></p>
 <% end -%>

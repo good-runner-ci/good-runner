@@ -11,7 +11,7 @@ import web/iyi_web/templates::{SafeHTML, raw, render}
 import wire/sign::{fingerprint_groups}
 import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
 import coordinator/web/data::{Account, Approval, DonatedJob, Kept, PRIVATE_HELP_VERSION, PUBLIC_HELP_VERSION, PendingEnrolment, Run, help_notice}
-import coordinator/web/model::{Donor, MachineView, MachineState, Next, Outcome, RepoView, RunningJob, driver_name, os_name, outcome, plural, sentence_list, typed}
+import coordinator/web/model::{CLOSED_NAME, Donor, MachineView, MachineState, Next, Outcome, RepoView, RunningJob, driver_name, os_name, outcome, plural, sentence_list, typed}
 
 pub GITHUB_URL = "https://github.com"
 # The same place whoever owns the repo now.
@@ -134,6 +134,7 @@ def icon(name : String) : SafeHTML
 end
 
 def run_link(repo : String, run_id : Int64) : SafeHTML
+  return raw("") if repo == CLOSED_NAME
   raw("<a href=\"#{GITHUB_URL}/#{HTML.escape(repo)}/actions/runs/#{run_id}\">Open on GitHub</a>")
 end
 
@@ -243,6 +244,7 @@ end
 # What a donor can do about a repo they are looking at.
 def repo_action(frame : Frame, r : RepoView) : SafeHTML
   return raw("") if frame.me.suspended?
+  return raw("<a class=\"btn\" href=\"#{r.path}/notice\">Accept the private notice</a>") if r.lapsed? && r.state == "active"
   return raw("<span class=\"onlist\">#{icon("pass")}Number #{r.rank} on your list</span>") if r.listed?
   return post_button(frame, r.path + "/unblock", "Unblock", "btn plain") if r.blocked
   return raw("<span class=\"onlist\">Waiting for the maintainer</span>") if r.asked

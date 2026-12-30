@@ -1,0 +1,4 @@
+<% if donor.closed > 0 -%>
+<p class="note">Your list also has <%= plural(donor.closed, "private repo") %> closed to you. <%= donor.closed == 1 ? "Its name stays" : "Their names stay" %> hidden, and your machines take no new jobs from <%= donor.closed == 1 ? "it" : "them" %>.</p>
+<%= post_button(frame, "/repos/drop-closed", donor.closed == 1 ? "Take it off my list" : "Take them off my list", "btn plain") %>
+<% end -%>

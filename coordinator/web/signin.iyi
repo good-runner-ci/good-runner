@@ -156,11 +156,13 @@ pub class Signin
   # browser left with. It can be used once.
   pub def returned(env : Context) : Departure?
     value = env.cookies[cookie("gr_oauth")]? || ""
-    env.delete_cookie(cookie("gr_oauth"), secure: config.secure?) unless value.empty?
     parts = value.split('|', 4)
     return nil unless parts.size >= 3 && !parts[0].empty?
     sent = env.params.query["state"]? || ""
+    # A callback with another state leaves the departure for its own: anyone can
+    # send this browser to the callback.
     return nil unless Subtle.constant_time_compare(parts[0], sent)
+    env.delete_cookie(cookie("gr_oauth"), secure: config.secure?)
     Departure.new(parts[0], parts[1], own_path(parts[2]), parts[3]? || "")
   end
 

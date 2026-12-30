@@ -3,15 +3,18 @@
 # list and machines, or a repo GitHub says, at that moment, the caller maintains.
 module coordinator/web/routes
 
-import std/time::{Time}
+import std/time::{Span, Time}
 import std/uri::{URI}
 import db/db/errors::{DBError}
 import web/iyi_web/context::{Context}
 import web/iyi_web/router::{Router}
 import coordinator/api::{Clock, SystemClock}
 import coordinator/github::{GitHubClient, GitHubError}
+import coordinator/notice::{DONOR_NOTICE_VERSION}
+import coordinator/schedule::{withdraw_closed_help}
 import coordinator/store::{MachineRecord, StoreError, StoreErrorKind}
 import coordinator/web/badge::{badge}
+import coordinator/web/memo::{Memo}
 import coordinator/web/data::{Account, Kept, Maintained, PRIVATE_HELP_VERSION, PUBLIC_HELP_VERSION, WebStore, help_notice}
 import coordinator/web/model::{ALL_HOURS, Donor, MachineView, NIGHT_HOURS, RepoView}
 import coordinator/web/pages::{Frame, LABEL_PLATFORMS, Pages, Share, system_named}
@@ -30,6 +33,11 @@ struct Visitor
   end
 end
 
+# How long a count, or GitHub's word that a repo is public, is reused, and how
+# long its silence is.
+MEMO_SECONDS         = 60_i64
+FAILED_CHECK_SECONDS = 10_i64
+
 pub class Site
   getter web : WebStore
   getter signin : Signin
@@ -37,6 +45,8 @@ pub class Site
   getter github : GitHubClient
   getter clock : Clock
   getter shelf : Shelf = Shelf.new
+  getter badges : Memo = Memo.new
+  getter public_checks : Memo = Memo.new
 
   def initialize(@web : WebStore, @signin : Signin, @pages : Pages, @github : GitHubClient, @clock : Clock)
   end
@@ -58,6 +68,35 @@ pub class Site
   pub def broken(env : Context, error : DBError) : Nil
     STDERR.puts "web: #{env.request.method} #{env.request.path}: #{error.message}"
     refuse(env, 503, "good-runner can’t reach its database", "Nothing was changed. Try again in a minute.", env.request.method == "GET" ? env.request.path : "/repos", "Try again")
+  end
+
+  # ---- What a stranger may be told ----
+
+  # False only when a repo is stored as public and GitHub won't confirm it,
+  # since a webhook can be late or lost. A yes is kept for a minute. A repo it
+  # says is private is recorded so at once, and the private rules then decide
+  # what anyone sees.
+  pub def nameable?(full_name : String) : Bool | DBError
+    target = web.public_target(full_name)!
+    return true if target.nil?
+    key = target.github_id.to_s
+    if kept = public_checks.read(key, now)
+      return kept == 1
+    end
+    case open = github.repository_public?(target.full_name, target.installation_id, target.github_id)
+    in GitHubError
+      STDERR.puts "web: visibility of repo #{target.github_id}: #{open.message}"
+      public_checks.write(key, 0, now, FAILED_CHECK_SECONDS)
+      false
+    in Bool
+      if open
+        public_checks.write(key, 1, now, MEMO_SECONDS)
+      else
+        web.store.set_repo_visibility(target.github_id, true, now)!
+        withdraw_closed_help(web.store, github, now)!
+      end
+      true
+    end
   end
 
   # ---- Who is asking ----
@@ -104,8 +143,10 @@ pub class Site
   private def share_for(env : Context, side : String) : Share | DBError
     path = env.request.path
     return Share.maintainers(path) if side == "maint"
-    if path.starts_with?("/repos/")
-      name = web.open_repo(repo_param(env))!
+    asked = repo_param(env)
+    if path.starts_with?("/repos/") && web.open_repo(asked)! && nameable?(asked)!
+      # Read again: asking GitHub may just have closed it.
+      name = web.open_repo(asked)!
       return Share.repo(name) if name
     end
     Share.donors(path)
@@ -224,6 +265,7 @@ pub def web_routes(site : Site) : Router
   # ---- Donor: repos ----
   router.get "/repos" { |env| site.answer(env, home(site, env)) }
   router.post "/repos/order" { |env| site.answer(env, reorder(site, env)) }
+  router.post "/repos/drop-closed" { |env| site.answer(env, drop_closed(site, env)) }
   router.get "/find" { |env| site.answer(env, find(site, env)) }
   router.get "/repos/:owner/:name" { |env| site.answer(env, repo(site, env)) }
   router.get "/repos/:owner/:name/notice" { |env| site.answer(env, donor_notice(site, env)) }
@@ -438,6 +480,10 @@ private def accept_donor_notice(site : Site, env : Context) : String | DBError |
         site.refuse(env, 422, "The notice wasn’t accepted", "Tick the box to say you accept it. Nothing was added.", r.path + "/notice", "Back to the notice")
         next nil
       end
+      if field(env, "repo") != r.id.to_s || field(env, "notice") != r.notice
+        site.refuse(env, 409, "The notice has changed", "Read the current one before you accept it. Nothing was added.", r.path + "/notice", "Read the notice")
+        next nil
+      end
       site.web.accept_donor_notice(me, site.now)!
       join(site, env, me, r)!
     end
@@ -463,6 +509,14 @@ private def leave_repo(site : Site, env : Context) : String | DBError | Nil
       site.web.leave_repo(me, r.id, site.now)!
       site.go(env, "/repos", "#{r.name} is off your list")
     end
+  end
+end
+
+private def drop_closed(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.web.drop_closed(me, site.now)!
+    site.go(env, "/repos", "Taken off your list")
+    nil
   end
 end
 
@@ -500,16 +554,36 @@ end
 
 # ---- Donating from a badge ----
 
-# The picture in a README. GitHub fetches it through a cache, so the count may
-# be a few minutes old. Every repo without one gets the same answer.
+# Only what GitHub allows in a name reaches the database.
+private def repo_name?(owner : String, name : String) : Bool
+  return false if owner.empty? || owner.bytesize > 39 || name.empty? || name.bytesize > 100
+  owner.chars.all? { |c| c.ascii_alphanumeric? || c == '-' || c == '_' } &&
+    name.chars.all? { |c| c.ascii_alphanumeric? || c == '-' || c == '_' || c == '.' }
+end
+
+# The picture in a README. This process keeps a count for a minute and GitHub's
+# cache may keep the picture for another, so the number is that far behind.
+# Every repo without one gets the same answer.
 private def picture(site : Site, env : Context) : String | DBError | Nil
+  owner = env.params.url["owner"]? || ""
   file = env.params.url["name"]? || ""
   file = file[0, file.size - 4] if file.ends_with?(".svg")
-  counted = site.web.helping("#{env.params.url["owner"]? || ""}/#{file}", site.now)
-  STDERR.puts "web: badge: #{counted.message}" if counted.is_a?(DBError)
   env.response.headers["Content-Type"] = "image/svg+xml; charset=utf-8"
-  env.response.headers["Cache-Control"] = "public, max-age=300, s-maxage=300"
+  env.response.headers["Cache-Control"] = "public, max-age=60, s-maxage=60"
+  return badge(0) unless repo_name?(owner, file)
+  counted = counted_for(site, owner + "/" + file)
+  STDERR.puts "web: badge: #{counted.message}" if counted.is_a?(DBError)
   badge(counted.is_a?(Int32) ? counted : 0)
+end
+
+private def counted_for(site : Site, name : String) : Int32 | DBError
+  key = name.downcase
+  if kept = site.badges.read(key, site.now)
+    return kept
+  end
+  count = site.nameable?(name)! ? site.web.helping(name, site.now)! : 0
+  site.badges.write(key, count, site.now, MEMO_SECONDS)
+  count
 end
 
 # The page a badge links to. Looking at it changes nothing. It answers for a
@@ -518,16 +592,17 @@ private def donate(site : Site, env : Context) : String | DBError | Nil
   name = repo_param(env)
   who = site.visitor(env)!
   env.response.headers["Cache-Control"] = "no-store"
+  confirmed = site.nameable?(name)!
   if who
     frame = site.frame_for(env, who, "donor", "repos", name)!
-    r = site.web.repo(who.me, name)!
+    r = confirmed ? site.web.repo(who.me, name)! : nil
     env.response.status_code = 404 if r.nil?
     return site.pages.donate_none(name, frame) if r.nil?
     helping = site.web.helping(r.name, site.now)!
     return site.pages.donate_ask(r, helping, frame.form_token, frame) unless r.offer.empty? || who.me.suspended?
     return site.pages.donate_done(frame, site.web.donor(who.me, site.now)!, r, helping)
   end
-  r = site.web.repo_for_anyone(name)!
+  r = confirmed ? site.web.repo_for_anyone(name)! : nil
   if r.nil?
     env.response.status_code = 404
     return site.pages.donate_none(name)
@@ -542,7 +617,7 @@ end
 private def give(site : Site, env : Context) : String | DBError | Nil
   name = repo_param(env)
   path = "/donate/" + name
-  wish = field(env, "offer") + ":" + field(env, "notice")
+  wish = field(env, "repo") + ":" + field(env, "offer") + ":" + field(env, "notice")
   if site.visitor(env)!.nil?
     unless site.signin.visit_token?(env, field(env, "form_token"))
       site.refuse(env, 403, "That form has gone stale", "It didn’t come from the page you have open, so nothing was changed. Load the page again and retry.", path, "Load the page again")
@@ -565,14 +640,20 @@ private def finish_giving(site : Site, env : Context, session : String, departur
 end
 
 # Does what the button said, or nothing: a repo that has changed since the page
-# was read is shown again as it is now. *wish* is the offer and the notice read.
+# was read is shown again as it is now. *wish* is the repo's id, the offer and
+# the notice read, so a repo that took over the name gets nothing.
 private def grant(site : Site, env : Context, me : Account, name : String, wish : String) : Nil | DBError
+  return nil unless site.nameable?(name)!
   r = site.web.repo(me, name)!
   return nil if r.nil? || r.offer.empty?
-  parts = wish.split(':', 2)
-  return nil if parts[0] != r.offer
+  parts = wish.split(':', 3)
+  if parts.size < 3 || parts[0] != r.id.to_s
+    site.signin.say(env, "Nothing was added. The repo changed since you read the page")
+    return nil
+  end
+  return nil if parts[1] != r.offer
   if r.needs_notice?(me.noticed?)
-    if (parts[1]? || "") != r.notice
+    if parts[2] != r.notice
       site.signin.say(env, "Nothing was added. Read the donor notice first")
       return nil
     end
@@ -685,7 +766,7 @@ private def machine(site : Site, env : Context) : String | DBError | Nil
       site.missing(env)
       next nil
     end
-    site.pages.machine(frame, donor, m, site.web.repo_names(m.approved)!, site.web.repo_names(m.macos_repos)!)
+    site.pages.machine(frame, donor, m, site.web.repo_names(me.id, m.approved)!, site.web.repo_names(me.id, m.macos_repos)!)
   end
 end
 
@@ -882,11 +963,12 @@ private def accept_public_help(site : Site, env : Context) : String | DBError | 
       end
       if open == k.is_private
         site.web.store.set_repo_visibility(k.github_id, !open, site.now)!
+        withdraw_closed_help(site.web.store, site.github, site.now)!
         site.refuse(env, 409, "This repo is #{open ? "public" : "private"} now", "The notice you read was for a #{open ? "private" : "public"} repo, so nothing was turned on. There is a different one to read first.", back, "Read the notice")
         next nil
       end
       version = k.is_private ? PRIVATE_HELP_VERSION : PUBLIC_HELP_VERSION
-      case accepted = site.web.store.accept_public_help(k.github_id, me.login, version, site.now, as_private: k.is_private)
+      case accepted = site.web.store.accept_public_help(k.github_id, me.login, version, site.now, as_private: k.is_private, seen: k.consent_revision)
       in DBError    then accepted
       in StoreError then site.refuse(env, 409, "#{k.help_name} is still off", "The repo changed while you were reading. Nothing was turned on.", k.path, "Back to setup")
       in Nil
@@ -901,6 +983,7 @@ private def stop_public_help(site : Site, env : Context) : String | DBError | Ni
   site.change(env) do |me|
     site.maintain(env, me, repo_param(env)) do |k|
       site.web.stop_help(me, k, site.now)!
+      withdraw_closed_help(site.web.store, site.github, site.now)!
       site.go(env, k.path, "#{k.help_name} is off")
     end
   end
@@ -971,7 +1054,7 @@ end
 private def join(site : Site, env : Context, me : Account, r : RepoView) : Nil | DBError
   if r.blocked || r.state != "active"
     site.refuse(env, 409, "#{r.name} can’t be added", r.blocked ? "You blocked it. Unblock it first." : "It isn’t taking donated machines right now.", r.path, "Back to #{r.name}")
-  elsif r.listed? || r.asked
+  elsif (r.listed? && !r.lapsed?) || r.asked
     env.redirect("/repos", 303)
   else
     done = commit(site, me, r)!
@@ -982,9 +1065,10 @@ end
 
 # The change itself, and the words for it.
 private def commit(site : Site, me : Account, r : RepoView) : String | DBError
+  blocked = "You blocked #{r.name}, so nothing was added"
   if r.asks_first?
-    site.web.ask_to_help(me, r.id, site.now)!
-    return "The maintainer has your request"
+    return site.web.ask_to_help(me, r.id, site.now)! ? "The maintainer has your request" : blocked
   end
-  "#{r.name} is number #{site.web.add_repo(me, r.id, site.now)!} on your list"
+  place = site.web.add_repo(me, r.id, site.now, r.is_private ? DONOR_NOTICE_VERSION : 0)!
+  place == 0 ? blocked : "#{r.name} is number #{place} on your list"
 end
