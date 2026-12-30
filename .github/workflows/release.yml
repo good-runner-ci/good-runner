@@ -59,7 +59,6 @@ jobs:
         shell: bash
         env:
           MACOS_APPLICATION_P12: ${{ secrets.MACOS_APPLICATION_P12 }}
-          MACOS_INSTALLER_P12: ${{ secrets.MACOS_INSTALLER_P12 }}
           MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
         run: packaging/macos/keychain.sh
       - name: Install Linux cross linker
@@ -471,9 +470,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --draft
 
-  # The Mac package carries the signed manifest, so it's built after signing.
+  # The disk image carries the signed manifest, so it's built after signing.
   macos-package:
-    name: Package macOS installer
+    name: Package macOS disk image
     if: ${{ startsWith(github.ref, 'refs/tags/') }}
     needs: sign-and-publish
     runs-on: macos-26
@@ -486,7 +485,6 @@ jobs:
       - name: Import Developer ID certificates
         env:
           MACOS_APPLICATION_P12: ${{ secrets.MACOS_APPLICATION_P12 }}
-          MACOS_INSTALLER_P12: ${{ secrets.MACOS_INSTALLER_P12 }}
           MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
         run: packaging/macos/keychain.sh
       - name: Build, notarize and upload the package
@@ -510,36 +508,39 @@ jobs:
             "$RUNNER_TEMP/assets/images.manifest" "$RUNNER_TEMP/assets/images.manifest.sig" \
             "$RUNNER_TEMP/assets/gr-app-macos-arm64.tar.gz" "$release/"
           chmod 755 "$release/good-runner" "$release/gr-engine" "$release/gr-vz"
-          pkg="$RUNNER_TEMP/good-runner-macos.pkg"
-          packaging/macos/build-pkg.sh "${GITHUB_REF_NAME#v}" "$release" "$pkg"
+          dmg="$RUNNER_TEMP/good-runner-macos.dmg"
+          packaging/macos/build-dmg.sh "${GITHUB_REF_NAME#v}" "$release" "$dmg"
           printf '%s' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
-          xcrun notarytool submit "$pkg" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" \
+          xcrun notarytool submit "$dmg" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" \
             --issuer "$NOTARY_ISSUER_ID" --wait --timeout 30m | tee "$RUNNER_TEMP/notary.log"
           rm -f "$RUNNER_TEMP/notary.p8"
           grep -q 'status: Accepted' "$RUNNER_TEMP/notary.log"
-          xcrun stapler staple "$pkg"
-          spctl -a -vv -t install "$pkg"
-      # The real package, installed on a clean Mac, before anyone can download it.
-      - name: Install the package as a donor would
+          xcrun stapler staple "$dmg"
+          spctl -a -vv -t open --context context:primary-signature "$dmg"
+      # The real image, installed on a clean Mac, before anyone can download it.
+      - name: Install from the disk image as a donor would
         run: |
           set -euo pipefail
           node packaging/loopback-state.js "$HOME/.local/state/good-runner/state.json"
-          sudo installer -pkg "$RUNNER_TEMP/good-runner-macos.pkg" -target / || {
-            sudo grep -iE 'postinstall|good.?runner|install\.sh|error' /var/log/install.log | tail -60
-            exit 1
-          }
+          image="$RUNNER_TEMP/image"
+          hdiutil attach -nobrowse -readonly -mountpoint "$image" "$RUNNER_TEMP/good-runner-macos.dmg"
+          ditto "$image/Good Runner.app" '/Applications/Good Runner.app'
+          hdiutil detach "$image"
+          spctl -a -vv -t exec '/Applications/Good Runner.app'
+          program='/Applications/Good Runner.app/Contents/MacOS/good-runner-app'
+          "$program" install --no-admin
           "$HOME/.local/share/good-runner/bin/good-runner" version | grep -F "${GITHUB_REF_NAME#v}"
           sleep 5
           launchctl print "gui/$(id -u)/dev.goodrunner.agent" | grep -F 'state = running'
           # And over the running agent, as an upgrade does.
-          sudo installer -pkg "$RUNNER_TEMP/good-runner-macos.pkg" -target /
+          "$program" install --no-admin
           sleep 5
           launchctl print "gui/$(id -u)/dev.goodrunner.agent" | grep -F 'state = running'
           launchctl print "gui/$(id -u)/dev.goodrunner.app" | grep -F 'state = running'
-      - name: Upload the package
+      - name: Upload the disk image
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/good-runner-macos.pkg" --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/good-runner-macos.dmg" --repo "$GITHUB_REPOSITORY"
 
   windows-package:
     name: Package Windows installer

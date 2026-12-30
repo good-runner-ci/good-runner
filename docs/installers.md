@@ -5,7 +5,7 @@ One download per system. A person who has never opened a terminal can install it
 ## What the donor does
 
 1. Press the download button for their system on the add-a-machine page.
-2. Open the file and follow the wizard. Two optional boxes are unchecked: **run jobs without a sandbox**, and on a Mac **also run macOS jobs**.
+2. Open the file. On Windows and Linux, follow the wizard. On a Mac, drag Good Runner onto Applications and open it. Two optional choices are off: **run jobs without a sandbox**, and on a Mac **macOS jobs**.
 3. A page opens in their browser with the machine's code and fingerprint. They press **Connect**, sign in with GitHub and compare the fingerprint.
 4. Done. Repos are chosen on the website. Hours are one schedule, changed there or in the status window, and the last change wins.
 
@@ -13,7 +13,7 @@ One download per system. A person who has never opened a terminal can install it
 
 | System | File | Signed by |
 |---|---|---|
-| macOS 26+ on Apple silicon | `good-runner-macos.pkg` | Developer ID Installer, notarized |
+| macOS 26+ on Apple silicon | `good-runner-macos.dmg` | Developer ID Application, notarized (the app and the image) |
 | Windows 10/11 x64 | `good-runner-setup.exe` (Inno Setup) | Azure Artifact Signing |
 | Ubuntu/Debian x64 and arm64 | `good-runner-linux-<arch>.deb` | release checksums |
 
@@ -23,14 +23,30 @@ Names carry no version so `releases/latest/download/<name>` always works.
 
 | | macOS | Windows | Linux |
 |---|---|---|---|
-| Linux jobs | Apple `container` 1.8.0 package, embedded | Virtual Machine Platform (Hyper-V on Server), guest disk and kernel | x64 and arm64: Firecracker and jailer, embedded; `curl iproute2 e2fsprogs` as package dependencies. KVM is required |
-| Native jobs | Node 24 beside the engine | Node 24 and Git for Windows (downloaded, checksum pinned) | Node 24 beside the engine |
-| Extra | macOS VM setup if ticked | Except on Home: Hyper-V, and Docker Engine for Windows container jobs unless Docker is already there | |
-| Remove | Uninstall Good Runner in Applications | Windows Settings, Apps | the software centre or `apt remove` |
+| Linux jobs | Apple `container`, downloaded and installed by the password step when it is missing | Virtual Machine Platform (Hyper-V on Server), guest disk and kernel | x64 and arm64: Firecracker and jailer, embedded; `curl iproute2 e2fsprogs` as package dependencies. KVM is required |
+| Native jobs | Node 24 inside the app, copied beside the engine | Node 24 and Git for Windows (downloaded, checksum pinned) | Node 24 beside the engine |
+| Extra | macOS VM setup if chosen | Except on Home: Hyper-V, and Docker Engine for Windows container jobs unless Docker is already there | |
+| Remove | Remove Good Runner in the menu | Windows Settings, Apps | the software centre or `apt remove` |
 
 Windows Home support is new and not yet tried on a Home PC; it would run Linux jobs only. The installer adds the account to Hyper-V Administrators, whose members can manage any virtual machine on the PC; on Windows that is close to administrator access, and the job itself runs inside the VM, not as that account.
 
 Docker Engine and containerd drive Windows containers through the same Windows Host Compute Service, so switching to containerd would not make jobs faster. The overhead worth avoiding is Docker Desktop, which the installer never brings.
+
+## The Mac app
+
+The disk image holds Good Runner and an Applications shortcut. The app carries what it installs in `Contents/Resources/agent`: the agent, engine, VM files, manifests, Node, `install.sh` and the small app archive that updates later replace. `agent/firstrun.iyi` holds the steps, and the first-run window calls them:
+
+1. Opened from the disk image, or from where macOS translocated a download, it offers to move itself to Applications (the donor's own `~/Applications` when the shared one is closed to them) and opens there.
+2. If the donor has no agent, or an older one, `install.sh` runs as the donor. It writes the same two LaunchAgents the package did and publishes `app/<version>`.
+3. The two choices are recorded. Choosing macOS jobs starts `good-runner macos setup` in the background.
+4. The password step, or skip it. It installs the updater, and Apple's `container` when needed. Nothing before this asks for a password or leaves a file owned by root, and **Finish setup** stays in the menu.
+5. Connect, in the window.
+
+`good-runner-app install [--bare-metal] [--macos-jobs] [--no-admin]` does steps 2 to 4 without a window and records exactly the choices passed. It does not connect; `good-runner setup` does.
+
+**Remove Good Runner** in the menu (`good-runner-app uninstall`) removes the agent, its files and the app. It asks for a password only when something belongs to an administrator. Apple's `container` stays.
+
+Releases up to 0.0.27 shipped a `.pkg`. Those Macs need nothing: the agent and menu app update as before, the menu shows **Finish setup**, and that one password installs the updater and clears away what the package left as root. Their **Uninstall Good Runner** app keeps working.
 
 ## Agent contracts
 
@@ -76,8 +92,8 @@ The coordinator reads [`releases.json`](https://github.com/good-runner-ci/good-r
 - The new agent must report its own version before it replaces the old one. The old files are kept in `previous-<version>/`.
 - A failed update changes nothing. The menu app says why, and the agent retries after 1 minute, doubling to 1 hour.
 - When the new agent starts, it brings forward what an installer put beside it: the menu app (a copy the donor owns, under `good-runner/app/`), Node, Git on Windows, and on Linux the root helper with Firecracker. A Mac that had built a macOS VM image builds the new one if its Xcode matches, and otherwise says which Xcode it needs.
-- Docker Engine on Windows and Apple's `container` on a Mac are not updated.
-- A package or setup program older than the installed agent leaves the newer one in place.
+- Docker Engine on Windows and Apple's `container` on a Mac are kept at the versions each release pins by the updater: the same signed binary, installed where only an administrator can change it, run as root or SYSTEM at boot and hourly. It replaces itself from the signed feed. The Windows setup program installs it; on a Mac the password step does.
+- A disk image, package or setup program older than the installed agent leaves the newer one in place.
 
 Machines installed from 0.0.23 or earlier: a Mac needs nothing. A Linux agent updates, and one run of a newer package brings the root helper and the app forward. Windows needs one run of a newer setup program.
 
@@ -106,14 +122,14 @@ Installed agents build these URLs themselves, so renaming or removing one strand
 
 1. Build and sign every platform, then attach the installers to a draft release.
 2. Publish it as a **prerelease**. Its assets are public at their signed URLs, and no machine is offered it.
-3. On hosted Ubuntu x64, Ubuntu arm64, macOS and Windows, install the current public release, serve the candidate from a loopback coordinator and touch nothing. Each must reach the candidate from its real URLs. A base release without the `gr-app-*` archives skips the Windows run, and on Linux the helper and running-app checks.
+3. On hosted Ubuntu x64, Ubuntu arm64, macOS and Windows, install the current public release (on a Mac its disk image, or its package up to 0.0.27), serve the candidate from a loopback coordinator and touch nothing. Each must reach the candidate from its real URLs. A base release without the `gr-app-*` archives skips the Windows run, and on Linux the helper and running-app checks.
 4. Promote: refuse a version older than latest, mark it latest, and wait until `/v1/release` offers it.
 
 A release that fails step 3 stays a prerelease. Signing runs only in this workflow:
 
 | Name | What it is |
 |---|---|
-| `MACOS_APPLICATION_P12`, `MACOS_INSTALLER_P12`, `MACOS_P12_PASSWORD` | Developer ID certificates |
+| `MACOS_APPLICATION_P12`, `MACOS_P12_PASSWORD` | The Developer ID Application certificate |
 | `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | App Store Connect API key |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE` (variables) | Azure Artifact Signing through OIDC |
 
@@ -121,7 +137,7 @@ The Mac values and the notary key are repository secrets. Pull requests build un
 
 ## Proof
 
-CI installs each package silently on a clean hosted runner, checks the service is registered and waiting, then uninstalls and checks nothing is left running. Hosted runners can't start Apple VMs, so the Mac's first job is proven on a real Mac.
+CI installs each installer silently on a clean hosted runner, checks the service is registered and waiting, then uninstalls and checks nothing is left running. On the Mac, `packaging/test-dmg.sh` moves the app out of the mounted image, installs without the password step, and checks that nothing belongs to root and that removal asks for no password. `packaging/test-updater.sh` starts from the old package's layout and runs the password step and the updater as root. Hosted runners can't start Apple VMs, so the Mac's first job is proven on a real Mac.
 
 `packaging/test-window.sh` draws the status window off screen on Ubuntu, macOS and Windows, from invented files and a fixed clock. It checks that closed hours are not green, a failed job is hollow and amber appears only with trouble, then drags a handle and reads back `hours.request.json`. The pictures are uploaded as `status-window-<os>`; compare them with the mock by eye.
 
@@ -131,7 +147,7 @@ For updates, `packaging/test-update.sh` and `test-update.ps1` run on Ubuntu x64,
 
 1. Agent contracts.
 2. Linux package.
-3. macOS package and signing.
+3. macOS disk image and signing.
 4. Windows setup.
 5. Website and README.
 6. Release and prove each download.

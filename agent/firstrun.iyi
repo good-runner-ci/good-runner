@@ -1,0 +1,227 @@
+# What a dragged-in Mac app does the first time it is opened. The disk image's
+# copy carries a seed in Contents/Resources/agent: the agent, its files and
+# install.sh. The first-run window and `good-runner-app install` call these;
+# nothing here needs an administrator.
+module agent/firstrun
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File, IOError}
+import std/path::{Path}
+import std/process::{Process, ProcessResult}
+import std/text
+import agent/appdir::{version_newer}
+import agent/bounded::{run_bounded}
+import agent/update::{guarded}
+
+private NAME = "Good Runner.app"
+# The app is opened from Finder with a bare PATH, and install.sh records the one
+# it is given in the agent's job: this is where the tools the agent runs are.
+private PATHS = "/opt/homebrew/bin:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin"
+# Unpacking and copying a few hundred megabytes, then waiting for launchd.
+private INSTALL_SECONDS = 900
+# Makes the download a process group of its own, so it outlives this app and can
+# be stopped whole.
+private DOWNLOAD = "set -m; nohup \"$1\" macos setup </dev/null >>\"$2\" 2>&1 & echo $! >\"$3\""
+
+private def home : String
+  ENV["HOME"]? || ""
+end
+
+private def under(root : String, names : Array(String)) : String
+  Path[[root] + names].to_s
+end
+
+private def state_file(home : String, name : String) : String
+  under(home, [".local", "state", "good-runner", name])
+end
+
+private def donor_agent(home : String) : String
+  under(home, [".local", "share", "good-runner", "bin", "good-runner"])
+end
+
+# The app bundle *executable* runs from, "" when it is not in one.
+pub def bundle_of(executable : String) : String
+  macos = Path[executable].parent
+  contents = macos.parent
+  bundle = contents.parent.to_s
+  Path[macos.to_s].basename == "MacOS" && Path[contents.to_s].basename == "Contents" && bundle.ends_with?(".app") ? bundle : ""
+end
+
+# The seed folder beside *executable*, "" when this copy carries none.
+pub def seed_of(executable : String) : String
+  bundle = bundle_of(executable)
+  return "" if bundle.empty?
+  seed = under(bundle, ["Contents", "Resources", "agent"])
+  File.exists?(under(seed, ["good-runner"])) && File.exists?(under(seed, ["install.sh"])) ? seed : ""
+end
+
+pub def resources : String
+  {% if flag?(:darwin) %}
+    seed_of(Process.executable || "")
+  {% else %}
+    ""
+  {% end %}
+end
+
+# The mount points `hdiutil info` lists: every one is a disk image's.
+pub def image_mounts(info : String) : Array(String)
+  mounts = [] of String
+  info.split('\n').each do |line|
+    next unless line.starts_with?("/dev/")
+    fields = line.split('\t')
+    mounts << fields[2].strip if fields.size >= 3 && fields[2].starts_with?("/")
+  end
+  mounts
+end
+
+# "translocated" is where macOS runs a downloaded app that was never moved.
+pub def place_of(executable : String, mounts : Array(String)) : String
+  return "translocated" if executable.includes?("/AppTranslocation/")
+  mounts.each { |mount| return "disk-image" if executable.starts_with?("#{mount}/") }
+  "installed"
+end
+
+pub def place : String
+  {% if flag?(:darwin) %}
+    executable = Process.executable || ""
+    info = run_bounded("/usr/bin/hdiutil", ["info"], 30)
+    place_of(executable, image_mounts(info.nil? ? "" : info.stdout))
+  {% else %}
+    "installed"
+  {% end %}
+end
+
+# The version a good-runner program prints, "" when it prints none.
+private def version_of(program : String) : String
+  return "" unless File.exists?(program)
+  ran = run_bounded(program, ["version"], 30)
+  return "" if ran.nil? || !ran.success?
+  words = ran.stdout.split('\n')[0].split(' ')
+  words.size >= 2 && words[0] == "good-runner" ? words[1].strip : ""
+end
+
+# Whether the donor under *home* has no working agent, or one older than *seed*'s.
+pub def needs_install?(seed : String, home : String) : Bool
+  return false if seed.empty? || home.empty?
+  carried = version_of(under(seed, ["good-runner"]))
+  return false if carried.empty?
+  return true unless File.exists?(under(home, ["Library", "LaunchAgents", "dev.goodrunner.agent.plist"]))
+  installed = version_of(donor_agent(home))
+  installed.empty? || version_newer(carried, installed)
+end
+
+pub def needed? : Bool
+  needs_install?(resources, home)
+end
+
+# The recorded choice about macOS jobs, or, for a Mac set up before there was
+# one, the VM it already built.
+pub def macos_chosen?(home : String) : Bool
+  recorded = File.read?(state_file(home, "macos-jobs"))
+  return recorded.strip == "on" if recorded.is_a?(String)
+  Dir.exists?(under(home, [".local", "state", "good-runner", "vz", "base"]))
+end
+
+pub def macos_jobs? : Bool
+  macos_chosen?(home)
+end
+
+# The download started by an earlier choice, while it still runs.
+private def download_group(home : String) : String
+  recorded = File.read?(state_file(home, "macos-setup.pid"))
+  return "" unless recorded.is_a?(String)
+  pid = recorded.strip
+  return "" if pid.to_i?.nil?
+  ran = run_bounded("/bin/ps", ["-o", "command=", "-p", pid], 30)
+  ran && ran.stdout.includes?("good-runner macos setup") ? pid : ""
+end
+
+# Downloading macOS takes hours, so it is started and left to run.
+private def record_macos_jobs(home : String, wanted : Bool) : Bool
+  recorded = File.write?(state_file(home, "macos-jobs"), wanted ? "on\n" : "off\n")
+  return false if recorded.is_a?(IOError)
+  running = download_group(home)
+  unless wanted
+    _ = run_bounded("/bin/kill", ["-TERM", "--", "-#{running}"], 30) unless running.empty?
+    return true
+  end
+  return true unless running.empty?
+  started = run_bounded("/bin/sh", ["-c", DOWNLOAD, "sh", donor_agent(home), state_file(home, "macos-setup.log"), state_file(home, "macos-setup.pid")], 30)
+  !started.nil? && started.success?
+end
+
+# Runs *seed*'s install.sh for the donor under *home*, then records the two
+# choices exactly as given. "" on success, else one plain sentence.
+pub def install_from(seed : String, home : String, bare_metal : Bool, macos_jobs : Bool) : String
+  return "This copy of Good Runner has nothing to install. Download it again from goodrunner.dev." if seed.empty?
+  return "Good Runner does not know your home folder, so it installed nothing." if home.empty?
+  log = state_file(home, "install.log")
+  Dir.mkdir_p(Path[log].parent.to_s)
+  # A package install never asks in a terminal to connect; the window does that.
+  env = {"HOME" => home, "PATH" => PATHS, "GOOD_RUNNER_PACKAGE" => "1", "GOOD_RUNNER_BARE_METAL" => bare_metal ? "1" : "0"}
+  ran = run_bounded("/bin/sh", [under(seed, ["install.sh"])], INSTALL_SECONDS, env)
+  said = ran.nil? ? "install.sh did not finish\n" : "#{ran.stdout}#{ran.stderr}"
+  _ = File.write?(log, said)
+  failed = "Good Runner could not finish setting up. Details are in ~/.local/state/good-runner/install.log."
+  return failed if ran.nil? || !ran.success?
+  unless bare_metal
+    off = run_bounded(donor_agent(home), ["bare-metal", "off", "--state", state_file(home, "state.json")], 30)
+    return failed if off.nil? || !off.success?
+  end
+  return "Good Runner is installed, but the macOS download did not start." unless record_macos_jobs(home, macos_jobs)
+  ""
+end
+
+pub def install(bare_metal : Bool, macos_jobs : Bool) : String
+  id = run_bounded("/usr/bin/id", ["-u"], 30)
+  return "Open Good Runner as yourself, not as an administrator." if id && id.stdout.strip == "0"
+  install_from(resources, home, bare_metal, macos_jobs)
+end
+
+# Copies *bundle* into *folder*. "" when it is there, else why not.
+private def copy_app(bundle : String, folder : String) : String
+  stage = under(folder, [".#{NAME}.moving"])
+  target = under(folder, [NAME])
+  _ = run_bounded("/bin/rm", ["-rf", stage], 120)
+  copied = run_bounded("/usr/bin/ditto", [bundle, stage], INSTALL_SECONDS)
+  if copied.nil? || !copied.success?
+    _ = run_bounded("/bin/rm", ["-rf", stage], 120)
+    return "Good Runner could not be copied to Applications."
+  end
+  if File.exists?(target)
+    removed = run_bounded("/bin/rm", ["-rf", target], 120)
+    if removed.nil? || !removed.success?
+      _ = run_bounded("/bin/rm", ["-rf", stage], 120)
+      return "An older Good Runner in Applications could not be replaced. Drag this one onto Applications in Finder instead."
+    end
+  end
+  return "" if guarded { File.rename(stage, target) }
+  "Good Runner could not be put in Applications."
+end
+
+# Puts this app in Applications (the donor's own when the shared one is closed to
+# them) and opens it there. "" on success, else one plain sentence.
+pub def move : String
+  bundle = bundle_of(Process.executable || "")
+  return "This copy of Good Runner is not an app that can be moved." if bundle.empty?
+  probe = "/Applications/.good-runner-#{Process.pid}"
+  made = run_bounded("/bin/mkdir", [probe], 30)
+  folder = if made && made.success?
+             _ = run_bounded("/bin/rmdir", [probe], 30)
+             "/Applications"
+           else
+             under(home, ["Applications"])
+           end
+  target = under(folder, [NAME])
+  unless target == bundle
+    Dir.mkdir_p(folder)
+    problem = copy_app(bundle, folder)
+    return problem unless problem.empty?
+  end
+  # The quarantine mark would make macOS run the copy from somewhere else again.
+  _ = run_bounded("/usr/bin/xattr", ["-dr", "com.apple.quarantine", target], 120)
+  opened = run_bounded("/usr/bin/open", ["-n", target], 60)
+  return "" if opened && opened.success?
+  "Good Runner is in Applications now. Open it from there."
+end

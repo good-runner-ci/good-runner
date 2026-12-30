@@ -1,0 +1,120 @@
+module agent/firstrun_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/path::{Path}
+import std/process::{Process, ProcessResult}
+import std/text
+import agent/firstrun::{bundle_of, image_mounts, install_from, macos_chosen?, needs_install?, place_of, seed_of}
+import agent/stub::{make_temp_dir}
+
+private def write(path : String, content : String) : Nil
+  Dir.mkdir_p(Path[path].parent.to_s, 0o755)
+  File.write(path, content)
+  File.chmod(path, 0o755)
+end
+
+# A stand-in agent: it says *version* and records the choices it is given.
+private def fake_agent(version : String) : String
+  "#!/bin/sh\ncase \"$1\" in\n  version) echo 'good-runner #{version} (test)' ;;\n  bare-metal) echo \"$2\" > \"$(dirname \"$0\")/consent\" ;;\n  macos) sleep 30 ;;\nesac\n"
+end
+
+# A seed whose install.sh only records how it was run and copies its agent.
+private def fake_seed(root : String, version : String) : String
+  seed = "#{root}/seed"
+  write("#{seed}/good-runner", fake_agent(version))
+  write("#{seed}/install.sh", "#!/bin/sh\nhere=$(dirname \"$0\")\necho \"$GOOD_RUNNER_PACKAGE $GOOD_RUNNER_BARE_METAL\" > \"$HOME/ran\"\nmkdir -p \"$HOME/.local/share/good-runner/bin\"\ncp \"$here/good-runner\" \"$HOME/.local/share/good-runner/bin/good-runner\"\n")
+  seed
+end
+
+test "only a program in an app bundle with a seed has one" do
+  root = make_temp_dir("firstrun-bundle")
+  app = "#{root}/Good Runner.app"
+  program = "#{app}/Contents/MacOS/good-runner-app"
+  assert bundle_of(program) == app
+  assert bundle_of("#{root}/good-runner-app") == ""
+  write(program, "")
+  assert seed_of(program) == ""
+  write("#{app}/Contents/Resources/agent/good-runner", "")
+  write("#{app}/Contents/Resources/agent/install.sh", "")
+  assert seed_of(program) == "#{app}/Contents/Resources/agent"
+end
+
+test "a copy on a disk image or where macOS translocated it says so" do
+  info = "framework       : 26\nimage-path      : /Users/a/good-runner-macos.dmg\n/dev/disk4\tGUID_partition_scheme\t\n/dev/disk4s1\t48465300\t/Volumes/Good Runner\n"
+  mounts = image_mounts(info)
+  assert mounts == ["/Volumes/Good Runner"]
+  assert place_of("/Volumes/Good Runner/Good Runner.app/Contents/MacOS/good-runner-app", mounts) == "disk-image"
+  # Another disk, with a longer name, is not that image.
+  assert place_of("/Volumes/Good Runner 2/Good Runner.app/Contents/MacOS/good-runner-app", mounts) == "installed"
+  assert place_of("/private/var/folders/x/T/AppTranslocation/1/d/Good Runner.app/Contents/MacOS/good-runner-app", mounts) == "translocated"
+  assert place_of("/Applications/Good Runner.app/Contents/MacOS/good-runner-app", mounts) == "installed"
+end
+
+{% unless flag?(:win32) %}
+  test "a missing or older agent needs installing, a newer one does not" do
+    root = make_temp_dir("firstrun-needed")
+    home = "#{root}/home"
+    seed = fake_seed(root, "1.2.0")
+    Dir.mkdir_p(home, 0o755)
+    assert needs_install?(seed, home)
+    write("#{home}/Library/LaunchAgents/dev.goodrunner.agent.plist", "")
+    agent = "#{home}/.local/share/good-runner/bin/good-runner"
+    assert needs_install?(seed, home)
+    write(agent, fake_agent("1.1.9"))
+    assert needs_install?(seed, home)
+    write(agent, fake_agent("1.2.0"))
+    assert !needs_install?(seed, home)
+    write(agent, fake_agent("1.10.0"))
+    assert !needs_install?(seed, home)
+    assert !needs_install?("", home)
+  end
+
+  test "installing runs the seed as a package would and records both choices" do
+    root = make_temp_dir("firstrun-install")
+    home = "#{root}/home"
+    seed = fake_seed(root, "1.2.0")
+    Dir.mkdir_p(home, 0o755)
+    bin = "#{home}/.local/share/good-runner/bin"
+    assert install_from(seed, home, true, false) == ""
+    assert File.read("#{home}/ran") == "1 1\n"
+    # install.sh turns consent on; only leaving it off has to be recorded here.
+    assert !File.exists?("#{bin}/consent")
+    assert install_from(seed, home, false, false) == ""
+    assert File.read("#{home}/ran") == "1 0\n"
+    assert File.read("#{bin}/consent") == "off\n"
+    assert !macos_chosen?(home)
+    write("#{seed}/install.sh", "#!/bin/sh\necho 'disk full' >&2\nexit 1\n")
+    assert install_from(seed, home, false, false).includes?("install.log")
+    assert File.read("#{home}/.local/state/good-runner/install.log") == "disk full\n"
+    assert install_from("", home, false, false) != ""
+  end
+{% end %}
+
+{% if flag?(:darwin) %}
+  private def alive?(pid : String) : Bool
+    ran = Process.run("/bin/ps", ["-o", "command=", "-p", pid])
+    ran.is_a?(ProcessResult) && ran.stdout.includes?("macos setup")
+  end
+
+  test "choosing macOS jobs starts one download, and leaving them off stops it" do
+    root = make_temp_dir("firstrun-macos")
+    home = "#{root}/home"
+    seed = fake_seed(root, "1.2.0")
+    Dir.mkdir_p(home, 0o755)
+    assert install_from(seed, home, false, true) == ""
+    pid_file = "#{home}/.local/state/good-runner/macos-setup.pid"
+    pid = File.read(pid_file).strip
+    assert macos_chosen?(home)
+    assert alive?(pid)
+    assert install_from(seed, home, false, true) == ""
+    assert File.read(pid_file).strip == pid
+    assert install_from(seed, home, false, false) == ""
+    assert !macos_chosen?(home)
+    50.times do
+      break unless alive?(pid)
+      _ = sleep(100)
+    end
+    assert !alive?(pid)
+  end
+{% end %}

@@ -20,7 +20,7 @@ You don't need to be a developer. You need a GitHub account and one of the compu
 
 | Your computer | Download | Then |
 |---|---|---|
-| Mac with Apple silicon, macOS 26 or later | [good-runner-macos.pkg](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-macos.pkg) | Open it and follow the steps |
+| Mac with Apple silicon, macOS 26 or later | `good-runner-macos.dmg` from the [latest release](https://github.com/good-runner-ci/good-runner/releases/latest) (0.0.27 and earlier: `good-runner-macos.pkg`) | Drag Good Runner onto Applications, open it and follow the steps |
 | Windows 10 or 11 | [good-runner-setup.exe](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-setup.exe) | Run it. If Windows says it protected your PC, choose **More info**, then **Run anyway** |
 | Ubuntu or Debian, Intel or AMD | [good-runner-linux-x64.deb](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-linux-x64.deb) | Open it to install, then open **Good Runner** from your applications |
 | Ubuntu or Debian, ARM | [good-runner-linux-arm64.deb](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-linux-arm64.deb) | Open it to install, then open **Good Runner** from your applications. Firecracker jobs require KVM |
@@ -29,13 +29,13 @@ A page opens with a code. Press **Connect**, sign in with GitHub and check that 
 
 A small Good Runner icon sits in your menu bar (the notification area on Windows, the top bar on Ubuntu). It shows what your computer is doing, and its menu pauses new jobs, opens a status window or takes you to the website. The window shows today: the hours your computer takes jobs, which you can drag, and each job it ran with its project, name and result. On a Linux desktop that shows no status icons, open **Good Runner status** from your applications instead.
 
-**It keeps itself up to date.** Once a release is promoted, your computer finishes the jobs it has and moves to it: the agent, the icon and the tools the installer brought. Updates must be signed with the project's release key, and a new version that keeps failing to start is rolled back. Docker Engine on Windows and Apple's `container` on a Mac are not updated. If you installed 0.0.23 or earlier on Windows or Linux, run a newer installer once. [How updates work](docs/installers.md#updates).
+**It keeps itself up to date.** Once a release is promoted, your computer finishes the jobs it has and moves to it: the agent, the icon and the tools the installer brought. Updates must be signed with the project's release key, and a new version that keeps failing to start is rolled back. Docker Engine on Windows and Apple's `container` on a Mac are kept current by a small updater with administrator rights; a Mac asks for your password for it once, at **Finish setup**. If you installed 0.0.23 or earlier on Windows or Linux, run a newer installer once. [How updates work](docs/installers.md#updates).
 
 **By default, jobs run sandboxed with your system's own technology, and none of your files are shared with them:** Apple's `container` on a Mac, Linux virtual machines and Windows containers on Windows, and Firecracker virtual machines on Linux hosts with KVM. Running a job directly on your computer is off unless you turn it on.
 
-The installer brings what jobs need: Apple's `container` on a Mac, Virtual Machine Platform and, except on Home, Docker Engine on Windows, Firecracker on Linux, plus Node, and Git on Windows. Windows needs one restart. Windows Home support is new and not yet tried on a Home PC; it would run Linux jobs only, as Windows container jobs need Pro or better.
+Setting up brings what jobs need: Apple's `container` on a Mac (at **Finish setup**, unless you already have it), Virtual Machine Platform and, except on Home, Docker Engine on Windows, Firecracker on Linux, plus Node, and Git on Windows. Windows needs one restart. Windows Home support is new and not yet tried on a Home PC; it would run Linux jobs only, as Windows container jobs need Pro or better.
 
-To remove it, use **Uninstall Good Runner** in Applications on a Mac, **Apps** in Windows Settings, or your software centre on Linux.
+To remove it, use **Remove Good Runner** in the menu bar icon on a Mac (**Uninstall Good Runner** in Applications if you installed from the package), **Apps** in Windows Settings, or your software centre on Linux.
 
 ## How a job travels
 

@@ -227,6 +227,7 @@ ORDER BY commitment.rank, job.queued_at  LIMIT 1  FOR UPDATE SKIP LOCKED
 - The donor owns the machine and can read anything in it.
 - The job is hostile to the donor.
 - The coordinator can't run code on a donor's host. It can only start jobs inside signed images, and updates are signed by a separate release key.
+- On a Mac, the dragged-in app and everything it installs belong to the donor, and installing needs no password. Root runs only a copy of the agent that passed a signature check (the one password step) and the updater that step installs.
 
 **Public help (work an unapproved donor may receive).** Public repos only, and only after a maintainer turns it on. There is no per-job gate: every job in the repo that asks for a good-runner label may go to any donor who chose the repo. Before turning it on the maintainer accepts a versioned notice:
 - The machine's owner can read the code, the job's `GITHUB_TOKEN` and its secrets, and can fake results or poison caches.
@@ -249,6 +250,9 @@ Without that acceptance, only donors the maintainer approves by name get the rep
 | Forged or bad update | Release-key signature, exact URL, newer versions only; an unattended update is proven before promotion; a version that keeps dying rolls back | Whoever can sign with the release key can ship code to every donor. A fault that survives one sync is not rolled back |
 | Coordinator breach | App key in KMS; tokens cover one repo and are discarded | An attacker inside can call KMS until revoked. KMS use is alerted |
 | Private repo names leak | Never listed or searchable; joined only by an invite naming a GitHub login | None known |
+| A program the donor can write runs as root (the Mac password step) | The step's script is compiled into the app and handed to the shell inline. It copies the agent into a root-only folder without following links and runs that copy only if it carries the publisher's identifier and team | Whoever holds the publisher's certificate |
+| The updater, running as root or SYSTEM, is made to do something else | Nothing instructs it. It takes a signed feed and pinned checksums, runs nothing the donor can write, and only compares the one file the donor writes (`ready`) | Whoever can sign with the release key; the vendors' packages at the pinned checksums |
+| The Mac app is changed after it was dragged in | It is notarized and checked when first opened. It installs as the donor, and root runs nothing from it | A process already running as the donor can alter the app and ask for a password under its name, as with any dragged-in app |
 
 Jobs also see the donor's public IP address. The donor UI states this.
 

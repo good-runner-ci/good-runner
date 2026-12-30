@@ -89,7 +89,7 @@ jobs:
         run: packaging/test-deb.sh
 
   package-macos:
-    name: macOS package (macos-26)
+    name: macOS disk image (macos-26)
     runs-on: macos-26
     env:
       IYI_VERSION: 0.22.0
@@ -101,9 +101,9 @@ jobs:
           echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
       - name: Fetch dependencies
         run: iyi mod tidy --check
-      - name: Install, check and remove the package
-        # stoop: unwrapped -- installs into /Applications and launchd with sudo
-        run: packaging/test-pkg.sh
+      - name: Install from the disk image, check and remove
+        # stoop: unwrapped -- installs into /Applications and the user's launchd session
+        run: packaging/test-dmg.sh
 
   # Two test builds of this tree: install the first, offer the second, touch
   # nothing. A tampered release is refused and a crashing one rolls back.
@@ -154,7 +154,7 @@ jobs:
         run: ./packaging/test-update.ps1
 
   # The admin-level updater, run for real as root and as SYSTEM: test builds of
-  # this tree update the third-party software their package or setup installed,
+  # this tree update the third-party software installed for them,
   # roll back a broken version and uninstall.
   updater:
     name: Admin updater (${{ matrix.os }})
