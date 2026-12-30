@@ -663,10 +663,42 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./packaging/test-update.ps1 -Tag $env:GITHUB_REF_NAME
 
+  # The current public release, installed as a donor would and given the admin
+  # step, has to move its updater to this one before anyone else is offered it.
+  # A pull request cannot sign a candidate, so it moves the release before the
+  # newest public one to the newest.
+  updater-proof:
+    name: Prove the admin updater (${{ matrix.os }})
+    needs: publish
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.publish.result == 'success') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # Empty on a pull request: the newest public release is the candidate.
+      CANDIDATE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Move an installed updater (macOS)
+        if: ${{ runner.os == 'macOS' }}
+        # stoop: unwrapped -- installs system services with sudo
+        run: packaging/test-updater.sh release "$CANDIDATE"
+      - name: Move an installed updater (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        # stoop: unwrapped -- installs startup tasks with the elevated context
+        shell: pwsh
+        run: ./packaging/test-updater.ps1 -Release -Tag $env:CANDIDATE
+
   # "Latest" is the publish switch: the coordinator offers what it names.
   promote:
     name: Promote the release
-    needs: update-proof
+    needs: [update-proof, updater-proof]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
