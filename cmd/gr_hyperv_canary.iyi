@@ -229,9 +229,13 @@ def shell(script : String, path : String) : String
   result.stdout.strip
 end
 
+# The permissions of $env:GR_PATH as $a. Through .NET: this Windows PowerShell
+# inherits the job's PowerShell 7 module path, so Get-Acl does not load in it.
+ACL = "$ErrorActionPreference='Stop';$a=if([IO.Directory]::Exists($env:GR_PATH)){[IO.Directory]::GetAccessControl($env:GR_PATH)}else{[IO.File]::GetAccessControl($env:GR_PATH)};$sid=[Security.Principal.SecurityIdentifier];"
+
 # Only SYSTEM, Administrators and the donor, inherited from nowhere else.
 def acl_checks(root : String, image : String) : Int32
-  script = "$a=Get-Acl -LiteralPath $env:GR_PATH;$sid=[Security.Principal.SecurityIdentifier];$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;" +
+  script = ACL + "$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;" +
            "$seen=@($a.GetAccessRules($true,$true,$sid)|ForEach-Object{$_.IdentityReference.Value}|Sort-Object -Unique);" +
            "$want=@('S-1-5-18','S-1-5-32-544',$me|Sort-Object -Unique);" +
            "if(($seen -join ' ') -ne ($want -join ' ')){\"accounts: $($seen -join ' ')\"}elseif($env:GR_PATH.EndsWith('good-runner') -and -not $a.AreAccessRulesProtected){'inherits'}elseif($env:GR_PATH.EndsWith('good-runner') -and $a.GetOwner($sid).Value -ne $me){\"owner: $($a.GetOwner($sid).Value)\"}else{'ok'}"
@@ -240,10 +244,14 @@ def acl_checks(root : String, image : String) : Int32
   check(on_root == "ok", "permissions on #{root}: #{on_root}") + check(on_image == "ok", "permissions on #{image}: #{on_image}")
 end
 
-# Every per-VM grant on the base disk is revoked (S-1-5-83-1 is one VM).
+# How many VMs the base disk still lets in (S-1-5-83-1 is one VM).
+def grants(image : String) : String
+  shell(ACL + "@($a.GetAccessRules($true,$false,$sid)|Where-Object{$_.IdentityReference.Value.StartsWith('S-1-5-83-1-')}).Count", image)
+end
+
+# Every per-VM grant on the base disk is revoked.
 def grant_checks(image : String) : Int32
-  script = "@((Get-Acl -LiteralPath $env:GR_PATH).GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])|Where-Object{$_.IdentityReference.Value.StartsWith('S-1-5-83-1-')}).Count"
-  count = shell(script, image)
+  count = grants(image)
   check(count == "0", "the base disk keeps VM grants: #{count}")
 end
 
@@ -321,7 +329,7 @@ def host_checks(host : HostDriver, records : String, work : String) : Int32
 end
 
 # The drive is pulled with a VM and a host job on it, then put back.
-def lost_drive_checks(storage : Storage, driver : HyperVDriver, host : HostDriver, state : String, vhdx : String) : Int32
+def lost_drive_checks(storage : Storage, driver : HyperVDriver, host : HostDriver, state : String, vhdx : String, image : String) : Int32
   records = "#{state}/host"
   vm = driver.start(Spec.new("canary-lost", "linux", "x64", "vm", "canary@sha256:0", Limits.new(2, 2048, 20480, 1200)))
   job = host.start(Spec.new("canary-lost-host", "windows", "x64", "host", "host@sha256:0", Limits.new(1, 1024, 1024, 600)))
@@ -331,11 +339,14 @@ def lost_drive_checks(storage : Storage, driver : HyperVDriver, host : HostDrive
   # Both are up and in use before the drive goes.
   links = [connect(vm), connect(job)]
   return check(false, "a job to lose did not answer") if links.any? { |link| link.nil? }
+  # The grant check can tell: a running VM is let in.
+  running = grants(image)
+  granted = check(running == "1", "a running VM's grant is not seen: #{running}")
   before = tree(state, [] of String)
   return check(false, "the drive could not be detached") unless vdisk("detach", vhdx)
   look_again(storage)
   status = storage.status
-  failures = check(status.state == "waiting", "state #{status.state} with the drive away")
+  failures = granted + check(status.state == "waiting", "state #{status.state} with the drive away")
   failures = failures + check(status.detail.includes?(status.place) && !status.place.empty?, "the drive is not named: #{status.detail}")
   failures = failures + check(storage.held_drivers == ["hyperv", "host"] && storage.withheld_targets == ["linux-x64"], "drivers not held: #{storage.held_drivers.join(", ")}")
   progress("waiting: #{status.detail}")
@@ -409,7 +420,7 @@ def storage_checks(state : String) : Int32
   work = host_work_root(state, state, "windows")
   host = HostDriver.new(engine, "#{state}/host", work)
   failures = failures + host_checks(host, "#{state}/host", work)
-  failures = failures + lost_drive_checks(storage, driver, host, state, vhdx)
+  failures = failures + lost_drive_checks(storage, driver, host, state, vhdx, image)
   failures + leftover_checks(hv_state, data) + grant_checks(image)
 end
 
