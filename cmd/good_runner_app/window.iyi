@@ -52,8 +52,10 @@ pub struct View
   getter summary : Summary
   getter website : String
   getter sync : SyncStatus?
+  # Why a once connected computer is not; empty otherwise.
+  getter removed : String
 
-  def initialize(@connected : Bool, @paused : Bool, @summary : Summary, @website : String, @sync : SyncStatus?)
+  def initialize(@connected : Bool, @paused : Bool, @summary : Summary, @website : String, @sync : SyncStatus?, @removed : String = "")
   end
 end
 
@@ -69,13 +71,15 @@ pub def read_view(now : Int64 = Time.utc.to_unix) : View
   store = StateStore.load(state_path)
   connected = false
   website = DEFAULT_WEBSITE
+  removed = ""
   if store.is_a?(StateStore)
     connected = store.enrolled?
     website = store.coordinator_url unless store.coordinator_url.empty?
+    removed = store.state.removed
   end
   paused = paused?(state_dir)
   sync = read_sync_status(state_dir)
-  View.new(connected, paused, summarise(connected, paused, sync, now), website, sync)
+  View.new(connected, paused, summarise(connected, paused, sync, now, removed), website, sync, removed)
 end
 
 # The agent the installers put in the donor's own folder.
@@ -222,21 +226,21 @@ class JobRow < Button
   end
 end
 
-# The question before jobs may leave the sandbox. Cancel comes first, so it has the
-# focus, and Enter alone never allows it.
+# A question before something hard to take back. Cancel comes first, so it has the
+# focus, and Enter alone never does it.
 class Ask < Box
-  def initialize(accepted : Bool, @done : Bool -> Nil)
+  def initialize(title : String, lines : Array(String), confirm : String, @done : Bool -> Nil)
     done = @done
-    words = [text("Run jobs without a sandbox?", ASK_TITLE), space(6_f32), text("Jobs can read your files and reach your home network.", wrap: true)] of Widget
-    unless accepted
+    words = [text(title, ASK_TITLE)] of Widget
+    lines.each do |line|
       words << space(6_f32)
-      words << text("The website has to allow it for this computer too.", wrap: true)
+      words << text(line, wrap: true)
     end
     cancel = Press.new("Cancel", -> { done.call(false) })
-    allow = Press.new("Allow", -> { done.call(true) })
-    allow.add_class("stop")
+    yes = Press.new(confirm, -> { done.call(true) })
+    yes.add_class("stop")
     words << space(16_f32)
-    words << Kilim.row([filler, cancel, allow] of Widget, spacing: 10_f32)
+    words << Kilim.row([filler, cancel, yes] of Widget, spacing: 10_f32)
     super(Axis::Column, words)
   end
 
@@ -307,6 +311,8 @@ pub class StatusScreen
     @switch = Switch.new("")
     @switch.spoken_name = "Jobs without a sandbox"
     @version = text("", muted: true)
+    @disconnect = Link.new("Disconnect this computer")
+    @press = text("", wrap: true)
     @code = text("", CODE)
     @print = text("", PRINT, wrap: true)
     @day = day_area
@@ -327,8 +333,9 @@ pub class StatusScreen
 
   private def head_area : Widget
     words = Kilim.column([@headline, Kilim.row([@detail] of Widget)] of Widget, spacing: 5_f32, sizing: Sizing.fill)
-    buttons = Kilim.column([filler, Kilim.row([@cancel, @action] of Widget, spacing: 12_f32), filler] of Widget)
-    Kilim.row([words, buttons] of Widget, spacing: 12_f32, style: "padding 20 24 18 24")
+    stack = Kilim.column([Kilim.row([filler, @cancel, @action] of Widget, spacing: 12_f32), Kilim.row([filler, @disconnect] of Widget)] of Widget, spacing: 4_f32)
+    buttons = Kilim.column([filler, stack, filler] of Widget, spacing: 0_f32)
+    Kilim.row([words, buttons] of Widget, spacing: 12_f32, style: "padding 16 24 13 24")
   end
 
   private def hours_area : Widget
@@ -367,11 +374,11 @@ pub class StatusScreen
 
   private def steps_area : Widget
     steps = [text("Connecting", BODY_BOLD), space(6_f32)] of Widget
-    ["Press Connect this computer. Your browser opens.", "Sign in with GitHub.", "Only continue if the code and fingerprint on the website match the ones shown here."].each_with_index do |words, i|
+    [@press, text("Sign in with GitHub.", wrap: true), text("Only continue if the code and fingerprint on the website match the ones shown here.", wrap: true)].each_with_index do |words, i|
       number = text("#{i + 1}.")
       number.sizing = Sizing.fixed(15_f32)
       number.style = "text-align right"
-      steps << Kilim.row([number, filling(text(words, wrap: true))] of Widget, spacing: 7_f32, style: "padding 0 0 6 0")
+      steps << Kilim.row([number, filling(words)] of Widget, spacing: 7_f32, style: "padding 0 0 6 0")
     end
     halves(steps)
   end
@@ -391,8 +398,33 @@ pub class StatusScreen
     @limits.on_click = -> { open_website; nil }
     @jobs_link.on_click = -> { open_jobs; nil }
     @switch.on_change = ->(on : Bool) { ask_host(on); nil }
+    @disconnect.on_click = -> { ask_disconnect; nil }
     @rows.each_with_index { |row, i| row.on_click = -> { pick_row(i); nil } }
     @window.on_system_dark { |on| self.dark = on }
+  end
+
+  # Asks first: the computer is removed from the account.
+  pub def ask_disconnect : Nil
+    return unless read_view.connected && @leaving.nil?
+    ui = @window.ui
+    ui.show_modal(Ask.new("Disconnect this computer?",
+      ["It is removed from your account and takes no more jobs. Any job running now stops.", "You can connect it again later."],
+      "Disconnect", ->(yes : Bool) {
+      ui.close_modal
+      disconnect if yes
+      nil
+    }))
+  end
+
+  private def disconnect : Nil
+    program = agent_binary
+    if File.exists?(program)
+      @leaving = start(program, ["disconnect"])
+      @note = nil
+    else
+      @note = "Good Runner isn't installed here. Run the installer again."
+    end
+    update
   end
 
   # A step of the sign-in already under way, wherever it was started.
@@ -478,15 +510,22 @@ pub class StatusScreen
       @note = "That didn't work. Check your internet connection and try again." if standing.not_connected? && (status.nil? || !status.success?)
       @setup = nil
     end
+    if (leaving = @leaving) && leaving.ended?
+      status = leaving.status
+      @note = "Couldn't disconnect this computer. Try again." if status.nil? || !status.success?
+      @leaving = nil
+    end
   end
 
   private def action_words(view : View, connecting : Bool) : String
     return "Open the page again" if connecting
     case view.summary.standing
-    when Standing::NotConnected then @setup.nil? ? "Connect this computer" : "Connecting…"
-    when Standing::NotRunning   then @repair_until > 0 ? "Restarting…" : "Restart Good Runner"
-    when Standing::Paused       then "Resume"
-    when Standing::Held         then "Resume on the website"
+    when Standing::NotConnected
+      return "Connecting…" unless @setup.nil?
+      view.removed.empty? ? "Connect this computer" : "Connect again"
+    when Standing::NotRunning then @repair_until > 0 ? "Restarting…" : "Restart Good Runner"
+    when Standing::Paused     then "Resume"
+    when Standing::Held       then "Resume on the website"
     when Standing::NoSandbox
       return "Pause new jobs" unless container_down?(view)
       @repair_until > 0 ? "Starting…" : "Start Apple container"
@@ -506,6 +545,8 @@ pub class StatusScreen
     @action.text = words unless @action.text == words
     @action.disabled = words.ends_with?("…")
     @cancel.visible = !info.nil?
+    @press.text = "Press #{view.removed.empty? ? "Connect this computer" : "Connect again"}. Your browser opens."
+    @disconnect.visible = view.connected
     @day.visible = view.connected
     @steps.visible = !view.connected && info.nil?
     @code_area.visible = !info.nil?
@@ -586,6 +627,9 @@ pub class StatusScreen
     sync = view.sync
     @takes.text = takes_words(sync)
     @version.text = version_words(sync)
+    words = @leaving.nil? ? "Disconnect this computer" : "Disconnecting…"
+    @disconnect.text = words unless @disconnect.text == words
+    @disconnect.disabled = !@leaving.nil?
     on = bare_metal_allowed?(state_path)
     accepted = !sync.nil? && sync.host_accepted
     @switch.checked = on
@@ -610,8 +654,10 @@ pub class StatusScreen
     # Nothing is on until the donor says so in the dialog.
     @switch.checked = false
     sync = read_view.sync
+    lines = ["Jobs can read your files and reach your home network."]
+    lines << "The website has to allow it for this computer too." unless !sync.nil? && sync.host_accepted
     ui = @window.ui
-    ui.show_modal(Ask.new(!sync.nil? && sync.host_accepted, ->(allowed : Bool) {
+    ui.show_modal(Ask.new("Run jobs without a sandbox?", lines, "Allow", ->(allowed : Bool) {
       ui.close_modal
       save_host(true) if allowed
       nil
@@ -673,6 +719,8 @@ pub class StatusScreen
   @limits : Button
   @host_words : Label
   @version : Label
+  @disconnect : Button
+  @press : Label
   @code : Label
   @print : Label
   # The three things the lower half can be.
@@ -687,6 +735,7 @@ pub class StatusScreen
   # Why the last button did not work, until the state changes.
   @note : String? = nil
   @setup : ChildProcess? = nil
+  @leaving : ChildProcess? = nil
   @repair : ChildProcess? = nil
   @repair_until : Int64 = 0_i64
 end

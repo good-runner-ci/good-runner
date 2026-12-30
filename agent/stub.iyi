@@ -323,6 +323,7 @@ pub class StubMachineRecord
   getter public_key_raw : String
   property last_seq : Int64
   property frozen : Bool
+  property revoked : Bool = false
 
   def initialize(@machine_id : String, @public_key_raw : String, @last_seq : Int64 = 0_i64, @frozen : Bool = false)
   end
@@ -492,6 +493,10 @@ pub class CoordinatorStub
         return Response.new(401, ver.message)
       end
 
+      if mach.revoked
+        return Response.new(403, %({"error":"forbidden","message":"machine is revoked"}), {"Content-Type" => "application/json"})
+      end
+
       mach.last_seq = parsed_auth.seq
       @seqs_seen << parsed_auth.seq
 
@@ -528,6 +533,16 @@ pub class CoordinatorStub
       answers = @names.select { |info| asked.includes?(info.id) }
       sync_resp = SyncResponse.new(@retry_ms, @observed_ip, starts, stops, upd, @slots, @machine, answers.empty? ? nil : answers)
       return Response.new(200, sync_resp.to_json, {"Content-Type" => "application/json"})
+    elsif req.method == "POST" && (req.path == "/v1/machine/standing" || req.path == "/v1/machine/disconnect")
+      parsed_auth = parse_header(req.header("Authorization") || "")
+      return Response.new(401, parsed_auth.message) if parsed_auth.is_a?(SignError)
+      mach = @machines[parsed_auth.machine_id]?
+      return Response.new(401, "unknown machine") if mach.nil?
+      ver = verify_request(mach.public_key_raw, parsed_auth, req.method, req.path, req.body, Time.utc.to_unix, -1_i64)
+      return Response.new(401, ver.message) if ver.is_a?(SignError)
+      mach.revoked = true if req.path == "/v1/machine/disconnect" && !mach.frozen
+      state = mach.frozen ? "frozen" : (mach.revoked ? "revoked" : "active")
+      return Response.new(200, %({"state":"#{state}"}), {"Content-Type" => "application/json"})
     end
 
     Response.new(404, "not found")

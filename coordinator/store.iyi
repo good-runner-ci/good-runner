@@ -463,6 +463,29 @@ pub class Store
     tx_err.is_a?(DBError) ? tx_err : nil
   end
 
+  # A machine's signed question about itself: its state, after revoking it when
+  # asked to. No sequence number is spent, so it never races a sync. A frozen
+  # machine stays frozen, so the copied key stays on record.
+  pub def machine_standing(
+    header : AuthHeader,
+    method : String,
+    path : String,
+    raw_body : String,
+    now : Time = Time.utc,
+    revoke : Bool = false,
+  ) : String | SyncAuthFailure | DBError
+    row = @db.query_one?("SELECT public_key, state FROM machines WHERE id = $1", header.machine_id, as: Tuple(String, String))!
+    return SyncAuthFailure.new(SyncAuthKind::Unauthorized, "unknown machine") if row.nil?
+    pub_b64, state = row
+    raw_key = decode_public_key(pub_b64)
+    return SyncAuthFailure.new(SyncAuthKind::Unauthorized, "invalid stored public key") if raw_key.is_a?(SignError)
+    verified = verify_request(raw_key, header, method, path, raw_body, now.to_unix, -1_i64)
+    return SyncAuthFailure.new(SyncAuthKind::Unauthorized, verified.message) if verified.is_a?(SignError)
+    return state unless revoke && state != "revoked" && state != "frozen"
+    failed = revoke_machine(header.machine_id, header.machine_id, now)
+    failed.is_a?(DBError) ? failed : "revoked"
+  end
+
   # ---- Signed sync verification & sequence replay freeze ----
 
   pub def verify_and_begin_sync(

@@ -707,6 +707,11 @@ pub class WebStore
     ok
   end
 
+  # The name of a machine this account has revoked.
+  pub def revoked_name(me : Account, id : String) : String? | DBError
+    @store.db.query_one?("SELECT name FROM machines WHERE id = $1 AND account_id = $2 AND state = 'revoked'", id, me.id, as: String)
+  end
+
   pub def revoke(me : Account, id : String, now : Time) : Bool | DBError
     mine = @store.db.query_one?("SELECT id FROM machines WHERE id = $1 AND account_id = $2 AND state <> 'revoked'", id, me.id, as: String)!
     return false if mine.nil?

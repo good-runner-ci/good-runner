@@ -12,7 +12,7 @@
 <div class="why">
 <% if m.frozen? -%>
 <p><% if at = m.frozen_at %><%= moment(at, "recent") %>: a<% else %>A<% end %> request arrived carrying an older sequence number than the last one. That means two copies of this machine’s key exist, so both were frozen and any job it was running was stopped. Every maintainer who approved it has been told.</p>
-<ol class="todo"><li>Revoke this key. A frozen key can’t be used again.</li><li>Find out who copied it.</li><li><a href="/machines/add">Add the machine again</a> with a new key.</li></ol>
+<ol class="todo"><li>Revoke this key. A frozen key can’t be used again.</li><li>Find out who copied it.</li><li>On that computer, choose Disconnect this computer and then Connect again, or run <code>good-runner setup --relink</code>. It gets a new key.</li></ol>
 <%= asks("revoke", "Revoke this key", "btn stop solid") %>
 <% elsif donor.suspended -%>
 <% elsif !m.synced -%>
@@ -77,7 +77,7 @@
 <% end -%>
 <section class="panel"><h2>Identity</h2><div><dl class="facts"><dt>System</dt><dd><%= m.specs %></dd><dt>Runs</dt><dd><%= m.platforms.empty? ? "Nothing yet" : platform_words(m) %></dd><dt>Approved by</dt><dd><% if approved_by.empty? %>No maintainer yet<% else %><% approved_by.each do |name| %><%= t(name) %><br><% end %><% end %></dd><dt>Fingerprint</dt><dd><%= fingerprint(m.fingerprint) %></dd></dl>
 <% unless m.frozen? || donor.suspended -%>
-<p class="soft">Revoking ends this machine’s key for good. To use the machine again you add it again.</p><%= asks("revoke", "Revoke", "btn stop") %>
+<p class="soft">Revoking ends this machine’s key for good. To use the computer again, choose Connect again in Good Runner on it.</p><%= asks("revoke", "Revoke", "btn stop") %>
 <% end -%>
 </div></section>
 <%= question(frame, "revoke", "Revoke #{m.name}?", "<p>Its key stops working for good and any job it’s running stops. Maintainers who approved it have to approve the new key if you add it again.</p>", m.path + "/revoke", "Revoke", danger: true) %>

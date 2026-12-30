@@ -323,6 +323,14 @@ def run_test_machines_are_their_owners(rig : Rig, keeper : Browser, donor : Brow
 
   assert rig.post(donor, "/machines/m_donor/bare-metal", none).status_code == 422
   assert rig.yes?("SELECT bare_metal_accepted_at IS NULL FROM machines WHERE id = 'm_donor'")
+
+  # After Revoke the page says how to connect that computer again, to its owner only.
+  answer = rig.post(donor, "/machines/m_donor/revoke", none)
+  assert answer.status_code == 303
+  assert answer.headers["Location"]? == "/machines?revoked=m_donor"
+  assert rig.get(donor, "/machines?revoked=m_donor").body.includes?("good-runner setup --relink")
+  assert !rig.get(keeper, "/machines?revoked=m_donor").body.includes?("good-runner setup --relink")
+  rig.run("UPDATE machines SET state = 'active' WHERE id = 'm_donor'")
 end
 
 # Slots and hours are the donor's, and the scheduler keeps to them.

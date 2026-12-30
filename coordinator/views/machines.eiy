@@ -1,3 +1,9 @@
+<% if removed -%>
+<section class="panel"><h2>Connect <%= removed %> again</h2><div>
+<p>Its old key is gone for good. On that computer, open Good Runner and choose <strong>Connect again</strong>, or run <code>good-runner setup --relink</code>. Then approve it in your browser as you did the first time.</p>
+<p class="soft">If Good Runner there has no Connect again, it is older: <a href="/machines/add">run the installer on it again</a>.</p>
+</div></section>
+<% end -%>
 <% if all.empty? -%>
 <div class="head"><div><h1>You haven’t added a machine yet</h1><p class="lede">Any Apple silicon Mac that sits idle for part of the day will do. Each one gets its own key, limits and hours.</p></div><% unless donor.suspended %><a class="btn" href="/machines/add">Add a machine</a><% end %></div>
 <figure class="ph wide"><img src="/img/desk.webp" alt="A computer switched off under a desk"></figure>
