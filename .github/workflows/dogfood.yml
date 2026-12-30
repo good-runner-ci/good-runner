@@ -1,0 +1,77 @@
+name: Dogfood
+
+# Copies of CI's quick Linux jobs on a donated Good Runner machine. They add to
+# ci.yml and gate nothing: the GitHub-hosted jobs stay the checks that count.
+# A separate workflow, so a job waiting for an offline donor never holds CI open.
+#
+# Off until the repository variable GOOD_RUNNER_DOGFOOD is "true". The donor is
+# linux-arm64 and iyi 0.22.0 ships no compiler for it, so every job here stops at
+# "Install iyi". Set the variable once IYI_VERSION names a release that does.
+on:
+  # Pull requests only. A donated machine holds the job's cache token, so no job
+  # of a main push, whose caches every ref reads, is ever given to one.
+  pull_request:
+    paths:
+      - 'iyi.mod'
+      - 'iyi.sum'
+      - '**/*.iyi'
+      - 'scripts/register-github-app.sh'
+      - 'cmd/register_app/**'
+      - '.github/workflows/dogfood.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# No id-token and no secrets: the machine's owner can read everything a job gets.
+permissions:
+  contents: read
+
+jobs:
+  # stoop: unwrapped -- a skip would mean the donated machine ran nothing, and it
+  # is not trusted to record a pass that a gate job could reuse.
+  linux:
+    # Never a fork's code on a donor's machine.
+    if: ${{ vars.GOOD_RUNNER_DOGFOOD == 'true' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: good-runner/linux-arm64/${{ github.run_id }}/${{ matrix.job }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [fmt, coordinator-fmt, check, coordinator-check, test, register-app]
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        run: iyi mod tidy --check
+      - name: Format
+        if: matrix.job == 'fmt'
+        run: iyi fmt --check wire sandbox engine agent cmd
+      - name: Coordinator Format
+        if: matrix.job == 'coordinator-fmt'
+        run: iyi fmt --check coordinator cmd/coordinator
+      - name: Type-check modules
+        if: matrix.job == 'check'
+        run: |
+          for f in wire/*.iyi sandbox/driver.iyi engine/*.iyi agent/*.iyi cmd/gr_engine/main.iyi cmd/good_runner/main.iyi cmd/good_runner_app/main.iyi; do
+            case "$f" in *_test.iyi) continue ;; esac
+            iyi check "$f" --no-color
+          done
+      - name: Type-check coordinator modules
+        if: matrix.job == 'coordinator-check'
+        run: |
+          for f in coordinator/*.iyi coordinator/web/*.iyi cmd/coordinator/main.iyi; do
+            case "$f" in *_test.iyi) continue ;; esac
+            iyi check "$f" --no-color
+          done
+      - name: Run tests
+        if: matrix.job == 'test'
+        run: iyi test -v
+      - name: Exercise registration with fake GitHub and gcloud
+        if: matrix.job == 'register-app'
+        run: cmd/register_app/integration_test.sh
