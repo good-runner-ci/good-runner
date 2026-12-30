@@ -205,7 +205,8 @@ pub def command_probe(program : String, args : Array(String)) : Proc(String, Int
       said = result.stderr.strip
       if !result.success?
         kind = ProbeKind::Failed
-        kind = ProbeKind::Missing if said.includes?("No such file") || said.includes?("cannot find")
+        # PowerShell writes "Cannot find drive", with a capital.
+        kind = ProbeKind::Missing if said.includes?("No such file") || said.downcase.includes?("cannot find")
         kind = ProbeKind::Denied if said.includes?("not permitted") || said.includes?("denied")
         ProbeFailure.new(kind, said)
       else

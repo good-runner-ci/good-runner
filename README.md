@@ -37,6 +37,16 @@ Setting up brings what jobs need: Apple's `container` on a Mac (at **Finish setu
 
 To remove it, use **Remove Good Runner** in the menu bar icon on a Mac (**Uninstall Good Runner** in Applications if you installed from the package), **Apps** in Windows Settings, or your software centre on Linux.
 
+**Short on space? Keep job data on another drive.** In the status window, the **Job data** row says where it is and lets you choose another drive, or bring it back. Only what Good Runner's own virtual machines and jobs write moves; what a container service shares with you stays:
+
+| Your computer | Moves to the drive | Stays on the internal disk | Drive needed |
+|---|---|---|---|
+| Mac | The macOS VM image, each macOS job's disk, and the download that builds the image | Linux jobs (they live in Apple's `container`), jobs without a sandbox, the programs | APFS, local |
+| Windows | The Linux VM's guest and each job's disk, and the files of jobs without a sandbox | Windows container jobs (Docker's data), Node, Git, the programs | NTFS with a drive letter, not compressed or encrypted |
+| Linux | The files of jobs without a sandbox, and each microVM job's disk once an administrator agrees | The guest image and its download (about 306 MB compressed), Firecracker, the programs | ext4, xfs or btrfs, local |
+
+While the drive is unplugged, the jobs that need it wait and nothing is written to the internal disk in its place. Removing Good Runner removes its folder from the drive and nothing else; if the drive is away then, it tells you which folder is left. [Details](docs/installers.md#job-data-on-another-drive).
+
 ## How a job travels
 
 <p>

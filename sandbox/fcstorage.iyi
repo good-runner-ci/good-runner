@@ -367,7 +367,10 @@ private def builtin_storage(jail : String, config : String) : Int32
     end
     return say("cannot let go of #{jail}.") unless unmount(point, !present)
   end
-  forget_folder(record) if record
+  if record
+    puts "The drive is away, so its #{FC_VM_FOLDER} folder is left there." if drive_mount(read_mounts, record).nil?
+    forget_folder(record)
+  end
   puts "MicroVM disks are kept on this computer's own disk."
   0
 end

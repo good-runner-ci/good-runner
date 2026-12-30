@@ -122,6 +122,25 @@ begin
     RaiseException('Good Runner could not finish setting up (code ' + IntToStr(Code) + ').');
 end;
 
+// What uninstall.ps1 could not remove from a drive the donor chose.
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  Report, Text: String;
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Report := ExpandConstant('{app}\job-data-left.txt');
+  if (Step <> usPostUninstall) or not LoadStringsFromFile(Report, Lines) then
+    Exit;
+  Text := '';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    Text := Text + Lines[I] + #13#10;
+  Log(Text);
+  SuppressibleMsgBox(Text, mbInformation, MB_OK, IDOK);
+  DeleteFile(Report);
+  RemoveDir(ExpandConstant('{app}'));
+end;
+
 function NeedRestart: Boolean;
 begin
   Result := RestartRequired;

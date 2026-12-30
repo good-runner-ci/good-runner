@@ -31,7 +31,50 @@ test -x "$HOME/.local/share/good-runner/bin/node/node"
 "$HOME/.local/share/good-runner/bin/node/node" --version
 if [ -c /dev/kvm ]; then systemctl is-active good-runner-firecracker.service; fi
 
-sudo apt-get purge -y good-runner
+# Job data moves to a drive of the donor's, so that removal is proved to take it.
+# Connected to a loopback coordinator: the agent acts on a move only then.
+agent="$HOME/.local/share/good-runner/bin/good-runner"
+drive="/mnt/GR Drive"
+truncate -s 64G "$work/drive.img"
+mkfs.ext4 -q "$work/drive.img"
+sudo mkdir "$drive"
+sudo mount -o loop "$work/drive.img" "$drive"
+sudo install -d -o "$(id -u)" -g "$(id -g)" "$drive/jobs"
+echo 'the donor keeps this' >"$drive/jobs/neighbour.txt"
+node packaging/loopback-state.js "$HOME/.local/state/good-runner/state.json"
+sudo systemctl restart good-runner.service
+
+"$agent" storage set "$drive/jobs" | tee "$work/set"
+moved() {
+  "$agent" storage status >"$work/status"
+  grep -qxF "Job data: $drive/jobs/good-runner" "$work/status" && grep -qxF 'state: ready' "$work/status"
+}
+deadline=$(($(date +%s) + 180))
+until moved; do
+  [ "$(date +%s)" -lt "$deadline" ] || { cat "$work/status" >&2; echo 'job data did not move' >&2; exit 1; }
+  sleep 2
+done
+echo 'left by a job' >"$drive/jobs/good-runner/host/leftover"
+if [ -c /dev/kvm ]; then
+  grep -F "firecracker-storage set '$drive/jobs'" "$work/set"
+  # Moving back and giving the drive up name the administrator's step too. The
+  # agent is stopped, so the requests are only written, and then taken away.
+  sudo systemctl stop good-runner.service
+  "$agent" storage builtin | grep -F 'firecracker-storage builtin'
+  "$agent" storage abandon --yes | grep -F 'firecracker-storage builtin'
+  rm "$HOME/.local/state/good-runner/storage.request.json"
+  # pkexec needs a desktop; this is the same command without it.
+  sudo /usr/local/lib/good-runner/good-runner firecracker-storage set "$drive/jobs"
+  sudo touch "$drive/good-runner-vm/leftover"
+fi
+
+sudo apt-get purge -y good-runner | tee "$work/purge"
+grep -F "Removed job data from $drive/jobs/good-runner" "$work/purge"
+test ! -e "$drive/jobs/good-runner"
+sudo test ! -e "$drive/good-runner-vm"
+test "$(cat "$drive/jobs/neighbour.txt")" = 'the donor keeps this'
+sudo umount "$drive"
+sudo rmdir "$drive"
 for unit in good-runner.service good-runner-firecracker.service; do
   if systemctl is-active "$unit" >/dev/null 2>&1; then echo "$unit is still running" >&2; exit 1; fi
 done

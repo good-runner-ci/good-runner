@@ -12,7 +12,7 @@ import agent/enrol::{EnrolConfig, EnrolResult, enrol}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent}
 import agent/state::{PersistedLease, StateStore}
 import agent/status::{read_sync_status}
-import agent/storage::{ProbeFailure, ProbeKind, Storage, StorageConfig, StorageKind, StorageRequest, StorageTools, Volume, clear_storage_request, copy_and_compare, erase_storage, parse_volume, read_storage_config, storage_request_text, storage_root, volume_refusal, write_storage_config, write_storage_request}
+import agent/storage::{ProbeFailure, ProbeKind, Storage, StorageConfig, StorageKind, StorageRequest, StorageTools, Volume, clear_storage_request, command_probe, copy_and_compare, erase_storage, parse_volume, read_storage_config, storage_request_text, storage_root, volume_refusal, write_storage_config, write_storage_request}
 import agent/stub::{CoordinatorStub, FakeDriver, FakeGuestBehavior, make_temp_dir}
 import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease, LeaseState, Limits}
 import wire/sync::{Offer, SyncRequest}
@@ -444,6 +444,23 @@ test "a missing marker withdraws the VM and bare metal offers until the drive is
     stub.close
     g.cancel_children
   end
+end
+
+# A child that says what PowerShell says of a drive letter nothing is on, and
+# fails as `storage volume` does.
+private def missing_drive_probe : Proc(String, Int32, Volume | ProbeFailure)
+  {% if flag?(:win32) %}
+    command_probe("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+                                 "try{Get-Item -LiteralPath 'Q:\\' -ErrorAction Stop}catch{[Console]::Error.WriteLine($_.Exception.Message);exit 1} #"])
+  {% else %}
+    command_probe("sh", ["-c", "echo \"Cannot find drive. A drive with the name 'Q' does not exist.\" >&2; exit 1"])
+  {% end %}
+end
+
+test "a Windows drive letter nothing is on reads as not there" do
+  answer = missing_drive_probe.call("Q:\\Jobs", 60)
+  assert answer.is_a?(ProbeFailure)
+  assert answer.is_a?(ProbeFailure) && answer.kind == ProbeKind::Missing
 end
 
 test "a drive that is away at startup loses its jobs at once and is not reaped" do

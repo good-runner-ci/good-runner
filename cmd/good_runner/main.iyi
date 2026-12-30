@@ -835,6 +835,15 @@ private def print_storage(state_dir : String) : Int32
   0
 end
 
+# On Linux only an administrator says where the root helper keeps microVM disks.
+private def tell_microvm_step(why : String, action : String) : Nil
+  {% if flag?(:linux) %}
+    return unless File.exists?(FC_HELPER_SOCKET)
+    puts "#{why}, an administrator runs:"
+    puts "pkexec /usr/local/lib/good-runner/good-runner firecracker-storage #{action}"
+  {% end %}
+end
+
 private def cmd_storage(args : Array(String)) : Int32
   state_dir = Path[command_state_path].parent.to_s
   action = args.size > 1 ? args[1] : "status"
@@ -846,22 +855,22 @@ private def cmd_storage(args : Array(String)) : Int32
     return storage_usage unless args.size == 3 && !args[2].empty?
     folder = File.expand_path(args[2])
     code = ask_storage(state_dir, StorageRequest.new("set", folder))
-    {% if flag?(:linux) %}
-      if code == 0 && File.exists?(FC_HELPER_SOCKET)
-        puts "To keep microVM disks there too, an administrator runs:"
-        puts "pkexec /usr/local/lib/good-runner/good-runner firecracker-storage set '#{folder}'"
-      end
-    {% end %}
+    tell_microvm_step("To keep microVM disks there too", "set '#{folder}'") if code == 0
     code
   when "builtin"
     return storage_usage unless args.size == 2
-    ask_storage(state_dir, StorageRequest.new("builtin"))
+    code = ask_storage(state_dir, StorageRequest.new("builtin"))
+    tell_microvm_step("To move microVM disks back too", "builtin") if code == 0
+    code
   when "abandon"
     unless args.size == 3 && args[2] == "--yes"
       print_err("this gives up the job data on the drive; to go ahead: good-runner storage abandon --yes")
       return 2
     end
-    ask_storage(state_dir, StorageRequest.new("abandon"))
+    code = ask_storage(state_dir, StorageRequest.new("abandon"))
+    # The root helper keeps refusing Linux VM jobs until it is told too.
+    tell_microvm_step("To keep microVM disks on this computer's own disk too", "builtin") if code == 0
+    code
   when "erase"
     # For the uninstaller: the agent is stopped, so nothing is using the data.
     return storage_usage unless args.size == 2
