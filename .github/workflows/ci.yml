@@ -447,6 +447,35 @@ jobs:
       - name: Run hashFiles tests
         run: iyi test -v engine/hashfiles_test.iyi
 
+  test-hashfiles-macos:
+    name: Test hashFiles (macos)
+    runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: stoop sh {0}
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before iyi test (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: test-hashfiles-macos
+      - name: Run hashFiles tests
+        run: iyi test --release -v engine/hashfiles_test.iyi
+
   register-app-test:
     name: GitHub App registration integration
     runs-on: ubuntu-24.04
