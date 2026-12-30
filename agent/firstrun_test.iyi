@@ -27,19 +27,6 @@ private def fake_seed(root : String, version : String) : String
   seed
 end
 
-test "only a program in an app bundle with a seed has one" do
-  root = make_temp_dir("firstrun-bundle")
-  app = "#{root}/Good Runner.app"
-  program = "#{app}/Contents/MacOS/good-runner-app"
-  assert bundle_of(program) == app
-  assert bundle_of("#{root}/good-runner-app") == ""
-  write(program, "")
-  assert seed_of(program) == ""
-  write("#{app}/Contents/Resources/agent/good-runner", "")
-  write("#{app}/Contents/Resources/agent/install.sh", "")
-  assert seed_of(program) == "#{app}/Contents/Resources/agent"
-end
-
 test "a copy on a disk image or where macOS translocated it says so" do
   info = "framework       : 26\nimage-path      : /Users/a/good-runner-macos.dmg\n/dev/disk4\tGUID_partition_scheme\t\n/dev/disk4s1\t48465300\t/Volumes/Good Runner\n"
   mounts = image_mounts(info)
@@ -52,6 +39,19 @@ test "a copy on a disk image or where macOS translocated it says so" do
 end
 
 {% unless flag?(:win32) %}
+  test "only a program in an app bundle with a seed has one" do
+    root = make_temp_dir("firstrun-bundle")
+    app = "#{root}/Good Runner.app"
+    program = "#{app}/Contents/MacOS/good-runner-app"
+    assert bundle_of(program) == app
+    assert bundle_of("#{root}/good-runner-app") == ""
+    write(program, "")
+    assert seed_of(program) == ""
+    write("#{app}/Contents/Resources/agent/good-runner", "")
+    write("#{app}/Contents/Resources/agent/install.sh", "")
+    assert seed_of(program) == "#{app}/Contents/Resources/agent"
+  end
+
   test "a missing or older agent needs installing, a newer one does not" do
     root = make_temp_dir("firstrun-needed")
     home = "#{root}/home"
