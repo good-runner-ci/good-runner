@@ -8,7 +8,8 @@ import std/float
 import std/path::{Path}
 import std/process::{Process}
 import cmd/good_runner_app/window::{StatusScreen}
-import cmd/window_check/hand::{Hand}
+import cmd/good_runner_app/life::{launch}
+import cmd/window_check/hand::{Hand, STEPS}
 
 class Live
   getter failed : Int32 = 0
@@ -34,26 +35,23 @@ class Live
     {left + ((x + border) * d).round.to_i, top + (y * d).round.to_i}
   end
 
-  private def drag(x : Int32, y : Int32, dx : Int32, dy : Int32, start : Int32) : Int32
-    window = @screen.window
-    hand = @hand
-    _ = window.after(start) { hand.move(x, y); nil }
-    _ = window.after(start + 150) { hand.press; nil }
-    10.times do |i|
-      _ = window.after(start + 400 + i * 40) { hand.move(x + dx * (i + 1) // 10, y + dy * (i + 1) // 10); nil }
-    end
-    _ = window.after(start + 1000) { hand.release; nil }
-    1500
+  private def drag(x : Int32, y : Int32, dx : Int32, dy : Int32) : Nil
+    {% if flag?(:darwin) %}
+      # While AppKit follows a press nothing in this program runs, so the hand has
+      # to be another one.
+      that(!launch(["hand", x.to_s, y.to_s, dx.to_s, dy.to_s]).nil?, "the hand could not be started")
+    {% else %}
+      window = @screen.window
+      hand = @hand
+      STEPS.times { |step| _ = window.after(step * 60) { hand.drag(step, x, y, dx, dy); nil } }
+    {% end %}
   end
 
   private def double_click(x : Int32, y : Int32) : Nil
     window = @screen.window
     hand = @hand
     _ = window.after(0) { hand.move(x, y); nil }
-    [1, 2].each do |clicks|
-      _ = window.after(clicks * 100) { hand.press(clicks); nil }
-      _ = window.after(clicks * 100 + 40) { hand.release; nil }
-    end
+    _ = window.after(200) { hand.double_click; nil }
   end
 
   # The bare part of the header, beside the headline.
@@ -95,11 +93,13 @@ class Live
     @at = @screen.window.position
     @size = @screen.window.size
     x, y = header
-    done = drag(x, y, 60, 40, 0)
-    _ = @screen.window.after(done) do
+    # Windows' own runner has a screen the window only just fits on.
+    down = {{ flag?(:win32) ? -20 : 40 }}
+    drag(x, y, 60, down)
+    _ = @screen.window.after(2300) do
       at = @screen.window.position
       puts "dragged from #{@at} to #{at}"
-      that((at[0] - @at[0] - 60).abs <= 12 && (at[1] - @at[1] - 40).abs <= 12, "dragging the header by 60, 40 moved the window from #{@at} to #{at}")
+      that((at[0] - @at[0] - 60).abs <= 12 && (at[1] - @at[1] - down).abs <= 12, "dragging the header by 60, #{down} moved the window from #{@at} to #{at}")
       that(@screen.window.size == @size, "dragging the header changed the size to #{@screen.window.size}")
       {% if flag?(:linux) %}
         that(@hand.asked == 8, "the header asked the window manager for #{@hand.asked}")
@@ -111,14 +111,16 @@ class Live
 
   private def size_it : Nil
     @size = @screen.window.size
+    wide = -50
+    high = -60
     # On the edge itself. Windows has its border outside.
     out = {{ flag?(:win32) ? 3 : -2 }}
     x, y = on_screen(@size[0].to_f32 + out, @size[1].to_f32 + out)
-    done = drag(x, y, 50, -60, 0)
-    _ = @screen.window.after(done) do
+    drag(x, y, wide, high)
+    _ = @screen.window.after(2300) do
       now = @screen.window.size
       puts "sized from #{@size} to #{now}"
-      that((now[0] - @size[0] - 50).abs <= 14 && (now[1] - @size[1] + 60).abs <= 14, "pulling the corner by 50, -60 changed the size from #{@size} to #{now}")
+      that((now[0] - @size[0] - wide).abs <= 14 && (now[1] - @size[1] - high).abs <= 14, "sizing by #{wide}, #{high} changed the size from #{@size} to #{now}")
       {% if flag?(:linux) %}
         that(@hand.asked == 4, "the corner asked the window manager for #{@hand.asked}")
         @hand.forget
@@ -149,19 +151,32 @@ class Live
 
   private def close_it : Nil
     x, y = {% if flag?(:darwin) %} on_screen(19_f32, 20_f32) {% else %} on_screen(@screen.window.size[0].to_f32 - 24, 16_f32) {% end %}
-    hand = @hand
-    hand.move(x, y)
-    _ = @screen.window.after(200) { hand.press; nil }
-    _ = @screen.window.after(300) { hand.release; nil }
+    drag(x, y, 0, 0)
   end
+end
+
+private def hosted? : Bool
+  return true if ENV["GITHUB_ACTIONS"]? == "true"
+  STDERR.puts "This takes the mouse; it runs only on a hosted runner."
+  false
+end
+
+# One drag, by a program of its own: from where, and how far.
+pub def drag_apart(words : Array(String)) : Int32
+  return 2 unless hosted?
+  at = words.compact_map(&.to_i?)
+  return 2 if at.size != 4
+  hand = Hand.new
+  STEPS.times do |step|
+    hand.drag(step, at[0], at[1], at[2], at[3])
+    _ = sleep(60)
+  end
+  0
 end
 
 # *open* makes the window, once what manages windows here is ready for it.
 pub def check_live(out_dir : String, &open : -> StatusScreen) : Int32
-  unless ENV["GITHUB_ACTIONS"]? == "true"
-    STDERR.puts "This takes the mouse; it runs only on a hosted runner."
-    return 2
-  end
+  return 2 unless hosted?
   hand = Hand.new
   live = Live.new(open.call, hand, out_dir)
   live.go

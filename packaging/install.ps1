@@ -234,7 +234,10 @@ Register-ScheduledTask -TaskName 'good-runner' -Action $action -Trigger $trigger
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
 $task = $scheduler.GetFolder('\').GetTask('good-runner')
-$task.SetSecurityDescriptor("$($task.GetSecurityDescriptor(4))(A;;GRGX;;;$($identity.User.Value))", 0)
+$sddl = $task.GetSecurityDescriptor(4)
+# An upgrade keeps what is there. 0x20 is the right to start it.
+$may = [Security.AccessControl.RawSecurityDescriptor]::new($sddl).DiscretionaryAcl | Where-Object { $_.SecurityIdentifier -eq $identity.User -and ($_.AccessMask -band 0x20) }
+if (-not $may) { $task.SetSecurityDescriptor("$sddl(A;;GRGX;;;$($identity.User.Value))", 0) }
 Start-ScheduledTask -TaskName 'good-runner'
 if ($Package) { Stop-Transcript | Out-Null }
 if ($restartNeeded) { exit 3010 }

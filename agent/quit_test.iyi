@@ -55,9 +55,10 @@ test "the file that asks systemd for the agent never outlives a start or a quit"
 end
 
 test "systemd is told of the exit code the agent quits with" do
-  assert QUIT_UNITS.includes?("RestartPreventExitStatus=#{QUIT_EXIT}\n")
-  assert QUIT_UNITS.includes?("SuccessExitStatus=#{QUIT_EXIT}\n")
-  assert QUIT_UNITS.includes?("/.local/state/good-runner/open\n")
+  # Not whole lines: a checkout on Windows ends them its own way.
+  assert QUIT_UNITS.includes?("RestartPreventExitStatus=#{QUIT_EXIT}")
+  assert QUIT_UNITS.includes?("SuccessExitStatus=#{QUIT_EXIT}")
+  assert QUIT_UNITS.includes?("PathExists=$home/.local/state/good-runner/open")
 end
 
 test "the icon shows until the donor turns it off, and the choice is kept" do

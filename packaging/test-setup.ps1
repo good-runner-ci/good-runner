@@ -95,11 +95,12 @@ function Set-Icon([string]$to) { [IO.File]::WriteAllText("$data\icon", "$to`n") 
 # The updater runs for a moment as SYSTEM after setup, under the same name.
 Wait-For 300 'the first run of the updater to end' { (Get-ScheduledTask -TaskName 'good-runner-updater').State -ne 'Running' }
 
-$donorRights = (New-Object -ComObject Schedule.Service)
-$donorRights.Connect()
-$sddl = $donorRights.GetFolder('\').GetTask('good-runner').GetSecurityDescriptor(4)
-$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-if ($sddl -notmatch "\(A;[^;]*;[^;]*;;;$me\)") { throw "The donor may not start their own task: $sddl" }
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$sddl = $scheduler.GetFolder('\').GetTask('good-runner').GetSecurityDescriptor(4)
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$may = @([Security.AccessControl.RawSecurityDescriptor]::new($sddl).DiscretionaryAcl | Where-Object { $_.SecurityIdentifier -eq $me -and ($_.AccessMask -band 0x20) })
+if ($may.Count -ne 1) { throw "The donor should be let start their own task once: $sddl" }
 
 Wait-For 30 'the icon' { Get-Icon }
 Set-Icon 'off'

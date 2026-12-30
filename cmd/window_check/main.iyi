@@ -30,7 +30,7 @@ import agent/status::{ConnectInfo, StorageStatus, SyncStatus, icon_shown?, set_p
 import agent/storage::{StorageConfig, StorageRequest, parse_storage_request, storage_request_text, write_storage_config, write_storage_request}
 import cmd/good_runner_app/first_run::{FirstRun, Setup, Task}
 import cmd/good_runner_app/look::{AMBER, STOP, Tones, palette}
-import cmd/window_check/live::{check_live}
+import cmd/window_check/live::{check_live, drag_apart}
 import cmd/window_check/whole::{shoot_whole}
 import cmd/good_runner_app/window::{HEIGHT, Outcome, StatusScreen, WIDTH, admin_step}
 import wire/sync::{Offer, ZoneHours}
@@ -866,6 +866,7 @@ def main : Int32
   Kilim.telemetry = false
   out_dir = Program.args.first?
   return 1 if out_dir == "finish-setup"
+  return drag_apart(Program.args[1..]) if out_dir == "hand"
   if out_dir.nil?
     STDERR.puts "usage: window-check FOLDER"
     return 2

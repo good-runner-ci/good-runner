@@ -38,6 +38,9 @@ import kilim
   end
 {% end %}
 
+# A drag, step by step: there, press, ten moves, wait, let go.
+pub STEPS = 15
+
 pub class Hand
   # What the window asked its manager for last, as _NET_WM_MOVERESIZE counts the
   # parts of a window; -1 for nothing. Linux only.
@@ -47,6 +50,7 @@ pub class Hand
   @y : Int32 = 0
   @down : Bool = false
   @last_clicks : Int32 = 1
+  @following : Bool = false
 
   def initialize
     {% if flag?(:linux) %}
@@ -84,6 +88,26 @@ pub class Hand
   def release : Nil
     button(false)
     @down = false
+    # Letting go ends what the manager does with the window.
+    @following = false
+  end
+
+  def drag(step : Int32, x : Int32, y : Int32, dx : Int32, dy : Int32) : Nil
+    case step
+    when 0     then move(x, y)
+    when 2     then press
+    when 3..12 then move(x + dx * (step - 2) // 10, y + dy * (step - 2) // 10)
+    when 14    then release
+    end
+  end
+
+  # All four at once: Windows holds a press on a header for a moment to see what
+  # it becomes, and nothing in this program runs meanwhile.
+  def double_click : Nil
+    [1, 2].each do |clicks|
+      press(clicks)
+      release
+    end
   end
 
   private def button(down : Bool) : Nil
@@ -140,7 +164,7 @@ pub class Hand
           take_request(words)
         end
       end
-      follow if @asked >= 0 && @down
+      follow if @following
       LibX11.XSync(@dpy, 0)
     {% end %}
   end
@@ -181,9 +205,11 @@ pub class Hand
     private def take_request(words : UInt64*) : Nil
       if words[5] == atom("_NET_WM_MOVERESIZE")
         @asked = words[9].to_i
+        @following = @down
         @hold = {words[7].to_i, words[8].to_i}
         @from = place
       elsif words[5] == atom("_NET_WM_STATE")
+        @following = false
         full = [words[8], words[9]]
         if words[7] == 1
           @from = place

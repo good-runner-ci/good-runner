@@ -117,7 +117,7 @@ pub class Frame
       style = LibWin.GetWindowLongPtrW(@window.handle, GWL_STYLE).unsafe_to_u32
       LibWin.AdjustWindowRectExForDpi(pointerof(r), style, 0, 0_u32, d)
       # What it adds at the top is the caption, which is ours.
-      LibWin.SetWindowPos(@window.handle, null, 0, 0, r.right - r.left, r.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+      fit(r.right - r.left, r.bottom)
     {% else %}
       @window.resize(width, height)
     {% end %}
@@ -195,6 +195,25 @@ pub class Frame
   end
 
   {% if flag?(:win32) %}
+    # Windows opens a window further down each time, so that on a small screen its
+    # last row, where Quit is, would be behind the taskbar.
+    private def fit(width : Int32, height : Int32) : Nil
+      at = LibWin::RectI.new
+      LibWin.GetWindowRect(@window.handle, pointerof(at))
+      info = LibWin::MonitorInfo.new
+      info.cb_size = sizeof(LibWin::MonitorInfo).to_u32
+      left, top = at.left, at.top
+      # 2: the nearest one.
+      if LibWin.GetMonitorInfoW(LibWin.MonitorFromWindow(@window.handle, 2_u32), pointerof(info)) != 0
+        room = info.work
+        width = [width, room.right - room.left].min
+        height = [height, room.bottom - room.top].min
+        left = left.clamp(room.left, room.right - width)
+        top = top.clamp(room.top, room.bottom - height)
+      end
+      LibWin.SetWindowPos(@window.handle, null, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE)
+    end
+
     # The caption belongs to the client area; the other three borders stay.
     private def take_caption(hwnd : Void*, wp : UInt64, lp : Int64) : Bool
       r = Pointer(LibWin::RectI).new(lp.unsafe_to_u64)
