@@ -701,7 +701,8 @@ def run_test_donate_says_what_is_true(rig : Rig) : Nil
   assert invited.includes?("has not been independently audited")
   assert rig.post(donor, "/donate/keeper/closed", click(invited)).status_code == 303
   assert rig.yes?("SELECT count(*) = 1 FROM commitments WHERE repo_id = 502")
-  assert rig.get(donor, "/donate/keeper/closed").body.includes?("On your list:")
+  waiting = rig.get(donor, "/donate/keeper/closed").body
+  assert waiting.includes?("On your list:") && waiting.includes?("to approve your machines.")
 end
 
 def run_test_donate_signed_in(rig : Rig) : Nil
