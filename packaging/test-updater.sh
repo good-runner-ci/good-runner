@@ -148,9 +148,10 @@ held_then_updated() { # version
 }
 # No daemon, no job and no root-owned file of ours is left.
 assert_uninstalled() {
-  unloaded system/dev.goodrunner.updater || fail 'the updater is still loaded'
-  unloaded "gui/$uid/dev.goodrunner.agent" || fail 'the agent is still loaded'
-  unloaded "gui/$uid/dev.goodrunner.app" || fail 'the menu bar app is still loaded'
+  # launchd's bootout returns before the program has gone.
+  await 60 'the updater to unload' unloaded system/dev.goodrunner.updater
+  await 60 'the agent to unload' unloaded "gui/$uid/dev.goodrunner.agent"
+  await 60 'the menu bar app to unload' unloaded "gui/$uid/dev.goodrunner.app"
   for path in "$program" "$plist" "$support" '/Applications/Good Runner.app' '/Applications/Set up Good Runner.app' '/Applications/Uninstall Good Runner.app' "$HOME/.local/share/good-runner"; do
     absent "$path"
   done
