@@ -345,17 +345,42 @@ jobs:
           iyi mod tidy --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           iyi build cmd/gr_hyperv_canary.iyi -o "$env:RUNNER_TEMP\gr-hyperv-canary.exe" --no-color
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          iyi build cmd/gr_engine/main.iyi -o "$env:RUNNER_TEMP\gr-engine.exe" --no-color
           exit $LASTEXITCODE
       - name: Build the boot disk
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\hv" | Out-Null
-          # The installed layout: the canary stands for both digests.
-          $guest = "$env:RUNNER_TEMP\hv\images\canary-canary"
+          # The installed layout, on the internal disk where an agent keeps it
+          # until the donor chooses a drive: the canary stands for both digests.
+          $state = "$env:LOCALAPPDATA\good-runner"
+          $guest = "$state\hyperv\images\canary-canary"
           New-Item -ItemType Directory -Force $guest | Out-Null
           images/linux/build-hyperv-vhdx.ps1 -Kernel "$env:RUNNER_TEMP\kernel\BOOTX64.EFI" -RootfsGz "$env:RUNNER_TEMP\rootfs\guest.ext4.gz" -Output "$guest\base.vhdx"
           Copy-Item -LiteralPath "$env:RUNNER_TEMP\kernel\BOOTX64.EFI" -Destination "$guest\kernel"
-          Set-Content -Path "$env:RUNNER_TEMP\hv\installed" -Value 'canary canary'
+          Set-Content -Path "$state\hyperv\installed" -Value 'canary canary'
+          "GR_HV_STATE=$state" >> $env:GITHUB_ENV
+          "GR_HV_ENGINE=$env:RUNNER_TEMP\gr-engine.exe" >> $env:GITHUB_ENV
+      # A second drive for job data, and one that must be refused.
+      - name: Make the drives
+        shell: pwsh
+        run: |
+          function New-Drive($file, $megabytes, $format, $letter) {
+              Set-Content -Encoding ascii -Path "$env:RUNNER_TEMP\$letter.txt" -Value @(
+                  "create vdisk file=`"$file`" maximum=$megabytes type=expandable"
+                  'attach vdisk'
+                  'create partition primary'
+                  "format fs=$format quick"
+                  "assign letter=$letter")
+              diskpart /s "$env:RUNNER_TEMP\$letter.txt"
+              if ($LASTEXITCODE -ne 0) { throw "cannot make the $format drive" }
+              New-Item -ItemType Directory "${letter}:\Job data" | Out-Null
+          }
+          New-Drive "$env:RUNNER_TEMP\job data.vhdx" 65536 ntfs R
+          New-Drive "$env:RUNNER_TEMP\exfat.vhdx" 256 exfat X
+          "GR_HV_DRIVE=R:\Job data" >> $env:GITHUB_ENV
+          "GR_HV_DRIVE_VHDX=$env:RUNNER_TEMP\job data.vhdx" >> $env:GITHUB_ENV
+          "GR_HV_EXFAT=X:\Job data" >> $env:GITHUB_ENV
       # Home has no Hyper-V Management Service: from here on the driver must work
       # through the Host Compute Service alone.
       - name: Stop the Hyper-V Management Service
@@ -365,23 +390,18 @@ jobs:
           Stop-Service vmms -Force
           if ((Get-Service vmms).Status -ne 'Stopped') { throw 'vmms is still running' }
       - name: Run the canary
+        timeout-minutes: 12
         shell: pwsh
-        env:
-          GR_HV_STATE: ${{ runner.temp }}\hv
         run: |
           & "$env:RUNNER_TEMP\gr-hyperv-canary.exe"
           $code = $LASTEXITCODE
           if ((Get-Service vmms).Status -ne 'Stopped') { Write-Error 'vmms started'; exit 1 }
-          # Every per-VM grant on the base disk is revoked (S-1-5-83-1 is one VM).
-          $grants = @((Get-Acl "$env:GR_HV_STATE\images\canary-canary\base.vhdx").GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value.StartsWith('S-1-5-83-1-') })
-          if ($grants.Count -ne 0) { Write-Error "base disk keeps $($grants.Count) VM grants: $($grants.IdentityReference.Value -join ', ')"; exit 1 }
           exit $code
       - name: Run a real job
         if: needs.canary-config.outputs.hyperv == 'true'
         timeout-minutes: 8
         shell: pwsh
         env:
-          GR_HV_STATE: ${{ runner.temp }}\hv
           GR_HV_JIT: ${{ secrets.GR_HV_JIT }}
           GR_HV_LABEL: ${{ secrets.GR_HV_LABEL }}
           GH_TOKEN: ${{ github.token }}

@@ -8,6 +8,9 @@ module agent/storage
 
 import std/dir::{Dir}
 import std/env::{ENV}
+{% if flag?(:win32) %}
+  import std/user::{User}
+{% end %}
 import std/file::{File, IOError}
 import std/file_utils::{FileUtils}
 import std/json::{Any, JSON}
@@ -522,6 +525,25 @@ pub def storage_root_problem(root : String, id : String) : String?
   nil
 end
 
+# Windows: a drive's own permissions often let every account read and change
+# what is on it. The storage root inherits none of them: SYSTEM, Administrators
+# and the donor alone may use it, and the donor owns it, whoever made it.
+pub def restrict_storage_root(path : String) : String?
+  {% if flag?(:win32) %}
+    icacls = "#{ENV["SystemRoot"]? || "C:\\Windows"}\\System32\\icacls.exe"
+    donor = "*#{User.current.id}"
+    [
+      [path, "/reset", "/Q"],
+      [path, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "#{donor}:(OI)(CI)F", "/Q"],
+      [path, "/setowner", donor, "/Q"],
+    ].each do |args|
+      result = Process.run(icacls, args)
+      return "cannot keep other accounts out of #{path}" unless result.is_a?(ProcessResult) && result.success?
+    end
+  {% end %}
+  nil
+end
+
 # One level only, under a parent that already exists.
 pub def make_storage_dir(path : String) : String?
   return nil if real_directory?(path)
@@ -1020,7 +1042,7 @@ pub class Storage
     @moving_detail = builtin ? "Moving job data back." : "Moving job data to “#{drive_name(@os, folder)}”."
     new_root = builtin ? @home : target
     unless builtin
-      if failed = make_storage_dir(target)
+      if failed = make_storage_dir(target) || restrict_storage_root(target)
         return refuse(sent, folder, failed)
       end
       marker = JSON.build do |json|

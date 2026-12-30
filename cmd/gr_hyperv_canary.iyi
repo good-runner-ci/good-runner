@@ -1,22 +1,27 @@
-# Boots the Hyper-V Linux guest through the donor driver, connects the pool of
-# hvsock connections a job uses, and checks reap, destroy and that a killed
-# bridge takes its VM with it. Given a JIT
-# configuration on stdin it runs that one GitHub job through the production
-# egress relay instead. CI only.
+# Moves job data to a second drive as the agent does, boots the Hyper-V Linux
+# guest there through the donor driver, connects the pool of hvsock connections
+# a job uses, and checks reap, destroy, that a killed bridge takes its VM with
+# it, and that nothing is written here while the drive is away. Given a JIT
+# configuration in GR_HV_JIT it runs that one GitHub job, from the drive,
+# through the production egress relay instead. CI only.
 @[Unsafe("copies the guest's greeting bytes into a string")]
 module cmd/gr_hyperv_canary
 
 import std/dir::{Dir}
 import std/env::{ENV}
 import std/file::{File}
-import std/process::{ChildProcess, Process, Redirect}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import std/random::{Random}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
 import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
+import agent/storage::{ProbeFailure, Storage, StorageConfig, StorageRequest, StorageTools, Volume, command_probe, host_work_root, hyperv_data_dir, local_volume, make_storage_dir, read_storage_config, storage_drivers, storage_root_problem, storage_vm_targets, write_storage_request}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import sandbox/egress::{HostEgress}
-import sandbox/hyperv::{HyperVDriver, hcs_vm_id, hyperv_listing, hyperv_vms, run_hyperv_bridge}
+import sandbox/host::{HostDriver, HostSandbox}
+import sandbox/hyperv::{HyperVDriver, hcs_vm_id, hyperv_generation, hyperv_installed, hyperv_listing, hyperv_vms, run_hyperv_bridge}
 import wire/lease::{Lease, Limits}
 
 def progress(message : String) : Nil
@@ -131,12 +136,12 @@ end
 
 # A bridge that dies without cleaning up, as in a crash, takes its VM with it,
 # and reap removes the files it left.
-def crash_checks(driver : Driver, state : String) : Int32
+def crash_checks(driver : Driver, state : String, data : String) : Int32
   id = hcs_vm_id(Random::Secure.hex(16))
-  directory = "#{state}/vms/#{id}"
+  directory = "#{data}/vms/#{id}"
   Dir.mkdir_p(directory)
   return 1 if File.write?("#{directory}/lease", "canary-crash").is_a?(Error)
-  args = ["hyperv-bridge", state, id, "canary-crash", "2", "2048", "#{state}/crash.sock"]
+  args = ["hyperv-bridge", state, data, id, "canary-crash", "2", "2048", "#{state}/crash.sock"]
   bridge = Process.spawn(Process.executable || "", args: args, input: Redirect::Pipe, output: Redirect::Pipe, error: Redirect::Inherit)
   unless bridge.is_a?(ChildProcess)
     progress("the bridge did not spawn")
@@ -176,7 +181,7 @@ def crash_checks(driver : Driver, state : String) : Int32
 end
 
 # No VM and no per-VM file may outlast the canary.
-def leftover_checks(state : String) : Int32
+def leftover_checks(state : String, data : String) : Int32
   vms = hyperv_vms(state)
   if vms.is_a?(SandboxError)
     progress("cannot list VMs: #{vms.message}")
@@ -186,12 +191,226 @@ def leftover_checks(state : String) : Int32
     progress("VMs remain: #{vms.map { |vm| vm[0] }.join(", ")}")
     return 1
   end
-  directory = "#{state}/vms"
+  directory = "#{data}/vms"
   if Dir.exists?(directory) && !Dir.children(directory).empty?
     progress("VM files remain: #{Dir.children(directory).join(", ")}")
     return 1
   end
   0
+end
+
+def check(ok : Bool, what : String) : Int32
+  return 0 if ok
+  progress("FAILED: #{what}")
+  1
+end
+
+def entries(path : String) : Array(String)
+  Dir.exists?(path) ? Dir.children(path) : [] of String
+end
+
+# Every file and folder under *path*, not following links.
+def tree(path : String, found : Array(String)) : Array(String)
+  entries(path).each do |name|
+    child = "#{path}/#{name}"
+    found << child
+    info = File.info?(child, follow_symlinks: false)
+    _ = tree(child, found) if info && info.directory?
+  end
+  found
+end
+
+def shell(script : String, path : String) : String
+  result = Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], env: {"GR_PATH" => path})
+  unless result.is_a?(ProcessResult) && result.success?
+    progress("powershell failed: #{result.is_a?(ProcessResult) ? result.stderr : "not run"}")
+    return "failed"
+  end
+  result.stdout.strip
+end
+
+# Only SYSTEM, Administrators and the donor, inherited from nowhere else.
+def acl_checks(root : String, image : String) : Int32
+  script = "$a=Get-Acl -LiteralPath $env:GR_PATH;$sid=[Security.Principal.SecurityIdentifier];$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;" +
+           "$seen=@($a.GetAccessRules($true,$true,$sid)|ForEach-Object{$_.IdentityReference.Value}|Sort-Object -Unique);" +
+           "$want=@('S-1-5-18','S-1-5-32-544',$me|Sort-Object -Unique);" +
+           "if(($seen -join ' ') -ne ($want -join ' ')){\"accounts: $($seen -join ' ')\"}elseif($env:GR_PATH.EndsWith('good-runner') -and -not $a.AreAccessRulesProtected){'inherits'}elseif($env:GR_PATH.EndsWith('good-runner') -and $a.GetOwner($sid).Value -ne $me){\"owner: $($a.GetOwner($sid).Value)\"}else{'ok'}"
+  on_root = shell(script, root)
+  on_image = shell(script, image)
+  check(on_root == "ok", "permissions on #{root}: #{on_root}") + check(on_image == "ok", "permissions on #{image}: #{on_image}")
+end
+
+# Every per-VM grant on the base disk is revoked (S-1-5-83-1 is one VM).
+def grant_checks(image : String) : Int32
+  script = "@((Get-Acl -LiteralPath $env:GR_PATH).GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])|Where-Object{$_.IdentityReference.Value.StartsWith('S-1-5-83-1-')}).Count"
+  count = shell(script, image)
+  check(count == "0", "the base disk keeps VM grants: #{count}")
+end
+
+# A junction under the chosen folder is refused like any link.
+def junction_checks(root : String, id : String, state : String) : Int32
+  folder = "#{root}/vz".gsub("/", "\\")
+  Dir.delete(folder)
+  made = Process.run("cmd", ["/c", "mklink", "/J", folder, state.gsub("/", "\\")])
+  problem = storage_root_problem(root, id)
+  Dir.delete(folder)
+  Dir.mkdir(folder)
+  linked = made.is_a?(ProcessResult) && made.success?
+  check(linked && problem == "vz is a link" && storage_root_problem(root, id).nil?, "a junction under the folder was taken: #{problem || "no problem"}")
+end
+
+def vdisk(verb : String, file : String) : Bool
+  script = "#{file}.#{verb}.txt"
+  return false if File.write?(script, "select vdisk file=\"#{file}\"\r\n#{verb} vdisk\r\n").is_a?(Error)
+  result = Process.run("diskpart", ["/s", script])
+  ok = result.is_a?(ProcessResult) && result.success?
+  progress("diskpart #{verb}: #{result.is_a?(ProcessResult) ? result.stdout.strip : "not run"}")
+  ok
+end
+
+# The installed guest copied to the new place, standing for the signed download.
+def fetch_guest(root : String, old : String) : String?
+  from = hyperv_generation("#{old}/hyperv", "canary canary")
+  into = hyperv_generation("#{root}/hyperv", "canary canary")
+  failed = make_storage_dir("#{root}/hyperv/images") || make_storage_dir(into)
+  return failed if failed
+  FileUtils.cp("#{from}/base.vhdx", "#{into}/base.vhdx")
+  FileUtils.cp("#{from}/kernel", "#{into}/kernel")
+  return "cannot write the guest's name" if File.write?("#{root}/hyperv/installed", "canary canary\n").is_a?(Error)
+  nil
+end
+
+def open_storage(state : String) : Storage
+  tools = StorageTools.new(command_probe(Process.executable || "", ["storage", "volume"]),
+    fetch: ->(root : String, old : String) : String? { fetch_guest(root, old) },
+    verify: ->(root : String, old : String) : String? { hyperv_installed("#{root}/hyperv").empty? ? "the guest is not there" : nil.as(String?) })
+  storage = Storage.new(state, "windows", storage_drivers("windows"), storage_vm_targets("windows", "x64"), tools)
+  storage.start
+  storage
+end
+
+# Asks for *folder* and ticks as the agent does until the move has ended.
+def move_to(storage : Storage, folder : String) : Nil
+  _ = write_storage_request(storage.dir, StorageRequest.new("set", folder))
+  group do |g|
+    storage.tick(g, true, false)
+    while storage.moving?
+      _ = sleep(100)
+    end
+  end
+end
+
+def look_again(storage : Storage) : Nil
+  group do |g|
+    storage.tick(g, true, false)
+  end
+end
+
+# The host driver keeps its record here and the job's work on the drive.
+def host_checks(host : HostDriver, records : String, work : String) : Int32
+  sandbox = host.start(Spec.new("canary-host", "windows", "x64", "host", "host@sha256:0", Limits.new(1, 1024, 1024, 600)))
+  unless sandbox.is_a?(HostSandbox)
+    return check(false, "host start failed: #{sandbox.is_a?(SandboxError) ? sandbox.message : "not a host sandbox"}")
+  end
+  dialed = connect(sandbox)
+  failures = check(!dialed.nil?, "the host engine did not listen")
+  dialed.close if dialed
+  failures = failures + check(entries(records).size == 1 && entries(work) == entries(records), "host records #{entries(records).join(", ")}, work #{entries(work).join(", ")}")
+  failures = failures + check(sandbox.destroy.nil?, "host destroy failed")
+  failures + check(entries(records).empty? && entries(work).empty?, "host left records #{entries(records).join(", ")}, work #{entries(work).join(", ")}")
+end
+
+# The drive is pulled with a VM and a host job on it, then put back.
+def lost_drive_checks(storage : Storage, driver : HyperVDriver, host : HostDriver, state : String, vhdx : String) : Int32
+  records = "#{state}/host"
+  vm = driver.start(Spec.new("canary-lost", "linux", "x64", "vm", "canary@sha256:0", Limits.new(2, 2048, 20480, 1200)))
+  job = host.start(Spec.new("canary-lost-host", "windows", "x64", "host", "host@sha256:0", Limits.new(1, 1024, 1024, 600)))
+  unless vm.is_a?(Sandbox) && job.is_a?(Sandbox)
+    return check(false, "no jobs to lose: #{vm.is_a?(SandboxError) ? vm.message : ""} #{job.is_a?(SandboxError) ? job.message : ""}")
+  end
+  # Both are up and in use before the drive goes.
+  links = [connect(vm), connect(job)]
+  return check(false, "a job to lose did not answer") if links.any? { |link| link.nil? }
+  before = tree(state, [] of String)
+  return check(false, "the drive could not be detached") unless vdisk("detach", vhdx)
+  look_again(storage)
+  status = storage.status
+  failures = check(status.state == "waiting", "state #{status.state} with the drive away")
+  failures = failures + check(status.detail.includes?(status.place) && !status.place.empty?, "the drive is not named: #{status.detail}")
+  failures = failures + check(storage.held_drivers == ["hyperv", "host"] && storage.withheld_targets == ["linux-x64"], "drivers not held: #{storage.held_drivers.join(", ")}")
+  progress("waiting: #{status.detail}")
+  links.each { |link| link.close if link }
+  lost = vm.destroy
+  failures = failures + check(lost.nil?, "destroy with the drive away: #{lost ? lost.message : ""}")
+  failures = failures + check(job.destroy.nil?, "host destroy with the drive away failed")
+  vms = hyperv_vms("#{state}/hyperv")
+  failures = failures + check(!vms.is_a?(SandboxError) && vms.empty?, "the VM outlived destroy")
+  again = driver.start(Spec.new("canary-away", "linux", "x64", "vm", "canary@sha256:0", Limits.new(2, 2048, 20480, 1200)))
+  failures = failures + check(again.is_a?(SandboxError), "a VM started with the drive away")
+  failures = failures + check(host.start(Spec.new("canary-away-host", "windows", "x64", "host", "host@sha256:0", Limits.new(1, 1024, 1024, 600))).is_a?(SandboxError), "a host job started with the drive away")
+  added = tree(state, [] of String).reject { |path| before.includes?(path) }
+  failures = failures + check(added.empty?, "written here with the drive away: #{added.join(", ")}")
+  failures = failures + check(entries(records).size == 1, "the lost host job's record: #{entries(records).join(", ")}")
+
+  return failures + check(false, "the drive could not be attached again") unless vdisk("attach", vhdx)
+  waited = 0
+  while storage_root_problem(storage.config.path, storage.config.id) && waited < 120
+    _ = sleep(500)
+    waited = waited + 1
+  end
+  look_again(storage)
+  failures = failures + check(storage.restart_due?(true), "no restart once the drive returned")
+  returned = open_storage(state)
+  failures = failures + check(returned.status.state == "ready", "state #{returned.status.state} after reconnecting: #{returned.status.detail}")
+  reaped = driver.reap([] of String)
+  failures = failures + check(!reaped.is_a?(SandboxError), "reap after reconnecting: #{reaped.is_a?(SandboxError) ? reaped.message : ""}")
+  cleared = host.reap([] of String)
+  failures = failures + check(!cleared.is_a?(SandboxError) && entries(records).empty? && entries(host_work_root(state, state, "windows")).empty?, "host files remain after reconnecting")
+  failures
+end
+
+def storage_checks(state : String) : Int32
+  drive = required("GR_HV_DRIVE")
+  vhdx = required("GR_HV_DRIVE_VHDX")
+  exfat = required("GR_HV_EXFAT")
+  engine = required("GR_HV_ENGINE")
+  hv_state = "#{state}/hyperv"
+  storage = open_storage(state)
+
+  move_to(storage, exfat)
+  status = storage.status
+  failures = check(status.state == "refused" && status.detail.includes?("needs NTFS") && !storage.config.external?, "exFAT: #{status.state}, #{status.detail}")
+  failures = failures + check(entries(exfat).empty?, "exFAT was written to: #{entries(exfat).join(", ")}")
+  progress("refused: #{status.detail}")
+
+  move_to(storage, drive)
+  unless storage.restart_due?(true)
+    return failures + check(false, "the move did not finish: #{storage.status.detail}")
+  end
+  storage = open_storage(state)
+  storage.finish_move
+  root = storage.config.path
+  data = hyperv_data_dir(state, state)
+  image = "#{hyperv_generation(data, "canary canary")}/base.vhdx"
+  failures = failures + check(storage.status.state == "ready" && storage.config.previous.nil?, "after the move: #{storage.status.state}, #{storage.status.detail}")
+  failures = failures + check(File.exists?(image) && !File.exists?("#{hv_state}/images") && !File.exists?("#{hv_state}/installed"), "the guest was not moved")
+  progress("job data moved to #{root}")
+  failures = failures + acl_checks(root, image)
+  failures = failures + junction_checks(root, storage.config.id, state)
+
+  driver = HyperVDriver.new(hv_state, data, "canary canary", Process.executable || "")
+  offered = driver.probe
+  unless offered.is_a?(Array) && offered.includes?("linux-x64")
+    return failures + check(false, "the driver offers no linux-x64: #{offered.is_a?(SandboxError) ? offered.message : "nothing"}")
+  end
+  lease = "canary-#{ENV["GITHUB_RUN_ID"]? || "local"}-#{ENV["GITHUB_RUN_ATTEMPT"]? || "1"}"
+  failures = failures + pool_checks(driver, lease) + crash_checks(driver, hv_state, data) + leftover_checks(hv_state, data) + grant_checks(image)
+
+  work = host_work_root(state, state, "windows")
+  host = HostDriver.new(engine, "#{state}/host", work)
+  failures = failures + host_checks(host, "#{state}/host", work)
+  failures = failures + lost_drive_checks(storage, driver, host, state, vhdx)
+  failures + leftover_checks(hv_state, data) + grant_checks(image)
 end
 
 def run_job(driver : Driver, lease_id : String, jit : String) : Int32
@@ -239,21 +458,36 @@ def run_job(driver : Driver, lease_id : String, jit : String) : Int32
   outcome.kind == GuestSessionOutcomeKind::Completed ? 0 : 1
 end
 
+# One real job from the drive the storage checks moved the guest to.
+def job_from_drive(state : String, jit : String) : Int32
+  config = read_storage_config(state)
+  unless config.is_a?(StorageConfig) && config.external? && storage_root_problem(config.path, config.id).nil?
+    return check(false, "job data is not on the drive")
+  end
+  data = hyperv_data_dir(state, state)
+  progress("job data: #{data}")
+  driver = HyperVDriver.new("#{state}/hyperv", data, "canary canary", Process.executable || "")
+  lease = "canary-#{ENV["GITHUB_RUN_ID"]? || "local"}-#{ENV["GITHUB_RUN_ATTEMPT"]? || "1"}"
+  run_job(driver, lease, jit) + leftover_checks("#{state}/hyperv", data)
+end
+
 args = Program.args
 if !args.empty? && args[0] == "hyperv-bridge"
   exit run_hyperv_bridge(args)
 end
+# The drive check the storage code runs in a child.
+if args.size == 4 && args[0] == "storage" && args[1] == "volume"
+  volume = local_volume("windows", args[3])
+  if volume.is_a?(ProbeFailure)
+    STDERR.puts(volume.message)
+    exit 1
+  end
+  puts volume.to_json
+  exit 0
+end
 
 state = required("GR_HV_STATE")
-driver = HyperVDriver.new(state, state, "canary canary", Process.executable || "")
-offered = driver.probe
-if offered.is_a?(SandboxError) || !offered.includes?("linux-x64")
-  progress("the driver offers no linux-x64: #{offered.is_a?(SandboxError) ? offered.message : "nothing"}")
-  exit 1
-end
 jit = (ENV["GR_HV_JIT"]? || "").strip
-lease = "canary-#{ENV["GITHUB_RUN_ID"]? || "local"}-#{ENV["GITHUB_RUN_ATTEMPT"]? || "1"}"
-failures = jit.empty? ? pool_checks(driver, lease) + crash_checks(driver, state) : run_job(driver, lease, jit)
-failures = failures + leftover_checks(state)
+failures = jit.empty? ? storage_checks(state) : job_from_drive(state, jit)
 progress(failures == 0 ? "Hyper-V canary passed" : "Hyper-V canary failed")
 exit(failures == 0 ? 0 : 1)
