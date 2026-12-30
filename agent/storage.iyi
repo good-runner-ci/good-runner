@@ -291,7 +291,11 @@ pub def drive_name(os : String, folder : String) : String
   if os == "windows"
     return folder[0, 2] if folder.bytesize >= 2 && folder.byte_at(1) == 58_u8
   end
-  parts = folder.split('/').reject { |part| part.empty? }
+  spelled = folder
+  {% if flag?(:win32) %}
+    spelled = folder.gsub("\\", "/")
+  {% end %}
+  parts = spelled.split('/').reject { |part| part.empty? }
   if os == "macos" && parts.size >= 2 && parts[0] == "Volumes"
     return parts[1]
   end
