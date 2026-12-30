@@ -1,0 +1,443 @@
+module agent/updater_macos_test
+
+import std/curve25519::{Ed25519}
+import std/digest::{SHA256}
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{Process, ProcessResult}
+import std/text
+import agent/components::{Pin}
+import agent/pins::{APPLE_CONTAINER_PREVIOUS_VERSION, APPLE_CONTAINER_VERSION}
+import agent/stub::{make_temp_dir}
+import agent/sysinfo::{AGENT_VERSION}
+import agent/update::{ReleaseError}
+import agent/updater::{Component, Updater, answer_updater, read_updater_status, run_updater}
+import agent/updater_macos::{ADMIN_STEP, MacHost, MacRan, admin_step_command, apple_container_component, manage_container?, remove_package, setup_unfinished?}
+
+APPLE = "com.apple.container-installer"
+OURS  = "dev.goodrunner.agent"
+
+# One Mac under a temporary folder. Its receipts, installer and signature check
+# are stood in for; files are really copied and removed.
+private class Mac
+  getter root : String
+  getter receipts : Hash(String, String)
+  getter commands : Array(String)
+  property cli_version : String
+  property brew_version : String
+  property remover_fails : Bool
+  property installer_fails : Bool
+  property job_loaded : Bool
+
+  def initialize(label : String)
+    @root = make_temp_dir(label)
+    File.chmod(@root, 0o755)
+    ["usr/bin", "brew", "Applications", "support/updater", "stage", "home"].each { |name| Dir.mkdir_p("#{@root}/#{name}", 0o755) }
+    ["usr", "usr/bin", "support", "support/updater"].each { |name| File.chmod("#{@root}/#{name}", 0o755) }
+    @receipts = {} of String => String
+    @commands = [] of String
+    @cli_version = ""
+    @brew_version = ""
+    @remover_fails = false
+    @installer_fails = false
+    @job_loaded = true
+  end
+
+  def host : MacHost
+    host(File.info(@root).owner_id)
+  end
+
+  def host(owner : String) : MacHost
+    MacHost.new("#{@root}/usr", "#{@root}/brew/container", "#{@root}/Applications", "#{@root}/support", "#{@root}/support/updater", owner, @root, ->(program : String, args : Array(String)) { run(program, args) })
+  end
+
+  def cli : String
+    "#{@root}/usr/bin/container"
+  end
+
+  # Apple's package, as installed at *version*.
+  def installed(version : String) : Nil
+    File.write(cli, "cli")
+    File.write("#{@root}/usr/bin/uninstall-container.sh", "#!/bin/sh\n")
+    @receipts[APPLE] = version
+  end
+
+  def installed_version : String
+    version = @receipts[APPLE]?
+    version.nil? ? "" : version
+  end
+
+  # A download whose install records *version*.
+  def package(version : String) : String
+    path = "#{@root}/stage/#{version}.pkg"
+    File.write(path, version)
+    path
+  end
+
+  def installs : Array(String)
+    @commands.select { |command| command.starts_with?("/usr/sbin/installer ") }
+  end
+
+  def removals : Array(String)
+    @commands.select { |command| command.includes?("uninstall-container.sh") }
+  end
+
+  def run(program : String, args : Array(String)) : MacRan
+    @commands << "#{program} #{args.join(" ")}"
+    case program
+    when "/usr/sbin/pkgutil"
+      id = args[1]
+      if args[0] == "--forget"
+        @receipts.delete(id)
+        return MacRan.new(true, "")
+      end
+      version = @receipts[id]?
+      return MacRan.new(false, "No receipt for '#{id}' found at '/'.\n") if version.nil?
+      MacRan.new(true, "package-id: #{id}\nversion: #{version}\nvolume: /\n")
+    when "/usr/sbin/installer"
+      version = File.read?(args[1])
+      return MacRan.new(false, "no space") if @installer_fails || !version.is_a?(String)
+      installed(version)
+      MacRan.new(true, "")
+    when "#{@root}/usr/bin/uninstall-container.sh"
+      return MacRan.new(false, "still running") if @remover_fails
+      File.delete(cli)
+      @receipts.delete(APPLE)
+      MacRan.new(true, "")
+    when cli
+      MacRan.new(!@cli_version.empty?, "container CLI version #{@cli_version} (build: release)\n")
+    when "#{@root}/brew/container"
+      MacRan.new(!@brew_version.empty?, "container CLI version #{@brew_version} (build: release)\n")
+    when "/bin/launchctl"
+      MacRan.new(@job_loaded, "")
+    when "/usr/bin/id"
+      MacRan.new(true, "donor:*:#{args[1]}:20::0:0:Donor:#{@root}/home:/bin/zsh\n")
+    when "/usr/bin/codesign"
+      MacRan.new(File.exists?("#{args[args.size - 1]}/signed"), "")
+    when "/usr/sbin/chown"
+      MacRan.new(true, "")
+    else
+      result = Process.run(program, args)
+      MacRan.new(result.is_a?(ProcessResult) && result.success?, "")
+    end
+  end
+
+  def app(path : String, identifier : String, body : String, signed : Bool) : Nil
+    Dir.mkdir_p("#{path}/Contents/MacOS", 0o755)
+    File.write("#{path}/Contents/Info.plist", "<key>CFBundleIdentifier</key><string>#{identifier}</string>")
+    File.write("#{path}/Contents/MacOS/run", body)
+    File.write("#{path}/signed", "") if signed
+  end
+
+  # What the old package left, beside the updater and the donor's current app.
+  def packaged(signed : Bool) : Nil
+    @receipts[OURS] = "0.0.20"
+    @receipts["dev.goodrunner.bare"] = "0.0.20"
+    app("#{@root}/Applications/Good Runner.app", "dev.goodrunner.app", "old", true)
+    app("#{@root}/Applications/Set up Good Runner.app", "dev.goodrunner.setup", "setup", true)
+    app("#{@root}/Applications/Uninstall Good Runner.app", "dev.goodrunner.uninstall", "old script", true)
+    Dir.mkdir_p("#{@root}/Applications/Uninstall Good Runner.app/Contents/_CodeSignature", 0o755)
+    app("#{@root}/home/.local/share/good-runner/app/#{AGENT_VERSION}/Good Runner.app", "dev.goodrunner.app", "current", signed)
+    Dir.mkdir_p("#{@root}/support/node", 0o755)
+    File.chmod("#{@root}/support/node", 0o755)
+    ["good-runner", "gr-engine", "install.sh", "node/node", "node/LICENSE"].each { |name| File.write("#{@root}/support/#{name}", name) }
+    File.write("#{@root}/support/updater/config.json", "{}")
+  end
+
+  def text(path : String) : String
+    body = File.read?("#{@root}/#{path}")
+    body.is_a?(String) ? body : ""
+  end
+
+  def app_body : String
+    text("Applications/Good Runner.app/Contents/MacOS/run")
+  end
+
+  def remove : Array(String)
+    remove_package(host, "501", "#{@root}/stage")
+  end
+end
+
+# The updater core around the Apple component, with a download it can check and
+# an agent that answers *verdict* about the new version.
+private def update_with(mac : Mac, verdict : String) : Int32
+  folder = "#{mac.root}/support/updater"
+  File.write("#{folder}/config.json", %({"donor":"501","components":{"container":{"installed":"1.7.1","refused":"","error":"","begun":"","attempts":0}}}))
+  real = apple_container_component(mac.host)
+  component = Component.new(real.name, real.version,
+    Pin.new("https://vendor.test/new.pkg", SHA256.hexdigest(APPLE_CONTAINER_VERSION)),
+    Pin.new("https://vendor.test/previous.pkg", SHA256.hexdigest(APPLE_CONTAINER_PREVIOUS_VERSION)),
+    real.major_locked, real.agent_checks, real.installed_version, real.install, real.verify, real.restore)
+  run_updater(Updater.new(folder, "1.0.0", "macos", "arm64", Ed25519.public_key("0123456789abcdef0123456789abcdef"), "https://feed.test/releases.json",
+    -> : (Nil | ReleaseError) { nil },
+    ->(url : String, path : String, limit : Int64) : (Nil | ReleaseError) do
+      return ReleaseError.new("offline") unless url.ends_with?(".pkg")
+      File.write(path, url.ends_with?("new.pkg") ? APPLE_CONTAINER_VERSION : APPLE_CONTAINER_PREVIOUS_VERSION)
+      nil
+    end,
+    ->(path : String, version : String) : (Nil | ReleaseError) { nil },
+    ->(path : String, args : Array(String)) : Int32? { nil },
+    ->(seconds : Int32) do
+      status = read_updater_status(folder)
+      if status && status.state == "waiting"
+        _ = answer_updater(folder, "ready", status.id)
+      elsif status && status.state == "check"
+        _ = answer_updater(folder, verdict, status.id)
+      else
+        return false
+      end
+      true
+    end,
+    -> { 1000_i64 },
+    [component]))
+end
+
+{% unless flag?(:win32) %}
+  test "Apple's container is read from its receipt and installed by Apple's installer" do
+    mac = Mac.new("updater-mac-install")
+    component = apple_container_component(mac.host)
+    assert component.installed_version.call == ""
+    mac.installed("1.7.1")
+    assert component.installed_version.call == "1.7.1"
+    assert component.install.call(mac.package("1.8.0")).nil?
+    assert component.installed_version.call == "1.8.0"
+    assert component.verify.call("1.8.0").nil?
+    assert component.verify.call("1.7.1").is_a?(ReleaseError)
+    # Root never runs the CLI itself.
+    assert mac.commands.none? { |command| command.starts_with?("#{mac.cli} ") }
+    # A receipt left without its program counts as absent, so it is installed again.
+    File.delete(mac.cli)
+    assert component.installed_version.call == ""
+  end
+
+  test "a copy without a receipt, or one another account can change, is left alone" do
+    mac = Mac.new("updater-mac-guard")
+    component = apple_container_component(mac.host)
+    File.write(mac.cli, "someone's own")
+    assert component.installed_version.call.is_a?(ReleaseError)
+    assert component.install.call(mac.package("1.8.0")).is_a?(ReleaseError)
+    mac.installed("1.7.1")
+    File.chmod("#{mac.root}/usr/bin", 0o775)
+    assert component.installed_version.call.is_a?(ReleaseError)
+    assert component.install.call(mac.package("1.8.0")).is_a?(ReleaseError)
+    assert component.restore.call(mac.package(APPLE_CONTAINER_PREVIOUS_VERSION)).is_a?(ReleaseError)
+    File.chmod("#{mac.root}/usr/bin", 0o755)
+    File.delete(mac.cli)
+    File.symlink("#{mac.root}/elsewhere", mac.cli)
+    assert component.installed_version.call.is_a?(ReleaseError)
+    assert mac.installs.empty?
+    assert mac.removals.empty?
+  end
+
+  test "a failed update goes back to the previous version, keeping data" do
+    [false, true].each do |remover_fails|
+      mac = Mac.new("updater-mac-restore")
+      mac.installed(APPLE_CONTAINER_PREVIOUS_VERSION)
+      mac.remover_fails = remover_fails
+      component = apple_container_component(mac.host)
+      assert component.install.call(mac.package(APPLE_CONTAINER_VERSION)).nil?
+      # A retry of a stopped update must not take the new version for the old.
+      assert component.install.call(mac.package(APPLE_CONTAINER_VERSION)).nil?
+      assert component.restore.call(mac.package(APPLE_CONTAINER_PREVIOUS_VERSION)).nil?
+      assert mac.installed_version == APPLE_CONTAINER_PREVIOUS_VERSION
+      assert mac.removals == ["#{mac.root}/usr/bin/uninstall-container.sh -k"]
+    end
+  end
+
+  test "a restore preserves absence, refuses an unknown downgrade and leaves an untouched install" do
+    # There was nothing before: the failed install is removed and nothing added.
+    mac = Mac.new("updater-mac-restore-absent")
+    component = apple_container_component(mac.host)
+    assert component.install.call(mac.package(APPLE_CONTAINER_VERSION)).nil?
+    assert component.restore.call(mac.package(APPLE_CONTAINER_PREVIOUS_VERSION)).nil?
+    assert mac.installed_version == ""
+    assert mac.installs.size == 1
+
+    # No approved package of what was there: the new version stays.
+    mac = Mac.new("updater-mac-restore-other")
+    mac.installed("1.6.0")
+    component = apple_container_component(mac.host)
+    assert component.install.call(mac.package(APPLE_CONTAINER_VERSION)).nil?
+    assert component.restore.call(mac.package(APPLE_CONTAINER_PREVIOUS_VERSION)).is_a?(ReleaseError)
+    assert mac.installed_version == APPLE_CONTAINER_VERSION
+    assert mac.removals.empty?
+
+    # The installer changed nothing: nothing is removed.
+    ["1.6.0", APPLE_CONTAINER_PREVIOUS_VERSION, ""].each do |before|
+      mac = Mac.new("updater-mac-restore-unchanged")
+      mac.installed(before) unless before.empty?
+      mac.installer_fails = true
+      component = apple_container_component(mac.host)
+      assert component.install.call(mac.package(APPLE_CONTAINER_VERSION)).is_a?(ReleaseError)
+      mac.installer_fails = false
+      assert component.restore.call(mac.package(APPLE_CONTAINER_PREVIOUS_VERSION)).nil?, before
+      assert mac.installed_version == before
+      assert mac.removals.empty?
+    end
+
+    # Nothing was recorded, so nothing is known about what to go back to.
+    mac = Mac.new("updater-mac-restore-unrecorded")
+    mac.installed(APPLE_CONTAINER_VERSION)
+    assert apple_container_component(mac.host).restore.call(mac.package(APPLE_CONTAINER_PREVIOUS_VERSION)).is_a?(ReleaseError)
+    assert mac.installs.empty? && mac.removals.empty?
+  end
+
+  test "a donor who says the new version fails removes and downgrades nothing" do
+    mac = Mac.new("updater-mac-verdict")
+    mac.installed("1.7.1")
+    assert update_with(mac, "failed") == 0
+    assert mac.installed_version == APPLE_CONTAINER_VERSION
+    assert mac.installs.size == 1
+    assert mac.removals.empty?
+    status = read_updater_status("#{mac.root}/support/updater")
+    assert status != nil
+    if status
+      assert status.state == "done" && !status.error.empty?, status.error
+    end
+  end
+
+  test "container is managed where no CLI works, or ours came from Apple's installer" do
+    mac = Mac.new("updater-mac-manage")
+    assert manage_container?(mac.host)
+    File.write("#{mac.root}/brew/container", "brew")
+    mac.brew_version = "1.2.2"
+    assert !manage_container?(mac.host)
+    mac.brew_version = "0.9.0"
+    assert manage_container?(mac.host)
+    # A copy with no receipt is never taken over.
+    File.write(mac.cli, "someone's own")
+    assert !manage_container?(mac.host)
+    mac.installed("1.8.0")
+    mac.cli_version = "1.8.0"
+    assert !manage_container?(mac.host)
+    File.delete("#{mac.root}/brew/container")
+    assert manage_container?(mac.host)
+  end
+
+  test "setup is offered again until launchd has the job and the old package is gone" do
+    mac = Mac.new("updater-mac-unfinished")
+    plist = "#{mac.root}/job.plist"
+    assert setup_unfinished?(mac.host, plist)
+    File.write(plist, "plist")
+    assert !setup_unfinished?(mac.host, plist)
+    mac.job_loaded = false
+    assert setup_unfinished?(mac.host, plist)
+    mac.job_loaded = true
+    mac.receipts[OURS] = "0.0.20"
+    assert setup_unfinished?(mac.host, plist)
+  end
+{% end %}
+
+# These copy and check the apps with macOS's own tools.
+{% if flag?(:darwin) %}
+  test "the old package goes, its apps are replaced, and what is not its own stays" do
+    mac = Mac.new("updater-mac-package")
+    mac.packaged(true)
+    File.write("#{mac.root}/support/notes.txt", "mine")
+    File.write("#{mac.root}/support/node/extra", "mine")
+    assert mac.remove.empty?
+    assert mac.app_body == "current"
+    apps = Dir.children("#{mac.root}/Applications")
+    assert apps.size == 2 && apps.includes?("Good Runner.app") && apps.includes?("Uninstall Good Runner.app")
+    # The uninstaller now removes the updater too.
+    assert mac.text("Applications/Uninstall Good Runner.app/Contents/MacOS/run").includes?("updater uninstall")
+    assert !Dir.exists?("#{mac.root}/Applications/Uninstall Good Runner.app/Contents/_CodeSignature")
+    left = Dir.children("#{mac.root}/support")
+    assert left.size == 3 && left.includes?("node") && left.includes?("notes.txt") && left.includes?("updater")
+    assert Dir.children("#{mac.root}/support/node") == ["extra"]
+    assert File.exists?("#{mac.root}/support/updater/config.json")
+    assert Dir.children("#{mac.root}/stage").empty?
+    assert mac.receipts.empty?
+  end
+
+  test "apps someone put there since the package are kept" do
+    mac = Mac.new("updater-mac-foreign")
+    mac.packaged(true)
+    # A later install under another identifier, and a link in an app's place.
+    mac.app("#{mac.root}/Applications/Good Runner.app", "org.example.other", "theirs", true)
+    ["Set up Good Runner.app", "Uninstall Good Runner.app"].each do |name|
+      File.rename("#{mac.root}/Applications/#{name}", "#{mac.root}/#{name}")
+      File.symlink("#{mac.root}/#{name}", "#{mac.root}/Applications/#{name}")
+    end
+    assert mac.remove.empty?
+    assert mac.app_body == "theirs"
+    assert mac.text("Set up Good Runner.app/Contents/MacOS/run") == "setup"
+    assert mac.text("Uninstall Good Runner.app/Contents/MacOS/run") == "old script"
+    assert File.symlink?("#{mac.root}/Applications/Set up Good Runner.app")
+  end
+
+  test "an app of another account than the package's is kept" do
+    mac = Mac.new("updater-mac-owner")
+    mac.packaged(true)
+    FileUtils.rm_rf("#{mac.root}/support")
+    assert remove_package(mac.host("#{File.info(mac.root).owner_id}0"), "501", "#{mac.root}/stage").empty?
+    assert mac.app_body == "old"
+    assert Dir.children("#{mac.root}/Applications").size == 3
+  end
+
+  test "an app that fails the signature check is not put in place, and is tried again" do
+    mac = Mac.new("updater-mac-unsigned")
+    mac.packaged(false)
+    assert !mac.remove.empty?
+    assert mac.app_body == "old"
+    assert Dir.children("#{mac.root}/stage").empty?
+    assert mac.receipts[OURS]? != nil
+  end
+
+  test "an app left in the stage by a stopped swap goes back before anything else" do
+    mac = Mac.new("updater-mac-recover")
+    mac.packaged(false)
+    File.rename("#{mac.root}/Applications/Good Runner.app", "#{mac.root}/stage/previous-Good Runner.app")
+    assert !mac.remove.empty?
+    assert mac.app_body == "old"
+    assert Dir.children("#{mac.root}/stage").empty?
+  end
+
+  test "a Mac without the old package is not touched" do
+    mac = Mac.new("updater-mac-clean")
+    mac.packaged(true)
+    mac.receipts.delete(OURS)
+    assert mac.remove.empty?
+    assert mac.app_body == "old"
+    assert File.exists?("#{mac.root}/support/good-runner")
+  end
+
+  test "the password prompt passes the script and each argument unchanged" do
+    command = admin_step_command("501", "/Users/a b/it's \"here\"", true)
+    # The same AppleScript, without the prompt, around a script that only echoes.
+    unprivileged = command.map do |word|
+      word == ADMIN_STEP ? "printf '[%s]' \"$@\"" : word.starts_with?("do shell script") ? "do shell script shellLine" : word
+    end
+    assert unprivileged.none? { |word| word.includes?("administrator privileges") }
+    result = Process.run(unprivileged[0], unprivileged[1, unprivileged.size - 1])
+    assert result.is_a?(ProcessResult), "osascript did not run"
+    if result.is_a?(ProcessResult)
+      assert result.stdout == "[501][/Users/a b/it's \"here\"][--manage-container]\n", "#{result.stdout}#{result.stderr}"
+    end
+  end
+
+  test "the admin step runs nothing that is not our signed agent, and lets the donor read what it makes" do
+    dir = make_temp_dir("updater-mac-step")
+    marker = "#{dir}/ran"
+    agent = "#{dir}/good-runner"
+    File.write(agent, "#!/bin/sh\numask > '#{marker}'\n")
+    File.chmod(agent, 0o755)
+    File.symlink(agent, "#{dir}/link")
+    # Only the check for root is taken out; the rest is the shipped script.
+    script = ADMIN_STEP.sub("[ \"$(id -u)\" = 0 ]", "true")
+    assert script != ADMIN_STEP
+    # A signed program with another identifier is refused too.
+    [agent, "#{dir}/link", "/bin/ls", "#{dir}/missing"].each do |program|
+      result = Process.run("/bin/sh", ["-c", script, "admin-step", "501", program])
+      assert result.is_a?(ProcessResult) && !result.success?, program
+      assert !File.exists?(marker), program
+    end
+    # With the signature taken as good, to see what the install would run under.
+    trusted = script.sub("codesign --verify", "true")
+    result = Process.run("/bin/sh", ["-c", "umask 077\n#{trusted}", "admin-step", "501", agent])
+    assert result.is_a?(ProcessResult) && result.success?
+    assert File.read?(marker) == "0022\n"
+  end
+{% end %}

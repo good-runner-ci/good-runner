@@ -1,6 +1,7 @@
 # The menu bar app (notification area on Windows): what this computer is doing,
 # Pause and Resume, and a small status window. It only reads and writes the files
-# the agent keeps; closing it leaves the agent running.
+# the agent keeps; closing it leaves the agent running. On a Mac without the
+# updater it also offers "Finish setup", the one step that asks for a password.
 #
 # The agent keeps newer copies of this app (agent/appdir). Every command hands
 # over to a newer one first, and the icon moves to it when one is published.
@@ -10,6 +11,7 @@
 #   good-runner-app window   the status window; "window connect" also starts the
 #                            sign-in, "window disconnect" asks to disconnect
 #   good-runner-app status   the same words, printed
+#   good-runner-app finish-setup   the password prompt, run by the menu
 #   good-runner-app snapshot FILE.bmp   the window drawn off screen, for CI
 #   good-runner-app licences the licences of the typefaces it carries
 module cmd/good_runner_app/main
@@ -18,13 +20,14 @@ import std/env::{ENV}
 import std/file::{File}
 import std/io
 import std/path::{Path}
-import std/process::{ChildProcess, Process, Redirect}
+import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import kilim
 import kilim/kilim/tray::{TrayItem, serve_tray}
 import agent/appdir::{CurrentApp, current_app, version_newer}
 import cmd/good_runner_app/look::{LICENCES}
 import cmd/good_runner_app/window::{StatusScreen, open_website, read_view, toggle_pause}
 import agent/sysinfo::{AGENT_VERSION}
+import agent/updater_macos::{admin_step_available, admin_step_command, manage_container?}
 
 OPEN_STATUS  = 1
 TOGGLE_PAUSE = 2
@@ -32,6 +35,7 @@ CONNECT      = 3
 OPEN_WEBSITE = 4
 QUIT         = 5
 DISCONNECT   = 6
+FINISH_SETUP = 7
 # The version already handed to, so a copy that says it is older cannot loop.
 HANDOVER      = "GOOD_RUNNER_APP_HANDOVER"
 CHECK_SECONDS = 5
@@ -39,6 +43,22 @@ CHECK_SECONDS = 5
 private def open_window(then_do : String = "") : Nil
   program = Process.executable || return
   _ = Process.spawn(program, args: then_do.empty? ? ["window"] : ["window", then_do], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+end
+
+# Its own process: the menu must not wait while the donor is asked.
+private def start_finish_setup : Nil
+  program = Process.executable || return
+  _ = Process.spawn(program, args: ["finish-setup"], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+end
+
+private def finish_setup : Int32
+  return 0 unless admin_step_available
+  id = Process.run("id", ["-u"])
+  return 1 unless id.is_a?(ProcessResult) && id.success?
+  agent = Path[[ENV["HOME"]? || ".", ".local", "share", "good-runner", "bin", "good-runner"]].to_s
+  command = admin_step_command(id.stdout.strip, agent, manage_container?)
+  done = Process.run(command[0], command[1, command.size - 1])
+  done.is_a?(ProcessResult) && done.success? ? 0 : 1
 end
 
 private def icon_path : String
@@ -59,6 +79,7 @@ end
 private def menu : Array(TrayItem)
   view = read_view
   items = [TrayItem.new(view.summary.headline), TrayItem.new(view.summary.detail), TrayItem.separator]
+  items << TrayItem.new("Finish setup…", FINISH_SETUP) if admin_step_available
   items << TrayItem.new("Open status window", OPEN_STATUS)
   if view.connected
     items << TrayItem.new(view.paused ? "Resume taking jobs" : "Pause new jobs", TOGGLE_PAUSE)
@@ -78,6 +99,7 @@ private def pick(id : Int32) : Nil
   when TOGGLE_PAUSE then toggle_pause
   when CONNECT      then open_window("connect")
   when DISCONNECT   then open_window("disconnect")
+  when FINISH_SETUP then start_finish_setup
   when OPEN_WEBSITE then open_website
   when QUIT         then exit 0
   end
@@ -188,6 +210,8 @@ def main : Int32
     puts "#{view.summary.headline}: #{view.summary.detail}"
   when "licences"
     puts LICENCES
+  when "finish-setup"
+    return finish_setup
   when "tray"
     serve_icon
   else

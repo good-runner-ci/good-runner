@@ -1,0 +1,201 @@
+module agent/updater_windows_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/path::{Path}
+import agent/components::{tar_program}
+import agent/pins::{DOCKER_VERSION}
+import agent/stub::{make_temp_dir}
+import agent/update::{ReleaseError}
+import agent/updater::{Component}
+import agent/updater_windows::{DockerHost, docker_components}
+
+# A computer with our Docker installed: each program file holds its version.
+# The fake dockerd says what its file holds, the service is up after a start
+# when the file now there is not "broken".
+private class Computer
+  getter root : String
+  getter folder : String
+  # What the zip unpacks to: names under `docker`, and their version.
+  property zip : Array(String)
+  property offered : String
+  property running : Bool
+  property command : String
+  property desktop : Bool
+  # Why the Docker folder is not an administrator's alone; "" when it is.
+  property exposed : String
+  getter log : Array(String)
+
+  def initialize(label : String)
+    @root = make_temp_dir(label)
+    @folder = "#{@root}/Good Runner/updater"
+    Dir.mkdir_p("#{@folder}/stage")
+    Dir.mkdir_p("#{@root}/docker/cli-plugins")
+    File.write("#{@root}/Good Runner/docker-installed", "")
+    File.write("#{@root}/docker/cli-plugins/compose.exe", "theirs")
+    ["containerd-shim-runhcs-v1.exe", "docker.exe", "dockerd.exe"].each { |name| File.write("#{@root}/docker/#{name}", "old") }
+    @zip = ["containerd-shim-runhcs-v1.exe", "docker.exe", "dockerd.exe"]
+    @offered = DOCKER_VERSION
+    @running = true
+    @command = "\"#{@root}/docker/dockerd.exe\" --run-service --group docker-users"
+    @desktop = false
+    @exposed = ""
+    @log = [] of String
+  end
+
+  def host : DockerHost
+    DockerHost.new(
+      @root,
+      @folder,
+      ->(program : String, args : Array(String), _seconds : Int32) { run(program, args) },
+      ->(script : String, _seconds : Int32) { shell(script) },
+      ->(_seconds : Int32) { true },
+      ->(_paths : Array(String)) { @exposed.empty? ? nil : @exposed }
+    )
+  end
+
+  def version : String
+    File.read("#{@root}/docker/dockerd.exe")
+  end
+
+  def run(program : String, args : Array(String)) : String?
+    if program == tar_program
+      inside = "#{args[3]}/docker"
+      Dir.mkdir_p(inside)
+      @zip.each { |name| File.write("#{inside}/#{name}", @offered) }
+      return ""
+    end
+    @log << "run #{Path[program].basename}"
+    return "Docker version #{File.read(program)}, build abc\n" if args == ["--version"]
+    @running ? "#{File.read("#{@root}/docker/dockerd.exe")}\r\n" : nil
+  end
+
+  def shell(script : String) : String?
+    if script.index("Stop-Service")
+      @log << "stop"
+      @running = false
+      return ""
+    end
+    if script.index("Start-Service")
+      @log << "start"
+      return nil if version == "broken"
+      @running = true
+      return ""
+    end
+    text = @desktop ? "desktop\r\n" : ""
+    "#{text}#{@running ? "Running" : "Stopped"}\r\n#{@command}\r\n"
+  end
+
+  def component : Component
+    docker_components(host)[0]
+  end
+end
+
+test "only the Docker setup installed is managed" do
+  computer = Computer.new("docker-ours")
+  assert docker_components(computer.host).size == 1
+  computer.desktop = true
+  assert docker_components(computer.host).empty?
+  computer.desktop = false
+  computer.command = "C:\\Program Files\\Other\\dockerd.exe --run-service"
+  assert docker_components(computer.host).empty?
+  computer.command = "\"#{computer.root}/docker/dockerd.exe-other/dockerd.exe\" --run-service"
+  assert docker_components(computer.host).empty?
+  computer.command = "#{computer.root}/docker/dockerd.exe --run-service"
+  assert docker_components(computer.host).size == 1
+  other = Computer.new("docker-unmarked")
+  File.delete("#{other.root}/Good Runner/docker-installed")
+  assert docker_components(other.host).empty?
+end
+
+test "a new version replaces only the zip's files and drops the old once it answers" do
+  computer = Computer.new("docker-update")
+  docker = computer.component
+  assert docker.installed_version.call == "old"
+  assert docker.install.call("docker.zip").nil?
+  assert computer.log.select { |step| !step.starts_with?("run ") } == ["stop", "start"]
+  assert computer.version == DOCKER_VERSION
+  assert File.read("#{computer.folder}/docker.previous/dockerd.exe") == "old"
+  assert File.read("#{computer.root}/docker/cli-plugins/compose.exe") == "theirs"
+  assert docker.verify.call(DOCKER_VERSION).nil?
+  # The computer goes off before the updater records it: the install runs again,
+  # fails this time, and the version from before is still there.
+  assert docker.install.call("docker.zip").nil?
+  assert docker.restore.call("").nil?
+  assert computer.version == "old"
+  assert !Dir.exists?("#{computer.folder}/docker.previous")
+end
+
+test "the copy an earlier release's update left is not mistaken for this one's" do
+  computer = Computer.new("docker-stale")
+  Dir.mkdir_p("#{computer.folder}/docker.previous")
+  File.write("#{computer.folder}/docker.previous/dockerd.exe", "older")
+  File.write("#{computer.folder}/docker.previous/verified", "0.0.1")
+  # Failing before anything moved must not bring the older one back.
+  assert computer.component.restore.call("").nil?
+  assert computer.version == "old"
+  Dir.mkdir_p("#{computer.folder}/docker.previous")
+  File.write("#{computer.folder}/docker.previous/dockerd.exe", "older")
+  File.write("#{computer.folder}/docker.previous/verified", "0.0.1")
+  docker = computer.component
+  assert docker.install.call("docker.zip").nil?
+  assert docker.restore.call("").nil?
+  assert computer.version == "old"
+end
+
+test "a Docker folder others can change is neither run nor moved" do
+  computer = Computer.new("docker-exposed")
+  docker = computer.component
+  computer.exposed = "BU can change it"
+  assert docker.installed_version.call.is_a?(ReleaseError)
+  assert docker.install.call("docker.zip").is_a?(ReleaseError)
+  assert docker.verify.call(DOCKER_VERSION).is_a?(ReleaseError)
+  assert docker.restore.call("").is_a?(ReleaseError)
+  assert computer.log.empty?
+  assert computer.version == "old"
+end
+
+test "an archive with other files, or another version, changes nothing" do
+  extra = Computer.new("docker-extra")
+  extra.zip = ["containerd-shim-runhcs-v1.exe", "docker.exe", "dockerd.exe", "evil.exe"]
+  assert extra.component.install.call("docker.zip").is_a?(ReleaseError)
+  wrong = Computer.new("docker-wrong")
+  wrong.offered = "0.0.1"
+  assert wrong.component.install.call("docker.zip").is_a?(ReleaseError)
+  assert !extra.log.includes?("stop") && !wrong.log.includes?("stop")
+  assert extra.version == "old" && wrong.version == "old"
+end
+
+test "a version that does not start goes back to the one before" do
+  computer = Computer.new("docker-broken")
+  docker = computer.component
+  assert docker.install.call("docker.zip").nil?
+  File.write("#{computer.root}/docker/dockerd.exe", "broken")
+  assert docker.restore.call("").nil?
+  assert computer.version == "old"
+  assert computer.running
+  assert !Dir.exists?("#{computer.folder}/docker.previous")
+end
+
+test "installing again after a stop halfway keeps the last working copy" do
+  computer = Computer.new("docker-halfway")
+  docker = computer.component
+  # One file had been swapped when the computer went off.
+  Dir.mkdir_p("#{computer.folder}/docker.previous")
+  File.rename("#{computer.root}/docker/dockerd.exe", "#{computer.folder}/docker.previous/dockerd.exe")
+  assert docker.installed_version.call == ""
+  assert docker.install.call("docker.zip").nil?
+  assert File.read("#{computer.folder}/docker.previous/dockerd.exe") == "old"
+  assert computer.version == DOCKER_VERSION
+  File.write("#{computer.root}/docker/dockerd.exe", "half")
+  assert docker.install.call("docker.zip").nil?
+  assert File.read("#{computer.folder}/docker.previous/dockerd.exe") == "old"
+  assert docker.restore.call("").nil?
+  assert computer.version == "old"
+end
+
+test "a stopped service is not updated" do
+  computer = Computer.new("docker-stopped")
+  computer.running = false
+  assert computer.component.installed_version.call.is_a?(ReleaseError)
+end

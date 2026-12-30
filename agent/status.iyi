@@ -34,6 +34,10 @@ pub struct SyncStatus
   getter hours : ZoneHours?
   # A release waiting to be installed; empty when there is none.
   getter waiting_version : String
+  # What the donor should know about third-party software, and whether jobs are
+  # held back to update it.
+  getter system_note : String
+  getter updating : Bool
 
   def initialize(
     @at : Int64,
@@ -50,6 +54,8 @@ pub struct SyncStatus
     @host_accepted : Bool = false,
     @hours : ZoneHours? = nil,
     @waiting_version : String = "",
+    @system_note : String = "",
+    @updating : Bool = false,
   )
   end
 end
@@ -117,6 +123,8 @@ pub def write_sync_status(dir : String, status : SyncStatus) : Nil
         json.field("hours") { hours.to_json(json) }
       end
       json.field("waiting_version", status.waiting_version)
+      json.field("system_note", status.system_note)
+      json.field("updating", status.updating)
     end
   end
   path = status_path(dir)
@@ -173,6 +181,10 @@ pub def read_sync_status(dir : String) : SyncStatus?
   if value = obj["hours"]?
     hours = parse_zone_hours(value)
   end
+  updating = false
+  if value = obj["updating"]?
+    updating = value.as_bool? || false
+  end
   SyncStatus.new(
     at,
     jobs.to_i32,
@@ -187,7 +199,9 @@ pub def read_sync_status(dir : String) : SyncStatus?
     text_field(obj, "hold"),
     host_accepted,
     hours,
-    text_field(obj, "waiting_version")
+    text_field(obj, "waiting_version"),
+    text_field(obj, "system_note"),
+    updating
   )
 end
 
@@ -289,7 +303,7 @@ pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int
   running = sync.jobs == 1 ? "Running 1 job" : "Running #{sync.jobs} jobs"
   # An update that failed, or a part the donor has to finish, takes the place of
   # the reassurance: nothing else would tell them.
-  left = sync.update_error
+  left = sync.update_error.empty? ? sync.system_note : sync.update_error
   if paused
     detail = sync.jobs > 0 ? "#{running}, then stopping." : "No new jobs until you resume."
     return Summary.new("Paused", left.empty? ? detail : left, Standing::Paused)
@@ -301,6 +315,8 @@ pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int
   unless sync.error.empty?
     return Summary.new("Can't reach Good Runner", "Retrying. Check your internet connection.", Standing::Unreachable)
   end
+  # Before the sandbox: it is down on purpose while it is replaced.
+  return Summary.new("Updating this computer", left, Standing::Ready) if sync.updating && sync.jobs == 0
   unless sync.driver_error.empty?
     return Summary.new("Sandbox unavailable", sandbox_detail(sync.driver_error), Standing::NoSandbox)
   end

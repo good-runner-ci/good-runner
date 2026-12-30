@@ -1,0 +1,470 @@
+# The updater on a Mac: Apple's `container` as a managed component, the one admin
+# step that installs the updater, and the clean-up of the old package install.
+#
+# Root never runs Apple's CLI, nor anything Homebrew installed: the version comes
+# from the installer's receipt, and only a tree that nobody but root can change
+# is touched. Nothing the donor says removes or downgrades anything.
+module agent/updater_macos
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/path::{Path}
+import std/process::{ProcessResult}
+import std/text
+import agent/bounded::{run_bounded}
+import agent/pins::{APPLE_CONTAINER_PREVIOUS_VERSION, APPLE_CONTAINER_VERSION}
+import agent/sysinfo::{AGENT_VERSION}
+import agent/update::{ReleaseError, guarded}
+import agent/updater::{Component, UpdaterLayout, apple_container_pin, apple_container_previous_pin, unsafe_path, updater_layout}
+
+private APPLE_RECEIPT = "com.apple.container-installer"
+
+# The receipts of our old package; the last two are its option boxes.
+private PACKAGE_RECEIPT = "dev.goodrunner.agent"
+private OPTION_RECEIPTS = ["dev.goodrunner.bare", "dev.goodrunner.macosjobs"]
+
+# What the old package laid down in its folder, as build-pkg.sh lists it.
+private PAYLOAD         = ["good-runner", "gr-engine", "gr-vz", "images.manifest", "images.manifest.sig", "macos-recipe.json", "macos-tools.img", "install.sh", "pins.env", "Set up macOS jobs.command", "node/node", "node/LICENSE", "options/bare-metal", "options/macos-jobs"]
+private PAYLOAD_FOLDERS = ["node", "options"]
+
+private APP_REQUIREMENT = "identifier \"dev.goodrunner.app\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"8H7HVPHS87\""
+
+# What the password prompt runs, read at build time so no file is read as root.
+pub ADMIN_STEP = {{ read_file("#{__DIR__}/../packaging/macos/admin-step.sh") }}
+
+private UNINSTALL = {{ read_file("#{__DIR__}/../packaging/macos/uninstall") }}
+
+# How a command ended, and what it said.
+pub struct MacRan
+  getter ok : Bool
+  getter output : String
+
+  def initialize(@ok : Bool, @output : String)
+  end
+end
+
+# The parts of a Mac the updater works on.
+pub struct MacHost
+  # Where Apple's package installs.
+  getter prefix : String
+  # Homebrew's copy of the same tool, which is never ours.
+  getter homebrew : String
+  getter applications : String
+  # The old package's payload folder; the updater's own folder is inside it.
+  getter support : String
+  # The updater's folder.
+  getter folder : String
+  # Who alone may write what root works on, and the folder above which that is
+  # not asked.
+  getter owner : String
+  getter top : String
+  getter run : Proc(String, Array(String), MacRan)
+
+  def initialize(@prefix : String, @homebrew : String, @applications : String, @support : String, @folder : String, @owner : String, @top : String, @run : Proc(String, Array(String), MacRan))
+  end
+
+  def cli : String
+    Path[@prefix, "bin", "container"].to_s
+  end
+
+  # Apple's own remover, installed beside the CLI.
+  def remover : String
+    Path[@prefix, "bin", "uninstall-container.sh"].to_s
+  end
+end
+
+pub def mac_host : MacHost
+  MacHost.new("/usr/local", "/opt/homebrew/bin/container", "/Applications", "/Library/Application Support/Good Runner", "/Library/Application Support/Good Runner/updater", "0", "/", ->(program : String, args : Array(String)) { run_program(program, args) })
+end
+
+# Installing and removing are slow; everything else that takes this long hangs.
+private def run_program(program : String, args : Array(String)) : MacRan
+  slow = program.ends_with?("/installer") || program.ends_with?("uninstall-container.sh")
+  result = run_bounded(program, args, slow ? 1200 : 120)
+  return MacRan.new(false, "#{program} did not finish") if result.nil?
+  MacRan.new(result.success?, "#{result.stdout}#{result.stderr}")
+end
+
+# The version an installer receipt records, "" when there is none.
+private def receipt_version(host : MacHost, id : String) : String | ReleaseError
+  ran = host.run.call("/usr/sbin/pkgutil", ["--pkg-info", id])
+  unless ran.ok
+    return "" if ran.output.includes?("No receipt")
+    return ReleaseError.new("cannot read the installer receipts: #{ran.output.strip}")
+  end
+  ran.output.split('\n').each do |line|
+    return line[9, line.bytesize - 9].strip if line.starts_with?("version: ")
+  end
+  ReleaseError.new("the installer receipt of #{id} has no version")
+end
+
+# Why someone other than root could change what an install writes or a restore
+# runs; nil when nobody could.
+private def apple_problem(host : MacHost) : ReleaseError?
+  [Path[host.prefix, "libexec", "container"].to_s, host.cli, host.remover].each do |path|
+    problem = unsafe_path(path, host.owner, host.top)
+    return ReleaseError.new("#{problem}; it is left alone") if problem
+  end
+  nil
+end
+
+private def apple_version(host : MacHost) : String | ReleaseError
+  problem = apple_problem(host)
+  return problem if problem
+  found = receipt_version(host, APPLE_RECEIPT)
+  return found if found.is_a?(ReleaseError)
+  present = File.info?(host.cli, follow_symlinks: false)
+  return ReleaseError.new("#{host.cli} was not installed by Apple's installer; it is left alone") if present && found.empty?
+  # A receipt without its program is not an installed one.
+  present ? found : ""
+end
+
+private def journal(host : MacHost) : String
+  Path[host.folder, "container.before"].to_s
+end
+
+# What was installed before the first try at this pin, "" for nothing; nil when
+# it was not recorded.
+private def recorded_before(host : MacHost) : String?
+  raw = File.read?(journal(host))
+  return nil unless raw.is_a?(String)
+  lines = raw.split('\n')
+  lines.size >= 2 && lines[0] == APPLE_CONTAINER_VERSION ? lines[1] : nil
+end
+
+private def record_before(host : MacHost, before : String) : Bool
+  pending = "#{journal(host)}.tmp"
+  guarded do
+    File.write(pending, "#{APPLE_CONTAINER_VERSION}\n#{before}\n")
+    File.rename(pending, journal(host))
+  end
+end
+
+private def run_installer(host : MacHost, package : String) : Nil | ReleaseError
+  ran = host.run.call("/usr/sbin/installer", ["-pkg", package, "-target", "/"])
+  ran.ok ? nil : ReleaseError.new("Apple's installer failed: #{ran.output.strip}")
+end
+
+private def apple_install(host : MacHost, package : String) : Nil | ReleaseError
+  problem = apple_problem(host)
+  return problem if problem
+  found = apple_version(host)
+  # A retry that already finds the pin keeps the first record.
+  if recorded_before(host).nil? || (found.is_a?(String) && found != APPLE_CONTAINER_VERSION)
+    return found if found.is_a?(ReleaseError)
+    return ReleaseError.new("cannot record what is installed") unless record_before(host, found)
+  end
+  run_installer(host, package)
+end
+
+private def apple_verify(host : MacHost, version : String) : Nil | ReleaseError
+  found = apple_version(host)
+  return found if found.is_a?(ReleaseError)
+  return nil if found == version
+  ReleaseError.new("Apple's container #{version} is not installed; the receipt says #{found.empty? ? "nothing" : found}")
+end
+
+# Goes back to what was there before, and only where that is known and there is a
+# package for it. Data is kept (-k).
+private def apple_restore(host : MacHost, package : String) : Nil | ReleaseError
+  return ReleaseError.new("there is no previous package") if package.empty?
+  problem = apple_problem(host)
+  return problem if problem
+  before = recorded_before(host)
+  return ReleaseError.new("what was installed before is not recorded; nothing was changed") if before.nil?
+  found = receipt_version(host, APPLE_RECEIPT)
+  return found if found.is_a?(ReleaseError)
+  if found == before && !(before.empty? && File.exists?(host.cli))
+    # The receipt never moved, so nothing is removed. Installing the same
+    # version over it repairs files a stopped install left half written.
+    return before == APPLE_CONTAINER_PREVIOUS_VERSION ? run_installer(host, package) : nil
+  end
+  unless found.empty? || found == APPLE_CONTAINER_VERSION
+    return ReleaseError.new("#{found} is installed, which this updater did not install; it is left alone")
+  end
+  unless before.empty? || before == APPLE_CONTAINER_PREVIOUS_VERSION
+    return ReleaseError.new("there is no approved package of #{before}; nothing was removed")
+  end
+  # A removal that fails still leaves the previous package to be installed over it.
+  _ = host.run.call(host.remover, ["-k"]) if File.exists?(host.remover)
+  if before.empty?
+    left = receipt_version(host, APPLE_RECEIPT)
+    return nil if left.is_a?(String) && left.empty? && !File.exists?(host.cli)
+    return ReleaseError.new("Apple's container could not be removed")
+  end
+  installed = run_installer(host, package)
+  return installed if installed.is_a?(ReleaseError)
+  apple_verify(host, APPLE_CONTAINER_PREVIOUS_VERSION)
+end
+
+# The donor answers for whether it works, and could say anything, so that answer
+# is only reported. A release withdraws a bad version by pinning another.
+pub def apple_container_component(host : MacHost) : Component
+  Component.new(
+    "container",
+    APPLE_CONTAINER_VERSION,
+    apple_container_pin,
+    apple_container_previous_pin,
+    true,
+    false,
+    -> : (String | ReleaseError) { apple_version(host) },
+    ->(package : String) { apple_install(host, package) },
+    ->(version : String) { apple_verify(host, version) },
+    ->(package : String) { apple_restore(host, package) }
+  )
+end
+
+pub def macos_components : Array(Component)
+  {% if flag?(:darwin) %}
+    [apple_container_component(mac_host)]
+  {% else %}
+    [] of Component
+  {% end %}
+end
+
+private def working_cli?(host : MacHost, cli : String) : Bool
+  return false unless File.exists?(cli)
+  ran = host.run.call(cli, ["--version"])
+  words = "container CLI version "
+  return false unless ran.ok && ran.output.starts_with?(words)
+  major = ran.output[words.bytesize, ran.output.bytesize - words.bytesize].split('.')[0].to_i?
+  !major.nil? && major >= 1
+end
+
+# Whether the admin step should also keep Apple's container up to date: when no
+# working CLI exists, or when the copy here came from Apple's installer and
+# Homebrew has none. It runs the CLI, so it is for the donor's account.
+pub def manage_container?(host : MacHost = mac_host) : Bool
+  found = receipt_version(host, APPLE_RECEIPT)
+  return false if found.is_a?(ReleaseError)
+  # A copy without a receipt is someone's own.
+  return false if found.empty? && File.exists?(host.cli)
+  return true unless working_cli?(host, host.homebrew) || working_cli?(host, host.cli)
+  !found.empty? && !File.exists?(host.homebrew)
+end
+
+# Whether the admin step still has work: no job launchd took, or an old package
+# that is not fully gone.
+pub def setup_unfinished?(host : MacHost, plist : String) : Bool
+  return true unless File.exists?(plist)
+  return true unless host.run.call("/bin/launchctl", ["print", "system/dev.goodrunner.updater"]).ok
+  found = receipt_version(host, PACKAGE_RECEIPT)
+  found.is_a?(ReleaseError) || !found.empty?
+end
+
+# False anywhere but on a Mac.
+pub def admin_step_available : Bool
+  layout = updater_layout
+  !layout.nil? && !layout.plist.empty? && setup_unfinished?(mac_host, layout.plist)
+end
+
+# The command that shows one password prompt and runs the admin step for *donor*
+# with its *agent*. It ends with 0 when the step is complete.
+pub def admin_step_command(donor : String, agent : String, manage_container : Bool) : Array(String)
+  prompt = "Good Runner installs its updater, which keeps itself up to date."
+  prompt = "Good Runner installs its updater, and will keep it and Apple's container tool up to date." if manage_container
+  script = [
+    "on run argv",
+    "set shellLine to \"\"",
+    "repeat with argText in {\"/bin/sh\", \"-c\", item 1 of argv, \"good-runner-admin-step\"} & rest of argv",
+    "set shellLine to shellLine & quoted form of argText & \" \"",
+    "end repeat",
+    "do shell script shellLine with prompt \"#{prompt}\" with administrator privileges",
+    "end run",
+  ]
+  command = ["/usr/bin/osascript"]
+  script.each { |line| command.concat(["-e", line]) }
+  command.concat([ADMIN_STEP, donor, agent])
+  command << "--manage-container" if manage_container
+  command
+end
+
+private def there?(path : String) : Bool
+  !File.info?(path, follow_symlinks: false).nil?
+end
+
+private def moved?(from : String, to : String) : Bool
+  guarded { File.rename(from, to) }
+end
+
+# Only for what is in the root-only stage.
+private def discard(host : MacHost, path : String, problems : Array(String)) : Nil
+  return unless there?(path)
+  problems << "cannot remove #{path}" unless host.run.call("/bin/rm", ["-rf", path]).ok
+end
+
+# Whether *app* is still the bundle the package laid down: a real folder of the
+# package's owner, not a link or one someone put there since.
+private def package_app?(host : MacHost, app : String, identifier : String) : Bool
+  info = File.info?(app, follow_symlinks: false)
+  return false if info.nil? || !info.directory? || info.owner_id != host.owner
+  plist = File.read?(Path[app, "Contents", "Info.plist"].to_s)
+  plist.is_a?(String) && plist.includes?("<string>#{identifier}</string>")
+end
+
+private def previous_path(stage : String, name : String) : String
+  Path[stage, "previous-#{name}"].to_s
+end
+
+# A swap that stopped halfway left the old app in the stage; it goes back first.
+private def recover_app(host : MacHost, stage : String, name : String, problems : Array(String)) : Nil
+  old = previous_path(stage, name)
+  return unless there?(old)
+  target = Path[host.applications, name].to_s
+  if there?(target)
+    discard(host, old, problems)
+  elsif !moved?(old, target)
+    problems << "#{target} could not be put back; it is kept at #{old}"
+  end
+end
+
+# Takes the package's *name* out of Applications into the stage, where only root
+# can change it, and looks again at what really moved. Nil when nothing of the
+# package's is there.
+private def take_app(host : MacHost, stage : String, name : String, identifier : String, problems : Array(String)) : String?
+  target = Path[host.applications, name].to_s
+  return nil unless package_app?(host, target, identifier)
+  old = previous_path(stage, name)
+  unless moved?(target, old)
+    problems << "#{target} could not be moved"
+    return nil
+  end
+  return old if package_app?(host, old, identifier)
+  problems << "#{target} could not be put back; it is kept at #{old}" unless moved?(old, target)
+  nil
+end
+
+# Puts *copy* where the package's *name* is; the old one stays in the stage until
+# the new one is in place.
+private def swap_app(host : MacHost, stage : String, name : String, identifier : String, copy : String, problems : Array(String)) : Nil
+  old = take_app(host, stage, name, identifier, problems)
+  return if old.nil?
+  target = Path[host.applications, name].to_s
+  if moved?(copy, target)
+    discard(host, old, problems)
+  elsif moved?(old, target)
+    problems << "#{target} stays: the new one could not be put there"
+  else
+    problems << "#{target} could not be put back; it is kept at #{old}"
+  end
+end
+
+private def donor_home(host : MacHost, donor : String) : String?
+  ran = host.run.call("/usr/bin/id", ["-P", donor])
+  return nil unless ran.ok
+  fields = ran.output.strip.split(':')
+  fields.size == 10 ? fields[8] : nil
+end
+
+# Puts the donor's current app where the package's copy is. It is copied to the
+# stage and checked there.
+private def replace_app(host : MacHost, donor : String, stage : String, problems : Array(String)) : Nil
+  name = "Good Runner.app"
+  recover_app(host, stage, name, problems)
+  target = Path[host.applications, name].to_s
+  return unless package_app?(host, target, "dev.goodrunner.app")
+  home = donor_home(host, donor)
+  if home.nil?
+    problems << "the old #{target} stays: the donor's home folder is unknown"
+    return
+  end
+  current = Path[[home, ".local", "share", "good-runner", "app", AGENT_VERSION, name]].to_s
+  copy = Path[stage, name].to_s
+  discard(host, copy, problems)
+  unless host.run.call("/bin/cp", ["-R", "-P", "-X", current, copy]).ok
+    problems << "the old #{target} stays: there is no current app to put there"
+    return
+  end
+  info = File.info?(copy, follow_symlinks: false)
+  signed = !info.nil? && info.directory? && host.run.call("/usr/bin/codesign", ["--verify", "--strict", "--deep", "-R=#{APP_REQUIREMENT}", copy]).ok
+  # The donor owns it, as a dragged-in app would be.
+  unless signed && host.run.call("/usr/sbin/chown", ["-R", donor, copy]).ok
+    discard(host, copy, problems)
+    problems << "the old #{target} stays: #{signed ? "the new one could not be handed to the donor" : "#{current} is not signed by Good Runner's publisher"}"
+    return
+  end
+  swap_app(host, stage, name, "dev.goodrunner.app", copy, problems)
+end
+
+# The package's uninstaller stays, as the way to remove everything, with the
+# script of this release: the old one would leave the updater behind.
+private def refresh_uninstaller(host : MacHost, stage : String, problems : Array(String)) : Nil
+  name = "Uninstall Good Runner.app"
+  recover_app(host, stage, name, problems)
+  target = Path[host.applications, name].to_s
+  return unless package_app?(host, target, "dev.goodrunner.uninstall")
+  script = File.read?(Path[[target, "Contents", "MacOS", "run"]].to_s)
+  return if script.is_a?(String) && script == UNINSTALL
+  copy = Path[stage, name].to_s
+  discard(host, copy, problems)
+  program = Path[[copy, "Contents", "MacOS", "run"]].to_s
+  # Without the signature: it seals the old script.
+  written = host.run.call("/bin/cp", ["-R", "-P", "-X", target, copy]).ok &&
+            host.run.call("/bin/rm", ["-rf", Path[[copy, "Contents", "_CodeSignature"]].to_s, program]).ok &&
+            guarded do
+              File.write(program, UNINSTALL)
+              File.chmod(program, 0o755)
+            end
+  unless written
+    discard(host, copy, problems)
+    problems << "#{target} could not be updated"
+    return
+  end
+  swap_app(host, stage, name, "dev.goodrunner.uninstall", copy, problems)
+end
+
+# Deletes the files the package is known to have laid down, and folders left
+# empty. Anything else in there is not ours to remove.
+private def remove_payload(host : MacHost, problems : Array(String)) : Nil
+  return unless Dir.exists?(host.support)
+  PAYLOAD.each do |name|
+    path = Path[host.support, name].to_s
+    info = File.info?(path, follow_symlinks: false)
+    next if info.nil? || info.directory?
+    if unsafe = unsafe_path(Path[path].parent.to_s, host.owner, host.top)
+      problems << "#{path} stays: #{unsafe}"
+    elsif !guarded { File.delete(path) }
+      problems << "cannot remove #{path}"
+    end
+  end
+  PAYLOAD_FOLDERS.each do |name|
+    folder = Path[host.support, name].to_s
+    info = File.info?(folder, follow_symlinks: false)
+    _ = guarded { Dir.delete(folder) } if info && info.directory? && Dir.children(folder).empty?
+  end
+end
+
+# What our old package left that only root can change: its payload, its setup
+# app, its copy of the app, its uninstaller and its receipts. Only what is still
+# the package's is touched. Answers what could not be done; the receipt stays
+# then, so that the admin step is offered again.
+pub def remove_package(host : MacHost, donor : String, stage : String) : Array(String)
+  problems = [] of String
+  found = receipt_version(host, PACKAGE_RECEIPT)
+  if found.is_a?(ReleaseError)
+    problems << found.message
+    return problems
+  end
+  return problems if found.empty?
+  replace_app(host, donor, stage, problems)
+  refresh_uninstaller(host, stage, problems)
+  setup = "Set up Good Runner.app"
+  recover_app(host, stage, setup, problems)
+  if old = take_app(host, stage, setup, "dev.goodrunner.setup", problems)
+    discard(host, old, problems)
+  end
+  remove_payload(host, problems)
+  return problems unless problems.empty?
+  problems << "cannot forget the old package" unless host.run.call("/usr/sbin/pkgutil", ["--forget", PACKAGE_RECEIPT]).ok
+  OPTION_RECEIPTS.each { |id| _ = host.run.call("/usr/sbin/pkgutil", ["--forget", id]) }
+  problems
+end
+
+# Run by `updater install` once the updater is in place.
+pub def remove_package_install(donor : String, layout : UpdaterLayout) : Array(String)
+  {% if flag?(:darwin) %}
+    remove_package(mac_host, donor, Path[layout.folder, "stage"].to_s)
+  {% else %}
+    [] of String
+  {% end %}
+end

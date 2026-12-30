@@ -25,6 +25,7 @@ import agent/setup::{bare_metal_allowed?}
 import agent/update::{ReleaseError, UpdateGate, apply_update, confirm_update, prune_release_leftovers, release_public_key}
 import agent/state::{PersistedLease, REMOVED_BY_ACCOUNT, StateError, StateStore, end_reason_wire}
 import agent/status::{STALE_AFTER_SECONDS, SyncStatus, read_sync_status, write_sync_status}
+import agent/system_update::{SystemUpdate}
 import agent/sysinfo::{AGENT_VERSION}
 
 pub enum AgentErrorKind
@@ -270,6 +271,8 @@ pub class RunnerAgent
   @recovery_failures : Hash(String, String)
   @install_dir : String
   @updates : UpdateGate
+  # Third-party software the admin-level updater replaces; nil where there is none.
+  @software : SystemUpdate?
   @startup_error : String
   @update_confirmed : Bool
   # The state directory, shared with the app.
@@ -290,6 +293,7 @@ pub class RunnerAgent
     @drivers : DriverRegistry,
     @cfg : AgentConfig = AgentConfig.new,
     @egress : GuestEgress? = nil,
+    @software : SystemUpdate? = nil,
   )
     @active = {} of String => ActiveLease
     @last_observed_ip = ""
@@ -337,9 +341,19 @@ pub class RunnerAgent
   def slots_free : Int32
     now = Time.utc.to_unix
     # Draining for an update, so a busy machine still gets one.
-    return 0 unless !stopped_by_donor? && in_hours?(now) && @updates.due(now).nil?
+    return 0 unless !stopped_by_donor? && !holding_for_software? && in_hours?(now) && @updates.due(now).nil?
     rem = @max_slots - @active.size
     rem > 0 ? rem : 0
+  end
+
+  private def holding_for_software? : Bool
+    software = @software
+    !software.nil? && software.holding
+  end
+
+  private def tend_software : Nil
+    software = @software
+    software.tick(@active.size, Time.utc.to_unix) if software
   end
 
   private def policy_path : String
@@ -471,9 +485,11 @@ pub class RunnerAgent
     else
       @trouble_since ||= now
     end
+    software = @software
+    note = software ? software.note : ""
     write_sync_status(@dir, SyncStatus.new(now, @active.size, error, driver_error, update_error,
       @trouble_since, @offers, @said_slots, @cpus, @memory_mb, @hold, @host_accepted,
-      read_hours_request(@dir) || @hours, @updates.waiting_version))
+      read_hours_request(@dir) || @hours, @updates.waiting_version, note, holding_for_software?))
   end
 
   # The first sync this process completes proves the installed version works.
@@ -487,6 +503,8 @@ pub class RunnerAgent
   def sync_once(g : IyiGroup) : SyncStepResult | AgentError
     # The donor can change this choice while the agent runs.
     @drivers.set_bare_metal(@cfg.allow_bare_metal || bare_metal_allowed?(@store.path))
+    # First, so what follows finds Apple's container started again.
+    tend_software
     unless @recovery_failures.empty?
       recovered = startup_recover
       return recovered if recovered.is_a?(AgentError)
@@ -592,6 +610,8 @@ pub class RunnerAgent
       return AgentError.new(AgentErrorKind::NotEnrolled, "machine is not enrolled")
     end
 
+    # Recovery needs Apple's container running.
+    tend_software
     _ = startup_recover!
     backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
 
@@ -687,6 +707,8 @@ pub class RunnerAgent
           return true
         end
       end
+      # No jobs here, so an update need not wait for a connection.
+      tend_software
       select
       when stop_ch.receive
         return false
@@ -814,7 +836,7 @@ pub class RunnerAgent
   private def start_lease(g : IyiGroup, lease : Lease) : Bool
     return false if @active.has_key?(lease.id)
 
-    if stopped_by_donor? || @active.size >= @max_slots
+    if stopped_by_donor? || holding_for_software? || @active.size >= @max_slots
       return refuse_lease(lease.id, "the agent is paused, draining, or has no free slot")
     end
     unless in_hours?(Time.utc.to_unix)

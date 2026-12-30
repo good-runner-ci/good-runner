@@ -22,9 +22,12 @@ import agent/policy::{valid_policy}
 import agent/setup::{bare_metal_allowed?, connect_page, open_in_browser, write_bare_metal}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateError, StateStore}
 import agent/status::{ConnectInfo, remove_connect_info, write_connect_info}
+import agent/system_update::{host_system_update}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import agent/update::{RELEASE_BASE, ReleaseError, fetch_release_artifact, fetch_release_metadata, note_agent_start, release_public_key, stage_macos_bundle, verify_macos_bundle}
 import agent/updater::{Component, UpdaterLayout, admin_only, grant_donor_write, host_updater, install_updater, probe_updater, read_updater_status, register_updater, run_updater, stop_updater, uninstall_updater, unregister_updater, updater_layout}
+import agent/updater_macos::{macos_components, remove_package_install}
+import agent/updater_windows::{windows_components}
 import sandbox/applecontainer::{AppleContainerDriver}
 import sandbox/driver::{SandboxError}
 import sandbox/egress::{HostEgress}
@@ -390,7 +393,7 @@ private def cmd_run(args : Array(String)) : Int32
   # The agent reads the donor's recorded choice again on every sync.
   drivers = build_drivers(allow_bare_metal || bare_metal_allowed?(state_path))
   cfg = AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms, allow_bare_metal: allow_bare_metal)
-  agent = RunnerAgent.new(store, drivers, cfg, HostEgress.new)
+  agent = RunnerAgent.new(store, drivers, cfg, HostEgress.new, host_system_update)
   stop_ch = Channel(Bool).new(1)
 
   group do |g|
@@ -1041,6 +1044,8 @@ private def cmd_updater(args : Array(String)) : Int32
   action = args.size > 1 ? args[1] : ""
   # Components are added by their platform's file.
   components = [] of Component
+  components.concat(macos_components)
+  components.concat(windows_components(layout))
   pause = ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) }
   case action
   when "run", "probe"
@@ -1079,6 +1084,13 @@ private def cmd_updater(args : Array(String)) : Int32
     done = install_updater(layout, executable, donor, managed, -> : (Nil | ReleaseError) { admin_only(layout) }, ->(where : UpdaterLayout) { stop_updater(where) }, ->(path : String, user : String) { grant_donor_write(path, user) }, ->(where : UpdaterLayout) { register_updater(where) })
     if done.is_a?(ReleaseError)
       print_err("the updater was not installed: #{done.message}")
+      return 1
+    end
+    # What an old Mac package left; nothing elsewhere.
+    left = remove_package_install(donor, layout)
+    unless left.empty?
+      left.each { |problem| print_err(problem) }
+      print_err("the updater is installed, but the old package is not fully removed; run this again")
       return 1
     end
     puts "The Good Runner updater is installed"

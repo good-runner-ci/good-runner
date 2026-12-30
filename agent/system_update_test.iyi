@@ -1,0 +1,342 @@
+module agent/system_update_test
+
+import std/base64::{Base64}
+import std/curve25519::{Ed25519}
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/time::{Time}
+import wire/lease::{ISOLATION_VM, Lease, Limits}
+import agent/drivers::{DriverRegistry}
+import agent/enrol::{EnrolConfig, enrol}
+import agent/loop::{AgentConfig, RunnerAgent}
+import agent/state::{StateStore}
+import agent/status::{SyncStatus, summarise}
+import agent/stub::{CoordinatorStub, FakeDriver, make_temp_dir}
+import agent/system_update::{CommandResult, CommandRunner, SYSTEM_CHECK_SECONDS, SYSTEM_INSTALL_SECONDS, SYSTEM_WAIT_SECONDS, SYSTEM_WITHDRAW_SECONDS, SystemSoftware, SystemUpdate, container_software, docker_software, donor_apple_containers?, donor_docker_containers?}
+
+# Stands in for Apple's container and Docker: no test runs a real one.
+class FakeSoftware
+  property starts : Int32
+  property stops : Int32
+  property confirms : Bool
+  property busy : Bool
+
+  def initialize
+    @starts = 0
+    @stops = 0
+    @confirms = true
+    @busy = false
+  end
+
+  def software : SystemSoftware
+    SystemSoftware.new(
+      -> : Bool { started },
+      -> : Bool { stopped },
+      -> : Bool { @confirms },
+      -> : Bool { @busy }
+    )
+  end
+
+  private def started : Bool
+    @starts = @starts + 1
+    true
+  end
+
+  private def stopped : Bool
+    @stops = @stops + 1
+    true
+  end
+end
+
+private def say(folder : String, id : String, state : String, at : Int64, error : String = "") : Nil
+  _ = File.write?(Path[folder, "status.json"].to_s, "{\"id\":\"#{id}\",\"state\":\"#{state}\",\"component\":\"docker\",\"from\":\"1.0.0\",\"to\":\"2.0.0\",\"error\":\"#{error}\",\"at\":#{at}}")
+end
+
+private def answer(folder : String) : String
+  raw = File.read?(Path[folder, "ready"].to_s)
+  raw.is_a?(String) ? raw.strip : ""
+end
+
+test "a running job finishes before ready is written" do
+  tmp = make_temp_dir("system_update_loop")
+  defer FileUtils.rm_rf(tmp)
+  folder = Path[tmp, "updater"].to_s
+  Dir.mkdir_p(folder)
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 20)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "system-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "system-runner", poll_interval_ms: 10))
+    reg = DriverRegistry.new
+    reg.register(FakeDriver.new(Path[tmp, "sandboxes"].to_s, "fake", ["linux-arm64"], job_delay_ms: 200, group: g))
+    seed = "0123456789abcdef0123456789abcdef"
+    manifest = "img@sha256:x\n"
+    signature = Base64.encode(Ed25519.sign(seed, "good-runner-images-v1\n#{manifest}"))
+    config = AgentConfig.new(dial_retry_ms: 5, image_manifest: manifest, image_signature: signature, image_public_key: Ed25519.public_key(seed))
+    fake = FakeSoftware.new
+    agent = RunnerAgent.new(store, reg, config, nil, SystemUpdate.new(folder, fake.software))
+    stub.queue_start(Lease.new("l_update", "o/r", "linux", "arm64", ISOLATION_VM, "img@sha256:x", "jit", "2.339.0", Time.utc.to_unix + 60_i64, Limits.new(2, 2048, 8192, 60)))
+    _ = agent.sync_once(g).or_panic
+    assert agent.active_lease_ids.size == 1
+
+    say(folder, "a1", "waiting", Time.utc.to_unix)
+    _ = agent.sync_once(g).or_panic
+    assert agent.slots_free == 0
+    assert agent.active_lease_ids.size == 1
+    assert answer(folder) == ""
+    assert fake.stops == 0
+
+    waited = 0
+    while !agent.active_lease_ids.empty? && waited < 5000
+      _ = sleep(20)
+      waited = waited + 20
+    end
+    assert agent.active_lease_ids.empty?
+    _ = agent.sync_once(g).or_panic
+    assert fake.stops == 1
+    assert answer(folder) == "ready a1"
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "the donor's own containers are waited for, and a long wait is given up" do
+  folder = make_temp_dir("system_update_wait")
+  defer FileUtils.rm_rf(folder)
+  fake = FakeSoftware.new
+  update = SystemUpdate.new(folder, fake.software)
+  now = 1000000_i64
+  fake.busy = true
+  say(folder, "a1", "waiting", now)
+  update.tick(0, now)
+  assert !update.holding && fake.stops == 0 && answer(folder) == ""
+  assert update.note.includes?("your own containers")
+
+  fake.busy = false
+  update.tick(1, now + 10_i64)
+  assert update.holding && fake.stops == 0
+
+  # Jobs that outlast the wait: take new ones again, and do not answer later.
+  update.tick(1, now + SYSTEM_WAIT_SECONDS)
+  assert !update.holding
+  update.tick(0, now + SYSTEM_WAIT_SECONDS + 10_i64)
+  assert !update.holding && answer(folder) == ""
+end
+
+test "an answered update that never starts is taken back, and held until it is sure" do
+  folder = make_temp_dir("system_update_withdraw")
+  defer FileUtils.rm_rf(folder)
+  fake = FakeSoftware.new
+  update = SystemUpdate.new(folder, fake.software)
+  now = 1000000_i64
+  say(folder, "a1", "waiting", now)
+  update.tick(0, now)
+  assert answer(folder) == "ready a1"
+  update.tick(0, now + SYSTEM_WAIT_SECONDS)
+  assert update.holding && answer(folder) == "withdrawn a1" && fake.starts == 0
+  update.tick(0, now + SYSTEM_WAIT_SECONDS + SYSTEM_WITHDRAW_SECONDS)
+  assert !update.holding && fake.starts == 1
+end
+
+test "an updater that had already read ready keeps the computer held" do
+  folder = make_temp_dir("system_update_race")
+  defer FileUtils.rm_rf(folder)
+  fake = FakeSoftware.new
+  update = SystemUpdate.new(folder, fake.software)
+  now = 1000000_i64
+  say(folder, "a1", "waiting", now)
+  update.tick(0, now)
+  update.tick(0, now + SYSTEM_WAIT_SECONDS)
+  say(folder, "a1", "installing", now + SYSTEM_WAIT_SECONDS)
+  update.tick(0, now + SYSTEM_WAIT_SECONDS + SYSTEM_WITHDRAW_SECONDS)
+  assert update.holding && fake.starts == 0
+end
+
+test "a ready that cannot be taken back keeps the computer held" do
+  folder = make_temp_dir("system_update_stuck")
+  defer FileUtils.rm_rf(folder)
+  fake = FakeSoftware.new
+  update = SystemUpdate.new(folder, fake.software)
+  now = 1000000_i64
+  say(folder, "a1", "waiting", now)
+  update.tick(0, now)
+  File.delete(Path[folder, "ready"].to_s)
+  Dir.mkdir_p(Path[folder, "ready"].to_s)
+  update.tick(0, now + SYSTEM_WAIT_SECONDS)
+  update.tick(0, now + SYSTEM_WAIT_SECONDS + SYSTEM_WITHDRAW_SECONDS)
+  assert update.holding && fake.starts == 0
+end
+
+test "a restarted agent stands by the ready it already wrote" do
+  folder = make_temp_dir("system_update_restart")
+  defer FileUtils.rm_rf(folder)
+  fake = FakeSoftware.new
+  fake.busy = true
+  now = 1000000_i64
+  say(folder, "a1", "waiting", now)
+  _ = File.write?(Path[folder, "ready"].to_s, "ready a1\n")
+  update = SystemUpdate.new(folder, fake.software)
+  update.tick(0, now)
+  assert update.holding && fake.starts == 0
+end
+
+test "a stalled install gives the computer back and says so" do
+  folder = make_temp_dir("system_update_stalled")
+  defer FileUtils.rm_rf(folder)
+  fake = FakeSoftware.new
+  update = SystemUpdate.new(folder, fake.software)
+  now = 1000000_i64
+  say(folder, "a1", "installing", now)
+  update.tick(0, now)
+  assert update.holding && fake.starts == 0
+  update.tick(0, now + SYSTEM_INSTALL_SECONDS)
+  assert !update.holding && fake.starts == 1
+  assert update.note.includes?("has not finished")
+end
+
+test "the new version is confirmed, or reported failed once it has had time" do
+  folder = make_temp_dir("system_update_check")
+  defer FileUtils.rm_rf(folder)
+  fake = FakeSoftware.new
+  update = SystemUpdate.new(folder, fake.software)
+  now = 1000000_i64
+  say(folder, "a1", "check", now)
+  update.tick(0, now)
+  assert answer(folder) == "ok a1" && !update.holding
+
+  fake.confirms = false
+  say(folder, "a2", "check", now)
+  update.tick(0, now)
+  assert update.holding && answer(folder) == "ok a1"
+  update.tick(0, now + SYSTEM_CHECK_SECONDS)
+  assert answer(folder) == "failed a2" && fake.stops == 1
+  assert update.holding
+
+  say(folder, "a2", "failed", now, "docker 2.0.0 failed")
+  update.tick(0, now + SYSTEM_CHECK_SECONDS + 10_i64)
+  assert !update.holding && update.note == "docker 2.0.0 failed"
+  # Stopped for the rollback, so started again.
+  assert fake.starts == 1
+end
+
+test "an updater that has gone quiet is reported" do
+  folder = make_temp_dir("system_update_stale")
+  defer FileUtils.rm_rf(folder)
+  fake = FakeSoftware.new
+  update = SystemUpdate.new(folder, fake.software)
+  now = 1000000_i64
+  say(folder, "a1", "waiting", now)
+  update.tick(0, now + 172801_i64)
+  assert !update.holding && answer(folder) == ""
+  assert update.note.includes?("two days")
+end
+
+test "only a running container without our lease is the donor's" do
+  ours = "[{\"id\":\"gr-1\",\"status\":{\"state\":\"running\"},\"configuration\":{\"labels\":{\"good-runner.lease\":\"l1\"}}},{\"id\":\"db\",\"status\":{\"state\":\"stopped\"},\"configuration\":{\"labels\":{}}}]"
+  assert !donor_apple_containers?(ours)
+  assert donor_apple_containers?("[{\"id\":\"db\",\"status\":{\"state\":\"running\"},\"configuration\":{\"labels\":{}}}]")
+  assert donor_apple_containers?("not json")
+  assert !donor_docker_containers?("abc123 l1\n")
+  assert donor_docker_containers?("abc123 l1\ndef456 \n")
+end
+
+test "holding jobs back for an update is what the menu says" do
+  now = 1000000_i64
+  updating = summarise(true, false, SyncStatus.new(now, 0, system_note: "Updating Docker.", updating: true, driver_error: "docker is not running"), now)
+  assert updating.headline == "Updating this computer" && updating.detail == "Updating Docker."
+  failed = summarise(true, false, SyncStatus.new(now, 0, system_note: "docker 2.0.0 failed"), now)
+  assert failed.headline == "Ready for jobs" && failed.detail == "docker 2.0.0 failed"
+end
+
+# Answers for each command from its arguments, and records what was run.
+class FakeCommands
+  getter calls : Array(String)
+  property status : String
+  property listing : String?
+  # What `sc.exe query docker` says; nil when it fails.
+  property service : String?
+
+  def initialize
+    @calls = [] of String
+    @status = "apiserver is running"
+    @listing = "[]"
+    @service = nil
+  end
+
+  def runner : CommandRunner
+    ->(program : String, args : Array(String), seconds : Int32) { ran(program, args) }
+  end
+
+  private def ran(program : String, args : Array(String)) : CommandResult?
+    @calls << "#{program} #{args.join(" ")}"
+    return CommandResult.new(true, "container CLI version 1.8.0") if args == ["--version"]
+    return CommandResult.new(true, @status) if args == ["system", "status"]
+    return CommandResult.new(true, "") if args == ["system", "stop"]
+    said = args == ["query", "docker"] ? @service : @listing
+    said.nil? ? nil : CommandResult.new(true, said)
+  end
+end
+
+private def calls_only(commands : FakeCommands, program : String) : Bool
+  commands.calls.all? { |call| call.starts_with?("#{program} ") }
+end
+
+test "Apple's container is asked about through the managed copy, and doubt means busy" do
+  folder = make_temp_dir("system_update_apple")
+  defer FileUtils.rm_rf(folder)
+  managed = Path[folder, "managed"].to_s
+  other = Path[folder, "other"].to_s
+  _ = File.write?(managed, "")
+  _ = File.write?(other, "")
+  commands = FakeCommands.new
+  software = container_software(commands.runner, managed, [other])
+  assert !software.busy.call
+  commands.listing = "[{\"id\":\"db\",\"status\":{},\"configuration\":{\"labels\":{}}}]"
+  assert software.busy.call
+  commands.listing = nil
+  assert software.busy.call
+  commands.status = "something new"
+  assert software.busy.call
+  commands.status = "apiserver is not running and not registered with launchd"
+  assert !software.busy.call
+  assert software.stop.call
+  commands.status = "apiserver is running"
+  assert software.stop.call
+  assert commands.calls.includes?("#{managed} system stop")
+  assert calls_only(commands, managed)
+end
+
+test "Docker is asked about on the local engine, and doubt means busy" do
+  commands = FakeCommands.new
+  software = docker_software(commands.runner, "programs", "windows")
+  docker = Path[["programs", "docker", "docker.exe"]].to_s
+  commands.listing = ""
+  assert !software.busy.call
+  assert commands.calls[0].starts_with?("#{docker} -H npipe:////./pipe/docker_engine ps ")
+  # Neither the engine nor the service answers.
+  commands.listing = nil
+  assert software.busy.call
+  commands.service = "STATE : 4  RUNNING"
+  assert software.busy.call
+  commands.service = "STATE : 1  STOPPED"
+  assert !software.busy.call
+end
+
+test "a slow container start does not hold the agent, and a stop ends it" do
+  {% unless flag?(:win32) %}
+    folder = make_temp_dir("system_update_start")
+    defer FileUtils.rm_rf(folder)
+    cli = Path[folder, "container"].to_s
+    _ = File.write?(cli, "#!/bin/sh\nexec /bin/sleep 30\n")
+    File.chmod(cli, 0o755)
+    commands = FakeCommands.new
+    commands.status = "apiserver is not running"
+    software = container_software(commands.runner, cli, [] of String, 100)
+    started = Time.utc.to_unix
+    assert !software.start.call
+    assert software.stop.call
+    assert Time.utc.to_unix - started < 10
+  {% end %}
+end

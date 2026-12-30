@@ -8,12 +8,13 @@ import std/env::{ENV}
 import std/file::{File}
 import std/http::{HTTP, Request, Response, Server}
 import std/path::{Path}
+import std/process::{Process}
 import std/socket::{IyiSocket}
 import agent/components::{Pin}
 import agent/lock::{AgentLockError, acquire_agent_lock}
 import agent/stub::{make_temp_dir}
 import agent/update::{RELEASE_BASE, ReleaseError, update_signed_bytes}
-import agent/updater::{Component, Updater, UpdaterLayout, UpdaterStatus, admin_only, answer_updater, install_updater, read_updater_config, read_updater_status, run_updater, save_url, sddl_problem, try_updater, uninstall_updater, unsafe_path, unsafe_windows_listing}
+import agent/updater::{Component, Updater, UpdaterLayout, UpdaterStatus, admin_only, answer_updater, install_updater, layout_problem, read_updater_config, read_updater_status, run_updater, save_url, sddl_problem, try_updater, uninstall_updater, unsafe_path, unsafe_windows_listing}
 import wire/sync::{UpdateInfo}
 
 SEED = "0123456789abcdef0123456789abcdef"
@@ -332,6 +333,26 @@ test "only folders an ordinary Windows account cannot change pass" do
   assert sddl_problem("O:BAG:SYD:(D;;FA;;;BU)(A;;0x1200a9;;;BU)", 0x500D0156_i64).nil?
   assert unsafe_windows_listing("REPARSE #{path}", [path]) != nil
   assert unsafe_windows_listing("", [path]) != nil
+
+  # Every file in the updater's folder counts, not only the folders.
+  program = "#{path}\\good-runner.exe"
+  ready = "#{path}\\ready"
+  mine = "S-1-5-21-1-2-3-1001"
+  safe = "O:BAG:SYD:(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
+  # What `icacls /grant donor:(R,W)` leaves on `ready`.
+  answer = "O:BAG:SYD:(A;;FA;;;SY)(A;;0x12019f;;;#{mine})"
+  folders = "#{path}|#{safe}\nC:\\|#{SYSTEM_DRIVE}\n"
+  assert unsafe_windows_listing("#{program}|#{safe}\n#{ready}|#{answer}\n#{folders}", [path, program], true, [ready]).nil?
+  [
+    "#{program}|#{answer}",
+    "#{path}\\stage\\releases.json|#{answer}",
+    "#{path}\\config.json|O:#{mine}G:SYD:(A;;FA;;;SY)",
+    "#{ready}|O:BAG:SYD:(A;;FA;;;#{mine})",
+    "REPARSE #{path}\\stage",
+    "#{path}|O:BAG:SYD:(A;;FA;;;SY)(A;OIIO;GW;;;BU)",
+  ].each do |line|
+    assert unsafe_windows_listing("#{line}\n#{folders}", [path, program], true, [ready]) != nil, line
+  end
 end
 
 {% if flag?(:win32) %}
@@ -344,6 +365,27 @@ end
 {% end %}
 
 {% unless flag?(:win32) %}
+  test "a file in the updater's folders that others can write is refused, all but ready" do
+    top = make_temp_dir("updater-files")
+    folder = "#{top}/support/updater"
+    Dir.mkdir_p("#{folder}/stage")
+    [top, "#{top}/support", folder, "#{folder}/stage"].each { |each| File.chmod(each, 0o755) }
+    ["ready", "selected", "stage/releases.json", "good-runner-1.1.0"].each do |name|
+      File.write("#{folder}/#{name}", "")
+      File.chmod("#{folder}/#{name}", 0o644)
+    end
+    layout = UpdaterLayout.new(folder, "#{top}/support/installed", "")
+    me = File.info(top).owner_id
+    # The donor writes the contents of this one.
+    File.chmod("#{folder}/ready", 0o666)
+    assert layout_problem(layout, me, top).nil?
+    ["selected", "stage/releases.json", "good-runner-1.1.0"].each do |name|
+      File.chmod("#{folder}/#{name}", 0o664)
+      assert layout_problem(layout, me, top) != nil, name
+      File.chmod("#{folder}/#{name}", 0o644)
+    end
+  end
+
   test "a folder another account can change, or a link, is refused" do
     top = make_temp_dir("updater-paths")
     folder = "#{top}/support/updater"
@@ -360,6 +402,32 @@ end
     File.chmod("#{top}/support", 0o755)
     File.symlink(folder, "#{top}/linked")
     assert unsafe_path("#{top}/linked", me, top) != nil
+  end
+{% end %}
+
+{% if flag?(:darwin) %}
+  private def add_acl(path : String, entry : String) : Nil
+    Process.run("/bin/chmod", ["+a", entry, path])
+  end
+
+  test "an access list that lets another account change something is refused" do
+    top = make_temp_dir("updater-access")
+    folder = "#{top}/support"
+    Dir.mkdir_p(folder)
+    File.chmod(top, 0o755)
+    File.chmod(folder, 0o755)
+    File.write("#{folder}/program", "")
+    File.chmod("#{folder}/program", 0o755)
+    me = File.info(top).owner_id
+    add_acl(folder, "everyone deny delete")
+    add_acl(folder, "everyone allow list,search")
+    assert unsafe_path("#{folder}/program", me, top).nil?
+    # On the file itself, then on a folder above it.
+    add_acl("#{folder}/program", "everyone allow write")
+    assert unsafe_path("#{folder}/program", me, top) != nil
+    Process.run("/bin/chmod", ["-N", "#{folder}/program"])
+    add_acl(folder, "everyone allow add_file,delete_child")
+    assert unsafe_path("#{folder}/program", me, top) != nil
   end
 {% end %}
 

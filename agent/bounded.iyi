@@ -1,0 +1,29 @@
+# A child process that cannot hold its caller: past its deadline it is killed.
+module agent/bounded
+
+import std/process::{Process, ProcessError, ProcessResult}
+
+# Runs *program*, ending it once *seconds* pass, which answers `Cancelled`.
+# With *capture* false it writes to this program's own streams.
+pub def run_within(program : String, args : Array(String), seconds : Int32, env : Hash(String, String)? = nil, capture : Bool = true) : ProcessResult | ProcessError | Cancelled
+  done = Channel(ProcessResult | ProcessError | Cancelled).new(1)
+  ended = Cancelled.new.as(ProcessResult | ProcessError | Cancelled)
+  group do |g|
+    g.spawn { done.send(Process.run(program, args, env: env, capture: capture)) }
+    select
+    when result = done.receive
+      ended = result if result.is_a?(ProcessResult) || result.is_a?(ProcessError)
+    when timeout(seconds * 1000)
+      # Cancelling ends the child; the group waits for it to be gone.
+      g.cancel_children
+    end
+  end
+  ended
+end
+
+# How *program* ended and what it said. Nil when it did not start or was ended
+# at the deadline, so the caller knows nothing and must not guess.
+pub def run_bounded(program : String, args : Array(String), seconds : Int32, env : Hash(String, String)? = nil) : ProcessResult?
+  result = run_within(program, args, seconds, env)
+  result.is_a?(ProcessResult) ? result : nil
+end
