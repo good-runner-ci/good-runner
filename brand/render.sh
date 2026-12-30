@@ -18,10 +18,12 @@ render app-icon 1024
 rsvg-convert -w 36 -h 36 tray.svg -o tray-mac.png
 rsvg-convert -w 64 tray-windows.svg | magick - -define icon:auto-resize=64,48,40,32,24,20,16 tray.ico
 
-# What the site serves: the pictures its links unfurl with, and its icons.
+# What the site serves: the wordmark in its header, the pictures its links unfurl with, and the "gr" browsers show for it.
 site=../coordinator/public
+sed -e 's/ xmlns="[^"]*"//' -e 's/#1d6b38/currentColor/' wordmark-light.svg > ../coordinator/views/_wordmark.eiy
 for side in donors maintainers; do
   rsvg-convert -w 1200 "share-$side.svg" | magick - -dither None -colors 32 "PNG8:$site/img/share-$side.png"
 done
-rsvg-convert -w 180 avatar.svg -o "$site/apple-touch-icon.png"
-rsvg-convert -w 48 "$site/favicon.svg" | magick - -define icon:auto-resize=48,32,16 "$site/favicon.ico"
+rsvg-convert -w 180 touch-icon.svg -o "$site/apple-touch-icon.png"
+cp tray-windows.svg "$site/favicon.svg"
+rsvg-convert -w 48 tray-windows.svg | magick - -define icon:auto-resize=48,32,16 "$site/favicon.ico"
