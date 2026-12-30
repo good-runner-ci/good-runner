@@ -154,6 +154,21 @@ pub class FirecrackerSandbox
     @dial_diagnostic_count = 0
     @dial_success_reported = false
   end
+
+  # The disk the jail was on has gone, so the jail cannot be inspected: ends the
+  # VM by the process started here (the jailer becomes Firecracker) and removes
+  # its network namespace.
+  def abandon : Nil | SandboxError
+    return nil if @destroyed
+    @child.kill
+    _ = @child.wait
+    if File.exists?("/run/netns/#{@id}")
+      failed = command("ip", ["netns", "delete", @id])
+      return failed if failed
+    end
+    @destroyed = true
+    nil
+  end
 end
 
 impl Sandbox for FirecrackerSandbox
@@ -214,6 +229,10 @@ pub struct FirecrackerDriver
     @kvm_path : String = "/dev/kvm",
     @console_output : Bool = false,
   )
+  end
+
+  def jail_base : String
+    @jail_base
   end
 
   def record_dir : String
