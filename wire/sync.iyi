@@ -5,6 +5,69 @@ import std/json::{JSON, serializable}
 import wire/lease::{Lease, LeaseState}
 
 pub PROTO_VERSION = 1
+# The most leases one sync may ask to have described.
+pub DESCRIBE_MAX = 20
+
+# When a machine may take jobs: bit h of mask is hour h in zone.
+pub struct Hours
+  getter mask : Int32
+  getter zone : String
+
+  def initialize(@mask : Int32, @zone : String)
+  end
+
+  derive serializable
+end
+
+# The same hours with the zone's current offset from UTC, so that a computer
+# without a time zone database can tell its local hour.
+pub struct ZoneHours
+  getter mask : Int32
+  getter zone : String
+  getter offset_minutes : Int32
+
+  def initialize(@mask : Int32, @zone : String, @offset_minutes : Int32)
+  end
+
+  derive serializable
+end
+
+# What the coordinator holds about the machine that is asking.
+pub struct MachineInfo
+  # cpus and memory_mb are what each job gets.
+  getter cpus : Int32
+  getter memory_mb : Int32
+  # "", "paused", "no_shows" or "draining".
+  getter hold : String
+  getter host_accepted : Bool
+  @[JSON::Field(emit_null: false)]
+  getter hours : ZoneHours? = nil
+
+  def initialize(
+    @cpus : Int32,
+    @memory_mb : Int32,
+    @hold : String,
+    @host_accepted : Bool,
+    @hours : ZoneHours? = nil,
+  )
+  end
+
+  derive serializable
+end
+
+# The names of one lease the machine asked about. id is the lease id.
+pub struct JobInfo
+  getter id : String
+  getter name : String
+  getter run_id : Int64
+  @[JSON::Field(emit_null: false)]
+  getter conclusion : String? = nil
+
+  def initialize(@id : String, @name : String, @run_id : Int64, @conclusion : String? = nil)
+  end
+
+  derive serializable
+end
 
 pub struct Offer
   getter os : String
@@ -47,6 +110,12 @@ pub struct SyncRequest
   getter leases : Array(LeaseReport)
   @[JSON::Field(emit_null: false)]
   getter driver_error : String? = nil
+  # Hours the donor set on this computer, not yet seen by the coordinator.
+  @[JSON::Field(emit_null: false)]
+  getter hours : Hours? = nil
+  # Lease ids to name, at most DESCRIBE_MAX.
+  @[JSON::Field(emit_null: false)]
+  getter describe : Array(String)? = nil
 
   def initialize(
     @agent_version : String,
@@ -56,6 +125,8 @@ pub struct SyncRequest
     @leases : Array(LeaseReport),
     @proto : Int32 = PROTO_VERSION,
     @driver_error : String? = nil,
+    @hours : Hours? = nil,
+    @describe : Array(String)? = nil,
   )
   end
 
@@ -90,6 +161,11 @@ pub struct SyncResponse
   # coordinator that leaves it to the agent's own --slots.
   @[JSON::Field(emit_null: false)]
   getter slots : Int32? = nil
+  @[JSON::Field(emit_null: false)]
+  getter machine : MachineInfo? = nil
+  # Answers to the request's describe.
+  @[JSON::Field(emit_null: false)]
+  getter jobs : Array(JobInfo)? = nil
 
   def initialize(
     @retry_ms : Int32,
@@ -98,6 +174,8 @@ pub struct SyncResponse
     @stop : Array(String),
     @update : UpdateInfo? = nil,
     @slots : Int32? = nil,
+    @machine : MachineInfo? = nil,
+    @jobs : Array(JobInfo)? = nil,
   )
   end
 

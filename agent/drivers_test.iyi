@@ -131,3 +131,23 @@ test "reap_all removes non-live sandbox markers across drivers and validates ima
 
   FileUtils.rm_rf(tmp)
 end
+
+test "the donor's choice turns the host driver on and off, and its leftovers are always reaped" do
+  tmp = make_temp_dir("drv_consent")
+  defer FileUtils.rm_rf(tmp)
+  dir = Path[tmp, "host"].to_s
+  host_drv = FakeDriver.new(dir, "host", ["macos-arm64"])
+  reg = DriverRegistry.new
+  reg.register_with_policy(host_drv, allow_bare_metal: false)
+  assert reg.probe_offers.empty?
+
+  reg.set_bare_metal(true)
+  assert reg.probe_offers.size == 1
+  reg.set_bare_metal(false)
+  assert reg.probe_offers.empty?
+
+  _ = File.write?(Path[dir, "left.sandbox"].to_s, "host:left\n")
+  failures = {} of String => String
+  assert reg.reap_available([] of String, failures) == 1
+  assert host_drv.reaped_ids == ["left"]
+end

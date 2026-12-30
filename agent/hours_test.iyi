@@ -1,0 +1,29 @@
+module agent/hours_test
+
+import std/file_utils::{FileUtils}
+import agent/hours::{NIGHTS_MASK, hours_allow, read_hours_request, write_hours_request}
+import agent/stub::{make_temp_dir}
+import wire/sync::{ZoneHours}
+
+test "hours are judged in the schedule's zone" do
+  nights = ZoneHours.new(NIGHTS_MASK, "America/Denver", -360)
+  # 00:30 UTC is 18:30 in the zone, 01:00 UTC is 19:00, 13:00 UTC is 07:00.
+  assert !hours_allow(nights, 88200_i64)
+  assert hours_allow(nights, 90000_i64)
+  assert !hours_allow(nights, 133200_i64)
+end
+
+test "a requested change reads back" do
+  tmp = make_temp_dir("hours")
+  defer FileUtils.rm_rf(tmp)
+  assert read_hours_request(tmp).nil?
+  _ = write_hours_request(tmp, ZoneHours.new(NIGHTS_MASK, "Europe/Paris", 60))
+  back = read_hours_request(tmp)
+  if back.nil?
+    assert false
+  else
+    assert back.mask == NIGHTS_MASK
+    assert back.zone == "Europe/Paris"
+    assert back.offset_minutes == 60
+  end
+end

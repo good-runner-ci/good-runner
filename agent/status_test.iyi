@@ -4,7 +4,8 @@ import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
 import agent/policy::{policy_allows_jobs}
-import agent/status::{SyncStatus, paused?, read_sync_status, set_paused, summarise, write_sync_status}
+import agent/status::{ConnectInfo, SyncStatus, paused?, read_connect_info, read_sync_status, set_paused, summarise, write_connect_info, write_sync_status}
+import wire/sync::{Offer, ZoneHours}
 import agent/stub::{make_temp_dir}
 
 test "the status a person reads follows connection, pause, staleness and jobs" do
@@ -21,6 +22,26 @@ test "the status a person reads follows connection, pause, staleness and jobs" d
   sandbox = summarise(true, false, SyncStatus.new(now, 0, "", "applecontainer: unavailable"), now)
   assert sandbox.headline == "Sandbox unavailable"
   assert sandbox.detail == "applecontainer: unavailable"
+end
+
+test "the headline follows one order: pauses, then trouble, then jobs, then hours" do
+  now = 1000000_i64
+  hours = ZoneHours.new(0, "UTC", 0)
+  all = ->(jobs : Int32, hold : String, error : String, driver_error : String) {
+    summarise(true, false, SyncStatus.new(now, jobs, error, driver_error, hold: hold, hours: hours), now)
+  }
+  everything = SyncStatus.new(now, 1, "timeout", "no sandbox", hold: "paused", hours: hours)
+  assert summarise(true, true, everything, now).headline == "Paused"
+  assert all.call(1, "paused", "timeout", "no sandbox").headline == "Paused on the website"
+  assert all.call(1, "paused", "", "").detail == "Running 1 job, then stopping."
+  assert all.call(0, "no_shows", "", "").detail.starts_with?("It was offered three jobs")
+  assert all.call(1, "", "timeout", "no sandbox").headline == "Can't reach Good Runner"
+  assert all.call(1, "", "", "no sandbox").headline == "Sandbox unavailable"
+  assert all.call(0, "", "", "applecontainer: apple container not running: status: stopped").detail == "Apple container isn't running. Retrying."
+  assert all.call(1, "", "", "").headline == "Running 1 job"
+  assert all.call(0, "", "", "").headline == "Outside your hours"
+  open = SyncStatus.new(now, 0, hours: ZoneHours.new(16777215, "UTC", 0))
+  assert summarise(true, false, open, now).headline == "Ready for jobs"
 end
 
 test "a failed update is shown in place of the reassurance, whatever the jobs are doing" do
@@ -62,5 +83,58 @@ test "a written status reads back, and a missing one reads as none" do
     assert back.error == "no route"
     assert back.driver_error == "sandbox unavailable"
     assert back.update_error == "update to 0.2.0 failed"
+  end
+end
+
+test "an old status.json still reads, with the newer fields empty" do
+  tmp = make_temp_dir("status-old")
+  defer FileUtils.rm_rf(tmp)
+  _ = File.write?(Path[tmp, "status.json"].to_s, %({"at":42,"jobs":1,"error":"","driver_error":"","update_error":""}))
+  back = read_sync_status(tmp)
+  if back.nil?
+    assert false
+  else
+    assert back.jobs == 1
+    assert back.trouble_since.nil?
+    assert back.offers.size == 0
+    assert back.hold == ""
+    assert back.hours.nil?
+    assert back.waiting_version == ""
+  end
+end
+
+test "the fields for the window and the connect file read back" do
+  tmp = make_temp_dir("status-new")
+  defer FileUtils.rm_rf(tmp)
+  write_sync_status(tmp, SyncStatus.new(42_i64, 0, trouble_since: 40_i64, offers: [Offer.new("linux", "arm64", "vm", "applecontainer")], slots: 2, cpus: 4, memory_mb: 8192, hold: "no_shows", host_accepted: true, hours: ZoneHours.new(16253055, "America/Denver", -360), waiting_version: "0.2.0"))
+  back = read_sync_status(tmp)
+  if back.nil?
+    assert false
+  else
+    assert back.trouble_since == 40_i64
+    assert back.offers[0].driver == "applecontainer"
+    assert back.offers[0].image.nil?
+    assert back.slots == 2
+    assert back.cpus == 4
+    assert back.memory_mb == 8192
+    assert back.hold == "no_shows"
+    assert back.host_accepted
+    assert back.waiting_version == "0.2.0"
+    if hours = back.hours
+      assert hours.mask == 16253055
+      assert hours.offset_minutes == -360
+    else
+      assert false
+    end
+  end
+
+  assert read_connect_info(tmp).nil?
+  _ = write_connect_info(tmp, ConnectInfo.new("HTPC3N8V", "a30d 71ce", "https://goodrunner.dev/connect", 900_i64))
+  info = read_connect_info(tmp)
+  if info.nil?
+    assert false
+  else
+    assert info.code == "HTPC3N8V"
+    assert info.expires_at == 900_i64
   end
 end

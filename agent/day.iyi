@@ -1,0 +1,312 @@
+# One day as the window draws it, in this computer's own time: when it may take
+# jobs, where each job sits, and the words beside them. Nothing here draws.
+module agent/day
+
+import std/env::{ENV}
+import std/file::{File}
+import std/indexable
+import std/math::{Math}
+# Character classes and String#index live here.
+import std/text
+import std/time::{Location}
+import agent/hours::{ALL_DAY_MASK}
+import agent/joblog::{Job}
+import wire/sync::{ZoneHours}
+
+pub DAY_MINUTES =      1440
+DAY_SECONDS = 86400_i64
+# Hour labels this close to the current time would run into it.
+TICK_CLEAR = 1.7
+pub LIST_ROWS  =   5
+
+pub enum JobState
+  Running
+  Passed
+  Failed
+  Stopped
+  # It ended, and nobody has said how yet.
+  Ended
+end
+
+# One unbroken stretch of the day, in minutes after midnight. *from* is 0 to
+# 1439 and *to* is 1 to 1440; a *to* at or before *from* is on the next day.
+pub struct Stretch
+  getter from : Int32
+  getter to : Int32
+
+  def initialize(@from : Int32, @to : Int32)
+  end
+
+  pub def ==(other : Stretch) : Bool
+    @from == other.from && @to == other.to
+  end
+
+  pub def overnight? : Bool
+    @to <= @from
+  end
+
+  pub def all_day? : Bool
+    @from == 0 && @to == DAY_MINUTES
+  end
+
+  # The same stretch in whole hours: shorter if it must be, and never under one.
+  pub def whole : Stretch
+    return self if @from % 60 == 0 && @to % 60 == 0
+    first = (@from + 59) // 60
+    length = (overnight? ? @to + DAY_MINUTES : @to) // 60 - first
+    length = 1 if length < 1
+    from = first % 24 * 60
+    Stretch.new(from, (from + length * 60 - 1) % DAY_MINUTES + 1)
+  end
+
+  # One end moved to *hour*, stopping an hour short of the other end.
+  pub def moved(start : Bool, hour : Int32) : Stretch
+    kept = whole
+    from = kept.from // 60
+    to = kept.to // 60
+    if start
+      from = kept.overnight? ? hour.clamp(to + 1, 23) : hour.clamp(0, to - 1)
+    else
+      to = kept.overnight? ? hour.clamp(1, from - 1) : hour.clamp(from + 1, 24)
+    end
+    Stretch.new(from * 60, to * 60)
+  end
+
+  # The hours it covers, bit h for hour h. Whole hours only.
+  pub def mask : Int32
+    bits = 0
+    hour = @from // 60
+    left = overnight? ? (@to + DAY_MINUTES - @from) // 60 : (@to - @from) // 60
+    left.times do
+      bits |= 1 << (hour % 24)
+      hour += 1
+    end
+    bits
+  end
+
+  # What it covers between one midnight and the next.
+  pub def pieces : Array(Stretch)
+    return [self] unless overnight?
+    [Stretch.new(0, @to), Stretch.new(@from, DAY_MINUTES)]
+  end
+
+  pub def words : String
+    "#{clock(@from)} to #{clock(@to)}"
+  end
+end
+
+pub struct Block
+  getter job : Job
+  getter state : JobState
+  # Minutes after midnight, cut to today.
+  getter from : Float64
+  getter to : Float64
+  # Jobs that overlap each take one of *lanes*.
+  getter lane : Int32
+  getter lanes : Int32
+
+  def initialize(@job : Job, @state : JobState, @from : Float64, @to : Float64, @lane : Int32 = 0, @lanes : Int32 = 1)
+  end
+end
+
+# 24:00 is only ever the end of the day.
+pub def clock(minutes : Int32) : String
+  "#{(minutes // 60).to_s.rjust(2, '0')}:#{(minutes % 60).to_s.rjust(2, '0')}"
+end
+
+pub def offset_minutes(zone : Location, now : Int64) : Int32
+  zone.lookup(now).offset // 60
+end
+
+# When *at* falls, in minutes after the midnight that began the day of *now*.
+pub def minute_of_day(at : Int64, now : Int64, zone : Location) : Float64
+  local_now = now + zone.lookup(now).offset
+  midnight = local_now - local_now % DAY_SECONDS
+  (at + zone.lookup(at).offset - midnight).to_f64 / 60.0
+end
+
+# The stretches *hours* allows, in this computer's time, earliest first.
+pub def stretches(hours : ZoneHours, local_offset : Int32) : Array(Stretch)
+  found = [] of Stretch
+  mask = hours.mask & ALL_DAY_MASK
+  return found if mask == 0
+  return [Stretch.new(0, DAY_MINUTES)] if mask == ALL_DAY_MASK
+  shift = local_offset - hours.offset_minutes
+  24.times do |hour|
+    next if mask & (1 << hour) == 0 || mask & (1 << ((hour + 23) % 24)) != 0
+    length = 0
+    while mask & (1 << ((hour + length) % 24)) != 0
+      length += 1
+    end
+    from = (hour * 60 + shift + 2 * DAY_MINUTES) % DAY_MINUTES
+    to = (from + length * 60 - 1) % DAY_MINUTES + 1
+    found << Stretch.new(from, to)
+  end
+  found.sorted_by { |stretch| stretch.from }
+end
+
+# Local minutes after midnight when jobs may start again; nil if they never may.
+pub def opens_at(hours : ZoneHours, now : Int64, local_offset : Int32) : Int32?
+  there = (now + hours.offset_minutes.to_i64 * 60_i64) // 3600_i64
+  hour = (there % 24_i64).to_i32
+  (1..24).each do |ahead|
+    next_hour = (hour + ahead) % 24
+    next if hours.mask & (1 << next_hour) == 0
+    return (next_hour * 60 + local_offset - hours.offset_minutes + 2 * DAY_MINUTES) % DAY_MINUTES
+  end
+  nil
+end
+
+pub def hours_words(allowed : Array(Stretch)) : String
+  return "Takes no jobs at any hour." if allowed.empty?
+  return "Takes jobs all day." if allowed[0].all_day?
+  return "Takes jobs in #{allowed.size} stretches, every day." if allowed.size > 3
+  words = allowed.map { |stretch| stretch.words }
+  last = words.pop
+  "Takes jobs #{words.empty? ? last : "#{words.join(", ")} and #{last}"}, every day."
+end
+
+pub def job_state(job : Job) : JobState
+  return JobState::Running if job.ended.nil?
+  case job.result
+  when "success"                                  then JobState::Passed
+  when "failure", "timed_out", "startup_failure"  then JobState::Failed
+  when "cancelled", "skipped", "stale", "neutral" then JobState::Stopped
+  else
+    job.end_reason == "completed" ? JobState::Ended : JobState::Stopped
+  end
+end
+
+pub def state_word(state : JobState) : String
+  case state
+  in JobState::Running then "Running"
+  in JobState::Passed  then "Passed"
+  in JobState::Failed  then "Failed"
+  in JobState::Stopped then "Stopped"
+  in JobState::Ended   then "Ended"
+  end
+end
+
+# Today's jobs, newest first. A sandbox no job ever reached is not one.
+pub def todays_jobs(jobs : Array(Job), now : Int64, zone : Location) : Array(Block)
+  blocks = [] of Block
+  jobs.each do |job|
+    next if job.end_reason == "no_job"
+    from = minute_of_day(job.started, now, zone)
+    to = minute_of_day(job.ended || now, now, zone)
+    next if to <= 0.0 || from >= DAY_MINUTES.to_f64
+    blocks << Block.new(job, job_state(job), Math.max(from, 0.0), Math.min(Math.max(to, from), DAY_MINUTES.to_f64))
+  end
+  # A running job's end is now, which another may have reached this very minute.
+  in_lanes(blocks).sorted_by { |block| -(block.to + (block.state.running? ? 1.0 : 0.0) + block.from / 10000.0) }
+end
+
+# Jobs that ran side by side split the height; a job alone keeps all of it.
+def in_lanes(blocks : Array(Block)) : Array(Block)
+  placed = [] of Block
+  group = [] of Block
+  ends = [] of Float64
+  latest = 0.0
+  blocks.sorted_by { |block| block.from }.each do |block|
+    if block.from >= latest
+      group.each { |b| placed << Block.new(b.job, b.state, b.from, b.to, b.lane, ends.size) }
+      group.clear
+      ends.clear
+    end
+    lane = ends.index { |ended| ended <= block.from } || ends.size
+    lane == ends.size ? (ends << block.to) : (ends[lane] = block.to)
+    group << Block.new(block.job, block.state, block.from, block.to, lane)
+    latest = Math.max(latest, block.to)
+  end
+  group.each { |b| placed << Block.new(b.job, b.state, b.from, b.to, b.lane, ends.size) }
+  placed
+end
+
+# The rows the list has room for, with the selected job always among them.
+pub def listed(blocks : Array(Block), selected : String?) : Array(Block)
+  return blocks if blocks.size <= LIST_ROWS
+  shown = blocks[0, LIST_ROWS]
+  chosen = blocks.find { |block| block.job.id == selected }
+  return shown if chosen.nil? || shown.any? { |block| block.job.id == selected }
+  shown[LIST_ROWS - 1] = chosen
+  shown
+end
+
+pub def length_words(job : Job, now : Int64) : String
+  minutes = Math.max((((job.ended || now) - job.started).to_f64 / 60.0).round.to_i32, 1)
+  minutes < 100 ? "#{minutes} min" : "#{minutes // 60}h #{(minutes % 60).to_s.rjust(2, '0')}m"
+end
+
+# The hours to label under the strip, clear of the current time's own label.
+pub def ticks(now_minute : Float64) : Array(Int32)
+  hours = [0, 3, 6, 9, 12, 15, 18, 21, 24]
+  hours.select { |hour| (hour.to_f64 - now_minute / 60.0).abs > TICK_CLEAR }
+end
+
+private def github_name?(text : String, extra : String) : Bool
+  return false if text.empty? || text == "." || text == ".."
+  text.each_char do |ch|
+    return false unless ch.ascii_letter? || ch.ascii_number? || extra.includes?(ch.to_s)
+  end
+  true
+end
+
+# A page on github.com and nowhere else: *repo* comes from strangers.
+pub def job_url(repo : String, run_id : Int64?) : String?
+  return nil if run_id.nil? || run_id <= 0
+  parts = repo.split('/')
+  return nil unless parts.size == 2 && github_name?(parts[0], "-") && github_name?(parts[1], "-_.")
+  "https://github.com/#{parts[0]}/#{parts[1]}/actions/runs/#{run_id}"
+end
+
+# Text from strangers on one line, with nothing a font would act on.
+pub def plain(text : String) : String
+  String.build do |line|
+    text.each_char do |ch|
+      code = ch.ord
+      steers = (code >= 0x200b && code <= 0x200f) || (code >= 0x2028 && code <= 0x202e) || (code >= 0x2060 && code <= 0x2069) || code == 0xfeff
+      next if steers
+      line << (code < 0x20 || (code >= 0x7f && code < 0xa0) ? ' ' : ch)
+    end
+  end
+end
+
+private def after(text : String, start : Int32) : String
+  text[start, text.size - start]
+end
+
+# "America/Denver" out of ".../zoneinfo/America/Denver"; nil when *path* is not in
+# the zone database.
+pub def zone_in(path : String) : String?
+  marker = "zoneinfo/"
+  at = path.index(marker)
+  return nil if at.nil?
+  name = after(path, at + marker.size)
+  ["posix/", "right/"].each { |prefix| name = after(name, prefix.size) if name.starts_with?(prefix) }
+  zone_name?(name) ? name : nil
+end
+
+pub def zone_name?(name : String) : Bool
+  return false if name.empty? || name.size > 64 || name.starts_with?("/") || name.includes?("..")
+  name.each_char do |ch|
+    return false unless ch.ascii_letter? || ch.ascii_number? || "/_+-".includes?(ch.to_s)
+  end
+  name == "UTC" || name.includes?("/")
+end
+
+# This computer's zone by name on macOS and Linux; nil when nothing says.
+pub def unix_zone_name : String?
+  # TZ also decides Location.local, so the name and the offset agree.
+  if set = ENV["TZ"]?
+    set = after(set, 1) if set.starts_with?(":")
+    return set if zone_name?(set)
+    return zone_in(set)
+  end
+  if File.exists?("/etc/localtime") && (found = zone_in(File.real_path("/etc/localtime")))
+    return found
+  end
+  text = File.read?("/etc/timezone")
+  return nil unless text.is_a?(String)
+  name = text.strip
+  zone_name?(name) ? name : nil
+end

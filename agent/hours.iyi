@@ -1,0 +1,102 @@
+# The hours a machine may take jobs, and the file the app uses to ask for new
+# ones. The coordinator holds the schedule; hours.request.json is a change on
+# its way there.
+module agent/hours
+
+import std/file::{File, IOError}
+import std/json::{Any, JSON}
+import std/path::{Path}
+import wire/sync::{ZoneHours}
+
+pub ALL_DAY_MASK = 16777215
+# 19:00 to 07:00, the website's preset.
+pub NIGHTS_MASK = 16253055
+
+# Whether the hour that *now* falls in, in the schedule's zone, is allowed.
+pub def hours_allow(hours : ZoneHours, now : Int64) : Bool
+  local = now + hours.offset_minutes.to_i64 * 60_i64
+  hour = (local // 3600_i64 % 24_i64).to_i32
+  hours.mask & (1 << hour) != 0
+end
+
+# Writes a whole file that only its owner can read, never a half of one.
+pub def write_private(path : String, text : String) : Nil | IOError
+  tmp = "#{path}.tmp"
+  wrote = File.write?(tmp, text)
+  return wrote if wrote.is_a?(IOError)
+  File.chmod(tmp, 0o600)
+  File.rename(tmp, path)
+  nil
+end
+
+# The parsed file, or nil when it is missing or is not JSON.
+pub def read_json_file(path : String) : Any?
+  return nil unless File.exists?(path)
+  raw = File.read?(path)
+  return nil unless raw.is_a?(String)
+  JSON.parse?(raw)
+end
+
+pub def parse_zone_hours(value : Any) : ZoneHours?
+  obj = value.as_h?
+  return nil if obj.nil?
+  mask = nil.as(Int64?)
+  if found = obj["mask"]?
+    mask = found.as_i64?
+  end
+  zone = nil.as(String?)
+  if found = obj["zone"]?
+    zone = found.as_s?
+  end
+  offset = nil.as(Int64?)
+  if found = obj["offset_minutes"]?
+    offset = found.as_i64?
+  end
+  return nil if mask.nil? || zone.nil? || offset.nil?
+  ZoneHours.new(mask.to_i32, zone, offset.to_i32)
+end
+
+private def request_path(dir : String) : String
+  Path[dir, "hours.request.json"].to_s
+end
+
+pub def write_hours_request(dir : String, hours : ZoneHours) : Nil | IOError
+  write_private(request_path(dir), hours.to_json)
+end
+
+pub def read_hours_request(dir : String) : ZoneHours?
+  value = read_json_file(request_path(dir))
+  return nil if value.nil?
+  parse_zone_hours(value)
+end
+
+# The request as written, so that the one that was sent can be told from a
+# later one; nil when there is none or it cannot be understood.
+pub def hours_request_text(dir : String) : String?
+  path = request_path(dir)
+  return nil unless File.exists?(path)
+  raw = File.read?(path)
+  return nil unless raw.is_a?(String)
+  value = JSON.parse?(raw)
+  return nil if value.nil? || parse_zone_hours(value).nil?
+  raw
+end
+
+# Deletes the request if it still reads *sent*. It is taken aside and compared
+# again, so a change the app makes meanwhile is never deleted with it.
+pub def clear_hours_request(dir : String, sent : String) : Nil
+  return nil unless hours_request_text(dir) == sent
+  path = request_path(dir)
+  taken = "#{path}.sent"
+  File.rename(path, taken)
+  current = File.read?(taken)
+  unless current.is_a?(String) && current == sent
+    # Put it back, unless a newer one has arrived already.
+    unless File.exists?(path)
+      File.rename(taken, path)
+      return nil
+    end
+  end
+  File.delete(taken)
+  nil
+end

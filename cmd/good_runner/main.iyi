@@ -20,6 +20,7 @@ import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
 import agent/policy::{valid_policy}
 import agent/setup::{bare_metal_allowed?, connect_page, open_in_browser, write_bare_metal}
 import agent/state::{StateError, StateStore}
+import agent/status::{ConnectInfo, remove_connect_info, write_connect_info}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import agent/update::{RELEASE_BASE, ReleaseError, fetch_release_artifact, fetch_release_metadata, note_agent_start, release_public_key, stage_macos_bundle, verify_macos_bundle}
 import sandbox/applecontainer::{AppleContainerDriver}
@@ -127,11 +128,19 @@ private def show_connect_page(state_path : String, user_code : String, fingerpri
   puts "Open #{page} in a browser to connect this computer"
 end
 
+# Only a web address is handed to the system to open.
+private def open_sign_in_page(url : String) : Nil
+  return if (url.starts_with?("https://") || url.starts_with?("http://")) && open_in_browser(url)
+  puts "Open #{url} in a browser to connect this computer"
+end
+
 private def cmd_enrol(args : Array(String), guided : Bool = false) : Int32
   coordinator_url = ENV["GOOD_RUNNER_COORDINATOR_URL"]? || DEFAULT_COORDINATOR_URL
   state_path = ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
   machine_name = ""
   poll_ms = 2000
+  # The app shows the code itself, so only the sign-in page opens.
+  to_browser = false
 
   i = 1
   while i < args.size
@@ -153,6 +162,9 @@ private def cmd_enrol(args : Array(String), guided : Bool = false) : Int32
       end
       poll_ms = parsed
       i = i + 2
+    elsif guided && arg == "--browser"
+      to_browser = true
+      i = i + 1
     else
       print_err("unknown or incomplete flag #{arg.inspect}")
       return 2
@@ -180,13 +192,26 @@ private def cmd_enrol(args : Array(String), guided : Bool = false) : Int32
   end
 
   cfg = EnrolConfig.new(coordinator_url, resolved_name, poll_ms)
+  state_dir = Path[state_path].parent.to_s
+  # A code left by an earlier run would mislead the app.
+  remove_connect_info(state_dir) if guided
   res = enrol(store, cfg) do |prompt|
     grouped = fingerprint_groups(fp).join(" ")
     puts "Open: #{prompt.verify_url}"
     puts "User code: #{prompt.user_code}"
     puts "Key fingerprint: #{grouped}"
-    show_connect_page(state_path, prompt.user_code, grouped, prompt.verify_url) if guided
+    if guided
+      info = ConnectInfo.new(prompt.user_code, grouped, prompt.verify_url, prompt.expires_at)
+      written = write_connect_info(state_dir, info)
+      print_err("cannot write connect.json: #{written.message}") if written.is_a?(IOError)
+      if to_browser
+        open_sign_in_page(prompt.verify_url)
+      else
+        show_connect_page(state_path, prompt.user_code, grouped, prompt.verify_url)
+      end
+    end
   end
+  remove_connect_info(state_dir) if guided
 
   case res
   in EnrolError
@@ -273,8 +298,6 @@ private def cmd_run(args : Array(String)) : Int32
     print_err("state error: #{store.message}")
     return 1
   end
-  allow_bare_metal = true if bare_metal_allowed?(state_path)
-
   if !coordinator_url.empty? && store.coordinator_url != coordinator_url
     _ = store.set_enrolled(store.machine_id, coordinator_url, store.machine_name)
   end
@@ -287,8 +310,9 @@ private def cmd_run(args : Array(String)) : Int32
   donor_path = ENV["PATH"]? || ""
   add_bundled_tools_to_path(donor_path)
   refresh_windows_image
-  drivers = build_drivers(allow_bare_metal)
-  cfg = AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms)
+  # The agent reads the donor's recorded choice again on every sync.
+  drivers = build_drivers(allow_bare_metal || bare_metal_allowed?(state_path))
+  cfg = AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms, allow_bare_metal: allow_bare_metal)
   agent = RunnerAgent.new(store, drivers, cfg, HostEgress.new)
   stop_ch = Channel(Bool).new(1)
 
@@ -466,8 +490,12 @@ private def cmd_policy(args : Array(String)) : Int32
     end
   end
   policy = words.join(" ")
+  if policy.strip.starts_with?("run ")
+    print_err("hours are now one schedule: set them in the Good Runner app or on goodrunner.dev/machines")
+    return 2
+  end
   unless valid_policy(policy)
-    print_err("usage: good-runner policy <pause|drain|run [UTC_START_HOUR UTC_END_HOUR]> [--state PATH]")
+    print_err("usage: good-runner policy <pause|drain|run> [--state PATH]")
     return 2
   end
   dir = Path[state_path].parent
@@ -931,7 +959,7 @@ private def print_usage : Nil
   puts "macos: setup or verify"
   puts "linux-image: pull the guest for Firecracker jobs (Linux x64 or arm64)"
   puts "hyperv-image: pull the guest for Hyper-V Linux jobs (Windows)"
-  puts "policy: pause, drain, run, or run START END (UTC hours 0 through 23)"
+  puts "policy: pause, drain or run; hours are set in the app or on goodrunner.dev"
 end
 
 private def print_err(msg : String) : Nil

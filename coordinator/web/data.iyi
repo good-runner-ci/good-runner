@@ -674,8 +674,9 @@ pub class WebStore
 
   pub def set_hours(me : Account, id : String, mask : Int32, zone : String, now : Time) : Bool | DBError
     known = @store.db.query_one?("SELECT name FROM pg_timezone_names WHERE name = $1", zone, as: String)!
-    change_machine(me, id, "machine.hours", %({"mask":#{mask & ALL_HOURS}}), now,
-      "hours_mask = given.number, time_zone = given.word", mask & ALL_HOURS, known || "UTC")
+    kept = known || "UTC"
+    change_machine(me, id, "machine.hours", %({"mask":#{mask & ALL_HOURS},"zone":#{JSON.to_json(kept)}}), now,
+      "hours_mask = given.number, time_zone = given.word", mask & ALL_HOURS, kept)
   end
 
   pub def set_bare_metal(me : Account, id : String, on : Bool, now : Time) : Bool | DBError

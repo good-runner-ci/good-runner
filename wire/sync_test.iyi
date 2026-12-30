@@ -1,7 +1,7 @@
 module wire/sync_test
 
 import wire/lease::{Lease, LeaseState, Limits}
-import wire/sync::{LeaseReport, Offer, PROTO_VERSION, SyncRequest, SyncResponse, UpdateInfo}
+import wire/sync::{Hours, JobInfo, LeaseReport, MachineInfo, Offer, PROTO_VERSION, SyncRequest, SyncResponse, UpdateInfo, ZoneHours}
 
 test "round-trips sync request and response payloads" do
   req = SyncRequest.new(
@@ -40,4 +40,46 @@ test "round-trips sync request and response payloads" do
 
   no_update = SyncResponse.from_json(%({"retry_ms":1000,"observed_ip":"198.51.100.1","start":[],"stop":[],"unknown_server_hint":123}))
   assert no_update.update.nil?
+end
+
+test "hours, machine and job names round-trip, and bodies without them still parse" do
+  req = SyncRequest.new("0.1.0", [] of Offer, 0, false, [] of LeaseReport, hours: Hours.new(16253055, "America/Denver"), describe: ["l1"])
+  back = SyncRequest.from_json(req.to_json)
+  if hours = back.hours
+    assert hours.mask == 16253055
+    assert hours.zone == "America/Denver"
+  else
+    assert false
+  end
+  assert back.describe == ["l1"]
+
+  old = SyncRequest.from_json(%({"proto":1,"agent_version":"0.1.0","offers":[],"slots_free":1,"draining":false,"leases":[]}))
+  assert old.hours.nil?
+  assert old.describe.nil?
+
+  machine = MachineInfo.new(4, 8192, "paused", true, ZoneHours.new(16777215, "UTC", -360))
+  resp = SyncResponse.new(5000, "203.0.113.10", [] of Lease, [] of String, machine: machine, jobs: [JobInfo.new("l1", "ci / lint", 42_i64, "success")])
+  got = SyncResponse.from_json(resp.to_json)
+  if info = got.machine
+    assert info.hold == "paused"
+    assert info.host_accepted
+    if hours = info.hours
+      assert hours.offset_minutes == -360
+    else
+      assert false
+    end
+  else
+    assert false
+  end
+  if jobs = got.jobs
+    assert jobs[0].name == "ci / lint"
+    assert jobs[0].run_id == 42_i64
+    assert jobs[0].conclusion == "success"
+  else
+    assert false
+  end
+
+  bare = SyncResponse.from_json(%({"retry_ms":1000,"observed_ip":"198.51.100.1","start":[],"stop":[]}))
+  assert bare.machine.nil?
+  assert bare.jobs.nil?
 end

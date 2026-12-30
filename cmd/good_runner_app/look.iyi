@@ -1,0 +1,197 @@
+# How Good Runner's windows look: the typefaces, the two sets of colours and the
+# few controls kilim does not draw this way. Every screen of the app uses these.
+module cmd/good_runner_app/look
+
+import std/float
+import std/math::{Math}
+import kilim
+import kilim/kilim/button::{Button}
+import kilim/kilim/canvas::{Canvas, Color, Font, Palette}
+import kilim/kilim/css::{FOCUS_VISIBLE, Stylesheet}
+import kilim/kilim/face::{Face}
+import kilim/kilim/geom::{Rect, Size}
+import kilim/kilim/label::{Label}
+import kilim/kilim/toggle::{Toggle}
+import kilim/kilim/widget::{Widget}
+
+# "Encode Sans" is a reserved name: these are Google's files, unchanged.
+pub SANS = Face.new({{ read_file("#{__DIR__}/fonts/EncodeSans-Regular.ttf") }},
+  bold: Face.new({{ read_file("#{__DIR__}/fonts/EncodeSans-Bold.ttf") }}))
+pub HEADLINE = Face.new({{ read_file("#{__DIR__}/fonts/EncodeSans-Headline.ttf") }})
+pub TYPED    = Face.new({{ read_file("#{__DIR__}/fonts/CourierPrime-Regular.ttf") }},
+  bold: Face.new({{ read_file("#{__DIR__}/fonts/CourierPrime-Bold.ttf") }}))
+pub LICENCES = {{ read_file("#{__DIR__}/fonts/OFL-EncodeSans.txt") }} + "\n\n" + {{ read_file("#{__DIR__}/fonts/OFL-CourierPrime.txt") }}
+
+# How much of a line is above the baseline, from each typeface's own metrics.
+SANS_ASCENT  = 1.03_f32 / 1.25_f32
+TYPED_ASCENT = 1600_f32 / 2300_f32
+
+pub BODY      = Font.new(14_f32, leading: 20.3_f32, face: SANS)
+pub BODY_BOLD = Font.new(14_f32, true, leading: 20.3_f32, face: SANS)
+pub DETAIL    = Font.new(15_f32, leading: 21.75_f32, face: SANS)
+pub TITLE     = Font.new(25_f32, spacing: -0.5_f32, leading: 28.75_f32, face: HEADLINE)
+# No letter spacing: it is drawn a letter at a time, and Linux rounds each one up.
+pub TYPED_BODY = Font.new(14_f32, true, face: TYPED)
+
+pub struct Tones
+  # Hours it takes jobs, and the row that is chosen.
+  getter ground : Color
+  getter hatch : Color
+  getter finished : Color
+  getter live : Color
+  # Behind white words.
+  getter live_label : Color
+  getter tint : Color
+
+  def initialize(@ground : Color, @hatch : Color, @finished : Color, @live : Color, @live_label : Color, @tint : Color)
+  end
+
+  pub def self.of(palette : Palette) : Tones
+    palette.dark ? DARK_TONES : LIGHT_TONES
+  end
+end
+
+LIGHT_TONES = Tones.new(Kilim.hex("#dcecdf"), Kilim.hex("#d3ddd6"), Kilim.hex("#8fc49d"), Kilim.hex("#1d6b38"),
+  Kilim.hex("#1d6b38"), Kilim.hex("#eff4f0"))
+DARK_TONES = Tones.new(Kilim.hex("#1f3d2a"), Kilim.hex("#26332b"), Kilim.hex("#548f67"), Kilim.hex("#a5ecbb"),
+  Kilim.hex("#2b8147"), Kilim.hex("#1c2822"))
+# Only ever trouble.
+pub AMBER = Kilim.hex("#f5b83d")
+pub WHITE = Kilim.hex("#ffffff")
+# The switch and the button that let jobs out of the sandbox, in both sets.
+pub STOP = Kilim.hex("#9b1420")
+
+private def make_palette(dark : Bool, bg : String, ink : String, soft : String, line : String, tint : String, ground : String, scrollbar : String) : Palette
+  back = Kilim.hex(bg)
+  fore = Kilim.hex(ink)
+  Palette.new(dark, back, fore, Kilim.hex(soft), Kilim.hex(line), fore, back, back, Kilim.hex(tint), Kilim.hex(ground),
+    fore, Kilim.hex(scrollbar), back, Kilim.hex(ground), Kilim.hex(ground), Kilim.rgb(0, 0, 0, 107), radius: 0_f32)
+end
+
+LIGHT_PALETTE = make_palette(false, "#ffffff", "#14241c", "#4a5f54", "#c3d0c8", "#eff4f0", "#dcecdf", "#a3b5aa")
+DARK_PALETTE  = make_palette(true, "#131c17", "#e8f0ea", "#a3b5aa", "#38493f", "#1c2822", "#1f3d2a", "#4a5f54")
+
+pub def palette(dark : Bool) : Palette
+  dark ? DARK_PALETTE : LIGHT_PALETTE
+end
+
+SHEET = <<-CSS
+  press = #33473d
+  danger = #9b1420
+  @dark
+    press = #c4d2c9
+    danger = #ff9ea4
+
+  button
+    font-size 14
+    font-weight bold
+    height 34
+    padding 0 16
+    background transparent
+    border 2 fg
+  button:hover
+    background button-hover
+  button:active
+    background button-pressed
+  button.primary
+    background fg
+    color bg
+    border-color fg
+  button.primary:hover, button.primary:active
+    background press
+    border-color press
+  button.stop, button.stop:hover, button.stop:active
+    background #9b1420
+    color white
+    border-color #9b1420
+  button:disabled, button.primary:disabled
+    background button-hover
+    border-color border
+    color muted
+
+  .rule
+    border-width 1 0 0 0
+    border-color border
+  .rule-under
+    border-width 0 0 1 0
+    border-color border
+  label.danger
+    color danger
+  dialog
+    background bg
+    border 2 fg
+    radius 0
+    padding 22
+    gap 0
+  CSS
+
+pub def sheet : Stylesheet
+  Kilim.css(SHEET)
+end
+
+# Where the baseline sits in a line set at *y* with no leading of its own.
+pub def baseline(c : Canvas, font : Font) : Float32
+  natural = c.line_height(font.core)
+  above = natural * (font.face == TYPED ? TYPED_ASCENT : SANS_ASCENT)
+  font.leading > 0 ? (font.leading - natural) / 2 + above : above
+end
+
+pub def text(words : String, font : Font = BODY, wrap : Bool = false, muted : Bool = false) : Label
+  Label.new(words, wrap: wrap, font: font, muted: muted)
+end
+
+# The ring a keyboard user follows; a click does not show it.
+pub def draw_ring(c : Canvas, w : Widget, r : Rect) : Nil
+  return if w.focus_bits & FOCUS_VISIBLE == 0
+  outline(c, r.inset(-4_f32), 2_f32, c.palette.fg)
+end
+
+# *r*'s edge, drawn inside it.
+pub def outline(c : Canvas, r : Rect, width : Float32, color : Color) : Nil
+  c.fill_rect(Rect.new(r.x, r.y, r.w, width), color)
+  c.fill_rect(Rect.new(r.x, r.y + r.h - width, r.w, width), color)
+  c.fill_rect(Rect.new(r.x, r.y + width, width, r.h - 2 * width), color)
+  c.fill_rect(Rect.new(r.x + r.w - width, r.y + width, width, r.h - 2 * width), color)
+end
+
+pub class Press < Button
+  pub def draw(c : Canvas) : Nil
+    super
+    draw_ring(c, self, bounds)
+  end
+end
+
+# Words that go somewhere, underlined.
+pub class Link < Button
+  pub def preferred(c : Canvas) : Size
+    Size.new(c.measure(text, BODY).w, 26.3_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    ink = c.palette.fg
+    c.text(b.x, b.y + 3, text, ink, BODY)
+    under = b.y + 3 + baseline(c, BODY) + 3
+    c.fill_rect(Rect.new(b.x, under, c.measure(text, BODY).w, hovered ? 2_f32 : 1_f32), ink)
+    draw_ring(c, self, b)
+  end
+end
+
+pub class Switch < Toggle
+  pub def preferred(c : Canvas) : Size
+    Size.new(42_f32, 24_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = Rect.new(bounds.x, bounds.y, 42_f32, 24_f32)
+    if checked
+      c.fill_rect(b, STOP)
+      c.fill_rect(Rect.new(b.x + 23, b.y + 5, 14_f32, 14_f32), WHITE)
+    else
+      c.fill_rect(b, c.palette.bg)
+      outline(c, b, 2_f32, c.palette.fg)
+      c.fill_rect(Rect.new(b.x + 5, b.y + 5, 14_f32, 14_f32), c.palette.fg)
+    end
+    draw_ring(c, self, b)
+  end
+end

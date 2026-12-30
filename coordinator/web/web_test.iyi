@@ -2,13 +2,18 @@
 # test sets. Every refusal is checked at the row it must not have changed.
 module coordinator/web/web_test
 
+import std/curve25519::{Ed25519}
 import std/env::{ENV}
 import std/time::{Span, Time}
 import std/uri::{URI}
+import web/iyi_web/context::{Context}
 import web/iyi_web/harness::{dispatch, form_request, http_request}
 import web/iyi_web/router::{RouteHandler}
-import coordinator/api::{Clock}
+import wire/sign::{encode_public_key, sign_header}
+import wire/sync::{Hours, LeaseReport, Offer, SyncRequest, SyncResponse}
+import coordinator/api::{Clock, CoordinatorConfig, TickAuthenticator, api_routes}
 import coordinator/github::{GitHubClient, GitHubError, JitConfigResult, RemoteRunner, RemoteWorkflowJob}
+import coordinator/schedule::{Scheduler, SchedulerConfig}
 import coordinator/store::{Store, SyncMachineContext}
 import coordinator/web/data::{Maintained, PUBLIC_HELP_VERSION, WebStore}
 import coordinator/web/pages::{Pages}
@@ -27,6 +32,18 @@ class FixedClock
 end
 
 impl Clock for FixedClock
+end
+
+class NoTicks
+  def initialize
+  end
+
+  def verify(env : Context) : Bool
+    false
+  end
+end
+
+impl TickAuthenticator for NoTicks
 end
 
 # GitHub, reduced to the two questions the site asks it.
@@ -328,6 +345,41 @@ def run_test_scheduler_keeps_to_limits(rig : Rig, donor : Browser) : Nil
   assert rig.store.claim_next_lease(ctx, rig.now).or_panic.nil?
 end
 
+def must(value : T?) : T forall T
+  value || raise("expected a value")
+end
+
+# Hours are one schedule: a signed sync and the machine page each set it, and
+# each sees what the other set.
+def run_test_hours_travel_both_ways(rig : Rig, donor : Browser) : Nil
+  seed = "0123456789abcdef0123456789abcdef"
+  rig.run("UPDATE machines SET public_key = '#{encode_public_key(Ed25519.public_key(seed)).or_panic}' WHERE id = 'm_donor'")
+  github = AnswerGitHub.new
+  scheduler = Scheduler.new(rig.store, github, SchedulerConfig.new("2.339.0", "linux-arm", "linux-x64"))
+  config = CoordinatorConfig.new("https://goodrunner.dev", "whsec", long_poll_ms: 0)
+  api = RouteHandler.new(api_routes(rig.store, scheduler, config, NoTicks.new, FixedClock.new))
+  sync = ->(seq : Int64, hours : Hours?) do
+    body = SyncRequest.new("0.2.0", [] of Offer, 0, false, [] of LeaseReport, hours: hours).to_json
+    auth = sign_header("m_donor", seed, "POST", "/v1/machine/sync", rig.now.to_unix, seq, body).or_panic
+    request = http_request("POST", "/v1/machine/sync", "", body, "application/json")
+    request.headers["Authorization"] = auth
+    res = dispatch(api, request).response
+    assert res.status_code == 200
+    must(must(SyncResponse.from_json(res.body).machine).hours)
+  end
+
+  # 19:00 to 07:00, set on the computer.
+  sync.call(1_i64, Hours.new(16253055, "Europe/London"))
+  assert rig.get(donor, "/machines/m_donor").body.includes?("Takes jobs 12 hours a day, in Europe/London time")
+
+  # The same hour switched on from the page, and the zone the browser is in.
+  assert rig.post(donor, "/machines/m_donor/hours", {"hour" => "7", "zone" => "America/New_York"}).status_code == 303
+  seen = sync.call(2_i64, nil)
+  assert seen.mask == 16253183 && seen.zone == "America/New_York" && seen.offset_minutes == -300
+  assert rig.yes?("SELECT detail = '{\"mask\":16253183,\"zone\":\"America/New_York\"}'::jsonb FROM audit " \
+                  "WHERE action = 'machine.hours' ORDER BY id DESC LIMIT 1")
+end
+
 def run_test_suspended(rig : Rig, donor : Browser) : Nil
   rig.run("UPDATE accounts SET status = 'suspended', suspended_at = now(), suspended_reason = 'Test' WHERE login = 'donor'")
   assert rig.post(donor, "/machines/m_donor/pause", {} of String => String).status_code == 403
@@ -444,6 +496,7 @@ if rig = open_rig
   run_test_approval(rig, keeper)
   run_test_machines_are_their_owners(rig, keeper, donor)
   run_test_scheduler_keeps_to_limits(rig, donor)
+  run_test_hours_travel_both_ways(rig, donor)
   run_test_add_machine_offers_installers(rig, donor)
   run_test_shelf(rig)
   run_test_suspended(rig, donor)

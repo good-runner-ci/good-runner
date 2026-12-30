@@ -620,6 +620,12 @@ pub class UpdateGate
     @offered = update
   end
 
+  # A newer release that has not been installed yet; empty when there is none.
+  def waiting_version : String
+    offered = @offered
+    offered.nil? ? "" : offered.version
+  end
+
   # The release to install now. While there is one, the agent drains.
   def due(now : Int64) : UpdateInfo?
     now >= @retry_at ? @offered : nil
