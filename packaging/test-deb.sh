@@ -103,7 +103,8 @@ sudo apt-get remove -y good-runner
 survived remove
 sudo apt-get purge -y good-runner
 survived purge
-rm "$HOME/.local/share/good-runner" "$HOME/.local/state"
+# Purge takes a link that sits where its own folder was; the other one stays.
+rm -f "$HOME/.local/share/good-runner" "$HOME/.local/state"
 if [ -e "$work/state.aside" ]; then mv "$work/state.aside" "$HOME/.local/state"; fi
 sudo rm -rf "$victim"
 echo 'Debian package installs, waits to be connected and removes cleanly.'
