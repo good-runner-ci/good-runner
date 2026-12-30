@@ -117,8 +117,16 @@ end
 def open(dark : Bool = false, now : Int64 = NOW) : StatusScreen
   screen = StatusScreen.new(show: false, clock: -> { now })
   screen.dark = dark
-  # Wrapped lines settle on the second pass.
-  3.times { screen.window.step }
+  # Windows draws no frame for a hidden window, so step alone would leave every
+  # widget without a place to click. Wrapped lines settle on the second pass.
+  3.times do
+    screen.window.step
+    _ = screen.window.ui.prepare
+  end
+  if screen.strip.bounds.w == 0
+    STDERR.puts "the window was never laid out, so nothing in it can be clicked"
+    exit 1
+  end
   screen
 end
 
