@@ -12,7 +12,7 @@ import kilim/kilim/face::{Face}
 import kilim/kilim/geom::{Rect, Size}
 import kilim/kilim/label::{Label}
 import kilim/kilim/toggle::{Toggle}
-import kilim/kilim/widget::{Widget}
+import kilim/kilim/widget::{Sizing, Widget}
 
 # "Encode Sans" is a reserved name: these are Google's files, unchanged.
 pub SANS = Face.new({{ read_file("#{__DIR__}/fonts/EncodeSans-Regular.ttf") }},
@@ -30,6 +30,8 @@ pub BODY      = Font.new(14_f32, leading: 20.3_f32, face: SANS)
 pub BODY_BOLD = Font.new(14_f32, true, leading: 20.3_f32, face: SANS)
 pub DETAIL    = Font.new(15_f32, leading: 21.75_f32, face: SANS)
 pub TITLE     = Font.new(25_f32, spacing: -0.5_f32, leading: 28.75_f32, face: HEADLINE)
+pub CODE      = Font.new(27_f32, true, spacing: 1.62_f32, leading: 33.75_f32, face: TYPED)
+pub PRINT     = Font.new(15_f32, leading: 21_f32, face: TYPED)
 # No letter spacing: it is drawn a letter at a time, and Linux rounds each one up.
 pub TYPED_BODY = Font.new(14_f32, true, face: TYPED)
 
@@ -117,6 +119,9 @@ SHEET = <<-CSS
     border-color border
   label.danger
     color danger
+  .quote
+    background button-hover
+    padding 10 12
   dialog
     background bg
     border 2 fg
@@ -138,6 +143,23 @@ end
 
 pub def text(words : String, font : Font = BODY, wrap : Bool = false, muted : Bool = false) : Label
   Label.new(words, wrap: wrap, font: font, muted: muted)
+end
+
+pub def space(size : Float32) : Widget
+  Kilim.column(sizing: Sizing.fixed(size))
+end
+
+pub def filler : Widget
+  Kilim.row(sizing: Sizing.fill)
+end
+
+pub def padded(child : Widget, insets : String) : Widget
+  Kilim.row([child] of Widget, style: "padding #{insets}")
+end
+
+pub def filling(w : Widget) : Widget
+  w.sizing = Sizing.fill
+  w
 end
 
 # The ring a keyboard user follows; a click does not show it.
@@ -178,6 +200,9 @@ pub class Link < Button
 end
 
 pub class Switch < Toggle
+  # Turning it on lets nothing out of the sandbox, so on is not red.
+  property calm : Bool = false
+
   pub def preferred(c : Canvas) : Size
     Size.new(42_f32, 24_f32)
   end
@@ -185,8 +210,8 @@ pub class Switch < Toggle
   pub def draw(c : Canvas) : Nil
     b = Rect.new(bounds.x, bounds.y, 42_f32, 24_f32)
     if checked
-      c.fill_rect(b, STOP)
-      c.fill_rect(Rect.new(b.x + 23, b.y + 5, 14_f32, 14_f32), WHITE)
+      c.fill_rect(b, @calm ? c.palette.fg : STOP)
+      c.fill_rect(Rect.new(b.x + 23, b.y + 5, 14_f32, 14_f32), @calm ? c.palette.bg : WHITE)
     else
       c.fill_rect(b, c.palette.bg)
       outline(c, b, 2_f32, c.palette.fg)

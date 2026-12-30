@@ -1,0 +1,148 @@
+# The questions the app asks before something that is hard to take back.
+module cmd/good_runner_app/ask
+
+import std/float
+import kilim
+import kilim/kilim/box::{Axis, Box}
+import kilim/kilim/canvas::{Canvas, Font}
+import kilim/kilim/checkbox::{Checkbox}
+import kilim/kilim/event::{Event, KeyDown, MouseDown, MouseUp}
+import kilim/kilim/geom::{Rect, Size}
+import kilim/kilim/path::{Path}
+import kilim/kilim/widget::{Context, Widget}
+import agent/setup::{open_in_browser}
+import cmd/good_runner_app/look::{Link, Press, SANS, TYPED, draw_ring, filler, filling, outline, space, text}
+
+ASK_TITLE = Font.new(17_f32, true, leading: 24.65_f32, face: SANS)
+QUOTE     = Font.new(14_f32, leading: 18.9_f32, face: TYPED)
+LICENCE   = "https://www.apple.com/legal/sla/docs/macOS27.pdf"
+
+# A question before something hard to take back. Cancel comes first, so it has the
+# focus, and Enter alone never does it.
+pub class Ask < Box
+  def initialize(title : String, lines : Array(String), confirm : String, @done : Bool -> Nil, cancel : String = "Cancel")
+    done = @done
+    words = [text(title, ASK_TITLE)] of Widget
+    lines.each do |line|
+      words << space(6_f32)
+      words << text(line, wrap: true)
+    end
+    no = Press.new(cancel, -> { done.call(false) })
+    yes = Press.new(confirm, -> { done.call(true) })
+    yes.add_class("stop")
+    words << space(16_f32)
+    words << Kilim.row([filler, no, yes] of Widget, spacing: 10_f32)
+    super(Axis::Column, words)
+  end
+
+  pub def style_type : String
+    "dialog"
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(320_f32, super.h)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless e.is_a?(KeyDown) && e.key.escape?
+    @done.call(false)
+    true
+  end
+
+  @done : Bool -> Nil
+end
+
+# The mark in a small box: a step that is done, or a sentence agreed to.
+pub def mark_tick(c : Canvas, box : Rect, color : Kilim::Canvas::Color) : Nil
+  tick = Path.new.move_to(2_f32, 6.5_f32).line_to(5_f32, 9.5_f32).line_to(10_f32, 3_f32)
+  c.stroke_path(tick, 2.2_f32, color, box.x + (box.w - 12) / 2, box.y + (box.h - 12) / 2)
+end
+
+pub class Tick < Checkbox
+  pub def preferred(c : Canvas) : Size
+    Size.new(22_f32, 22_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = Rect.new(bounds.x, bounds.y, 22_f32, 22_f32)
+    if checked
+      c.fill_rect(b, c.palette.fg)
+      mark_tick(c, b, c.palette.bg)
+    else
+      c.fill_rect(b, c.palette.bg)
+      outline(c, b, 2_f32, c.palette.fg)
+    end
+    draw_ring(c, self, b)
+  end
+end
+
+# A box to tick and the sentence beside it; a click on the sentence counts too.
+class Agree < Box
+  def initialize(sentence : String, on_change : Bool -> Nil)
+    tick = Tick.new("", on_change: on_change)
+    tick.spoken_name = sentence
+    @tick = tick
+    super(Axis::Row, [Kilim.column([tick] of Widget), filling(text(sentence, wrap: true))] of Widget, spacing: 10_f32)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      e.button.left?
+    when MouseUp
+      return false unless bounds.contains?(e.x, e.y)
+      ui.focus(@tick)
+      @tick.checked = !@tick.checked
+      if told = @tick.on_change
+        told.call(@tick.checked)
+      end
+      true
+    else
+      false
+    end
+  end
+
+  @tick : Tick
+end
+
+# macOS jobs stay off until the donor says they have read what Apple's licence says.
+pub class LicenceAsk < Box
+  def initialize(@done : Bool -> Nil)
+    done = @done
+    yes = Press.new("Turn on macOS jobs", -> { done.call(true) }, primary: true)
+    yes.disabled = true
+    no = Press.new("Keep them off", -> { done.call(false) })
+    read = Link.new("Read the whole licence on apple.com", -> { _ = open_in_browser(LICENCE); nil })
+    quote = "Except as expressly permitted in Section 3, the grant set forth in Section 2B(iii) above does not permit you to use the virtualized copies or instances of the Apple Software in connection with service bureau, time-sharing, terminal sharing, relay service or other similar types of services."
+    super(Axis::Column, [
+      text("Apple's licence may not allow macOS jobs for other people", ASK_TITLE, wrap: true),
+      space(6_f32),
+      text("The macOS 27 licence, section 2B, says:", wrap: true),
+      space(8_f32),
+      Kilim.row([filling(text(quote, QUOTE, wrap: true))] of Widget, classes: "quote"),
+      space(8_f32),
+      text("Good Runner can't tell you this is allowed. The licence is between you and Apple. Linux jobs aren't affected.", wrap: true),
+      Kilim.row([read] of Widget),
+      space(8_f32),
+      Agree.new("I have read Apple's licence and I accept responsibility for running macOS jobs on this Mac.", ->(on : Bool) { yes.disabled = !on; nil }),
+      space(16_f32),
+      Kilim.row([filler, no, yes] of Widget, spacing: 10_f32),
+    ] of Widget)
+  end
+
+  pub def style_type : String
+    "dialog"
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(520_f32, super.h)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless e.is_a?(KeyDown) && e.key.escape?
+    @done.call(false)
+    true
+  end
+
+  @done : Bool -> Nil
+end

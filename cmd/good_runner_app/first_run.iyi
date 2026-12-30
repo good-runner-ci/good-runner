@@ -1,0 +1,473 @@
+# The first run on a Mac: from the disk image to connected, in the day window before
+# it has a day. This is what each step says and where it leads; the window owns the
+# buttons, and agent/firstrun does the work.
+module cmd/good_runner_app/first_run
+
+import std/file::{File}
+import std/float
+import std/math::{Math}
+import std/path
+import kilim
+import kilim/kilim/button::{Button}
+import kilim/kilim/canvas::{Canvas, Font}
+import kilim/kilim/geom::{Rect, Size}
+import kilim/kilim/gradient::{Gradient, Stop}
+import kilim/kilim/label::{Label}
+import kilim/kilim/path::{LineCap, Path}
+import kilim/kilim/widget::{Sizing, Widget}
+import agent/firstrun::{macos_jobs?, needed?, place}
+import agent/updater::{updater_layout}
+import agent/updater_macos::{admin_step_available, manage_container?}
+import cmd/good_runner_app/ask::{Ask, LicenceAsk, mark_tick}
+import cmd/good_runner_app/day_strip::{AXIS_FONT, AXIS_H, EDGE, hatching}
+import cmd/good_runner_app/look::{BODY, BODY_BOLD, CODE, PRINT, Switch, TYPED, Tones, WHITE, baseline, draw_ring, filler, filling, outline, padded, space, text}
+
+# What the first run and the window after it need to know of this Mac. Some answers
+# run programs, so each is asked for only when it matters.
+pub struct Setup
+  # "installed", "disk-image" or "translocated".
+  getter place : -> String
+  getter needed : -> Bool
+  getter macos_jobs : -> Bool
+  # The one step with a password still has work.
+  getter admin_left : -> Bool
+  # That step also brings Apple container.
+  getter manage : -> Bool
+  getter container : -> Bool
+  getter updater : -> Bool
+
+  def initialize(@place : -> String, @needed : -> Bool, @macos_jobs : -> Bool, @admin_left : -> Bool, @manage : -> Bool, @container : -> Bool, @updater : -> Bool)
+  end
+
+  pub def self.here : Setup
+    Setup.new(
+      -> { place },
+      -> { needed? },
+      -> { macos_jobs? },
+      -> { admin_step_available },
+      -> { manage_container? },
+      -> { File.exists?("/usr/local/bin/container") || File.exists?("/opt/homebrew/bin/container") },
+      -> {
+        layout = updater_layout
+        !layout.nil? && !layout.plist.empty? && File.exists?(layout.plist)
+      })
+  end
+end
+
+pub enum Step
+  Move
+  Choose
+  Admin
+  Connect
+end
+
+# Work that would hold up the window, done on a thread of its own.
+pub enum Task
+  Move
+  Install
+  Password
+end
+
+pub struct Work
+  getter task : Task
+  getter bare_metal : Bool
+  getter macos_jobs : Bool
+
+  def initialize(@task : Task, @bare_metal : Bool = false, @macos_jobs : Bool = false)
+  end
+end
+
+# What the top of the window says and offers.
+pub struct Top
+  getter headline : String
+  getter detail : String
+  getter action : String
+  # The button before it; empty for none.
+  getter other : String
+  getter failed : Bool
+
+  def initialize(@headline : String, @detail : String, @action : String, @other : String = "", @failed : Bool = false)
+  end
+end
+
+enum Mark
+  Ahead
+  Here
+  Done
+end
+
+# One step in the list. A button once it is done, to go back to it.
+class StepRow < Button
+  def initialize(@number : Int32, @name : String)
+    super(@name)
+  end
+
+  def show(@mark : Mark, @skipped : Bool, @note : String, open : Bool) : Nil
+    self.disabled = !open
+    said = @mark.done? ? (@skipped ? ", skipped" : ", done") : ""
+    self.text = "#{@number}. #{@name}#{said}"
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(200_f32, @note.empty? ? 22_f32 : 40_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    tones = Tones.of(c.palette)
+    box = Rect.new(b.x, b.y, 22_f32, 22_f32)
+    if @mark.done? && !@skipped
+      c.fill_rect(box, tones.ground)
+      mark_tick(c, box, c.palette.fg)
+    else
+      here = @mark.here?
+      here ? c.fill_rect(box, tones.live_label) : outline(c, box, 1_f32, c.palette.border)
+      number = @number.to_s
+      size = c.measure(number, NUMBER)
+      c.text(box.x + (22 - size.w) / 2, box.y + (22 - c.line_height(NUMBER)) / 2 + 1, number, here ? WHITE : c.palette.muted, NUMBER)
+    end
+    font = @mark.here? ? BODY_BOLD : BODY
+    ink = @mark.here? ? c.palette.fg : c.palette.muted
+    x = b.x + 32
+    top = b.y + (22 - c.line_height(font)) / 2
+    c.text(x, top, @name, ink, font)
+    unless disabled
+      w = c.measure(@name, font).w
+      c.fill_rect(Rect.new(x, top + baseline(c, font) + 3, w, hovered ? 2_f32 : 1_f32), c.palette.fg)
+      draw_ring(c, self, Rect.new(x, b.y, w, 22_f32))
+    end
+    c.text(x, b.y + 21, @note, c.palette.muted, BODY) unless @note.empty?
+  end
+
+  @number : Int32
+  @name : String
+  @mark : Mark = Mark::Ahead
+  @skipped : Bool = false
+  @note : String = ""
+end
+
+NUMBER    = Font.new(14_f32, true, face: TYPED)
+CARRY_H   = 199_f32
+ICON      =  96_f32
+ICON_TOP  =  38_f32
+FOLDER_UP = 1.5_f32
+ICON_BACK = Gradient.new(180_f32, [Stop.new(Kilim.hex("#fbfdfb"), 0_f32), Stop.new(Kilim.hex("#dcecdf"), 1_f32)])
+PLANT     = Kilim.hex("#1d6b38")
+RIM       = Kilim.hex("#a3b5aa")
+INK       = Kilim.hex("#14241c")
+
+# The app on its way to the Applications folder, where the strip will be.
+class Carry < Widget
+  property from : String = "Disk image"
+  # It has arrived.
+  getter moved : Bool = false
+
+  def moved=(@moved : Bool) : Nil
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(480_f32, CARRY_H)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    tones = Tones.of(c.palette)
+    middle = b.x + (b.w / 2).round
+    c.push_clip(b)
+    c.fill_rect(b, c.palette.bg)
+    c.stroke_path(hatching(b.w / 2, b.h - 2 * EDGE), 1_f32, tones.hatch, b.x, b.y + EDGE, cap: LineCap::Butt)
+    c.fill_rect(Rect.new(middle, b.y, b.x + b.w - middle, b.h), tones.ground)
+    axis = b.y + b.h - EDGE - AXIS_H
+    c.fill_rect(Rect.new(middle, b.y, 2_f32, axis - b.y), c.palette.fg)
+    c.fill_rect(Rect.new(b.x, axis, b.w, AXIS_H), c.palette.bg)
+    c.fill_rect(Rect.new(b.x, axis, b.w, 1_f32), c.palette.border)
+    here = b.x + b.w / 4
+    there = b.x + b.w * 3 / 4
+    [{here, @from}, {there, "Applications"}].each do |(x, words)|
+      c.text(x - c.measure(words, AXIS_FONT).w / 2, axis + 1 + (25 - c.line_height(AXIS_FONT)) / 2, words, c.palette.muted, AXIS_FONT)
+    end
+    c.fill_rect(Rect.new(b.x, b.y, b.w, EDGE), c.palette.fg)
+    c.fill_rect(Rect.new(b.x, b.y + b.h - EDGE, b.w, EDGE), c.palette.fg)
+    left = (there - 69).round
+    c.fill_path(FOLDER, c.palette.bg, left, b.y + 30)
+    c.stroke_path(FOLDER, 3 * FOLDER_UP, c.palette.fg, left, b.y + 30)
+    draw_icon(c, ((@moved ? there : here) - ICON / 2).round, b.y + ICON_TOP)
+    c.pop_clip
+  end
+
+  # brand/app-icon.svg, whose picture is 1024 wide.
+  private def draw_icon(c : Canvas, x : Float32, y : Float32) : Nil
+    k = ICON / 1024
+    tile = Rect.new(x + 100 * k, y + 100 * k, 824 * k, 824 * k)
+    c.fill_gradient(tile, 186 * k, ICON_BACK)
+    c.stroke_round_rect(tile, 186 * k, RIM, 1_f32)
+    c.stroke_path(CHECK, 98 * k, PLANT, x, y)
+    c.fill_path(PLUG, PLANT, x, y)
+    c.fill_path(PRONGS, INK, x, y)
+  end
+end
+
+private def folder : Path
+  k = FOLDER_UP
+  quarter = (Math::PI / 2).to_f32
+  Path.new.move_to(3 * k, 12 * k).arc(9 * k, 12 * k, 6 * k, 2 * quarter, 3 * quarter)
+    .line_to(31 * k, 6 * k).line_to(40 * k, 16 * k).line_to(83 * k, 16 * k)
+    .arc(83 * k, 22 * k, 6 * k, -quarter, 0_f32).line_to(89 * k, 65 * k)
+    .arc(83 * k, 65 * k, 6 * k, 0_f32, quarter).line_to(9 * k, 71 * k)
+    .arc(9 * k, 65 * k, 6 * k, quarter, 2 * quarter).close
+end
+
+private def check : Path
+  k = ICON / 1024
+  Path.new.move_to(208 * k, 512 * k)
+    .cubic_to(244 * k, 566 * k, 344 * k, 678 * k, 408 * k, 716 * k)
+    .cubic_to(460 * k, 660 * k, 570 * k, 520 * k, 678 * k, 380 * k)
+end
+
+# Adds a rounded box of the plug, which leans 50 degrees and sits at 668, 392.
+private def leaning(path : Path, x : Float32, y : Float32, w : Float32, h : Float32, r : Float32) : Path
+  k = ICON / 1024
+  lean = (-50 * Math::PI / 180).to_f32
+  quarter = (Math::PI / 2).to_f32
+  corners = [{x + r, y + r}, {x + w - r, y + r}, {x + w - r, y + h - r}, {x + r, y + h - r}]
+  corners.each_with_index do |(cx, cy), i|
+    at = lean + quarter * (i + 2).to_f32
+    px = 668 + cx * Math.cos(lean) - cy * Math.sin(lean)
+    py = 392 + cx * Math.sin(lean) + cy * Math.cos(lean)
+    path.arc(px * k, py * k, r * k, at, at + quarter)
+  end
+  path.close
+end
+
+FOLDER = folder
+CHECK  = check
+PLUG   = leaning(Path.new, -6_f32, -104_f32, 150_f32, 208_f32, 52_f32)
+PRONGS = leaning(leaning(Path.new, 132_f32, -70_f32, 104_f32, 42_f32, 20_f32), 132_f32, 28_f32, 104_f32, 42_f32, 20_f32)
+
+STEP_NAMES = ["Choose what may run", "Finish setup", "Connect"]
+PROMISE    = "Jobs run in Apple containers: a fresh one for each job, with none of your files shared with it."
+
+pub class FirstRun
+  getter step : Step
+  # In place of the strip while the app is not in Applications.
+  getter carry : Carry
+  # The lower half.
+  getter body : Widget
+  getter host : Switch
+  getter macos : Switch
+  getter working : Bool = false
+
+  # *show* and *hide* put up a question and take it away; *start* does the work and
+  # answers through `finished`; *changed* draws the window again.
+  def initialize(@setup : Setup, bare_metal : Bool, @show : Widget -> Nil, @hide : -> Nil, @start : Work -> Nil, @changed : -> Nil)
+    place = @setup.place.call
+    @step = place == "installed" ? Step::Choose : Step::Move
+    @translocated = place == "translocated"
+    @carry = Carry.new
+    @carry.from = "Where it is now" if @translocated
+    @rows = STEP_NAMES.map_with_index { |name, i| StepRow.new(i + 1, name) }.to_a
+    @host = Switch.new("", bare_metal)
+    @host.spoken_name = "Jobs without a sandbox"
+    @macos = Switch.new("", @setup.macos_jobs.call)
+    @macos.calm = true
+    @macos.spoken_name = "macOS jobs"
+    @installed = nil.as({Bool, Bool}?)
+    @installed = {@host.checked, @macos.checked} if @step.choose? && !@setup.needed.call
+    @host_words = text("", wrap: true)
+    @macos_words = text("", wrap: true, muted: true)
+    @with_password = text("", wrap: true)
+    @skipping = text("", wrap: true)
+    @code = text("", CODE)
+    @print = text("", PRINT, wrap: true)
+    @next = Kilim.column([
+      text("What happens next", BODY_BOLD),
+      text("Good Runner opens again from Applications and takes you through three steps. Nothing is installed yet.", wrap: true),
+      text(PROMISE, wrap: true),
+    ] of Widget, spacing: 6_f32)
+    @choices = Kilim.column([
+      choice("Jobs without a sandbox", @host_words, @host, "padding 0 0 14 0", ""),
+      choice("macOS jobs", @macos_words, @macos, "padding 14 0 14 0", "rule"),
+    ] of Widget, spacing: 0_f32)
+    @password = Kilim.row([
+      Kilim.column([text("With your password", BODY_BOLD), @with_password] of Widget, spacing: 6_f32, sizing: Sizing.fill),
+      Kilim.column([text("If you skip", BODY_BOLD), @skipping] of Widget, spacing: 6_f32, sizing: Sizing.fill),
+    ] of Widget, spacing: 32_f32)
+    @connecting = Kilim.column([
+      text("Connecting", BODY_BOLD),
+      text("Your browser opens. Sign in with GitHub there, and only continue if the code and fingerprint match the ones this window shows.", wrap: true),
+      text("You can set the hours above before you connect.", wrap: true),
+    ] of Widget, spacing: 6_f32)
+    @match = Kilim.column([text("Code", muted: true), @code, space(6_f32), text("Fingerprint", muted: true), @print] of Widget, spacing: 0_f32)
+    steps = [text("Setting up", BODY_BOLD)] of Widget
+    @rows.each { |row| steps << row }
+    @body = Kilim.row([
+      Kilim.column(steps, spacing: 10_f32, sizing: Sizing.fixed(200_f32)),
+      Kilim.column([@next, @choices, @password, @connecting, @match] of Widget, spacing: 0_f32, sizing: Sizing.fill),
+    ] of Widget, spacing: 40_f32, style: "padding 20 18 20 24")
+    wire
+  end
+
+  private def choice(name : String, words : Label, switch : Switch, padding : String, rule : String) : Widget
+    said = Kilim.column([text(name, BODY_BOLD), words] of Widget, spacing: 3_f32, sizing: Sizing.fill)
+    Kilim.row([said, Kilim.column([filler, switch, filler] of Widget, spacing: 0_f32)] of Widget, spacing: 32_f32, classes: rule, style: padding)
+  end
+
+  private def wire : Nil
+    @host.on_change = ->(on : Bool) { ask_host(on); nil }
+    @macos.on_change = ->(on : Bool) { ask_macos(on); nil }
+    @rows[0].on_click = -> { go(Step::Choose); nil }
+    @rows[1].on_click = -> { go(Step::Admin); nil }
+  end
+
+  # Nothing is on until the donor says so in the question.
+  private def ask_host(on : Bool) : Nil
+    return @changed.call unless on
+    @host.checked = false
+    @show.call(Ask.new("Run jobs without a sandbox?", [
+      "They run code from people you don't know. A job could read, change or delete your files, copy your saved logins and reach your home network.",
+      "Only do this on a Mac you would be willing to wipe.",
+    ], "Allow", ->(yes : Bool) { answer(@host, yes); nil }, cancel: "Keep it off"))
+  end
+
+  private def ask_macos(on : Bool) : Nil
+    return @changed.call unless on
+    @macos.checked = false
+    @show.call(LicenceAsk.new(->(yes : Bool) { answer(@macos, yes); nil }))
+  end
+
+  private def answer(switch : Switch, yes : Bool) : Nil
+    @hide.call
+    switch.checked = true if yes
+    @changed.call
+  end
+
+  private def go(step : Step) : Nil
+    return if @working
+    @step = step
+    @failure = ""
+    @changed.call
+  end
+
+  # The filled button. The window starts and ends the sign-in itself.
+  def act : Nil
+    case @step
+    when Step::Move   then begin_work(Work.new(Task::Move))
+    when Step::Choose then install
+    when Step::Admin  then begin_work(Work.new(Task::Password))
+    end
+  end
+
+  private def install : Nil
+    return leave_choices if @installed == {@host.checked, @macos.checked}
+    begin_work(Work.new(Task::Install, @host.checked, @macos.checked))
+  end
+
+  private def begin_work(work : Work) : Nil
+    return if @working
+    @working = true
+    @failure = ""
+    @start.call(work)
+    @changed.call
+  end
+
+  # A Mac whose updater is already in place is not asked for a password.
+  private def leave_choices : Nil
+    left = @setup.admin_left.call
+    @manage = @setup.manage.call if left
+    go(left ? Step::Admin : Step::Connect)
+  end
+
+  def skip : Nil
+    @skipped = @setup.admin_left.call
+    go(Step::Connect)
+  end
+
+  # *failure* is what to tell the donor; empty when it worked.
+  pub def finished(task : Task, failure : String) : Nil
+    @working = false
+    if !failure.empty?
+      @failure = failure
+    elsif task.move?
+      @carry.moved = true
+    elsif task.install?
+      @installed = {@host.checked, @macos.checked}
+      leave_choices
+    else
+      @skipped = false
+      @brought = @manage
+      go(Step::Connect)
+    end
+    @changed.call
+  end
+
+  # The top of the window. *trouble* is why something the window did itself failed.
+  def top(signing_in : Bool, code : Bool, trouble : String) : Top
+    retry = !@failure.empty?
+    wrong = retry ? @failure : trouble
+    failed = !wrong.empty?
+    case @step
+    in Step::Move
+      detail = @translocated ? "It can't run jobs or update itself from where it is now." : "It can't run jobs or update itself from the disk image."
+      moving = @working || @carry.moved
+      Top.new("Move Good Runner to Applications", failed ? wrong : detail, moving ? "Moving…" : "Move to Applications", moving ? "" : "Quit", failed)
+    in Step::Choose
+      Top.new("Choose what may run", failed ? wrong : "Linux jobs run in their own VM. The rest is up to you.", @working ? "Installing…" : (retry ? "Try again" : "Continue"), "", failed)
+    in Step::Admin
+      Top.new("Finish setup", failed ? wrong : "macOS asks for your password, once.", @working ? "Finishing…" : (retry ? "Try again" : "Finish setup"), @working ? "" : "Skip", failed)
+    in Step::Connect
+      return Top.new("Finish in your browser", "Only continue if the website shows these too.", "Open the page again", "Cancel") if code
+      Top.new("Connect this computer", failed ? wrong : "Sign in with GitHub to start helping.", signing_in ? "Connecting…" : (failed ? "Try again" : "Connect this computer"), "", failed)
+    end
+  end
+
+  # Shows the step it is at; *code* is empty until the browser has one to match.
+  def update(code : String, fingerprint : String) : Nil
+    at = @step.move? ? -1 : @step.value - 1
+    @rows.each_with_index do |row, i|
+      mark = i < at ? Mark::Done : (i == at ? Mark::Here : Mark::Ahead)
+      skipped = i == 1 && i < at && @skipped
+      note = ""
+      note = "Skipped" if skipped
+      note = "Installing Apple container" if i == 1 && i < at && @brought && !@setup.container.call
+      row.show(mark, skipped, note, i < at && code.empty? && !@working)
+    end
+    @host.disabled = @working
+    @macos.disabled = @working
+    @host_words.text = @host.checked ? "On. Jobs can read, change or delete your files and reach your home network." : "Off. These jobs could read, change or delete your files and reach your home network."
+    @host_words.remove_class(@host.checked ? "muted" : "danger")
+    @host_words.add_class(@host.checked ? "danger" : "muted")
+    @macos_words.text = @macos.checked ? "On. Good Runner downloads macOS from Apple after setup." : "Off. Apple's licence may not allow them. They need about 30 GB free."
+    @with_password.text = @manage ? "Good Runner installs Apple container, which Linux jobs run in, and keeps it updated when no job is running." : "Good Runner installs its updater. This Mac already has Apple container, and the updater leaves your copy alone."
+    @skipping.text = "#{@manage ? "Linux jobs stay off until Apple container is installed." : "Linux jobs run in the Apple container you have."} Good Runner still updates itself, and Finish setup stays in its menu."
+    @code.text = code
+    @print.text = fingerprint
+    @next.visible = @step.move?
+    @choices.visible = @step.choose?
+    @password.visible = @step.admin?
+    @connecting.visible = @step.connect? && code.empty?
+    @match.visible = @step.connect? && !code.empty?
+  end
+
+  @rows : Array(StepRow)
+  @translocated : Bool
+  @host_words : Label
+  @macos_words : Label
+  @with_password : Label
+  @skipping : Label
+  @code : Label
+  @print : Label
+  # What stands beside the steps, one for each step.
+  @next : Widget
+  @choices : Widget
+  @password : Widget
+  @connecting : Widget
+  @match : Widget
+  # The choices the installed agent was given; nil before it is installed.
+  @installed : {Bool, Bool}?
+  @failure : String = ""
+  @manage : Bool = false
+  @skipped : Bool = false
+  # The password step went through, and brings Apple container.
+  @brought : Bool = false
+end
