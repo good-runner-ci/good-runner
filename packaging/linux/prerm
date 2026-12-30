@@ -16,13 +16,15 @@ if [ -f /etc/good-runner/donor ]; then
   donor=$(cat /etc/good-runner/donor)
   home=$(getent passwd "$donor" | cut -d: -f6)
 fi
-# Job data on a drive the donor chose goes too. It is removed as the donor, so
-# nothing is ever deleted as root through a folder the donor named.
+# Everything under the donor's home, and job data on a drive the donor chose, is
+# removed as the donor: nothing is ever deleted as root through a folder the
+# donor controls, where a job may have planted a link.
 if [ -n "$home" ]; then
   state="$home/.local/state/good-runner"
   program="$home/.local/share/good-runner/bin/good-runner"
   if [ -f "$state/storage.json" ] && [ -x "$program" ]; then
-    runuser -u "$donor" -- env HOME="$home" GOOD_RUNNER_STATE_PATH="$state/state.json" "$program" storage erase ||
+    # setsid: the donor's program gets no hold on the administrator's terminal.
+    runuser -u "$donor" -- setsid -w env HOME="$home" GOOD_RUNNER_STATE_PATH="$state/state.json" "$program" storage erase ||
       echo "good-runner: job data on the other drive was not removed; see $state/storage.json" >&2
   fi
 fi
@@ -35,4 +37,7 @@ fi
 if mountpoint -q /var/lib/good-runner/jail; then umount -l /var/lib/good-runner/jail || true; fi
 rm -rf /usr/local/lib/good-runner
 # The connection is kept so a reinstall picks it up; purge removes it.
-if [ -n "$home" ]; then rm -rf "$home/.local/share/good-runner/bin" "$home/.local/share/good-runner/app"; fi
+if [ -n "$home" ]; then
+  runuser -u "$donor" -- rm -rf -- "$home/.local/share/good-runner/bin" "$home/.local/share/good-runner/app" ||
+    echo "good-runner: some files under $home/.local/share/good-runner were not removed." >&2
+fi

@@ -26,7 +26,7 @@ import agent/joblog::{Job, read_jobs}
 import agent/setup::{bare_metal_allowed?, isolation_summary, open_in_browser, write_bare_metal}
 import agent/state::{StateError, StateStore}
 import agent/status::{ConnectInfo, Standing, StorageStatus, Summary, SyncStatus, paused?, read_connect_info, read_sync_status, set_paused, summarise}
-import agent/storage::{StorageConfig, StorageRequest, Volume, drive_name, local_volume, parse_storage_request, read_storage_config, storage_request_text, write_storage_request}
+import agent/storage::{STORAGE_FOLDER, StorageConfig, StorageRequest, Volume, drive_name, local_volume, parse_storage_request, read_storage_config, storage_request_text, write_storage_request}
 import agent/sysinfo::{AGENT_VERSION, host_os}
 import cmd/good_runner_app/ask::{Ask}
 import cmd/good_runner_app/day_strip::{DayStrip, STRIP_H}
@@ -321,7 +321,7 @@ private def move_lines(folder : String, bytes : Int64, unencrypted : Bool) : Arr
   {% if flag?(:darwin) %}
     lines << "macOS will ask if Good Runner may use a removable drive. Choose Allow." if folder.starts_with?("/Volumes/")
   {% elsif flag?(:linux) %}
-    lines << "You will be asked for an administrator's password." if File.exists?(FC_HELPER_SOCKET)
+    lines << "Once it has moved, you will be asked for an administrator's password." if File.exists?(FC_HELPER_SOCKET)
   {% end %}
   lines << "“#{drive_name(host_os, folder)}” isn't encrypted. Anyone who has the drive can read job data." if unencrypted
   lines
@@ -353,8 +353,35 @@ private def unencrypted?(folder : String) : Bool
   {% end %}
 end
 
+# On Linux the administrator's part of a move is due only once the agent, which
+# checks the folder again, has recorded it: nothing is changed as root for a move
+# that is refused. Answers "run", "wait" or "drop". Read *asked* before *config*:
+# the agent records a move before it clears the request.
+pub def admin_step(pending : StorageRequest, asked : StorageRequest?, config : StorageConfig | String) : String
+  return "wait" if config.is_a?(String)
+  done = pending.action == "set" ? config.path == Path[pending.folder, STORAGE_FOLDER].to_s : !config.external?
+  return "run" if done
+  asked && asked.action == pending.action && asked.folder == pending.folder ? "wait" : "drop"
+end
+
+# Kept on disk, so a window closed during a long move asks when it is opened again.
+private def admin_step_path(state : String) : String
+  Path[state, "storage.admin"].to_s
+end
+
+private def pending_admin_step(state : String) : StorageRequest?
+  text = File.read?(admin_step_path(state))
+  return nil unless text.is_a?(String)
+  lines = text.split('\n')
+  lines.size < 2 ? nil : StorageRequest.new(lines[0], lines[1])
+end
+
+private def forget_admin_step(state : String) : Nil
+  File.delete(admin_step_path(state)) if File.exists?(admin_step_path(state))
+end
+
 # A storage request on the window's second thread: before the donor is asked, a
-# look at the folder; after it, on Linux, the administrator's part.
+# look at the folder; after the agent has moved, on Linux, the administrator's part.
 struct Errand
   getter request : StorageRequest
   getter agreed : Bool
@@ -974,6 +1001,7 @@ pub class StatusScreen
   private def show_storage(storage : StorageStatus?) : Nil
     @storage_area.visible = !storage.nil?
     return if storage.nil?
+    take_admin_step
     row = storage_row(storage, read_storage_config(state_dir), storage_asked)
     if errand = @errand
       row = errand.agreed ? StorageRow.new("Waiting for the password.") : StorageRow.new("Checking “#{drive_name(host_os, errand.request.folder)}”.")
@@ -1035,9 +1063,29 @@ pub class StatusScreen
   private def agree_storage(request : StorageRequest) : Nil
     {% if flag?(:linux) %}
       # Only an administrator may tell the part that runs VMs where to keep them.
-      return run_soon(Errand.new(request, true)) if File.exists?(FC_HELPER_SOCKET)
+      if File.exists?(FC_HELPER_SOCKET)
+        saved = File.write?(admin_step_path(state_dir), "#{request.action}\n#{request.folder}\n")
+        if saved.is_a?(IOError)
+          @note = "Couldn't save that choice: #{saved.message}"
+          return update
+        end
+      end
     {% end %}
     tell_agent(request)
+  end
+
+  # Asks for the password once the agent has moved; drops the step if it refused.
+  private def take_admin_step : Nil
+    pending = pending_admin_step(state_dir)
+    return if pending.nil? || !@errand.nil?
+    asked = storage_asked
+    case admin_step(pending, asked, read_storage_config(state_dir))
+    when "run"
+      forget_admin_step(state_dir)
+      run_soon(Errand.new(pending, true))
+    when "drop"
+      forget_admin_step(state_dir)
+    end
   end
 
   private def tell_agent(request : StorageRequest) : Nil
@@ -1056,13 +1104,27 @@ pub class StatusScreen
   private def errand_done(done : ErrandDone) : Nil
     @errand = nil
     request = done.errand.request
-    if !done.failure.empty?
-      @note = done.failure
-    elsif done.errand.agreed
-      return tell_agent(request)
-    else
+    if !done.errand.agreed
       ask_move(request.folder, done.unencrypted)
+    elsif !done.failure.empty?
+      return ask_admin_again(request, done.failure)
     end
+    update
+  end
+
+  # Job data has moved and the administrator's part has not: say so, and offer it again.
+  private def ask_admin_again(request : StorageRequest, failure : String) : Nil
+    lines = [failure, "Job data has moved. The disks of Linux jobs stay where they were until an administrator allows it."]
+    ask_storage_again("Move Linux job disks too?", lines, request)
+  end
+
+  private def ask_storage_again(title : String, lines : Array(String), request : StorageRequest) : Nil
+    ui = @window.ui
+    ui.show_modal(Ask.new(title, lines, "Try again", ->(yes : Bool) {
+      ui.close_modal
+      run_soon(Errand.new(request, true)) if yes
+      nil
+    }))
     update
   end
 

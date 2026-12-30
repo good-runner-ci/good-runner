@@ -306,10 +306,10 @@ pub class FcHelperState
       sandbox = @sandboxes[words[1]]?
       return "ok" unless sandbox
       failed = sandbox.destroy
-      if failed.is_a?(SandboxError) && @storage.lost?
-        @storage.drop
-        failed = sandbox.abandon
-      end
+      # With the drive gone the jail cannot be inspected, so the VM is ended by
+      # its process. The mount stays until nothing runs or starts
+      # (release_storage): a start in flight never reaches the folder underneath.
+      failed = sandbox.abandon if failed.is_a?(SandboxError) && @storage.lost?
       return "err #{failed.message}" if failed.is_a?(SandboxError)
       @sandboxes.delete(words[1])
       release_storage

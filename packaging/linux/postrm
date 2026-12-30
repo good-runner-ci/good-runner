@@ -2,8 +2,14 @@
 set -e
 [ "$1" = purge ] || exit 0
 if [ -f /etc/good-runner/donor ]; then
-  home=$(getent passwd "$(cat /etc/good-runner/donor)" | cut -d: -f6)
-  if [ -n "$home" ]; then rm -rf "$home/.local/state/good-runner" "$home/.local/share/good-runner"; fi
+  donor=$(cat /etc/good-runner/donor)
+  home=$(getent passwd "$donor" | cut -d: -f6)
+  # As the donor: a job may have planted a link anywhere along these paths, and
+  # nothing is deleted as root through a folder the donor controls.
+  if [ -n "$home" ]; then
+    runuser -u "$donor" -- rm -rf -- "$home/.local/state/good-runner" "$home/.local/share/good-runner" ||
+      echo "good-runner: some files under $home/.local were not removed." >&2
+  fi
 fi
 # prerm lets go of a drive mounted here; should it still be, its files stay.
 rm -rf --one-file-system /etc/good-runner /var/lib/good-runner
