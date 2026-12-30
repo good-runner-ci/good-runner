@@ -17,9 +17,9 @@ function New-Locked {
     New-Item -ItemType Directory -Force -Path $locked | Out-Null
     & icacls $locked /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /deny '*S-1-5-3:(OI)(CI)F' /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not lock the folder.' }
-    New-Item -ItemType Directory -Path (Join-Path $locked 'bin') | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $locked 'good-runner\bin') | Out-Null
     foreach ($name in @('bin\good-runner.exe', 'storage.json', 'install.log', 'uninstall-step.txt', 'setup-step.txt')) {
-        [IO.File]::WriteAllText((Join-Path $locked $name), $secret)
+        [IO.File]::WriteAllText((Join-Path $locked "good-runner\$name"), $secret)
     }
 }
 function Get-Contents {
@@ -27,9 +27,9 @@ function Get-Contents {
         if ($_.PSIsContainer) { $_.FullName } else { "$($_.FullName): $([IO.File]::ReadAllText($_.FullName))" }
     }) -join "`n"
 }
-function Add-Junction([string]$at) {
+function Add-Junction([string]$at, [string]$target) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $at) | Out-Null
-    New-Item -ItemType Junction -Path $at -Target $locked | Out-Null
+    New-Item -ItemType Junction -Path $at -Target $target | Out-Null
 }
 try {
     $env:LOCALAPPDATA = Join-Path $work 'local'
@@ -50,7 +50,7 @@ try {
     # through it.
     $data = Join-Path $env:LOCALAPPDATA 'good-runner'
     New-Locked
-    Add-Junction $data
+    Add-Junction $data (Join-Path $locked 'good-runner')
     $before = Get-Contents
     $said = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'install.ps1') -Package 2>&1 | Out-String)
     Write-Host $said
@@ -90,12 +90,12 @@ try {
         throw 'Scheduled agent did not start.'
     }
 
-    # Removal, over a donor folder that is a junction: nothing behind it is read
-    # or deleted, and only the junction goes. Run as the uninstaller runs it.
+    # Removal, with a junction above the donor folder, so a delete by name would
+    # land inside what only administrators may touch: nothing there is read or
+    # deleted. Run as the uninstaller runs it.
     $env:LOCALAPPDATA = Join-Path $work 'planted'
-    $data = Join-Path $env:LOCALAPPDATA 'good-runner'
     New-Locked
-    Add-Junction $data
+    Add-Junction $env:LOCALAPPDATA $locked
     $before = Get-Contents
     $said = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'uninstall.ps1') 2>&1 | Out-String)
     Write-Host $said
@@ -104,7 +104,6 @@ try {
     $report = Join-Path $package 'job-data-left.txt'
     if (Test-Path -LiteralPath $report) { $said += Get-Content -LiteralPath $report -Raw }
     if ($said.Contains($secret)) { throw 'Uninstall read through a junction.' }
-    if (Test-Path -LiteralPath $data) { throw 'The junction is still there.' }
     if (Get-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue) { throw 'The startup task is still registered.' }
     Write-Host 'A junction in the donor profile led setup and removal nowhere.'
 } finally {
