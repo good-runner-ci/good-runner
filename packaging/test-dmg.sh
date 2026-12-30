@@ -105,8 +105,15 @@ grep -qxF "Removed job data from $kept" "$work/removed" || fail 'the job data wa
 grep -qxF "The drive is away, so job data is left in $away" "$work/removed" || fail 'the folder left behind was not named'
 absent "$kept"
 same 'the donor file on the drive' 'the donor keeps this' "$(cat "$drive/jobs/neighbour.txt")"
-# Nothing of ours still holds the drive.
-hdiutil detach -quiet "$drive"
+# Nothing of ours still holds the drive: a plain eject, never forced. macOS's own
+# indexer may look at a new volume for a moment, so it is asked again.
+ejected() { hdiutil detach "$drive" >/dev/null 2>&1; }
+tries=0
+until ejected; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 30 ] || { lsof +f -- "$drive" >&2 || :; fail "the drive would not eject"; }
+  sleep 1
+done
 for label in dev.goodrunner.agent dev.goodrunner.app; do
   if launchctl print "gui/$uid/$label" >/dev/null 2>&1; then fail "$label is still loaded"; fi
 done
