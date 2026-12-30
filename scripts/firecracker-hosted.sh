@@ -23,15 +23,26 @@ test -n "$host_ip" && test -n "$lan_ip"
 run_dir="$RUNNER_TEMP/gr-firecracker"
 mkdir -p "$run_dir"
 jail_base=$(mktemp -d /tmp/grfc.XXXXXXXX)
+# The diagnostic uses the installed jail folder, which is where a chosen drive
+# is mounted, and stands in for that drive with a loopback disk.
+jail="$jail_base"
+drive="$jail_base/GR Store"
+if [ "$diagnostic" = 1 ]; then jail=/var/lib/good-runner/jail; fi
 run_id=''
 helper_pid=''
 cleanup() {
-  if [ -s "$run_dir/engine.log" ]; then cat "$run_dir/engine.log" >&2; fi
-  if [ -s "$run_dir/helper.log" ]; then cat "$run_dir/helper.log" >&2; fi
+  for log in "$run_dir"/*.log; do
+    if [ -s "$log" ]; then echo "== ${log##*/}" >&2; cat "$log" >&2; fi
+  done
   if [ -n "$helper_pid" ]; then sudo pkill -TERM -P "$helper_pid" 2>/dev/null || true; fi
   if [ -n "$run_id" ]; then gh run cancel "$run_id" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true; fi
-  if ! sudo find "$jail_base" -mindepth 3 -maxdepth 3 -type d -name root -print -quit | grep -q .; then
-    sudo rm -rf "$jail_base"
+  if [ "$diagnostic" = 1 ]; then
+    sudo umount "$jail" 2>/dev/null || true
+    sudo umount "$drive" 2>/dev/null || true
+    sudo rm -f /etc/good-runner/storage
+  fi
+  if ! sudo find "$jail" -mindepth 3 -maxdepth 3 -type d -name root -print -quit | grep -q .; then
+    sudo rm -rf --one-file-system "$jail_base"
   fi
 }
 trap cleanup EXIT
@@ -51,7 +62,7 @@ sudo useradd --system --no-create-home --user-group grfirecracker
 uid=$(id -u grfirecracker)
 gid=$(id -g grfirecracker)
 sudo "$lib_dir/good-runner" firecracker-helper --owner "$(id -u)" --vm-uid "$uid" --vm-gid "$gid" \
-  --socket "$socket" --guest "$guest_dir" --jail "$jail_base" --lib "$lib_dir" > "$run_dir/helper.log" 2>&1 &
+  --socket "$socket" --guest "$guest_dir" --jail "$jail" --lib "$lib_dir" > "$run_dir/helper.log" 2>&1 &
 helper_pid=$!
 for _ in $(seq 100); do
   if [ -S "$socket" ] && [ -O "$socket" ]; then break; fi
@@ -75,12 +86,15 @@ echo "$run_url"
 fi
 
 # Unprivileged, like the agent on a donor machine.
-printf '%s' "${GR_FC_JIT:-}" | env \
-  GR_FC_DIAGNOSTIC="$diagnostic" \
-  GR_FC_SOCKET="$socket" GR_FC_GUEST='canary canary' \
-  GR_FC_OBSERVED_IP="${GR_FC_OBSERVED_IP:-93.184.216.34}" \
-  GR_FC_TEST_HOST="$host_ip" GR_FC_TEST_LAN="$lan_ip" GR_FC_LEASE="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-  GR_FC_REPO="$GITHUB_REPOSITORY" "$run_dir/canary" 2> "$run_dir/engine.log"
+canary() {
+  printf '%s' "${GR_FC_JIT:-}" | env \
+    GR_FC_DIAGNOSTIC="$diagnostic" \
+    GR_FC_SOCKET="$socket" GR_FC_GUEST='canary canary' \
+    GR_FC_OBSERVED_IP="${GR_FC_OBSERVED_IP:-93.184.216.34}" \
+    GR_FC_TEST_HOST="$host_ip" GR_FC_TEST_LAN="$lan_ip" GR_FC_LEASE="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+    GR_FC_REPO="$GITHUB_REPOSITORY" "$run_dir/canary"
+}
+canary 2> "$run_dir/engine.log"
 
 if [ "$diagnostic" != 1 ]; then
 for denial in host lan metadata port25; do
@@ -94,21 +108,145 @@ log=$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --log)
 grep -Fq "good-runner-canary nonce=$GR_FC_LABEL" <<< "$log"
 grep -Fq 'sandbox network checks passed' <<< "$log"
 fi
-if sudo find "$jail_base" -mindepth 3 -maxdepth 3 -type d -name root -print -quit | grep -q .; then
-  echo 'a Firecracker jail remains' >&2
+fail() {
+  echo "$1" >&2
   exit 1
-fi
-if pgrep -u "$uid" -x firecracker >/dev/null; then
-  echo 'a Firecracker process remains' >&2
-  exit 1
-fi
-if sudo ip netns list | grep -q '^gr-'; then
-  echo 'a Firecracker network namespace remains' >&2
-  exit 1
-fi
-if [ "$diagnostic" = 1 ]; then
-  echo 'Firecracker guest pool diagnostic passed.'
-else
+}
+no_leftovers() {
+  if sudo find "$jail" -mindepth 3 -maxdepth 3 -type d -name root -print -quit | grep -q .; then
+    fail 'a Firecracker jail remains'
+  fi
+  if pgrep -u "$uid" -x firecracker >/dev/null; then fail 'a Firecracker process remains'; fi
+  if sudo ip netns list | grep -q '^gr-'; then fail 'a Firecracker network namespace remains'; fi
+}
+no_leftovers
+if [ "$diagnostic" != 1 ]; then
   echo "Canary passed: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
   run_id=''
+  exit 0
 fi
+echo 'Firecracker guest pool diagnostic passed.'
+
+# Job disks on a drive the administrator chose.
+storage() { sudo "$lib_dir/good-runner" firecracker-storage "$@"; }
+# Mounted as a desktop mounts a removable drive: nodev and nosuid.
+attach() { sudo mount -o loop,nodev,nosuid "$image" "$drive"; }
+jail_mounted() { sudo mountpoint -q "$jail"; }
+# Every name, type, owner, size and change time below a folder.
+snapshot() { sudo find "$1" -printf '%P %y %u %m %s %T@\n' | sort; }
+# A start must be refused for the reason given, with nothing left mounted and
+# nothing written where the disks would go without a drive.
+refused() {
+  if canary 2> "$run_dir/refused.log"; then fail "a VM started although $1"; fi
+  grep -F "sandbox start failed: storage: " "$run_dir/refused.log" | grep -F "$2" \
+    || fail "the refusal when $1 did not say '$2'"
+  rm "$run_dir/refused.log"
+  if jail_mounted; then fail "the jail stayed mounted when $1"; fi
+  test -z "$(sudo ls -A "$jail")" || fail "the internal jail folder was written when $1"
+}
+
+image="$RUNNER_TEMP/gr-drive.img"
+truncate -s 16G "$image"
+# The donor owns the drive's root, so may rename anything in it.
+mkfs.ext4 -q -F -E root_owner="$(id -u):$(id -g)" "$image"
+mkdir "$drive"
+attach
+folder="$drive/good-runner-vm"
+config=/etc/good-runner/storage
+mkdir "$drive/jobs here"
+storage set "$drive/jobs here"
+test "$(sudo stat -c '%u %a' "$config")" = '0 600' || fail 'the storage record is not root only'
+test "$(sudo stat -c '%u %a' "$folder")" = '0 700' || fail 'the folder on the drive is not root only'
+if jail_mounted; then fail 'choosing a drive left the jail mounted'; fi
+
+canary 2> "$run_dir/drive.log" &
+canary_pid=$!
+disk_device=''
+while kill -0 "$canary_pid" 2>/dev/null; do
+  disk=$(sudo find "$jail" -mindepth 4 -maxdepth 4 -name rootfs.ext4 -print -quit 2>/dev/null || true)
+  if [ -n "$disk" ]; then
+    disk_device=$(sudo stat -c %d "$disk")
+    disk_on_drive=$(sudo find "$folder" -name rootfs.ext4 -print -quit)
+    jail_options=$(findmnt -no OPTIONS --mountpoint "$jail")
+    break
+  fi
+  sleep 0.1
+done
+wait "$canary_pid" || fail 'the guest pool failed with job disks on the drive'
+test -n "$disk_device" || fail 'the job disk was never seen'
+test "$disk_device" = "$(stat -c %d "$drive")" || fail 'the job disk was not on the drive'
+test -n "$disk_on_drive" || fail 'the job disk was not under the folder on the drive'
+case ",$jail_options," in
+  *,nodev,* | *,noexec,*) fail "the jail refuses devices or programs: $jail_options" ;;
+esac
+no_leftovers
+echo "Guest pool passed with the job disk on the drive (jail: $jail_options)."
+
+if jail_mounted; then fail 'the jail stayed mounted with no VM running'; fi
+sudo umount "$drive"
+for _ in $(seq 50); do
+  [ -z "$(sudo losetup -j "$image")" ] && break
+  sleep 0.1
+done
+test -z "$(sudo losetup -j "$image")" || fail 'something still holds the drive'
+test -z "$(sudo ls -A "$jail")" || fail 'the internal jail folder is not empty'
+echo 'The idle drive unmounted cleanly.'
+
+refused 'the drive was gone' 'is not connected'
+echo 'Refused with the drive gone; the internal jail folder stayed empty.'
+
+attach
+sudo touch "$folder/untouched"
+marker=$(sudo cat "$folder/storage-id")
+recorded=$(sudo cat "$config")
+# What a donor can do: swap the folder for a link to one that would otherwise
+# pass, on the same drive or elsewhere.
+mv "$folder" "$drive/kept"
+ln -s kept "$folder"
+before=$(snapshot "$drive/kept")
+refused 'a link was planted on the drive' 'is not a folder on that drive'
+if storage set "$drive"; then fail 'set accepted a planted link'; fi
+test "$(snapshot "$drive/kept")" = "$before" || fail 'something was written through the planted link'
+
+sudo install -d -m 0700 "$jail_base/decoy"
+sudo touch "$jail_base/decoy/untouched"
+before=$(snapshot "$jail_base/decoy")
+rm "$folder"
+ln -s "$jail_base/decoy" "$folder"
+refused 'a link led off the drive' 'is not a folder on that drive'
+if storage set "$drive"; then fail 'set accepted a link off the drive'; fi
+test "$(snapshot "$jail_base/decoy")" = "$before" || fail 'something was written through the link off the drive'
+
+rm "$folder"
+mkdir -m 700 "$folder"
+touch "$folder/untouched"
+before=$(snapshot "$folder")
+refused 'the folder was the donor'\''s' 'is not owned by root'
+if storage set "$drive"; then fail 'set accepted a folder the donor owns'; fi
+test "$(snapshot "$folder")" = "$before" || fail 'something was written in the donor'\''s folder'
+
+rm -r "$folder"
+mv "$drive/kept" "$folder"
+printf '%032d\n' 0 | sudo tee "$folder/storage-id" >/dev/null
+before=$(snapshot "$folder")
+refused 'the marker was wrong' 'does not carry this drive'\''s marker'
+if storage set "$drive"; then fail 'set accepted a wrong marker'; fi
+test "$(snapshot "$folder")" = "$before" || fail 'something was written beside a wrong marker'
+test "$(sudo cat "$config")" = "$recorded" || fail 'a refused set changed the storage record'
+echo 'Planted links, a donor folder and a wrong marker were each refused with nothing written.'
+
+echo "$marker" | sudo tee "$folder/storage-id" >/dev/null
+canary 2> "$run_dir/restored.log" || fail 'the guest pool failed once the folder was put right'
+if sudo test -e "$folder/untouched"; then fail 'leftovers were not wiped after the bind'; fi
+
+storage builtin
+if sudo test -e "$config"; then fail 'builtin kept the storage record'; fi
+if sudo test -e "$folder"; then fail 'builtin left the folder on the drive'; fi
+
+storage set "$drive"
+sudo umount "$drive"
+storage builtin
+if sudo test -e "$config"; then fail 'builtin kept the record of a drive that was away'; fi
+canary 2> "$run_dir/builtin.log" || fail 'the guest pool failed back on the internal disk'
+no_leftovers
+echo 'Back on the internal disk, with the drive present and with it away.'

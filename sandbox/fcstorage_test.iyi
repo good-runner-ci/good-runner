@@ -1,0 +1,78 @@
+module sandbox/fcstorage_test
+
+import std/curve25519::{Ed25519}
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import sandbox/fchelper::{FcHelperState}
+import sandbox/fcstorage::{FcStorage, bound_to?, mount_at, mount_holding, parse_mounts, parse_storage_record, vm_mount?}
+import sandbox/firecracker::{FirecrackerDriver}
+
+MOUNTS = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n" \
+         "40 22 7:0 / /mnt/GR\\040Store rw,nosuid,nodev - ext4 /dev/loop0 rw\n" \
+         "41 22 7:0 /good-runner-vm /var/lib/good-runner/jail rw,nosuid - ext4 /dev/loop0 rw\n"
+ID = "0123456789abcdef0123456789abcdef"
+
+private def scratch : String
+  root = "/tmp/gr-fcstorage-#{Random::Secure.hex(8)}"
+  Dir.mkdir_p(root)
+  root
+end
+
+test "a mount point with a space is read back as it is spelled" do
+  mounts = parse_mounts(MOUNTS)
+  drive = mount_holding(mounts, "/mnt/GR Store/some folder")
+  assert !!(drive && drive.point == "/mnt/GR Store" && drive.source == "/dev/loop0")
+  root = mount_holding(mounts, "/mnt/GR Storehouse")
+  assert !!(root && root.point == "/")
+end
+
+test "only the drive's own folder counts as bound" do
+  mounts = parse_mounts(MOUNTS)
+  drive = mount_holding(mounts, "/mnt/GR Store")
+  jail = mount_at(mounts, "/var/lib/good-runner/jail")
+  assert !!(drive && jail && vm_mount?(jail) && bound_to?(jail, drive))
+  # Where a link led: elsewhere on the drive, or on another disk.
+  elsewhere = parse_mounts("41 22 7:0 /renamed /jail rw - ext4 /dev/loop0 rw\n")
+  other = parse_mounts("41 22 8:1 /good-runner-vm /jail rw - ext4 /dev/sda1 rw\n")
+  assert !!(drive && !bound_to?(elsewhere[0], drive) && !bound_to?(other[0], drive))
+end
+
+test "the last mount on a point is the one seen there" do
+  mounts = parse_mounts("#{MOUNTS}50 22 8:1 /etc /var/lib/good-runner/jail rw - ext4 /dev/sda1 rw\n")
+  seen = mount_at(mounts, "/var/lib/good-runner/jail")
+  assert !!(seen && !vm_mount?(seen))
+end
+
+test "the storage record keeps a subvolume path with a space, and refuses anything short" do
+  record = parse_storage_record("ab-cd #{ID} /@ data\n")
+  assert !!(record && record.uuid == "ab-cd" && record.id == ID && record.fsroot == "/@ data")
+  assert !!(record && parse_storage_record(record.to_line))
+  assert parse_storage_record("ab-cd #{ID}\n").nil?
+  assert parse_storage_record("ab-cd short /\n").nil?
+  assert parse_storage_record("ab-cd #{ID} relative\n").nil?
+end
+
+test "with the chosen drive away no VM starts and nothing is written to the jail folder" do
+  root = scratch
+  jail = "#{root}/jail"
+  Dir.mkdir_p(jail)
+  Dir.mkdir_p("#{root}/guest")
+  _ = File.write?("#{root}/guest/installed", "kernel rootfs\n")
+  _ = File.write?("#{root}/storage", "00000000-0000-0000-0000-000000000000 #{ID} /\n")
+  driver = FirecrackerDriver.new("#{root}/guest/vmlinux", "#{root}/firecracker", "#{root}/jailer", jail, 1, 1)
+  state = FcHelperState.new(driver, "#{root}/guest", Ed25519.public_key("0123456789abcdef0123456789abcdef"), "#{root}/lib", "#{root}/storage")
+  reply = state.handle("start lease-1 1 512 1024")
+  assert reply.starts_with?("err storage: ")
+  assert Dir.children(jail).empty?
+  _ = Process.run("rm", ["-rf", root])
+end
+
+test "a record that cannot be read refuses rather than falls back" do
+  root = scratch
+  _ = File.write?("#{root}/storage", "nonsense\n")
+  assert !FcStorage.new("#{root}/jail", "#{root}/storage").prepare(true).nil?
+  assert FcStorage.new("#{root}/jail", "#{root}/absent").prepare(true).nil?
+  _ = Process.run("rm", ["-rf", root])
+end

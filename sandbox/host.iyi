@@ -10,7 +10,9 @@ import std/path::{Path}
 import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import std/random::{Random}
 import std/socket::{IyiSocket, SocketError}
+import agent/storage::{make_storage_dir}
 import agent/sysinfo::{host_arch, host_os}
+import agent/update::{guarded}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 
 {% unless flag?(:win32) %}
@@ -19,10 +21,21 @@ import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
   end
 {% end %}
 
+# Removes a job's files from *dir*, then its record. With the drive that holds
+# the files away, the record stays, so that reap removes them when it returns.
+private def remove_job(record : String, dir : String, work_root : String) : Bool
+  if dir != record
+    return false unless Dir.exists?(work_root)
+    return false unless guarded { FileUtils.rm_rf(dir) }
+  end
+  guarded { FileUtils.rm_rf(record) }
+end
+
 pub class HostSandbox
+  # The job's work and tools, which may be on another drive than its record.
   getter dir : String
 
-  def initialize(@child : ChildProcess, @dir : String, @socket_path : String)
+  def initialize(@child : ChildProcess, @record : String, @dir : String, @work_root : String, @socket_path : String)
   end
 end
 
@@ -43,7 +56,7 @@ impl Sandbox for HostSandbox
       @child.kill
       _ = @child.wait
     end
-    FileUtils.rm_rf(@dir)
+    _ = remove_job(@record, @dir, @work_root)
     nil
   end
 end
@@ -86,39 +99,54 @@ impl Driver for HostDriver
       end
       i = i + 1
     end
-    Dir.mkdir_p(@root)
-    dir = Path[@root, "#{spec.lease_id}-#{Random::Secure.hex(4)}"].to_s
-    Dir.mkdir_p(dir)
-    sock = Path[dir, "guest.sock"].to_s
+    name = "#{spec.lease_id}-#{Random::Secure.hex(4)}"
+    record = Path[@root, name].to_s
+    dir = Path[@work_root, name].to_s
+    # Checked before anything is written. Only this computer's own disk is made
+    # in full: a chosen drive's folder is made one level at a time, under a
+    # folder that is there.
+    if @work_root != @root && !Dir.exists?(@work_root)
+      failed = make_storage_dir(@work_root)
+      return SandboxError.new("the job data folder cannot be used: #{failed}") if failed
+    end
+    Dir.mkdir_p(record)
+    if dir != record
+      failed = make_storage_dir(dir)
+      if failed
+        _ = guarded { FileUtils.rm_rf(record) }
+        return SandboxError.new("the job data folder cannot be used: #{failed}")
+      end
+    end
+    sock = Path[record, "guest.sock"].to_s
     child = Process.spawn(@engine, args: ["host", "--listen", sock, "--work", Path[dir, "work"].to_s, "--tools", Path[dir, "tools"].to_s], input: Redirect::Null, output: Redirect::Inherit, error: Redirect::Inherit)
     unless child.is_a?(ChildProcess)
-      FileUtils.rm_rf(dir)
+      _ = remove_job(record, dir, @work_root)
       return SandboxError.new("starting host engine failed")
     end
     identity = host_process_identity(child.pid)
     if identity.empty?
       child.kill
       _ = child.wait
-      FileUtils.rm_rf(dir)
+      _ = remove_job(record, dir, @work_root)
       return SandboxError.new("could not identify host engine process")
     end
-    result = File.write?(Path[dir, "process"].to_s, "#{spec.lease_id}\n#{child.pid}\n#{identity}\n")
+    result = File.write?(Path[record, "process"].to_s, "#{spec.lease_id}\n#{child.pid}\n#{identity}\n")
     if result.is_a?(Error)
       child.kill
       _ = child.wait
-      FileUtils.rm_rf(dir)
+      _ = remove_job(record, dir, @work_root)
       return SandboxError.new("could not record host engine process")
     end
-    HostSandbox.new(child, dir, sock)
+    HostSandbox.new(child, record, dir, @work_root, sock)
   end
 
   def reap(live : Array(String)) : Int32 | SandboxError
     return 0 unless Dir.exists?(@root)
     count = 0
     Dir.children(@root).each do |entry|
-      dir = Path[@root, entry].to_s
-      next unless Dir.exists?(dir)
-      raw = File.read?(Path[dir, "process"].to_s)
+      record = Path[@root, entry].to_s
+      next unless Dir.exists?(record)
+      raw = File.read?(Path[record, "process"].to_s)
       next unless raw.is_a?(String)
       parts = raw.lines
       next if parts.size < 3 || live.includes?(parts[0].strip)
@@ -131,8 +159,7 @@ impl Driver for HostDriver
         stopped = stop_host_process(pid)
         return SandboxError.new("failed to stop orphan host engine #{pid}") unless stopped
       end
-      FileUtils.rm_rf(dir)
-      count = count + 1
+      count = count + 1 if remove_job(record, Path[@work_root, entry].to_s, @work_root)
     end
     count
   end
