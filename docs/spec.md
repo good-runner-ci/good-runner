@@ -102,6 +102,7 @@ Import rules:
 | `POST /v1/enrolments` | `{public_key, name, os, arch, cpus, memory_mb, agent_version}` | `{user_code, verify_url, poll_secret, expires_at}` |
 | `POST /v1/enrolments/poll` | `{poll_secret}` | `{state: pending\|approved\|denied, machine_id?}` |
 | `POST /v1/machine/sync` (signed) | `{proto:1, agent_version, offers:[{os,arch,isolation,driver}], slots_free, draining, leases:[{id,state,detail}]}` | `{retry_ms, observed_ip, start:[Lease], stop:[lease_id], update?:{version,url,sha256,signature}}` |
+| `GET /v1/release` | none | the `releases.json` being served, or 503 `release_unavailable` |
 | `POST /webhooks/github` | HMAC-verified, deduplicated by delivery GUID | 202 |
 | `POST /internal/tick` | OIDC from Cloud Scheduler | 204 |
 
@@ -196,6 +197,24 @@ ORDER BY commitment.rank, job.queued_at  LIMIT 1  FOR UPDATE SKIP LOCKED
 - Strict ranking can starve low-ranked repos. That is the donor's choice, and the page shows "waiting behind".
 - `/internal/tick` re-reads queued runs, so a missed webhook heals.
 
+### 4.10 Updates
+
+`docs/installers.md` describes what a donor sees. These are the contracts.
+
+**Feed.** The `update` in a sync reply is the machine's entry in `releases.json` from the release marked latest, cached 60 s per instance. Marking a release latest publishes it; there is no variable or deploy step.
+
+**Release gate.** A tag is published as a prerelease, the current public release must update to it unattended on linux-x64, linux-arm64, macos-arm64 and windows-x64, and only then is it promoted to latest. A version older than latest is never promoted. A base release without the `gr-app-*` archives skips the windows-x64 run, and on Linux the helper and running-app checks.
+
+**Signatures.** Ed25519 by the release key over `good-runner-update-v1\n<version>\n<url>\n<sha256>`. The URL must be under `…/releases/download/v<version>/`, and the version newer than the running one.
+
+**Asset names are frozen**, because installed agents build the URLs: `good-runner-<p>[.exe]`, `gr-engine-<p>[.exe]` and `gr-app-<p>.tar.gz`, each with `<name>.update.json`; `images.manifest`, `images.manifest.sig`, `macos-recipe.json`, `gr-vz-macos-arm64`, `macos-tools.img`, `releases.json`.
+
+**Who runs the update.** The version being replaced installs the agent, engine and guest files. Anything added later is fetched by the new agent when it starts, never by widening the old updater.
+
+**Root helper** (Linux). It takes files the donor staged and trusts none of them: it copies each into a root-only directory and checks the copy. `version` answers `ok <agent version> <Firecracker archive sha or none>`. `update <dir>` installs a strictly newer agent with a valid signature for its own platform. `tools <dir>` installs only the Firecracker archive the helper's own build pins. Both writes answer `err busy` while a VM exists.
+
+**Rollback.** `update.pending` counts starts until the first successful sync. The fifth start restores `previous-<version>/` and records the failed version, which is refused until a higher one appears. There is no downgrade: a bad release is stopped by marking the previous one latest, and fixed by a higher version. State files and the helper protocol stay readable by the previous version.
+
 ---
 
 ## 5. Trust boundaries and abuse cases
@@ -223,6 +242,7 @@ Without that acceptance, only donors the maintainer approves by name get the rep
 | Maintainer mines coins | Donors choose repos; per-repo cap; report and suspend | Needs a human to handle reports |
 | Donor hoards leases | 60 s and 180 s deadlines, pause after three | A stalled running job ends at GitHub's timeout |
 | Stolen machine key | Sequence check freezes both copies; approval is per key; one-click revoke | Jobs taken before the real machine next syncs |
+| Forged or bad update | Release-key signature, exact URL, newer versions only; an unattended update is proven before promotion; a version that keeps dying rolls back | Whoever can sign with the release key can ship code to every donor. A fault that survives one sync is not rolled back |
 | Coordinator breach | App key in KMS; tokens cover one repo and are discarded | An attacker inside can call KMS until revoked. KMS use is alerted |
 | Private repo names leak | Never listed or searchable; joined only by an invite naming a GitHub login | None known |
 

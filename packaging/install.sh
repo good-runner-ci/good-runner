@@ -49,7 +49,19 @@ case "${PATH:-}" in *'"'*|*'\'*|*'%'*|*'$'*|*'&'*|*'<'*|*'>'*|*'
 '*) echo 'Unsupported PATH characters.' >&2; exit 1;; esac
 
 bin="$HOME/.local/share/good-runner/bin"
+app_current="$HOME/.local/share/good-runner/app/current"
 state="$HOME/.local/state/good-runner/state.json"
+
+# The agent updates itself, so a package can be older than what is installed. A
+# binary that cannot print a version counts as older and is replaced.
+version_of() { "$@" version 2>/dev/null | awk 'NR == 1 && $1 == "good-runner" { print $2 }'; }
+newer() { # is version $1 newer than version $2
+  [ -n "$1" ] && [ -n "$2" ] && awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "."); split(b, y, ".")
+    for (i = 1; i <= 3; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 }
+    exit 1
+  }'
+}
 for file in good-runner gr-engine images.manifest images.manifest.sig; do
   [ -f "$here/$file" ] || { echo "Missing release file: $file" >&2; exit 1; }
 done
@@ -63,18 +75,26 @@ if [ "$(uname -s)" = Darwin ] && { [ -f "$here/gr-vz" ] || [ -f "$here/macos-rec
 fi
 
 as_donor mkdir -p "$bin" "$(dirname "$state")"
-as_donor install -m 755 "$here/good-runner" "$bin/good-runner"
-as_donor install -m 755 "$here/gr-engine" "$bin/gr-engine"
-as_donor install -m 644 "$here/images.manifest" "$bin/images.manifest"
-as_donor install -m 644 "$here/images.manifest.sig" "$bin/images.manifest.sig"
-if [ -f "$here/node/node" ]; then
-  as_donor mkdir -p "$bin/node"
-  as_donor install -m 755 "$here/node/node" "$bin/node/node"
-fi
-if [ "$macos_vm" = 1 ]; then
-  as_donor install -m 755 "$here/gr-vz" "$bin/gr-vz"
-  as_donor install -m 644 "$here/macos-recipe.json" "$bin/macos-recipe.json"
-  as_donor install -m 644 "$here/macos-tools.img" "$bin/macos-tools.img"
+this_version=$(version_of "$here/good-runner")
+# The donor's binary is only ever run as the donor.
+installed_version=
+if [ -x "$bin/good-runner" ]; then installed_version=$(version_of as_donor "$bin/good-runner"); fi
+if newer "$installed_version" "$this_version"; then
+  echo "Keeping good-runner $installed_version, which is newer than this package ($this_version)."
+else
+  as_donor install -m 755 "$here/good-runner" "$bin/good-runner"
+  as_donor install -m 755 "$here/gr-engine" "$bin/gr-engine"
+  as_donor install -m 644 "$here/images.manifest" "$bin/images.manifest"
+  as_donor install -m 644 "$here/images.manifest.sig" "$bin/images.manifest.sig"
+  if [ -f "$here/node/node" ]; then
+    as_donor mkdir -p "$bin/node"
+    as_donor install -m 755 "$here/node/node" "$bin/node/node"
+  fi
+  if [ "$macos_vm" = 1 ]; then
+    as_donor install -m 755 "$here/gr-vz" "$bin/gr-vz"
+    as_donor install -m 644 "$here/macos-recipe.json" "$bin/macos-recipe.json"
+    as_donor install -m 644 "$here/macos-tools.img" "$bin/macos-tools.img"
+  fi
 fi
 if [ "${GOOD_RUNNER_BARE_METAL:-0}" = 1 ]; then
   as_donor "$bin/good-runner" bare-metal on --state "$state"
@@ -103,25 +123,38 @@ setup_firecracker() {
   done
   # set -e does not apply inside a function used as a condition: check each step.
   as_root install -d -m 755 "$lib" || return 1
-  if [ -x "$here/firecracker" ] && [ -x "$here/jailer" ]; then
-    as_root install -m 755 "$here/firecracker" "$lib/firecracker" || return 1
-    as_root install -m 755 "$here/jailer" "$lib/jailer" || return 1
+  case "$(uname -m)" in
+    x86_64) fc_arch=x86_64; fc_sha=$FIRECRACKER_SHA256 ;;
+    aarch64) fc_arch=aarch64; fc_sha=$FIRECRACKER_SHA256_ARM64 ;;
+    *) return 1 ;;
+  esac
+  # The helper updates itself and Firecracker with it, so both may be newer too.
+  root_version=
+  if [ -x "$lib/good-runner" ]; then root_version=$(version_of "$lib/good-runner"); fi
+  if newer "$root_version" "$this_version"; then
+    echo "Keeping the newer Firecracker helper ($root_version)."
   else
-    download=$(mktemp -d) || return 1
-    case "$(uname -m)" in
-      x86_64) fc_arch=x86_64; fc_sha=$FIRECRACKER_SHA256 ;;
-      aarch64) fc_arch=aarch64; fc_sha=$FIRECRACKER_SHA256_ARM64 ;;
-      *) return 1 ;;
-    esac
-    curl -fsSL -o "$download/firecracker.tgz" "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/firecracker-$FIRECRACKER_VERSION-$fc_arch.tgz" || return 1
-    echo "$fc_sha  $download/firecracker.tgz" | sha256sum -c - >/dev/null || return 1
-    tar -xzf "$download/firecracker.tgz" -C "$download" || return 1
-    release="$download/release-$FIRECRACKER_VERSION-$fc_arch"
-    as_root install -m 755 "$release/firecracker-$FIRECRACKER_VERSION-$fc_arch" "$lib/firecracker" || return 1
-    as_root install -m 755 "$release/jailer-$FIRECRACKER_VERSION-$fc_arch" "$lib/jailer" || return 1
-    rm -rf "$download"
+    # The helper reads this to tell which Firecracker it has.
+    as_root rm -f "$lib/firecracker.sha256" || return 1
+    if [ -x "$here/firecracker" ] && [ -x "$here/jailer" ]; then
+      as_root install -m 755 "$here/firecracker" "$lib/firecracker" || return 1
+      as_root install -m 755 "$here/jailer" "$lib/jailer" || return 1
+    else
+      download=$(mktemp -d) || return 1
+      curl -fsSL -o "$download/firecracker.tgz" "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/firecracker-$FIRECRACKER_VERSION-$fc_arch.tgz" || return 1
+      echo "$fc_sha  $download/firecracker.tgz" | sha256sum -c - >/dev/null || return 1
+      tar -xzf "$download/firecracker.tgz" -C "$download" || return 1
+      release="$download/release-$FIRECRACKER_VERSION-$fc_arch"
+      as_root install -m 755 "$release/firecracker-$FIRECRACKER_VERSION-$fc_arch" "$lib/firecracker" || return 1
+      as_root install -m 755 "$release/jailer-$FIRECRACKER_VERSION-$fc_arch" "$lib/jailer" || return 1
+      rm -rf "$download"
+    fi
+    record=$(mktemp) || return 1
+    echo "$fc_sha" > "$record"
+    as_root install -m 644 "$record" "$lib/firecracker.sha256" || return 1
+    rm -f "$record"
+    as_root install -m 755 "$here/good-runner" "$lib/good-runner" || return 1
   fi
-  as_root install -m 755 "$here/good-runner" "$lib/good-runner" || return 1
   id good-runner-vm >/dev/null 2>&1 || as_root useradd --system --no-create-home --user-group --shell /usr/sbin/nologin good-runner-vm || return 1
   helper_unit=$(mktemp) || return 1
   cat > "$helper_unit" <<EOF
@@ -222,14 +255,14 @@ EOF
       sleep 2
     done
     as_donor launchctl kickstart -k "$label"
-    # The menu bar icon, from the Mac package; it starts again at each login.
-    app='/Applications/Good Runner.app/Contents/MacOS/good-runner-app'
-    if [ -x "$app" ]; then
+    # The menu bar icon, from the Mac package or a later update; it starts again at
+    # each login. `good-runner app` picks the newest copy.
+    if [ -x '/Applications/Good Runner.app/Contents/MacOS/good-runner-app' ] || [ -f "$app_current" ]; then
       app_plist="$agents/dev.goodrunner.app.plist"
       cat > "$unit" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>Label</key><string>dev.goodrunner.app</string><key>ProgramArguments</key><array><string>$app</string></array><key>LimitLoadToSessionType</key><string>Aqua</string><key>RunAtLoad</key><true/></dict></plist>
+<plist version="1.0"><dict><key>Label</key><string>dev.goodrunner.app</string><key>ProgramArguments</key><array><string>$bin/good-runner</string><string>app</string></array><key>LimitLoadToSessionType</key><string>Aqua</string><key>RunAtLoad</key><true/></dict></plist>
 EOF
       as_donor tee "$app_plist" < "$unit" >/dev/null
       as_donor chmod 644 "$app_plist"

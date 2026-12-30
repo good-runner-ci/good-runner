@@ -1,7 +1,9 @@
 #!/bin/sh
 # build-pkg.sh <version> <release dir> <out.pkg>
-# The release dir holds good-runner, good-runner-app, gr-engine, images.manifest
-# and its signature, plus gr-vz, macos-recipe.json and macos-tools.img for macOS jobs.
+# The release dir holds good-runner, gr-engine, images.manifest and its
+# signature, plus gr-vz, macos-recipe.json and macos-tools.img for macOS jobs.
+# The menu bar app is gr-app-macos-arm64.tar.gz from build-app.sh, packaged as it
+# is; without one, it is built from good-runner-app.
 # GR_APP_IDENTITY and GR_PKG_IDENTITY name Developer ID certificates; unset
 # builds an unsigned package. Binaries are packaged byte for byte: the release
 # signs them before recording their checksums, and re-signing would change them.
@@ -36,17 +38,24 @@ tar -xzf "$work/node.tar.gz" -C "$work" "$node/bin/node" "$node/LICENSE"
 install -m 755 "$work/$node/bin/node" "$dir/node/node"
 install -m 644 "$work/$node/LICENSE" "$dir/node/LICENSE"
 
-make_app() { # name program id [executable name]
+# The menu bar app, the same bytes the agent downloads; install.sh starts it at login.
+archive="$release/gr-app-macos-arm64.tar.gz"
+if [ ! -f "$archive" ]; then
+  archive="$work/gr-app-macos-arm64.tar.gz"
+  "$packaging/macos/build-app.sh" "$version" "$release/good-runner-app" "$archive"
+fi
+tar -xzf "$archive" -C "$root/Applications"
+
+make_app() { # name program id
   app="$root/Applications/$1.app/Contents"
-  exe=${4:-run}
   mkdir -p "$app/MacOS" "$app/Resources"
-  install -m 755 "$2" "$app/MacOS/$exe"
-  cp "$work/icon.icns" "$app/Resources/icon.icns"
+  install -m 755 "$2" "$app/MacOS/run"
+  cp "$root/Applications/Good Runner.app/Contents/Resources/icon.icns" "$app/Resources/icon.icns"
   cat > "$app/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>$exe</string>
+<key>CFBundleExecutable</key><string>run</string>
 <key>CFBundleIdentifier</key><string>dev.goodrunner.$3</string>
 <key>CFBundleName</key><string>$1</string>
 <key>CFBundleIconFile</key><string>icon</string>
@@ -56,18 +65,8 @@ make_app() { # name program id [executable name]
 </dict></plist>
 EOF
 }
-iconset="$work/icon.iconset"
-mkdir -p "$iconset"
-for size in 16 32 128 256 512; do
-  sips -z $size $size "$packaging/../brand/app-icon.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-  sips -z $((size * 2)) $((size * 2)) "$packaging/../brand/app-icon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$iconset" -o "$work/icon.icns"
 make_app 'Set up Good Runner' "$packaging/macos/set-up" setup
 make_app 'Uninstall Good Runner' "$packaging/macos/uninstall" uninstall
-# The menu bar app; install.sh starts it at login.
-make_app 'Good Runner' "$release/good-runner-app" app good-runner-app
-cp "$packaging/../brand/tray-mac.png" "$root/Applications/Good Runner.app/Contents/Resources/tray.png"
 
 if [ -n "${GR_APP_IDENTITY:-}" ]; then
   # Notarization refuses anything without a Developer ID signature, so say which.
@@ -76,8 +75,10 @@ if [ -n "${GR_APP_IDENTITY:-}" ]; then
     codesign -dvv "$dir/$file" 2>&1 | grep -q '^Authority=Developer ID Application' ||
       { echo "$file is not signed with a Developer ID" >&2; exit 1; }
   done
-  for app in "$root/Applications/Set up Good Runner.app" "$root/Applications/Uninstall Good Runner.app" \
-    "$root/Applications/Good Runner.app"; do
+  # build-app.sh has signed Good Runner.app.
+  codesign -dvv "$root/Applications/Good Runner.app" 2>&1 | grep -q '^Authority=Developer ID Application' ||
+    { echo 'Good Runner.app is not signed with a Developer ID' >&2; exit 1; }
+  for app in "$root/Applications/Set up Good Runner.app" "$root/Applications/Uninstall Good Runner.app"; do
     codesign --force --options runtime --timestamp --sign "$GR_APP_IDENTITY" "$app"
   done
 fi
@@ -91,7 +92,7 @@ mkdir -p "$parts"
 # App bundles must stay where they are put, not follow a copy found elsewhere.
 pkgbuild --analyze --root "$root" "$work/components.plist" >/dev/null
 # Some Xcode versions write the key and some don't; -replace handles both.
-for index in 0 1; do plutil -replace "$index.BundleIsRelocatable" -bool NO "$work/components.plist"; done
+for index in 0 1 2; do plutil -replace "$index.BundleIsRelocatable" -bool NO "$work/components.plist"; done
 pkgbuild --root "$root" --component-plist "$work/components.plist" --scripts "$scripts" \
   --identifier dev.goodrunner.agent --version "$version" --install-location / "$parts/agent.pkg" >/dev/null
 

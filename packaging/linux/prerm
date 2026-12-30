@@ -13,5 +13,5 @@ rm -rf /usr/local/lib/good-runner
 if [ -f /etc/good-runner/donor ]; then
   home=$(getent passwd "$(cat /etc/good-runner/donor)" | cut -d: -f6)
   # The connection is kept so a reinstall picks it up; purge removes it.
-  if [ -n "$home" ]; then rm -rf "$home/.local/share/good-runner/bin"; fi
+  if [ -n "$home" ]; then rm -rf "$home/.local/share/good-runner/bin" "$home/.local/share/good-runner/app"; fi
 fi

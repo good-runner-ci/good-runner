@@ -1,7 +1,9 @@
 # The root half of Linux-on-Linux. Firecracker's jailer needs root, the agent does
 # not, so a small root service starts and destroys jailed VMs for one donor user.
-# It takes no paths from the agent except the directory to install guest files
-# from, and installs only files a release-signed manifest names by digest.
+# It takes no paths from the agent except the directories to install files from,
+# and installs only what it can verify for itself: guest files a release-signed
+# manifest names by digest, a release-signed copy of itself that is strictly
+# newer, and the Firecracker archive it pins.
 @[Unsafe("copies bytes between sockets for the agent's guest connections")]
 module sandbox/fchelper
 
@@ -12,25 +14,37 @@ import std/process::{Process, ProcessResult}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
 import std/text
-import agent/update::{ReleaseError, release_public_key, verify_release_signature}
+import agent/pins::{FIRECRACKER_SHA256, FIRECRACKER_SHA256_ARM64, FIRECRACKER_VERSION}
+import agent/sysinfo::{AGENT_VERSION}
+import agent/update::{RELEASE_BASE, ReleaseError, parse_update_metadata, release_file_sha256, release_public_key, verify_component_metadata, verify_release_signature, verify_update_metadata}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import sandbox/firecracker::{FirecrackerDriver, FirecrackerSandbox}
 import sandbox/splice::{splice_sockets}
 import wire/lease::{Limits}
+import wire/sync::{UpdateInfo}
 
 pub FC_HELPER_SOCKET = "/run/good-runner/firecracker.sock"
 pub FC_GUEST_DIR     = "/var/lib/good-runner/guest"
 pub FC_JAIL_DIR      = "/var/lib/good-runner/jail"
 pub FC_LIB_DIR       = "/usr/local/lib/good-runner"
-pub RELEASE_BASE     = "https://github.com/good-runner-ci/good-runner/releases/download"
 {% if flag?(:linux) && flag?(:aarch64) %}
   pub KERNEL_MARKER = "goodrunner.dev/linux-arm64-kernel@sha256:"
   pub ROOTFS_MARKER = "goodrunner.dev/linux-arm64-rootfs@sha256:"
+  # The release asset that is this helper, and the Firecracker archive it pins.
+  pub HELPER_ASSET    = "good-runner-linux-arm64"
+  pub FC_TOOLS_ARCH   = "aarch64"
+  pub FC_TOOLS_SHA256 = FIRECRACKER_SHA256_ARM64
 {% else %}
-  pub KERNEL_MARKER = "goodrunner.dev/linux-x64-kernel@sha256:"
-  pub ROOTFS_MARKER = "goodrunner.dev/linux-x64-rootfs@sha256:"
+  pub KERNEL_MARKER   = "goodrunner.dev/linux-x64-kernel@sha256:"
+  pub ROOTFS_MARKER   = "goodrunner.dev/linux-x64-rootfs@sha256:"
+  pub HELPER_ASSET    = "good-runner-linux-x64"
+  pub FC_TOOLS_ARCH   = "x86_64"
+  pub FC_TOOLS_SHA256 = FIRECRACKER_SHA256
 {% end %}
 pub MAX_REQUEST = 65536
+# The most the helper will copy out of the donor's directory, per file.
+MAX_METADATA =      4096
+MAX_ARTIFACT = 268435456
 
 # The digest a manifest line gives for *marker*, or "" when it names none.
 pub def manifest_digest(manifest : String, marker : String) : String
@@ -118,12 +132,139 @@ pub def installed_guest(dir : String) : String
   text.is_a?(String) ? text.strip : ""
 end
 
+private def run_step(program : String, args : Array(String), what : String) : Nil | SandboxError
+  result = Process.run(program, args)
+  return nil if result.is_a?(ProcessResult) && result.success?
+  SandboxError.new("cannot #{what}")
+end
+
+# Root-only, on the same filesystem as what it replaces so the swap is a rename.
+pub def helper_staging(lib_dir : String) : String
+  "#{lib_dir}/.staging"
+end
+
+# The only read of the donor's file. A symlink is refused rather than followed,
+# a FIFO cannot stall the helper, and no more than *limit* bytes are taken; a
+# file cut off there no longer matches what was signed or pinned.
+private def take(source : String, staging : String, name : String, limit : Int32) : Nil | SandboxError
+  run_step("dd", ["if=#{source}/#{name}", "of=#{staging}/#{name}", "bs=65536", "count=#{limit}", "iflag=nofollow,nonblock,fullblock,count_bytes", "conv=fsync", "status=none"], "copy #{name}")
+end
+
+private def fresh_staging(lib_dir : String) : String | SandboxError
+  staging = helper_staging(lib_dir)
+  failed = run_step("rm", ["-rf", "--", staging], "clear the staging directory")
+  return failed if failed
+  failed = run_step("mkdir", ["-m", "700", "--", staging], "create the staging directory")
+  return failed if failed
+  staging
+end
+
+# The release the staged metadata names, once it is this platform's signed helper
+# and strictly newer than the running one.
+private def staged_release(lib_dir : String, public_key : String) : UpdateInfo | SandboxError
+  raw = File.read?("#{helper_staging(lib_dir)}/good-runner.update.json")
+  return SandboxError.new("no update metadata") unless raw.is_a?(String)
+  update = parse_update_metadata(raw)
+  return SandboxError.new(update.message) if update.is_a?(ReleaseError)
+  newer = verify_update_metadata(public_key, AGENT_VERSION, update)
+  return SandboxError.new(newer.message) if newer.is_a?(ReleaseError)
+  url = "#{RELEASE_BASE}/v#{update.version}/#{HELPER_ASSET}"
+  named = verify_component_metadata(public_key, update.version, url, update)
+  return SandboxError.new(named.message) if named.is_a?(ReleaseError)
+  update
+end
+
+# Copies a new helper and its release metadata from *source* to where only root
+# can change them. The executable is not read unless the metadata verifies.
+pub def stage_helper_update(source : String, lib_dir : String, public_key : String) : Nil | SandboxError
+  staging = fresh_staging(lib_dir)
+  return staging if staging.is_a?(SandboxError)
+  failed = take(source, staging, "good-runner.update.json", MAX_METADATA)
+  return failed if failed
+  update = staged_release(lib_dir, public_key)
+  return update if update.is_a?(SandboxError)
+  take(source, staging, "good-runner", MAX_ARTIFACT)
+end
+
+# The staged copy has the signed digest and runs as the version it claims.
+pub def verify_staged_helper(lib_dir : String, public_key : String) : Nil | SandboxError
+  staged = "#{helper_staging(lib_dir)}/good-runner"
+  update = staged_release(lib_dir, public_key)
+  return update if update.is_a?(SandboxError)
+  digest = release_file_sha256(staged)
+  return SandboxError.new(digest.message) if digest.is_a?(ReleaseError)
+  return SandboxError.new("update digest does not match") unless digest == update.sha256
+  failed = run_step("chmod", ["755", "--", staged], "make the update executable")
+  return failed if failed
+  ran = Process.run("timeout", ["30", staged, "version"])
+  unless ran.is_a?(ProcessResult) && ran.success? && ran.stdout.starts_with?("good-runner #{update.version} ")
+    return SandboxError.new("the new helper does not report version #{update.version}")
+  end
+  nil
+end
+
+pub def publish_staged_helper(lib_dir : String) : Nil | SandboxError
+  run_step("mv", ["-f", "-T", "--", "#{helper_staging(lib_dir)}/good-runner", "#{lib_dir}/good-runner"], "install the new helper")
+end
+
+pub def stage_tools(source : String, lib_dir : String) : Nil | SandboxError
+  staging = fresh_staging(lib_dir)
+  return staging if staging.is_a?(SandboxError)
+  take(source, staging, "firecracker.tgz", MAX_ARTIFACT)
+end
+
+private def unpacked_tool(tool : String) : String
+  "release-#{FIRECRACKER_VERSION}-#{FC_TOOLS_ARCH}/#{tool}-#{FIRECRACKER_VERSION}-#{FC_TOOLS_ARCH}"
+end
+
+# Unpacks Firecracker and its jailer from the staged archive when its digest is
+# *sha256*.
+pub def verify_staged_tools(lib_dir : String, sha256 : String) : Nil | SandboxError
+  staging = helper_staging(lib_dir)
+  packed = "#{staging}/firecracker.tgz"
+  digest = release_file_sha256(packed)
+  return SandboxError.new(digest.message) if digest.is_a?(ReleaseError)
+  return SandboxError.new("firecracker.tgz does not match the pinned release") unless digest == sha256
+  failed = run_step("tar", ["-xzf", packed, "-C", staging, "--no-same-owner", unpacked_tool("firecracker"), unpacked_tool("jailer")], "unpack Firecracker")
+  return failed if failed
+  run_step("chmod", ["755", "--", "#{staging}/#{unpacked_tool("firecracker")}", "#{staging}/#{unpacked_tool("jailer")}"], "prepare Firecracker")
+end
+
+# Installs the unpacked pair and records the archive's digest. The record is
+# absent while the two differ from it.
+pub def publish_staged_tools(lib_dir : String, sha256 : String) : Nil | SandboxError
+  staging = helper_staging(lib_dir)
+  record = "#{lib_dir}/firecracker.sha256"
+  failed = run_step("rm", ["-f", "--", record], "clear the Firecracker record")
+  return failed if failed
+  ["firecracker", "jailer"].each do |tool|
+    failed = run_step("mv", ["-f", "-T", "--", "#{staging}/#{unpacked_tool(tool)}", "#{lib_dir}/#{tool}"], "install #{tool}")
+    return failed if failed
+  end
+  written = File.write?(record, "#{sha256}\n")
+  return SandboxError.new("cannot record the installed Firecracker") if written.is_a?(Error)
+  nil
+end
+
+# The digest of the Firecracker archive installed in *lib_dir*, or "none".
+pub def installed_tools(lib_dir : String) : String
+  text = File.read?("#{lib_dir}/firecracker.sha256")
+  return "none" unless text.is_a?(String)
+  digest = text.strip
+  digest.bytesize == 64 && all_hex?(digest) ? digest : "none"
+end
+
 # Running VMs, shared by the helper's connection fibers (all on one unit).
 pub class FcHelperState
   getter sandboxes : Hash(String, FirecrackerSandbox)
 
-  def initialize(@driver : FirecrackerDriver, @guest_dir : String, @public_key : String)
+  def initialize(@driver : FirecrackerDriver, @guest_dir : String, @public_key : String, @lib_dir : String)
     @sandboxes = {} of String => FirecrackerSandbox
+    @starting = 0
+    # One replacement at a time; VMs are refused only while a verified one is
+    # published. Both stay set once the helper is replaced: it is about to exit.
+    @replacing = false
+    @publishing = false
   end
 
   # One request line; returns the reply line. "dial" is handled by the caller.
@@ -139,8 +280,15 @@ pub class FcHelperState
       return "err usage" unless words.size == 2 && words[1].starts_with?("/")
       failed = install_guest(words[1], @guest_dir, @public_key)
       failed ? "err #{failed.message}" : "ok"
+    when "version"
+      return "err usage" unless words.size == 1
+      "ok #{AGENT_VERSION} #{installed_tools(@lib_dir)}"
+    when "update", "tools"
+      return "err usage" unless words.size == 2 && words[1].starts_with?("/")
+      replace(words[0], words[1])
     when "start"
       return "err usage" unless words.size == 5 && valid_lease_id?(words[1])
+      return "err busy" if @publishing
       start(words[1], words[2].to_i? || 0, words[3].to_i? || 0, words[4].to_i? || 0)
     when "running"
       return "err usage" unless words.size == 2
@@ -169,6 +317,33 @@ pub class FcHelperState
     @sandboxes[lease]?
   end
 
+  private def replace(what : String, source : String) : String
+    return "err busy" if @replacing || vm?
+    @replacing = true
+    helper = what == "update"
+    failed = helper ? stage_helper_update(source, @lib_dir, @public_key) : stage_tools(source, @lib_dir)
+    failed ||= helper ? verify_staged_helper(@lib_dir, @public_key) : verify_staged_tools(@lib_dir, FC_TOOLS_SHA256)
+    if failed.nil?
+      # A VM may have started while the files were checked.
+      if vm?
+        failed = SandboxError.new("busy")
+      else
+        @publishing = true
+        failed = helper ? publish_staged_helper(@lib_dir) : publish_staged_tools(@lib_dir, FC_TOOLS_SHA256)
+      end
+    end
+    _ = Process.run("rm", ["-rf", "--", helper_staging(@lib_dir)])
+    unless helper && failed.nil?
+      @replacing = false
+      @publishing = false
+    end
+    failed ? "err #{failed.message}" : "ok"
+  end
+
+  private def vm? : Bool
+    @starting > 0 || !@sandboxes.empty?
+  end
+
   private def start(lease : String, cpus : Int32, memory_mb : Int32, disk_mb : Int32) : String
     return "err lease already running" if @sandboxes.has_key?(lease)
     return "err no Linux guest installed" if installed_guest(@guest_dir).empty?
@@ -177,6 +352,8 @@ pub class FcHelperState
       arch = "arm64"
     {% end %}
     spec = Spec.new(lease, "linux", arch, "vm", "#{@guest_dir}/rootfs.ext4", Limits.new(cpus, memory_mb, disk_mb, 0))
+    @starting += 1
+    defer @starting -= 1
     started = @driver.start(spec)
     return "err #{started.message}" if started.is_a?(SandboxError)
     unless started.is_a?(FirecrackerSandbox)
@@ -189,14 +366,14 @@ pub class FcHelperState
 end
 
 # Listens on *socket_path*, usable only by *owner_uid* (and root).
-pub def run_firecracker_helper(driver : FirecrackerDriver, socket_path : String, guest_dir : String, owner_uid : Int32) : Int32
+pub def run_firecracker_helper(driver : FirecrackerDriver, socket_path : String, guest_dir : String, owner_uid : Int32, lib_dir : String = FC_LIB_DIR) : Int32
   key = release_public_key
   if key.is_a?(ReleaseError)
     STDERR.puts("good-runner helper: #{key.message}")
     return 1
   end
   # Clear anything a previous helper left running before taking requests.
-  state = FcHelperState.new(driver, guest_dir, key)
+  state = FcHelperState.new(driver, guest_dir, key, lib_dir)
   _ = state.handle("reap")
   File.delete(socket_path) if File.exists?(socket_path)
   listener = IyiSocket.listen_unix(socket_path)
@@ -225,7 +402,13 @@ private def serve_connection(g : IyiGroup, state : FcHelperState, conn : IyiSock
     if line && line.starts_with?("dial ")
       splice_guest(state, line[5, line.bytesize - 5], conn)
     elsif line
-      _ = conn.write("#{state.handle(line)}\n")
+      reply = state.handle(line)
+      _ = conn.write("#{reply}\n")
+      # systemd restarts the service, which runs the file just installed.
+      if reply == "ok" && line.starts_with?("update ")
+        conn.close
+        exit(0)
+      end
     end
     conn.close unless conn.closed?
     0
@@ -272,12 +455,6 @@ private def helper_call(socket_path : String, request : String) : String | Sandb
   reply.bytesize > 3 ? reply[3, reply.bytesize - 3] : ""
 end
 
-private def run_step(program : String, args : Array(String), what : String) : Nil | SandboxError
-  result = Process.run(program, args)
-  return nil if result.is_a?(ProcessResult) && result.success?
-  SandboxError.new("cannot #{what}")
-end
-
 # Downloads the guest this release names into *staging* and has the helper
 # verify and install it. Does nothing when it is already installed.
 pub def pull_linux_guest(socket_path : String, manifest_dir : String, version : String, staging : String) : Nil | SandboxError
@@ -316,6 +493,25 @@ pub def pull_linux_guest(socket_path : String, manifest_dir : String, version : 
     File.delete("#{staging}/#{name}") if File.exists?("#{staging}/#{name}")
   end
   result
+end
+
+# "<version> <Firecracker digest or none>". A helper too old to replace itself
+# answers "unknown request".
+pub def helper_version(socket_path : String) : String | SandboxError
+  helper_call(socket_path, "version")
+end
+
+# Asks the helper to replace itself with the release in *source*, which holds
+# good-runner and good-runner.update.json. It restarts after answering.
+pub def helper_update(socket_path : String, source : String) : Nil | SandboxError
+  reply = helper_call(socket_path, "update #{source}")
+  reply.is_a?(SandboxError) ? reply : nil
+end
+
+# Asks the helper to install the firecracker.tgz staged in *source*.
+pub def helper_tools(socket_path : String, source : String) : Nil | SandboxError
+  reply = helper_call(socket_path, "tools #{source}")
+  reply.is_a?(SandboxError) ? reply : nil
 end
 
 # Asks the helper to install the guest files staged in *source*.

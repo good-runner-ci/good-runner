@@ -1,0 +1,507 @@
+# What a release brings besides the agent and its engine: the menu bar app, the
+# root sandbox helper and its pinned tools, the bundled Node and Git, and the
+# macOS VM base. An update is run by the version being replaced, so these are
+# brought forward by the new one when it starts. Only what is already installed is
+# touched, and a failure is reported without stopping the agent.
+@[Unsafe("holds the Windows supervisor's children in a job object")]
+module agent/components
+
+import std/dir::{Dir}
+import std/digest::{SHA256}
+import std/file::{File, IOError}
+import std/file_utils::{FileUtils}
+import std/http::{HTTP, HTTPError, Response}
+import std/path::{Path}
+import std/process::{Process, ProcessResult}
+import std/socket::{SocketError}
+import agent/appdir::{AppError, app_executable, current_app, publish_app}
+import agent/pins::{FIRECRACKER_SHA256, FIRECRACKER_SHA256_ARM64, FIRECRACKER_VERSION, GIT_ASSET_VERSION, GIT_SHA256, GIT_VERSION, NODE_SHA256_DARWIN_ARM64, NODE_SHA256_LINUX_ARM64, NODE_SHA256_LINUX_X64, NODE_SHA256_WIN_X64, NODE_VERSION}
+import agent/update::{ReleaseError, guarded, newer_version?}
+import sandbox/driver::{SandboxError}
+
+{% if flag?(:win32) %}
+  lib LibJobObject
+    fun CreateJobObjectW(attributes : Void*, name : UInt16*) : Void*
+    fun SetInformationJobObject(job : Void*, info_class : Int32, info : Void*, length : Int32) : Int32
+    fun AssignProcessToJobObject(job : Void*, process : Void*) : Int32
+    fun GetCurrentProcess : Void*
+  end
+{% end %}
+
+# The version in the source tree; releases and test builds stamp their own.
+pub DEVELOPMENT_VERSION = "0.1.0"
+
+pub HELPER_OUTDATED = "Run the installer once more to keep the sandbox helper up to date."
+
+# What a component still lacks, and whether trying again before the next start
+# can help.
+pub struct Unfinished
+  getter message : String
+  getter retry : Bool
+
+  def initialize(@message : String, @retry : Bool = true)
+  end
+end
+
+pub def development_build?(version : String) : Bool
+  version == DEVELOPMENT_VERSION
+end
+
+# Runs every step, reporting what is left after each one, and comes back to the
+# ones worth retrying after a minute, doubling to an hour. *wait* answers false to
+# stop.
+pub def converge(steps : Array(Proc(Unfinished?)), report : Proc(String, Nil), wait : Proc(Int32, Bool)) : Nil
+  settled = Array(Bool).new(steps.size, false)
+  errors = Array(String).new(steps.size, "")
+  delay = 60
+  loop do
+    i = 0
+    while i < steps.size
+      unless settled[i]
+        step = steps[i]
+        left = nil.as(Unfinished?)
+        survived = guarded { left = step.call }
+        if unfinished = left
+          errors[i] = unfinished.message
+          settled[i] = !unfinished.retry
+        elsif survived
+          errors[i] = ""
+          settled[i] = true
+        else
+          errors[i] = "part of this release could not be installed; see the agent log"
+        end
+        report.call(errors.reject { |error| error.empty? }.join("; "))
+      end
+      i = i + 1
+    end
+    return if settled.all? { |done| done }
+    return unless wait.call(delay)
+    delay = delay * 2 > 3600 ? 3600 : delay * 2
+  end
+end
+
+# The files below belong to the donor, and a refused operation on one must never
+# end the agent: iyi panics there, and `guarded` catches it.
+private def remove_tree(path : String) : Nil
+  _ = guarded { FileUtils.rm_rf(path) }
+end
+
+private def fresh_directory(path : String) : Bool
+  remove_tree(path)
+  guarded { Dir.mkdir_p(path, 0o700) } && Dir.exists?(path)
+end
+
+private def rename(from : String, to : String) : Bool
+  guarded { File.rename(from, to) }
+end
+
+# A stop between the two renames of a swap leaves only the old directory.
+private def restore_interrupted(target : String) : Nil
+  old = "#{target}.old"
+  _ = rename(old, target) if !Dir.exists?(target) && Dir.exists?(old)
+end
+
+# Puts the directory *staged* at *target*, keeping the old one until the new one
+# is in place.
+pub def swap_directory(staged : String, target : String) : Bool
+  old = "#{target}.old"
+  remove_tree(old)
+  kept = Dir.exists?(target)
+  return false if kept && !rename(target, old)
+  unless rename(staged, target)
+    _ = rename(old, target) if kept
+    return false
+  end
+  remove_tree(old)
+  true
+end
+
+pub def download(url : String) : String | ReleaseError
+  response = HTTP.request("GET", url, timeout_ms: 60000)
+  case response
+  in Cancelled
+    ReleaseError.new("download cancelled")
+  in SocketError
+    ReleaseError.new("download failed: #{response.message}")
+  in HTTPError
+    ReleaseError.new("download failed: #{response.message}")
+  in Response
+    return ReleaseError.new("download returned HTTP #{response.status}") unless response.status == 200
+    response.body
+  end
+end
+
+# A third-party file and the checksum this release pins for it.
+pub struct Pin
+  getter url : String
+  getter sha256 : String
+
+  def initialize(@url : String, @sha256 : String)
+  end
+end
+
+private def fetch_pinned(pin : Pin, fetch : Proc(String, String | ReleaseError), path : String) : Nil | ReleaseError
+  body = fetch.call(pin.url)
+  return body if body.is_a?(ReleaseError)
+  return ReleaseError.new("the download does not match its pinned checksum") unless SHA256.hexdigest(body) == pin.sha256
+  wrote = File.write?(path, body)
+  return ReleaseError.new("cannot save the download: #{wrote.message}") if wrote.is_a?(IOError)
+  nil
+end
+
+private def node_platform(os : String, arch : String) : String
+  return "darwin-arm64" if os == "macos" && arch == "arm64"
+  return "win-x64" if os == "windows" && arch == "x64"
+  return "linux-#{arch}" if os == "linux"
+  ""
+end
+
+pub def node_pin(os : String, arch : String) : Pin?
+  platform = node_platform(os, arch)
+  sha = case platform
+        when "darwin-arm64" then NODE_SHA256_DARWIN_ARM64
+        when "linux-x64"    then NODE_SHA256_LINUX_X64
+        when "linux-arm64"  then NODE_SHA256_LINUX_ARM64
+        when "win-x64"      then NODE_SHA256_WIN_X64
+        else                     ""
+        end
+  return nil if sha.empty?
+  extension = os == "windows" ? "zip" : "tar.gz"
+  Pin.new("https://nodejs.org/dist/v#{NODE_VERSION}/node-v#{NODE_VERSION}-#{platform}.#{extension}", sha)
+end
+
+pub def firecracker_pin(arch : String) : Pin?
+  machine = arch == "x64" ? "x86_64" : (arch == "arm64" ? "aarch64" : "")
+  return nil if machine.empty?
+  url = "https://github.com/firecracker-microvm/firecracker/releases/download/#{FIRECRACKER_VERSION}/firecracker-#{FIRECRACKER_VERSION}-#{machine}.tgz"
+  Pin.new(url, arch == "x64" ? FIRECRACKER_SHA256 : FIRECRACKER_SHA256_ARM64)
+end
+
+pub def git_pin : Pin
+  Pin.new("https://github.com/git-for-windows/git/releases/download/v#{GIT_VERSION}/PortableGit-#{GIT_ASSET_VERSION}-64-bit.7z.exe", GIT_SHA256)
+end
+
+private def reports?(program : String, expected : String) : Bool
+  result = Process.run(program, ["--version"])
+  result.is_a?(ProcessResult) && result.success? && result.stdout.strip == expected
+end
+
+# Windows' own tar reads zip files; the one a bundled Git puts on PATH does not.
+pub def tar_program : String
+  {% if flag?(:win32) %}
+    "#{ENV["SystemRoot"]? || "C:\\Windows"}\\System32\\tar.exe"
+  {% else %}
+    "tar"
+  {% end %}
+end
+
+private def extract(archive : String, directory : String, members : Array(String) = [] of String) : Bool
+  result = Process.run(tar_program, ["-xf", archive, "-C", directory].concat(members))
+  result.is_a?(ProcessResult) && result.success?
+end
+
+# The bundled Node in <bin>/node, brought to the pinned release.
+pub def converge_node(bin : String, os : String, pin : Pin?, fetch : Proc(String, String | ReleaseError)) : Unfinished?
+  target = Path[[bin, "node"]].to_s
+  restore_interrupted(target)
+  name = os == "windows" ? "node.exe" : "node"
+  program = Path[[target, name]].to_s
+  return nil unless File.exists?(program)
+  expected = "v#{NODE_VERSION}"
+  return nil if reports?(program, expected)
+  return Unfinished.new("no Node release is pinned for this computer", false) if pin.nil?
+  stage = Path[[bin, ".node-staging"]].to_s
+  return Unfinished.new("Node was not updated: cannot prepare #{stage}") unless fresh_directory(stage)
+  defer remove_tree(stage)
+  archive = Path[[stage, "node.archive"]].to_s
+  fetched = fetch_pinned(pin, fetch, archive)
+  return Unfinished.new("Node was not updated: #{fetched.message}") if fetched.is_a?(ReleaseError)
+  # The archive holds one folder named after itself.
+  slash = pin.url.rindex('/') || -1
+  folder = pin.url[slash + 1, pin.url.bytesize - slash - 1 - (os == "windows" ? ".zip" : ".tar.gz").bytesize]
+  member = os == "windows" ? "#{folder}/node.exe" : "#{folder}/bin/node"
+  return Unfinished.new("Node was not updated: cannot unpack it") unless extract(archive, stage, [member])
+  staged = Path[[stage, "node"]].to_s
+  unless guarded { Dir.mkdir(staged) } && rename("#{stage}/#{member}", Path[[staged, name]].to_s)
+    return Unfinished.new("Node was not updated: cannot unpack it")
+  end
+  return Unfinished.new("Node was not updated: the new one does not run") unless reports?(Path[[staged, name]].to_s, expected)
+  return Unfinished.new("Node was not updated: the old one is in use") unless swap_directory(staged, target)
+  nil
+end
+
+# Windows: a newer Git than the installer's goes to <bin>/git, which PATH prefers.
+pub def converge_git(bin : String, program_files : String, pin : Pin, fetch : Proc(String, String | ReleaseError)) : Unfinished?
+  target = Path[[bin, "git"]].to_s
+  restore_interrupted(target)
+  program = Path[[target, "cmd", "git.exe"]].to_s
+  program = Path[[program_files, "Good Runner", "git", "cmd", "git.exe"]].to_s unless File.exists?(program)
+  return nil unless File.exists?(program)
+  expected = "git version #{GIT_VERSION}"
+  return nil if reports?(program, expected)
+  stage = Path[[bin, ".git-staging"]].to_s
+  return Unfinished.new("Git was not updated: cannot prepare #{stage}") unless fresh_directory(stage)
+  defer remove_tree(stage)
+  archive = Path[[stage, "git.7z.exe"]].to_s
+  fetched = fetch_pinned(pin, fetch, archive)
+  return Unfinished.new("Git was not updated: #{fetched.message}") if fetched.is_a?(ReleaseError)
+  _ = guarded { File.chmod(archive, 0o700) }
+  # A self-extracting archive; a relative folder keeps spaces out of its switch.
+  unpacked = Process.run(archive, ["-y", "-ogit"], chdir: stage)
+  staged = Path[[stage, "git"]].to_s
+  unless unpacked.is_a?(ProcessResult) && unpacked.success? && reports?(Path[[staged, "cmd", "git.exe"]].to_s, expected)
+    return Unfinished.new("Git was not updated: the new one does not run")
+  end
+  return Unfinished.new("Git was not updated: the old one is in use") unless swap_directory(staged, target)
+  nil
+end
+
+# The donor's PATH with the tools an installer brought after it. The agent's own
+# Git, when there is one, comes before the installer's.
+pub def path_with_tools(path : String, bin : String, program_files : String, windows : Bool) : String
+  extra = [] of String
+  unless bin.empty?
+    extra << Path[[bin, "node"]].to_s
+    if windows
+      extra << Path[[bin, "git", "cmd"]].to_s
+      extra << Path[[bin, "git", "bin"]].to_s
+    end
+  end
+  if windows
+    extra << Path[[program_files, "Good Runner", "git", "cmd"]].to_s
+    extra << Path[[program_files, "Good Runner", "git", "bin"]].to_s
+    extra << Path[[program_files, "docker"]].to_s
+  end
+  present = extra.select { |dir| Dir.exists?(dir) }
+  return path if present.empty?
+  [path].concat(present).join(windows ? ";" : ":")
+end
+
+# The app an installer put where only an administrator can change it.
+pub def admin_app : String
+  {% if flag?(:darwin) %}
+    "/Applications/Good Runner.app/Contents/MacOS/good-runner-app"
+  {% elsif flag?(:win32) %}
+    "#{ENV["ProgramFiles"]? || "C:\\Program Files"}\\Good Runner\\good-runner-app.exe"
+  {% else %}
+    "/usr/lib/good-runner/good-runner-app"
+  {% end %}
+end
+
+# What `good-runner app` starts.
+pub def app_program(root : String, admin : String) : String?
+  if current = current_app(root)
+    return current.executable
+  end
+  File.exists?(admin) ? admin : nil
+end
+
+# The donor's copy of the app, at *version*. *fetch* gets a signed release asset.
+pub def converge_app(root : String, admin : String, version : String, artifact : String, fetch : Proc(String, String | ReleaseError)) : Unfinished?
+  return nil unless File.exists?(admin) || File.exists?(Path[[root, "current"]].to_s)
+  if current = current_app(root)
+    return nil if current.version == version
+  end
+  unless File.exists?(app_executable(root, version))
+    stage = Path[[root, ".staging"]].to_s
+    return Unfinished.new("the app was not updated: cannot prepare #{stage}") unless fresh_directory(stage)
+    defer remove_tree(stage)
+    body = fetch.call(artifact)
+    return Unfinished.new("the app was not updated: #{body.message}") if body.is_a?(ReleaseError)
+    archive = Path[[stage, "app.tar.gz"]].to_s
+    wrote = File.write?(archive, body)
+    return Unfinished.new("the app was not updated: #{wrote.message}") if wrote.is_a?(IOError)
+    return Unfinished.new("the app was not updated: cannot unpack it") unless extract(archive, stage)
+    _ = guarded { File.delete(archive) }
+    unless File.exists?(app_executable(root, ".staging"))
+      return Unfinished.new("the app was not updated: its archive has no program")
+    end
+    target = Path[[root, version]].to_s
+    remove_tree(target)
+    return Unfinished.new("the app was not updated: cannot put it in place") unless rename(stage, target)
+  end
+  published = nil.as(AppError?)
+  return Unfinished.new("the app was not updated: cannot mark it current") unless guarded { published = publish_app(root, version) }
+  if failed = published
+    return Unfinished.new("the app was not updated: #{failed.message}")
+  end
+  nil
+end
+
+# The same bytes install.sh writes, so an installed machine is left alone.
+pub def app_plist(bin : String) : String
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" \
+  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" \
+  "<plist version=\"1.0\"><dict><key>Label</key><string>dev.goodrunner.app</string><key>ProgramArguments</key><array><string>#{bin}/good-runner</string><string>app</string></array><key>LimitLoadToSessionType</key><string>Aqua</string><key>RunAtLoad</key><true/></dict></plist>\n"
+end
+
+# macOS: the login item starts whatever version is current.
+pub def converge_app_plist(path : String, bin : String, reload : Proc(String, Bool)) : Unfinished?
+  wanted = app_plist(bin)
+  if File.exists?(path)
+    have = File.read?(path)
+    return nil if have.is_a?(String) && have == wanted
+  end
+  unless guarded { Dir.mkdir_p(Path[path].parent.to_s) }
+    return Unfinished.new("the menu bar item was not updated: cannot write #{path}")
+  end
+  wrote = File.write?(path, wanted)
+  return Unfinished.new("the menu bar item was not updated: #{wrote.message}") if wrote.is_a?(IOError)
+  _ = guarded { File.chmod(path, 0o644) }
+  return Unfinished.new("the new menu bar icon appears after you next log in", false) unless reload.call(path)
+  nil
+end
+
+# As install.sh reloads it: bootout answers before the old process has gone.
+pub def reload_launch_agent(path : String, label : String) : Bool
+  id = Process.run("id", ["-u"])
+  return false unless id.is_a?(ProcessResult) && id.success?
+  domain = "gui/#{id.stdout.strip}"
+  service = "#{domain}/#{label}"
+  _ = Process.run("launchctl", ["bootout", service])
+  waited = 0
+  while waited < 60
+    printed = Process.run("launchctl", ["print", service])
+    break unless printed.is_a?(ProcessResult) && printed.success?
+    break if sleep(1000).is_a?(Cancelled)
+    waited = waited + 1
+  end
+  attempt = 0
+  while attempt < 5
+    loaded = Process.run("launchctl", ["bootstrap", domain, path])
+    return true if loaded.is_a?(ProcessResult) && loaded.success?
+    break if sleep(2000).is_a?(Cancelled)
+    attempt = attempt + 1
+  end
+  false
+end
+
+# The root helper's verbs. It verifies everything it is handed itself.
+pub struct HelperLink
+  getter version : Proc(String | SandboxError)
+  getter update : Proc(String, Nil | SandboxError)
+  getter tools : Proc(String, Nil | SandboxError)
+
+  def initialize(@version : Proc(String | SandboxError), @update : Proc(String, Nil | SandboxError), @tools : Proc(String, Nil | SandboxError))
+  end
+end
+
+private def helper_refusal(refused : SandboxError) : Unfinished
+  return Unfinished.new(HELPER_OUTDATED, false) if refused.message == "unknown request"
+  return Unfinished.new("the sandbox helper updates once its current job ends") if refused.message == "busy"
+  Unfinished.new("the sandbox helper was not updated: #{refused.message}")
+end
+
+# The helper's reply once it is running *version*; nil if it never comes back.
+private def restarted_helper(link : HelperLink, version : String, pause : Proc(Int32, Bool)) : String?
+  tries = 0
+  while tries < 60
+    return nil unless pause.call(1)
+    reply = link.version.call
+    return reply if reply.is_a?(String) && reply.starts_with?("#{version} ")
+    tries = tries + 1
+  end
+  nil
+end
+
+# Brings an older helper to this *executable* and this release's Firecracker.
+# *metadata* gets the signed description of the executable.
+pub def converge_helper(link : HelperLink, state_dir : String, executable : String, version : String, pin : Pin?, metadata : Proc(String | ReleaseError), fetch : Proc(String, String | ReleaseError), pause : Proc(Int32, Bool)) : Unfinished?
+  reply = link.version.call
+  return helper_refusal(reply) if reply.is_a?(SandboxError)
+  if newer_version?(version, reply.split(' ')[0])
+    stage = Path[[state_dir, "helper-update"]].to_s
+    return Unfinished.new("the sandbox helper was not updated: cannot prepare #{stage}") unless fresh_directory(stage)
+    defer remove_tree(stage)
+    signed = metadata.call
+    return Unfinished.new("the sandbox helper was not updated: #{signed.message}") if signed.is_a?(ReleaseError)
+    wrote = File.write?(Path[[stage, "good-runner.update.json"]].to_s, signed)
+    return Unfinished.new("the sandbox helper was not updated: #{wrote.message}") if wrote.is_a?(IOError)
+    unless guarded { FileUtils.cp(executable, Path[[stage, "good-runner"]].to_s) }
+      return Unfinished.new("the sandbox helper was not updated: cannot copy the agent")
+    end
+    updated = link.update.call(stage)
+    return helper_refusal(updated) if updated.is_a?(SandboxError)
+    restarted = restarted_helper(link, version, pause)
+    return Unfinished.new("the sandbox helper has not restarted after updating") if restarted.nil?
+    reply = restarted
+  end
+  words = reply.split(' ')
+  # A helper newer than this agent keeps the tools it pins itself.
+  return nil unless words[0] == version && pin && words.size == 2 && words[1] != pin.sha256
+  stage = Path[[state_dir, "helper-tools"]].to_s
+  return Unfinished.new("Firecracker was not updated: cannot prepare #{stage}") unless fresh_directory(stage)
+  defer remove_tree(stage)
+  fetched = fetch_pinned(pin, fetch, Path[[stage, "firecracker.tgz"]].to_s)
+  return Unfinished.new("Firecracker was not updated: #{fetched.message}") if fetched.is_a?(ReleaseError)
+  installed = link.tools.call(stage)
+  return helper_refusal(installed) if installed.is_a?(SandboxError)
+  nil
+end
+
+private def base_complete?(base : String) : Bool
+  File.exists?("#{base}/base.json") && File.exists?("#{base}/disk.img") && File.exists?("#{base}/aux.img") && File.exists?("#{base}/hardware-model.bin")
+end
+
+private def other_bases(root : String, key : String) : Array(String)
+  return [] of String unless Dir.exists?(root)
+  Dir.children(root).select { |name| name != key && Dir.exists?("#{root}/#{name}") }
+end
+
+# macOS: a release with a new VM base rebuilds it, on machines that had one. The
+# old base goes only once the new one verifies. *xcode* is the installed build,
+# *busy* whether a base is being built, *build* runs the setup, and *verify*
+# answers what is wrong with the new base, or nil.
+pub def converge_macos_base(root : String, key : String, needed_xcode : String, xcode : Proc(String), busy : Proc(Bool), build : Proc(Bool), verify : Proc(String?)) : Unfinished?
+  old = other_bases(root, key)
+  return nil if old.empty?
+  base = "#{root}/#{key}"
+  unless base_complete?(base)
+    if Dir.exists?(base)
+      return Unfinished.new("macOS jobs are paused while the new macOS image is built") if busy.call
+      # What an interrupted build left; setup would take it for a finished base.
+      remove_tree(base)
+    end
+    have = xcode.call
+    if have != needed_xcode
+      found = have.empty? ? "none" : have
+      return Unfinished.new("macOS jobs are paused: the new macOS image needs Xcode build #{needed_xcode} and this Mac has #{found}")
+    end
+    return Unfinished.new("macOS jobs are paused: building the new macOS image failed; see the agent log", false) unless build.call
+  end
+  if wrong = verify.call
+    return Unfinished.new("macOS jobs are paused: the new macOS image did not verify: #{wrong}", false)
+  end
+  old.each { |name| remove_tree("#{root}/#{name}") }
+  nil
+end
+
+# Windows: every process this one starts dies with it, so stopping the startup
+# task, which only ends the supervisor, leaves no agent behind.
+pub def contain_children : Bool
+  {% if flag?(:win32) %}
+    job = LibJobObject.CreateJobObjectW(Pointer(Void).new(0_u64), Pointer(UInt16).new(0_u64))
+    return false if job.address == 0_u64
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes, LimitFlags at byte 16:
+    # KILL_ON_JOB_CLOSE (0x2000) with BREAKAWAY_OK (0x800), as iyi's own jobs allow.
+    limits = Pointer(UInt64).malloc(18_u64)
+    18.times { |index| limits[index] = 0_u64 }
+    limits[2] = 0x2800_u64
+    return false if LibJobObject.SetInformationJobObject(job, 9, limits.as(Void*), 144) == 0
+    # The handle is never closed: closing it, or dying, is what ends the children.
+    LibJobObject.AssignProcessToJobObject(job, LibJobObject.GetCurrentProcess) != 0
+  {% else %}
+    false
+  {% end %}
+end
+
+# The Windows startup task never restarts a program that fails, so `run` stays as
+# the parent and starts the agent again. Exit codes 0 and 2 are the agent's last.
+pub def supervise(run_child : Proc(Int32?), pause : Proc(Int32, Bool)) : Int32
+  while true
+    code = run_child.call
+    return code if code && (code == 0 || code == 2)
+    break unless pause.call(5)
+  end
+  1
+end

@@ -15,7 +15,8 @@ import web/iyi_web/validation::{BodyError, decode_json}
 import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResponse}
 import wire/lease::{Lease}
 import wire/sign::{AuthHeader, SignError, parse_header}
-import wire/sync::{PROTO_VERSION, SyncRequest, SyncResponse, UpdateInfo}
+import wire/sync::{PROTO_VERSION, SyncRequest, SyncResponse}
+import coordinator/releases::{ReleaseFeed, release_for_platform}
 import coordinator/schedule::{Scheduler}
 import coordinator/store::{Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
 import coordinator/webhook::{WebhookError, WebhookOutcome, process_webhook, verify_webhook_signature}
@@ -162,7 +163,8 @@ pub struct CoordinatorConfig
   getter sync_retry_ms : Int32
   getter long_poll_ms : Int32
   getter long_poll_step_ms : Int32
-  getter releases_json : String
+  # nil offers no updates.
+  getter releases : ReleaseFeed?
 
   def initialize(
     @base_url : String,
@@ -170,29 +172,9 @@ pub struct CoordinatorConfig
     @sync_retry_ms : Int32 = 5000,
     @long_poll_ms : Int32 = 20000,
     @long_poll_step_ms : Int32 = 500,
-    @releases_json : String = "",
+    @releases : ReleaseFeed? = nil,
   )
   end
-end
-
-pub def release_for_platform(releases_json : String, os : String, arch : String) : UpdateInfo?
-  parsed = JSON.parse?(releases_json)
-  root = parsed ? parsed.as_h? : nil
-  return nil if root.nil?
-  entry = root["#{os}-#{arch}"]?
-  fields = entry ? entry.as_h? : nil
-  return nil if fields.nil?
-  version = fields["version"]?
-  url = fields["url"]?
-  sha256 = fields["sha256"]?
-  signature = fields["signature"]?
-  return nil if version.nil? || url.nil? || sha256.nil? || signature.nil?
-  v = version.as_s? || ""
-  u = url.as_s? || ""
-  h = sha256.as_s? || ""
-  s = signature.as_s? || ""
-  return nil if v.empty? || u.empty? || h.empty? || s.empty?
-  UpdateInfo.new(v, u, h, s)
 end
 
 pub def api_routes(
@@ -221,6 +203,17 @@ pub def api_routes(
       env.json(error_json("database_unavailable", res.message))
     in Nil
       env.text("ok")
+    end
+  end
+
+  router.get "/v1/release" do |env|
+    feed = config.releases
+    document = feed ? feed.current(clock.utc_now) : ""
+    if document.empty?
+      env.response.status_code = 503
+      env.json(error_json("release_unavailable", "no release document yet"))
+    else
+      env.text(document, "application/json")
     end
   end
 
@@ -352,7 +345,8 @@ pub def api_routes(
                   in Array(String) then allowed_result
                   end
     start_leases = start_leases.select { |lease| allowed_ids.includes?(lease.id) }
-    update = release_for_platform(config.releases_json, ctx.host_os, ctx.host_arch)
+    feed = config.releases
+    update = feed ? release_for_platform(feed.current(clock.utc_now), ctx.host_os, ctx.host_arch) : nil
     env.json(SyncResponse.new(config.sync_retry_ms, observed_ip, start_leases, stop_ids, update: update, slots: ctx.slots))
   end
 

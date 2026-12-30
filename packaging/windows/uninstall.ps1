@@ -2,7 +2,11 @@
 $ErrorActionPreference = 'Continue'
 Stop-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName 'good-runner' -Confirm:$false -ErrorAction SilentlyContinue
-Get-Process good-runner, good-runner-app, gr-engine -ErrorAction SilentlyContinue | Stop-Process -Force
+# All at once, so a supervising process cannot start its child again in between.
+$running = @(Get-Process good-runner, good-runner-app, gr-engine -ErrorAction SilentlyContinue)
+$running | Stop-Process -Force -ErrorAction SilentlyContinue
+$running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+# Includes the self-updated app in app\ .
 $data = Join-Path $env:LOCALAPPDATA 'good-runner'
 Remove-Item -LiteralPath $data -Recurse -Force -ErrorAction SilentlyContinue
 # Docker goes only if Good Runner put it there.

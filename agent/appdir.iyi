@@ -1,0 +1,135 @@
+# The donor-owned copies of the menu bar (tray) app, one directory per version:
+#
+#   <root>/<version>/…   the release archive, unpacked
+#   <root>/current       the version to run and a newline, written last
+#
+# The agent installs them; the app in the admin's folder, and the one already
+# running, hand over to `current`. Only the current and previous versions stay.
+module agent/appdir
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File, IOError}
+import std/path::{Path}
+import std/process::{Process}
+
+pub struct CurrentApp
+  getter version : String
+  getter executable : String
+
+  def initialize(@version : String, @executable : String)
+  end
+end
+
+pub struct AppError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+impl Error for AppError
+  def message : String
+    @message
+  end
+end
+
+pub def app_root : String
+  {% if flag?(:win32) %}
+    Path[[ENV["LOCALAPPDATA"]? || ".", "good-runner", "app"]].to_s
+  {% else %}
+    Path[[ENV["HOME"]? || ".", ".local", "share", "good-runner", "app"]].to_s
+  {% end %}
+end
+
+# Where the app's program sits once a version's archive is unpacked into it.
+pub def app_executable(root : String, version : String) : String
+  {% if flag?(:darwin) %}
+    Path[[root, version, "Good Runner.app", "Contents", "MacOS", "good-runner-app"]].to_s
+  {% elsif flag?(:win32) %}
+    Path[[root, version, "good-runner-app.exe"]].to_s
+  {% else %}
+    Path[[root, version, "good-runner-app"]].to_s
+  {% end %}
+end
+
+# A release version: three plain numbers. Anything else is never a path here.
+private def version_numbers(version : String) : Array(Int32)?
+  parts = version.split('.')
+  return nil unless parts.size == 3
+  numbers = [] of Int32
+  parts.each do |part|
+    return nil if part.empty? || part.bytesize > 9 || (part.bytesize > 1 && part.byte_at(0) == 48_u8)
+    value = 0
+    i = 0
+    while i < part.bytesize
+      b = part.byte_at(i)
+      return nil if b < 48_u8 || b > 57_u8
+      value = value * 10 + (b - 48_u8).to_i32
+      i = i + 1
+    end
+    numbers << value
+  end
+  numbers
+end
+
+pub def version_newer(version : String, than : String) : Bool
+  proposed = version_numbers(version)
+  current = version_numbers(than)
+  return false if proposed.nil? || current.nil?
+  i = 0
+  while i < 3
+    return proposed[i] > current[i] if proposed[i] != current[i]
+    i = i + 1
+  end
+  false
+end
+
+private def current_version(root : String) : String?
+  path = Path[root, "current"].to_s
+  return nil unless File.exists?(path)
+  raw = File.read?(path)
+  return nil unless raw.is_a?(String)
+  version = raw.strip
+  version_numbers(version).nil? ? nil : version
+end
+
+# Nil until a complete version has been published.
+pub def current_app(root : String = app_root) : CurrentApp?
+  version = current_version(root)
+  return nil if version.nil?
+  executable = app_executable(root, version)
+  return nil unless File.exists?(executable)
+  CurrentApp.new(version, executable)
+end
+
+# Makes <root>/<version>, already unpacked, the one to run, then removes every
+# version but it and the one it replaces.
+pub def publish_app(root : String, version : String) : Nil | AppError
+  return AppError.new("invalid app version #{version}") if version_numbers(version).nil?
+  executable = app_executable(root, version)
+  return AppError.new("app version #{version} has no program") unless File.exists?(executable)
+  previous = current_version(root)
+  return nil if previous == version
+  path = Path[root, "current"].to_s
+  tmp = "#{path}.tmp.#{Process.pid}"
+  wrote = File.write?(tmp, "#{version}\n")
+  return AppError.new("cannot write #{tmp}: #{wrote.message}") if wrote.is_a?(IOError)
+  File.rename(tmp, path)
+  prune(root, version, previous)
+  nil
+end
+
+# Best effort: Windows keeps a running program's file, and that must not stop an
+# update. rm_rf panics on a refusal, so the system's own remover does it, run
+# inside the root so it is only ever given a bare version number.
+private def prune(root : String, version : String, previous : String?) : Nil
+  Dir.children(root).each do |name|
+    next if name == version || name == previous || version_numbers(name).nil?
+    {% if flag?(:win32) %}
+      _ = Process.run("cmd.exe", ["/d", "/c", "rmdir", "/s", "/q", name], chdir: root)
+    {% else %}
+      _ = Process.run("rm", ["-rf", name], chdir: root)
+    {% end %}
+  end
+end

@@ -23,6 +23,17 @@ test "the status a person reads follows connection, pause, staleness and jobs" d
   assert sandbox.detail == "applecontainer: unavailable"
 end
 
+test "a failed update is shown in place of the reassurance, whatever the jobs are doing" do
+  now = 1000000_i64
+  idle = SyncStatus.new(now, 0, "", "", "Run the installer once more.")
+  assert summarise(true, false, idle, now).headline == "Ready for jobs"
+  assert summarise(true, false, idle, now).detail == "Run the installer once more."
+  assert summarise(true, true, idle, now).detail == "Run the installer once more."
+  busy = SyncStatus.new(now, 1, "", "", "Run the installer once more.")
+  assert summarise(true, false, busy, now).headline == "Running 1 job"
+  assert summarise(true, false, busy, now).detail == "Run the installer once more."
+end
+
 test "pausing stops new jobs and resuming restores the daily schedule" do
   tmp = make_temp_dir("pause")
   defer FileUtils.rm_rf(tmp)
@@ -41,7 +52,7 @@ test "a written status reads back, and a missing one reads as none" do
   tmp = make_temp_dir("status")
   defer FileUtils.rm_rf(tmp)
   assert read_sync_status(tmp).nil?
-  write_sync_status(tmp, SyncStatus.new(42_i64, 3, "no route", "sandbox unavailable"))
+  write_sync_status(tmp, SyncStatus.new(42_i64, 3, "no route", "sandbox unavailable", "update to 0.2.0 failed"))
   back = read_sync_status(tmp)
   if back.nil?
     assert false
@@ -50,5 +61,6 @@ test "a written status reads back, and a missing one reads as none" do
     assert back.jobs == 3
     assert back.error == "no route"
     assert back.driver_error == "sandbox unavailable"
+    assert back.update_error == "update to 0.2.0 failed"
   end
 end
