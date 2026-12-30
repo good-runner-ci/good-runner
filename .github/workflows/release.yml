@@ -81,14 +81,18 @@ jobs:
             artifact="good-runner"
             if [[ "$program" == gr_engine ]]; then artifact="gr-engine"; fi
             output="out/${artifact}-${{ matrix.platform }}${suffix}"
+            # The agent hashes whole disk images as it updates: unoptimised,
+            # that is ten times the CPU.
+            optimise=()
+            if [[ "$program" == good_runner ]]; then optimise=(--release); fi
             case '${{ matrix.platform }}' in
               linux-arm64)
-                iyi build --cross-compile --target aarch64-linux-gnu "cmd/$program/main.iyi" -o "$output" --no-color
+                iyi build ${optimise[@]+"${optimise[@]}"} --cross-compile --target aarch64-linux-gnu "cmd/$program/main.iyi" -o "$output" --no-color
                 aarch64-linux-gnu-gcc "$output.o" -o "$output" -lm -lpthread -ldl
                 rm "$output.o"
                 ;;
               *)
-                iyi build "cmd/$program/main.iyi" -o "$output" --no-color
+                iyi build ${optimise[@]+"${optimise[@]}"} "cmd/$program/main.iyi" -o "$output" --no-color
                 ;;
             esac
             # Signed before the checksums, so self-updates stay Developer ID signed.
