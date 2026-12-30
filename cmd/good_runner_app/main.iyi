@@ -2,7 +2,11 @@
 # Pause and Resume, and a small status window. It only reads and writes the files
 # the agent keeps; closing it leaves the agent running.
 #
-#   good-runner-app          the icon and its menu
+# The agent keeps newer copies of this app (agent/appdir). Every command hands
+# over to a newer one first, and the icon moves to it when one is published.
+#
+#   good-runner-app          the icon and its menu, restarted on a new version
+#   good-runner-app tray     the icon alone, run by the command above
 #   good-runner-app window   the status window
 #   good-runner-app status   the same words, printed
 #   good-runner-app snapshot FILE.bmp   the window drawn off screen, for CI
@@ -12,7 +16,7 @@ import std/env::{ENV}
 import std/file::{File}
 import std/io
 import std/path::{Path}
-import std/process::{Process, Redirect}
+import std/process::{ChildProcess, Process, Redirect}
 import std/time::{Time}
 import kilim
 import kilim/kilim/button::{Button}
@@ -20,9 +24,11 @@ import kilim/kilim/label::{Label}
 import kilim/kilim/widget::{Widget}
 import kilim/kilim/window::{Window}
 import kilim/kilim/tray::{TrayItem, serve_tray}
+import agent/appdir::{CurrentApp, current_app, version_newer}
 import agent/setup::{open_in_browser}
 import agent/state::{StateError, StateStore}
 import agent/status::{Summary, paused?, read_sync_status, set_paused, summarise}
+import agent/sysinfo::{AGENT_VERSION}
 
 DEFAULT_WEBSITE = "https://goodrunner.dev"
 # Good Runner's forest green, in light and dark mode alike.
@@ -32,6 +38,9 @@ TOGGLE_PAUSE = 2
 CONNECT      = 3
 OPEN_WEBSITE = 4
 QUIT         = 5
+# The version already handed to, so a copy that says it is older cannot loop.
+HANDOVER      = "GOOD_RUNNER_APP_HANDOVER"
+CHECK_SECONDS = 5
 
 struct View
   getter connected : Bool
@@ -104,8 +113,10 @@ private def icon_path : String
     exe = Process.executable || ""
     Path[Path[exe].parent, "good-runner.ico"].to_s
   {% else %}
-    # A theme icon name; the Debian package installs it.
-    "good-runner"
+    # A downloaded copy brings its own; the Debian package installs a theme icon.
+    exe = Process.executable || ""
+    beside = Path[Path[exe].parent, "good-runner.png"].to_s
+    File.exists?(beside) ? beside : "good-runner"
   {% end %}
 end
 
@@ -183,10 +194,95 @@ class StatusScreen
   end
 end
 
+# Replaces this process with another version, so launchd and the session keep the
+# same job. Windows cannot replace one: it starts the other and ends, unless the
+# caller is waiting for its output. Returns only if it could not start.
+private def run_instead(app : CurrentApp, wait : Bool) : Nil
+  {% if flag?(:win32) %}
+    unless wait
+      started = Process.spawn(app.executable, args: Program.args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+      exit 0 if started.is_a?(ChildProcess)
+      STDERR.puts "could not start #{app.executable}: #{started.message}"
+      return
+    end
+  {% end %}
+  failed = Process.exec(app.executable, args: Program.args)
+  STDERR.puts "could not start #{app.executable}: #{failed.message}"
+end
+
+# An installed copy older than what the agent published runs that one instead.
+private def hand_over(command : String?, app : CurrentApp) : Nil
+  return unless version_newer(app.version, AGENT_VERSION)
+  return if ENV[HANDOVER]? == app.version
+  ENV[HANDOVER] = app.version
+  run_instead(app, command == "status" || command == "snapshot")
+end
+
+private def start_tray(program : String) : ChildProcess?
+  started = Process.spawn(program, args: ["tray"], input: Redirect::Null)
+  return started if started.is_a?(ChildProcess)
+  STDERR.puts "could not start the icon: #{started.message}"
+  nil
+end
+
+private def stop_tray(child : ChildProcess) : Nil
+  {% if flag?(:win32) %}
+    # kill would end everything the icon started too, a web browser among them.
+    _ = Process.run("taskkill.exe", ["/F", "/PID", child.pid.to_s])
+  {% else %}
+    child.terminate
+  {% end %}
+  50.times do
+    break if child.ended?
+    _ = sleep(100)
+  end
+  child.kill
+  _ = child.wait
+end
+
+private def serve_icon : Nil
+  serve_tray(icon_path, "Good Runner", -> { menu }, ->(id : Int32) { pick(id); nil })
+end
+
+# The icon runs as a child so a newly published version can replace it. *seen*
+# is the published version at start. Quit, or the icon ending, ends this too.
+private def supervise(seen : String?) : Int32
+  program = Process.executable
+  child = program.nil? ? nil : start_tray(program)
+  if program.nil? || child.nil?
+    serve_icon
+    return 0
+  end
+  seconds = 0
+  until child.ended?
+    _ = sleep(1000)
+    seconds += 1
+    next unless seconds % CHECK_SECONDS == 0
+    app = current_app
+    next if app.nil? || app.version == seen
+    seen = app.version
+    next if app.version == AGENT_VERSION
+    stop_tray(child)
+    run_instead(app, false)
+    # It could not start: keep this icon until another version is published.
+    child = start_tray(program)
+    if child.nil?
+      serve_icon
+      return 0
+    end
+  end
+  status = child.status
+  status.nil? ? 0 : status.exit_code
+end
+
 def main : Int32
   # kilim would send its own error reports; a donor's computer sends nothing of theirs.
   Kilim.telemetry = false
-  case Program.args.first?
+  command = Program.args.first?
+  # The icon child is the version its parent chose.
+  published = command == "tray" ? nil : current_app
+  hand_over(command, published) unless published.nil?
+  case command
   when "window"
     StatusScreen.new.run
   when "snapshot"
@@ -198,8 +294,10 @@ def main : Int32
   when "status"
     view = read_view
     puts "#{view.summary.headline}: #{view.summary.detail}"
+  when "tray"
+    serve_icon
   else
-    serve_tray(icon_path, "Good Runner", -> { menu }, ->(id : Int32) { pick(id); nil })
+    return supervise(published.nil? ? nil : published.version)
   end
   0
 end

@@ -1,14 +1,18 @@
 # good-runner agent CLI entrypoint: enrol, run, reap, status, version.
 module cmd/good_runner/main
 
+import std/digest::{SHA256}
 import std/dir::{Dir}
 import std/env::{ENV}
 import std/file::{File, IOError}
 import std/http::{HTTP}
+import std/json::{JSON}
 import std/path::{Path}
 import std/process::{ChildProcess, Process, ProcessResult, ProcessStatus, Redirect}
 import std/signal::{Signal}
 import std/tls::{TlsConfig, TlsVersion}
+import agent/appdir::{app_root, current_app}
+import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, reload_launch_agent, supervise}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, enrol}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, StartupRecovery}
@@ -17,11 +21,11 @@ import agent/policy::{valid_policy}
 import agent/setup::{bare_metal_allowed?, connect_page, open_in_browser, write_bare_metal}
 import agent/state::{StateError, StateStore}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
-import agent/update::{ReleaseError, release_public_key, stage_macos_bundle, verify_macos_bundle}
+import agent/update::{RELEASE_BASE, ReleaseError, fetch_release_artifact, fetch_release_metadata, note_agent_start, release_public_key, stage_macos_bundle, verify_macos_bundle}
 import sandbox/applecontainer::{AppleContainerDriver}
 import sandbox/driver::{SandboxError}
 import sandbox/egress::{HostEgress}
-import sandbox/fchelper::{FC_GUEST_DIR, FC_HELPER_SOCKET, FC_JAIL_DIR, FC_LIB_DIR, FcHelperDriver, RELEASE_BASE, expected_guest, pull_linux_guest, run_firecracker_helper}
+import sandbox/fchelper::{FC_GUEST_DIR, FC_HELPER_SOCKET, FC_JAIL_DIR, FC_LIB_DIR, FcHelperDriver, expected_guest, helper_tools, helper_update, helper_version, pull_linux_guest, run_firecracker_helper}
 import sandbox/firecracker::{FirecrackerDriver}
 import sandbox/hyperv::{HyperVDriver, hyperv_digest, pull_hyperv_image, run_hyperv_bridge}
 import sandbox/host::{HostDriver}
@@ -62,6 +66,9 @@ def main : Int32
     cmd_bare_metal(args)
   when "run"
     cmd_run(args)
+  when "app"
+    # The menu bar app at its newest, from a path that never changes.
+    cmd_app(args)
   when "reap"
     cmd_reap(args)
   when "status"
@@ -198,6 +205,8 @@ private def cmd_run(args : Array(String)) : Int32
   allow_bare_metal = false
   draining = false
   retry_ms = 1000
+  # Set by the Windows supervisor on the agent it starts.
+  supervised = false
 
   i = 1
   while i < args.size
@@ -230,11 +239,18 @@ private def cmd_run(args : Array(String)) : Int32
     elsif arg == "--drain"
       draining = true
       i = i + 1
+    elsif arg == "--supervised"
+      supervised = true
+      i = i + 1
     else
       print_err("unknown or incomplete flag #{arg.inspect}")
       return 2
     end
   end
+
+  {% if flag?(:win32) %}
+    return cmd_supervise(args) unless supervised
+  {% end %}
 
   wait_until_connected(state_path)
 
@@ -244,6 +260,13 @@ private def cmd_run(args : Array(String)) : Int32
     return 1
   end
   defer lock.close
+
+  # Before anything that could crash, so a release that does is counted.
+  rolled_back = note_agent_start(agent_directory, AGENT_VERSION)
+  if rolled_back
+    print_err(rolled_back)
+    return 1
+  end
 
   store = StateStore.load(state_path)
   if store.is_a?(StateError)
@@ -261,7 +284,8 @@ private def cmd_run(args : Array(String)) : Int32
   refreshed = refresh_hyperv_image
   print_err("Hyper-V guest not updated: #{refreshed.message}") if refreshed.is_a?(SandboxError)
 
-  add_bundled_tools_to_path
+  donor_path = ENV["PATH"]? || ""
+  add_bundled_tools_to_path(donor_path)
   refresh_windows_image
   drivers = build_drivers(allow_bare_metal)
   cfg = AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms)
@@ -275,6 +299,19 @@ private def cmd_run(args : Array(String)) : Int32
         _ = stop_ch.send(true)
       end
       0
+    end
+
+    bin = agent_directory
+    unless development_build?(AGENT_VERSION) || bin.empty?
+      report = ->(message : String) { agent.report_update_error(message) }
+      helper = helper_steps(state_path)
+      # Once before any job, so the helper is not replaced under one.
+      converge(helper, report, ->(seconds : Int32) { false })
+      steps = helper.concat(component_steps(bin, donor_path))
+      g.spawn(unit: :same) do
+        converge(steps, report, ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) })
+        0
+      end
     end
 
     res = agent.run(stop_ch)
@@ -293,22 +330,109 @@ private def cmd_run(args : Array(String)) : Int32
   0
 end
 
+private def program_files : String
+  ENV["ProgramFiles"]? || "C:\\Program Files"
+end
+
 # Jobs without a sandbox run on the donor's own system, so the tools an installer
 # brought are offered after whatever the donor already has.
-private def add_bundled_tools_to_path : Nil
-  extra = [] of String
-  directory = agent_directory
-  extra << Path[directory, "node"].to_s unless directory.empty?
-  {% if flag?(:win32) %}
-    program_files = ENV["ProgramFiles"]? || "C:\\Program Files"
-    extra << "#{program_files}\\Good Runner\\git\\cmd"
-    extra << "#{program_files}\\Good Runner\\git\\bin"
-    extra << "#{program_files}\\docker"
+private def add_bundled_tools_to_path(donor_path : String) : Nil
+  windows = {% if flag?(:win32) %} true {% else %} false {% end %}
+  ENV["PATH"] = path_with_tools(donor_path, agent_directory, program_files, windows)
+end
+
+# The root sandbox helper an installer set up, where there is one.
+private def helper_steps(state_path : String) : Array(Proc(Unfinished?))
+  steps = [] of Proc(Unfinished?)
+  {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
+    if File.exists?(FC_HELPER_SOCKET)
+      state_dir = Path[state_path].parent.to_s
+      steps << -> : Unfinished? { helper_step(state_dir) }
+    end
   {% end %}
-  separator = {% if flag?(:win32) %} ";" {% else %} ":" {% end %}
-  present = extra.select { |dir| Dir.exists?(dir) }
-  return if present.empty?
-  ENV["PATH"] = [ENV["PATH"]? || ""].concat(present).join(separator)
+  steps
+end
+
+private def helper_step(state_dir : String) : Unfinished?
+  executable = Process.executable
+  return Unfinished.new("the sandbox helper was not updated: cannot locate the agent") if executable.nil?
+  link = HelperLink.new(
+    -> { helper_version(FC_HELPER_SOCKET) },
+    ->(directory : String) { helper_update(FC_HELPER_SOCKET, directory) },
+    ->(directory : String) { helper_tools(FC_HELPER_SOCKET, directory) })
+  converge_helper(link, state_dir, executable, AGENT_VERSION, firecracker_pin(host_arch),
+    -> { fetch_release_metadata("good-runner-#{host_os}-#{host_arch}", AGENT_VERSION) },
+    ->(url : String) { download(url) },
+    ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) })
+end
+
+# Everything else an installer may have left beside the agent.
+private def component_steps(bin : String, donor_path : String) : Array(Proc(Unfinished?))
+  steps = [] of Proc(Unfinished?)
+  steps << -> : Unfinished? { app_step(bin) }
+  steps << -> : Unfinished? { converge_node(bin, host_os, node_pin(host_os, host_arch), ->(url : String) { download(url) }) }
+  {% if flag?(:win32) %}
+    steps << -> : Unfinished? do
+      left = converge_git(bin, program_files, git_pin, ->(url : String) { download(url) })
+      add_bundled_tools_to_path(donor_path)
+      left
+    end
+  {% end %}
+  # Last: building a VM base takes hours.
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    steps << -> : Unfinished? { macos_base_step(bin) }
+  {% end %}
+  steps
+end
+
+private def app_step(bin : String) : Unfinished?
+  root = app_root
+  artifact = "gr-app-#{host_os}-#{host_arch}.tar.gz"
+  left = converge_app(root, admin_app, AGENT_VERSION, artifact, ->(name : String) { fetch_release_artifact(name, AGENT_VERSION) })
+  {% if flag?(:darwin) %}
+    return left if left
+    return nil if current_app(root).nil?
+    home = ENV["HOME"]? || ""
+    return nil if home.empty?
+    # install.sh writes the path under HOME; keep its spelling for the same folder.
+    installed = "#{home}/.local/share/good-runner/bin"
+    converge_app_plist("#{home}/Library/LaunchAgents/dev.goodrunner.app.plist", File.same?(installed, bin) ? installed : bin,
+      ->(plist : String) { reload_launch_agent(plist, "dev.goodrunner.app") })
+  {% else %}
+    left
+  {% end %}
+end
+
+private def cmd_app(args : Array(String)) : Int32
+  program = app_program(app_root, admin_app)
+  if program.nil?
+    print_err("the Good Runner app is not installed")
+    return 1
+  end
+  failed = Process.exec(program, args[1, args.size - 1])
+  print_err("cannot start #{program}: #{failed.message}")
+  1
+end
+
+# Windows: the agent runs as a child of this process, started again when it ends.
+private def cmd_supervise(args : Array(String)) : Int32
+  # Kept from the start: an update renames the running file aside.
+  executable = Process.executable
+  if executable.nil?
+    print_err("cannot locate good-runner executable")
+    return 1
+  end
+  print_err("cannot tie the agent to this process") unless contain_children
+  child_args = args + ["--supervised"]
+  supervise(-> : Int32? { run_child(executable, child_args) }, ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) })
+end
+
+# The child's exit code, or nil when it did not start or finish.
+private def run_child(program : String, args : Array(String)) : Int32?
+  child = Process.spawn(program, args: args, input: Redirect::Null, output: Redirect::Inherit, error: Redirect::Inherit)
+  return nil unless child.is_a?(ChildProcess)
+  status = child.wait
+  status.is_a?(ProcessStatus) ? status.exit_code : nil
 end
 
 # A service installed before anyone connected the machine stays up and picks the
@@ -459,6 +583,55 @@ private def verify_macos_install(bin : String) : String | ReleaseError
   key = release_public_key
   return key if key.is_a?(ReleaseError)
   stage_macos_bundle(key, bin)
+end
+
+# A release naming a new macOS base rebuilds it where one was built before.
+private def macos_base_step(bin : String) : Unfinished?
+  recipe = File.read?(Path[bin, "macos-recipe.json"].to_s)
+  return nil unless recipe.is_a?(String)
+  parsed = JSON.parse?(recipe)
+  fields = parsed ? parsed.as_h? : nil
+  return nil if fields.nil?
+  key = fields["base_key"]?
+  xcode = fields["xcode_build"]?
+  base_key = key ? key.as_s? : nil
+  xcode_build = xcode ? xcode.as_s? : nil
+  return nil if base_key.nil? || xcode_build.nil? || base_key.empty? || base_key.includes?("/")
+  image = "goodrunner.dev/macos-arm64@sha256:#{SHA256.hexdigest(recipe)}"
+  converge_macos_base(Path[macos_state_dir, "base"].to_s, base_key, xcode_build,
+    -> { installed_xcode_build },
+    -> { base_build_running? },
+    -> { run_macos_setup(bin) },
+    -> { verify_macos_base(bin, image) })
+end
+
+private def installed_xcode_build : String
+  result = Process.run("plutil", ["-extract", "ProductBuildVersion", "raw", "-o", "-", "/Applications/Xcode.app/Contents/version.plist"])
+  result.is_a?(ProcessResult) && result.success? ? result.stdout.strip : ""
+end
+
+# True unless pgrep answers that there is none: a base being built is never removed.
+private def base_build_running? : Bool
+  result = Process.run("pgrep", ["-f", "gr-vz build-base"])
+  !result.is_a?(ProcessResult) || result.success?
+end
+
+private def run_macos_setup(bin : String) : Bool
+  child = Process.spawn(Path[bin, "good-runner"].to_s, args: ["macos", "setup"], input: Redirect::Null, output: Redirect::Inherit, error: Redirect::Inherit)
+  return false unless child.is_a?(ChildProcess)
+  status = child.wait
+  status.is_a?(ProcessStatus) && status.success?
+end
+
+# What is wrong with the base this release names, or nil.
+private def verify_macos_base(bin : String, image : String) : String?
+  bundle = verify_macos_install(bin)
+  return bundle.message if bundle.is_a?(ReleaseError)
+  driver = VzDriver.new(Path[bundle, "gr-vz"].to_s, Path[bundle, "macos-recipe.json"].to_s, Path[bundle, "macos-tools.img"].to_s, macos_state_dir)
+  base = driver.base_dir
+  return base.message if base.is_a?(SandboxError)
+  checked = driver.verify(image, base)
+  checked.is_a?(SandboxError) ? checked.message : nil
 end
 
 private def cmd_macos(args : Array(String)) : Int32
@@ -700,7 +873,7 @@ private def cmd_firecracker_helper(args : Array(String)) : Int32
     return 2
   end
   driver = FirecrackerDriver.new("#{guest}/vmlinux", "#{lib_dir}/firecracker", "#{lib_dir}/jailer", jail, vm_uid, vm_gid)
-  run_firecracker_helper(driver, socket, guest, owner)
+  run_firecracker_helper(driver, socket, guest, owner, lib_dir)
 end
 
 # Only cmd/* wires concrete sandbox drivers together (section 4.1).
@@ -752,7 +925,7 @@ private def parse_positive_int(text : String) : Int32?
 end
 
 private def print_usage : Nil
-  puts "usage: good-runner <setup|enrol|run|reap|status|policy|bare-metal|macos|linux-image|hyperv-image|windows-image|version> [options]"
+  puts "usage: good-runner <setup|enrol|run|reap|status|policy|bare-metal|app|macos|linux-image|hyperv-image|windows-image|version> [options]"
   puts "setup: connect this computer from your browser"
   puts "bare-metal: on or off, whether jobs may run without a sandbox"
   puts "macos: setup or verify"

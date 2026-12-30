@@ -14,8 +14,10 @@ pub struct SyncStatus
   getter jobs : Int32
   getter error : String
   getter driver_error : String
+  # Why this machine is not on the newest release; empty when healthy.
+  getter update_error : String
 
-  def initialize(@at : Int64, @jobs : Int32, @error : String = "", @driver_error : String = "")
+  def initialize(@at : Int64, @jobs : Int32, @error : String = "", @driver_error : String = "", @update_error : String = "")
   end
 end
 
@@ -39,6 +41,7 @@ pub def write_sync_status(dir : String, status : SyncStatus) : Nil
       json.field("jobs", status.jobs)
       json.field("error", status.error)
       json.field("driver_error", status.driver_error)
+      json.field("update_error", status.update_error)
     end
   end
   path = status_path(dir)
@@ -72,8 +75,12 @@ pub def read_sync_status(dir : String) : SyncStatus?
   if value = obj["driver_error"]?
     driver_error = value.as_s? || ""
   end
+  update_error = ""
+  if value = obj["update_error"]?
+    update_error = value.as_s? || ""
+  end
   return nil if at.nil? || jobs.nil?
-  SyncStatus.new(at, jobs.to_i32, error, driver_error)
+  SyncStatus.new(at, jobs.to_i32, error, driver_error, update_error)
 end
 
 private def policy_text(path : String) : String
@@ -120,9 +127,12 @@ pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int
     return Summary.new("Not running", "Restart your computer, or run the installer again.")
   end
   running = sync.jobs == 1 ? "Running 1 job" : "Running #{sync.jobs} jobs"
+  # An update that failed, or a part the donor has to finish, takes the place of
+  # the reassurance: nothing else would tell them.
+  left = sync.update_error
   if paused
     detail = sync.jobs > 0 ? "#{running}, then stopping." : "No new jobs until you resume."
-    return Summary.new("Paused", detail)
+    return Summary.new("Paused", left.empty? ? detail : left)
   end
   unless sync.error.empty?
     return Summary.new("Can't reach Good Runner", "Retrying. Check your internet connection.")
@@ -130,6 +140,6 @@ pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int
   unless sync.driver_error.empty?
     return Summary.new("Sandbox unavailable", sync.driver_error)
   end
-  return Summary.new(running, "Thank you for helping.") if sync.jobs > 0
-  Summary.new("Ready for jobs", "Waiting for a project to need help.")
+  return Summary.new(running, left.empty? ? "Thank you for helping." : left) if sync.jobs > 0
+  Summary.new("Ready for jobs", left.empty? ? "Waiting for a project to need help." : left)
 end

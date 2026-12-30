@@ -29,6 +29,8 @@ A page opens with a code. Press **Connect**, sign in with GitHub and check that 
 
 A small Good Runner icon sits in your menu bar (the notification area on Windows, the top bar on Ubuntu). It shows what your computer is doing, and its menu pauses new jobs, opens a status window or takes you to the website. On a Linux desktop that shows no status icons, open **Good Runner status** from your applications instead.
 
+**It keeps itself up to date.** Once a release is promoted, your computer finishes the jobs it has and moves to it: the agent, the icon and the tools the installer brought. Updates must be signed with the project's release key, and a new version that keeps failing to start is rolled back. Docker Engine on Windows and Apple's `container` on a Mac are not updated. If you installed 0.0.23 or earlier on Windows or Linux, run a newer installer once. [How updates work](docs/installers.md#updates).
+
 **By default, jobs run sandboxed with your system's own technology, and none of your files are shared with them:** Apple's `container` on a Mac, Windows containers and Hyper-V on Windows, and Firecracker virtual machines on Linux hosts with KVM. Running a job directly on your computer is off unless you turn it on.
 
 The installer brings what jobs need: Apple's `container` on a Mac, Hyper-V and Docker Engine on Windows, Firecracker on Linux, plus Node, and Git on Windows. Windows needs one restart. Windows Home has no Hyper-V, so it can only run jobs without a sandbox.
@@ -101,7 +103,7 @@ The aim is for every kind of machine to run jobs for its own system, and Linux j
 
 A Windows container job reaches the network only through an HTTP proxy inside the container, set in `HTTP_PROXY` and `HTTPS_PROXY`. git, curl, Node and PowerShell use it. A tool that ignores those variables gets no network. Certificate revocation isn't checked there, as it isn't in the Linux sandboxes. Microsoft licenses these containers on desktop Windows for test and development only, so they are for builds and tests, not releases.
 
-On a Linux PC, starting a Firecracker VM needs root. The installer adds a small root service, `good-runner-firecracker`, that only starts and stops jailed VMs for your account; the agent itself runs unprivileged. The kernel and root filesystem come from the release and are checked against its signed manifest before use.
+On a Linux PC, starting a Firecracker VM needs root. The installer adds a small root service, `good-runner-firecracker`, that only starts and stops jailed VMs for your account and updates itself and Firecracker from signed releases; the agent itself runs unprivileged. The kernel and root filesystem come from the release and are checked against its signed manifest before use.
 
 Intel Macs are not supported yet. The Mac release requires Apple silicon.
 

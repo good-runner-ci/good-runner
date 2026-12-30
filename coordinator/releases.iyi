@@ -1,0 +1,99 @@
+# The release feed: releases.json from the release marked latest, cached per instance.
+module coordinator/releases
+
+import std/http::{HTTP, Response}
+import std/json::{JSON}
+import std/mutex::{Mutex}
+import std/time::{Time}
+import wire/sync::{UpdateInfo}
+
+pub RELEASE_FEED_URL = "https://github.com/good-runner-ci/good-runner/releases/latest/download/releases.json"
+
+# The machine's entry in a releases.json document, nil unless it is complete.
+pub def release_for_platform(document : String, os : String, arch : String) : UpdateInfo?
+  parsed = JSON.parse?(document)
+  root = parsed ? parsed.as_h? : nil
+  return nil if root.nil?
+  entry = root["#{os}-#{arch}"]?
+  fields = entry ? entry.as_h? : nil
+  return nil if fields.nil?
+  version = fields["version"]?
+  url = fields["url"]?
+  sha256 = fields["sha256"]?
+  signature = fields["signature"]?
+  return nil if version.nil? || url.nil? || sha256.nil? || signature.nil?
+  v = version.as_s? || ""
+  u = url.as_s? || ""
+  h = sha256.as_s? || ""
+  s = signature.as_s? || ""
+  return nil if v.empty? || u.empty? || h.empty? || s.empty?
+  UpdateInfo.new(v, u, h, s)
+end
+
+private def serves_every_platform?(document : String) : Bool
+  !release_for_platform(document, "macos", "arm64").nil? &&
+    !release_for_platform(document, "linux", "arm64").nil? &&
+    !release_for_platform(document, "linux", "x64").nil? &&
+    !release_for_platform(document, "windows", "x64").nil?
+end
+
+class FeedState
+  property document : String
+  property refresh_at : Int64
+
+  def initialize
+    @document = ""
+    @refresh_at = 0_i64
+  end
+end
+
+# Holds the last good document. A due refresh is claimed under the lock and
+# fetched outside it, so other callers never queue behind GitHub.
+pub class ReleaseFeed
+  TTL_SECONDS      = 60_i64
+  RETRY_SECONDS    = 30_i64
+  FETCH_TIMEOUT_MS =   5000
+
+  @url : String
+  @state : Mutex(FeedState)
+
+  def initialize(@url : String = RELEASE_FEED_URL)
+    @state = Mutex.new { FeedState.new }
+  end
+
+  # The last good releases.json, or "" before the first successful fetch.
+  pub def current(now : Time) : String
+    unix = now.to_unix
+    due = @state.get do |state|
+      next false if unix < state.refresh_at
+      # Claiming the retry time also covers a fetch that fails.
+      state.refresh_at = unix + RETRY_SECONDS
+      true
+    end
+    if due == true
+      if fresh = fetch
+        _ = @state.lock do |state|
+          state.document = fresh
+          state.refresh_at = unix + TTL_SECONDS
+        end
+      end
+    end
+    document = @state.get { |state| state.document }
+    document.is_a?(String) ? document : ""
+  end
+
+  private def fetch : String?
+    response = HTTP.request("GET", @url, timeout_ms: FETCH_TIMEOUT_MS)
+    unless response.is_a?(Response) && response.status == 200
+      reason = response.is_a?(Response) ? "HTTP #{response.status}" : "request failed"
+      STDERR.puts "release feed: #{reason} from #{@url}"
+      return nil
+    end
+    document = response.body
+    unless serves_every_platform?(document)
+      STDERR.puts "release feed: document from #{@url} is missing a platform"
+      return nil
+    end
+    document
+  end
+end

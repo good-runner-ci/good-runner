@@ -14,12 +14,12 @@ import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import wire/guest::{GuestEvent, GuestEventKind}
 import wire/lease::{EndReason, Lease, LeaseState}
 import wire/sign::{SignError, sign_header}
-import wire/sync::{LeaseReport, Offer, SyncRequest, SyncResponse, UpdateInfo}
+import wire/sync::{LeaseReport, Offer, SyncRequest, SyncResponse}
 import agent/drivers::{DriverPolicyError, DriverRegistry}
 import agent/guest::{GuestEgress, GuestSessionOutcomeKind, run_guest_session}
 import agent/image::{ImageError, validate_lease_image, validate_approved_image}
 import agent/policy::{policy_allows_jobs}
-import agent/update::{ReleaseError, apply_update, release_public_key}
+import agent/update::{ReleaseError, UpdateGate, apply_update, confirm_update, prune_release_leftovers, release_public_key}
 import agent/state::{PersistedLease, StateError, StateStore, end_reason_wire}
 import agent/status::{SyncStatus, write_sync_status}
 import agent/sysinfo::{AGENT_VERSION}
@@ -199,6 +199,8 @@ pub struct AgentConfig
   getter image_manifest : String?
   getter image_signature : String?
   getter image_public_key : String?
+  # Where the agent is installed; its own directory when nil.
+  getter install_dir : String?
 
   def initialize(
     @max_slots : Int32 = 1,
@@ -210,6 +212,7 @@ pub struct AgentConfig
     @image_manifest : String? = nil,
     @image_signature : String? = nil,
     @image_public_key : String? = nil,
+    @install_dir : String? = nil,
   )
   end
 end
@@ -219,7 +222,6 @@ pub class RunnerAgent
   getter drivers : DriverRegistry
   getter cfg : AgentConfig
   getter last_observed_ip : String
-  getter pending_update : UpdateInfo?
   property draining : Bool
 
   @egress : GuestEgress?
@@ -227,6 +229,10 @@ pub class RunnerAgent
   @wake_ch : Channel(Bool)
   @max_slots : Int32
   @recovery_failures : Hash(String, String)
+  @install_dir : String
+  @updates : UpdateGate
+  @startup_error : String
+  @update_confirmed : Bool
 
   def initialize(
     @store : StateStore,
@@ -236,11 +242,22 @@ pub class RunnerAgent
   )
     @active = {} of String => ActiveLease
     @last_observed_ip = ""
-    @pending_update = nil
     @draining = @cfg.draining
     @max_slots = @cfg.max_slots
     @wake_ch = Channel(Bool).new(32)
     @recovery_failures = {} of String => String
+    executable = Process.executable
+    @install_dir = @cfg.install_dir || (executable ? Path[executable].parent.to_s : "")
+    key = release_public_key
+    @updates = UpdateGate.new(key.is_a?(String) ? key : "", AGENT_VERSION, @install_dir)
+    @startup_error = ""
+    @update_confirmed = false
+  end
+
+  # A startup step that failed, shown in the status until the updater has its
+  # own failure to report. Each call replaces the last; "" clears it.
+  def report_update_error(message : String) : Nil
+    @startup_error = message
   end
 
   def active_lease_ids : Array(String)
@@ -248,7 +265,8 @@ pub class RunnerAgent
   end
 
   def slots_free : Int32
-    return 0 unless accepting_jobs?
+    # Draining for an update, so a busy machine still gets one.
+    return 0 unless accepting_jobs? && @updates.due(Time.utc.to_unix).nil?
     rem = @max_slots - @active.size
     rem > 0 ? rem : 0
   end
@@ -275,7 +293,16 @@ pub class RunnerAgent
   private def record_status(step : SyncStepResult | AgentError) : Nil
     error = step.is_a?(AgentError) ? step.message : ""
     driver_error = @recovery_failures.map { |name, reason| "#{name}: #{reason}" }.join("; ")
-    write_sync_status(Path[@store.path].parent.to_s, SyncStatus.new(Time.utc.to_unix, @active.size, error, driver_error))
+    update_error = @updates.error.empty? ? @startup_error : @updates.error
+    write_sync_status(Path[@store.path].parent.to_s, SyncStatus.new(Time.utc.to_unix, @active.size, error, driver_error, update_error))
+  end
+
+  # The first sync this process completes proves the installed version works.
+  private def keep_installed_version : Nil
+    return if @update_confirmed || @install_dir.empty?
+    @update_confirmed = true
+    confirm_update(@install_dir)
+    prune_release_leftovers(@install_dir)
   end
 
   def sync_once(g : IyiGroup) : SyncStepResult | AgentError
@@ -327,6 +354,7 @@ pub class RunnerAgent
     )
 
     resp = CoordinatorClient.sync(@store, req, @cfg.sync_timeout_ms)!
+    keep_installed_version
 
     acked = @store.clear_acked_reports(pending_ids)
     if acked.is_a?(StateError)
@@ -338,7 +366,7 @@ pub class RunnerAgent
     if egress = @egress
       egress_ready = egress.update_observed_ip(resp.observed_ip)
     end
-    @pending_update = resp.update
+    @updates.offer(resp.update, Time.utc.to_unix)
     if slots = resp.slots
       @max_slots = slots if slots > 0
     end
@@ -383,6 +411,8 @@ pub class RunnerAgent
         case step
         in AgentError
           if step.kind == AgentErrorKind::Frozen || step.kind == AgentErrorKind::NotEnrolled || step.kind == AgentErrorKind::Unauthorized
+            # A frozen machine was recognised, so this version works.
+            keep_installed_version if step.kind == AgentErrorKind::Frozen
             shutdown_active_leases
             return step
           elsif step.kind == AgentErrorKind::Cancelled
@@ -394,9 +424,11 @@ pub class RunnerAgent
           backoff_ms = next_b > @cfg.max_backoff_ms ? @cfg.max_backoff_ms : next_b
         in SyncStepResult
           if @active.empty?
-            if update = @pending_update
+            if update = @updates.due(Time.utc.to_unix)
               applied = apply_update(update, AGENT_VERSION)
               return AgentError.new(AgentErrorKind::Updated, "signed update installed; restart required") if applied.nil?
+              @updates.failed(applied.message, Time.utc.to_unix)
+              record_status(step)
             end
           end
           backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000

@@ -1,0 +1,343 @@
+module agent/components_test
+
+import std/dir::{Dir}
+import std/digest::{SHA256}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{Process, ProcessResult}
+import std/text
+import agent/appdir::{app_executable, current_app, publish_app}
+import agent/components::{HELPER_OUTDATED, HelperLink, Pin, Unfinished, app_plist, app_program, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, path_with_tools, supervise, swap_directory, tar_program}
+import agent/pins::{GIT_VERSION, NODE_VERSION}
+import agent/stub::{make_temp_dir}
+import agent/update::{ReleaseError}
+import sandbox/driver::{SandboxError}
+
+def write(path : String, content : String, mode : Int32 = 0o644) : Nil
+  Dir.mkdir_p(Path[path].parent.to_s)
+  assert File.write?(path, content).nil?
+  File.chmod(path, mode)
+end
+
+def script(path : String, body : String) : Nil
+  write(path, "#!/bin/sh\n#{body}\n", 0o755)
+end
+
+def content(path : String) : String
+  return "" unless File.exists?(path)
+  raw = File.read?(path)
+  raw.is_a?(String) ? raw : ""
+end
+
+# A .tar.gz of *directory*'s contents, as a release asset's bytes.
+def archive(directory : String) : String
+  packed = "#{directory}.tar.gz"
+  # Named entries, as published archives have them: GNU tar does not match "./x" to "x".
+  made = Process.run(tar_program, ["-czf", packed, "-C", directory].concat(Dir.children(directory)))
+  assert made.is_a?(ProcessResult) && made.success?
+  content(packed)
+end
+
+test "convergence retries what may still work, drops what cannot, and reports the rest" do
+  reports = [] of String
+  waits = [] of Int32
+  runs = [0, 0, 0]
+  steps = [] of Proc(Unfinished?)
+  steps << -> : Unfinished? do
+    runs[0] = runs[0] + 1
+    runs[0] < 3 ? Unfinished.new("offline") : nil
+  end
+  steps << -> : Unfinished? do
+    runs[1] = runs[1] + 1
+    Unfinished.new("run the installer", false)
+  end
+  steps << -> : Unfinished? do
+    runs[2] = runs[2] + 1
+    nil
+  end
+  converge(steps, ->(message : String) { reports << message }, ->(seconds : Int32) do
+    waits << seconds
+    true
+  end)
+  assert runs == [3, 1, 1]
+  assert waits == [60, 120]
+  assert reports[1] == "offline; run the installer"
+  assert reports.last == "run the installer"
+end
+
+test "convergence stops when told to and survives a step that panics" do
+  reports = [] of String
+  ran = [0]
+  steps = [] of Proc(Unfinished?)
+  steps << -> : Unfinished? do
+    File.rename("/nonexistent/from", "/nonexistent/to")
+    nil
+  end
+  steps << -> : Unfinished? do
+    ran[0] = ran[0] + 1
+    nil
+  end
+  converge(steps, ->(message : String) { reports << message }, ->(seconds : Int32) { false })
+  assert ran[0] == 1
+  assert !reports.last.empty?
+end
+
+test "a directory swap keeps the old directory when the new one cannot move in" do
+  tmp = make_temp_dir("swap")
+  write("#{tmp}/tool/version", "old")
+  assert !swap_directory("#{tmp}/missing", "#{tmp}/tool")
+  assert content("#{tmp}/tool/version") == "old"
+  write("#{tmp}/staged/version", "new")
+  assert swap_directory("#{tmp}/staged", "#{tmp}/tool")
+  assert content("#{tmp}/tool/version") == "new"
+  assert !Dir.exists?("#{tmp}/tool.old")
+  FileUtils.rm_rf(tmp)
+end
+
+test "the bundled Node moves to the pinned release only from a download that matches it" do
+  {% unless flag?(:win32) %}
+    tmp = make_temp_dir("node")
+    bin = "#{tmp}/bin"
+    folder = "node-v#{NODE_VERSION}-linux-x64"
+    script("#{tmp}/release/#{folder}/bin/node", "echo v#{NODE_VERSION}")
+    body = archive("#{tmp}/release")
+    url = "https://nodejs.org/dist/v#{NODE_VERSION}/#{folder}.tar.gz"
+    fetched = [] of String
+    fetch = ->(from : String) : String | ReleaseError do
+      fetched << from
+      body
+    end
+    # Nothing is installed: nothing is added.
+    assert converge_node(bin, "linux", Pin.new(url, SHA256.hexdigest(body)), fetch).nil?
+    assert fetched.empty?
+
+    script("#{bin}/node/node", "echo v1.0.0")
+    refused = converge_node(bin, "linux", Pin.new(url, SHA256.hexdigest("other")), fetch)
+    assert !refused.nil? && refused.retry
+    assert content("#{bin}/node/node").includes?("v1.0.0")
+
+    assert converge_node(bin, "linux", Pin.new(url, SHA256.hexdigest(body)), fetch).nil?
+    assert content("#{bin}/node/node").includes?("v#{NODE_VERSION}")
+    assert Dir.children(bin) == ["node"]
+    assert fetched.size == 2
+
+    assert converge_node(bin, "linux", Pin.new(url, SHA256.hexdigest(body)), fetch).nil?
+    assert fetched.size == 2
+    FileUtils.rm_rf(tmp)
+  {% end %}
+end
+
+test "a stale installer Git is replaced by one in the agent's own folder" do
+  {% unless flag?(:win32) %}
+    tmp = make_temp_dir("git")
+    bin = "#{tmp}/bin"
+    programs = "#{tmp}/Program Files"
+    Dir.mkdir_p(bin)
+    script("#{programs}/Good Runner/git/cmd/git.exe", "echo git version 2.0.0.windows.1")
+    # Stands in for the self-extracting archive: unpacks where -o says.
+    body = "#!/bin/sh\nmkdir -p git/cmd\nprintf '#!/bin/sh\\necho git version #{GIT_VERSION}\\n' > git/cmd/git.exe\nchmod 755 git/cmd/git.exe\n"
+    fetch = ->(from : String) : String | ReleaseError { body }
+    assert converge_git(bin, programs, Pin.new("https://example.test/git.7z.exe", SHA256.hexdigest(body)), fetch).nil?
+    assert content("#{bin}/git/cmd/git.exe").includes?(GIT_VERSION)
+    assert Dir.children(bin) == ["git"]
+    FileUtils.rm_rf(tmp)
+  {% end %}
+end
+
+test "the agent's own Git comes before the installer's on PATH" do
+  tmp = make_temp_dir("path")
+  bin = "#{tmp}/bin"
+  programs = "#{tmp}/programs"
+  Dir.mkdir_p("#{bin}/git/cmd")
+  Dir.mkdir_p("#{programs}/Good Runner/git/cmd")
+  own = Path[[bin, "git", "cmd"]].to_s
+  installed = Path[[programs, "Good Runner", "git", "cmd"]].to_s
+  assert path_with_tools("donor", bin, programs, true) == "donor;#{own};#{installed}"
+  assert path_with_tools("donor", bin, programs, false) == "donor"
+  FileUtils.rm_rf(tmp)
+end
+
+test "the app is fetched only where one is installed and published whole" do
+  tmp = make_temp_dir("app")
+  root = "#{tmp}/app"
+  admin = "#{tmp}/admin-app"
+  # The archive holds the program at its platform's path inside a version folder.
+  program = app_executable(root, "0.0.9")
+  relative = program[root.bytesize + 7, program.bytesize - root.bytesize - 7]
+  write("#{tmp}/release/#{relative}", "new app", 0o755)
+  body = archive("#{tmp}/release")
+  fetched = [] of String
+  fetch = ->(name : String) : String | ReleaseError do
+    fetched << name
+    body
+  end
+
+  assert converge_app(root, admin, "0.0.9", "gr-app.tar.gz", fetch).nil?
+  assert fetched.empty?
+  assert app_program(root, admin).nil?
+
+  write(admin, "old app", 0o755)
+  assert app_program(root, admin) == admin
+  assert converge_app(root, admin, "0.0.9", "gr-app.tar.gz", fetch).nil?
+  assert fetched == ["gr-app.tar.gz"]
+  assert content(app_program(root, admin) || "") == "new app"
+  assert converge_app(root, admin, "0.0.9", "gr-app.tar.gz", fetch).nil?
+  assert fetched.size == 1
+
+  Dir.mkdir_p("#{tmp}/empty")
+  write("#{tmp}/empty/readme", "no program")
+  broken = archive("#{tmp}/empty")
+  left = converge_app(root, admin, "0.0.10", "gr-app.tar.gz", ->(name : String) : String | ReleaseError { broken })
+  assert !left.nil?
+  current = current_app(root)
+  assert !current.nil? && current.version == "0.0.9"
+  assert !Dir.exists?("#{root}/.staging")
+  FileUtils.rm_rf(tmp)
+end
+
+test "the macOS login item is written and reloaded only when it differs from install.sh's" do
+  installer = content("packaging/install.sh")
+  line = ""
+  installer.each_line do |candidate|
+    line = candidate if candidate.starts_with?("<plist") && candidate.includes?("<string>dev.goodrunner.app</string>")
+  end
+  assert app_plist("$bin").ends_with?("#{line.strip}\n")
+
+  tmp = make_temp_dir("plist")
+  path = "#{tmp}/LaunchAgents/dev.goodrunner.app.plist"
+  reloaded = [] of String
+  reload = ->(plist : String) do
+    reloaded << plist
+    true
+  end
+  write(path, "points at /Applications")
+  assert converge_app_plist(path, "/u/bin", reload).nil?
+  assert content(path) == app_plist("/u/bin")
+  assert converge_app_plist(path, "/u/bin", reload).nil?
+  assert reloaded == [path]
+  FileUtils.rm_rf(tmp)
+end
+
+# A helper that records the verbs it was sent and becomes *after* once updated.
+def helper(replies : Array(String), calls : Array(String), after : String, refusal : String = "") : HelperLink
+  HelperLink.new(
+    -> : String | SandboxError do
+      reply = replies[0]
+      reply.starts_with?("err ") ? SandboxError.new(reply[4, reply.bytesize - 4]) : reply
+    end,
+    ->(directory : String) : Nil | SandboxError do
+      calls << "update #{content("#{directory}/good-runner")} #{content("#{directory}/good-runner.update.json")}"
+      return SandboxError.new(refusal) unless refusal.empty?
+      replies[0] = after
+      nil
+    end,
+    ->(directory : String) : Nil | SandboxError do
+      calls << "tools #{content("#{directory}/firecracker.tgz")}"
+      nil
+    end)
+end
+
+def run_helper(tmp : String, link : HelperLink) : Unfinished?
+  converge_helper(link, tmp, "#{tmp}/agent", "0.0.24", Pin.new("https://example.test/fc.tgz", SHA256.hexdigest("fc")),
+    -> : String | ReleaseError { "signed" },
+    ->(url : String) : String | ReleaseError { "fc" },
+    ->(seconds : Int32) { true })
+end
+
+test "an older helper gets this agent and then this release's Firecracker" do
+  tmp = make_temp_dir("helper")
+  write("#{tmp}/agent", "newagent")
+  sha = SHA256.hexdigest("fc")
+
+  calls = [] of String
+  outdated = run_helper(tmp, helper(["err unknown request"], calls, ""))
+  assert !outdated.nil? && outdated.message == HELPER_OUTDATED && !outdated.retry
+  assert calls.empty?
+
+  busy = run_helper(tmp, helper(["0.0.23 none"], calls, "", "busy"))
+  assert !busy.nil? && busy.retry
+
+  calls = [] of String
+  assert run_helper(tmp, helper(["0.0.23 none"], calls, "0.0.24 old")).nil?
+  assert calls == ["update newagent signed", "tools fc"]
+
+  calls = [] of String
+  assert run_helper(tmp, helper(["0.0.24 #{sha}"], calls, "")).nil?
+  assert run_helper(tmp, helper(["0.0.25 other"], calls, "")).nil?
+  assert calls.empty?
+  FileUtils.rm_rf(tmp)
+end
+
+def base(root : String, key : String) : Nil
+  ["base.json", "disk.img", "aux.img", "hardware-model.bin"].each { |name| write("#{root}/#{key}/#{name}", key) }
+end
+
+# Runs the base step for key "new" and records what it asked for.
+def run_base(root : String, calls : Array(String), xcode : String = "27C47", builds : Bool = true, wrong : String = "", busy : Bool = false) : Unfinished?
+  converge_macos_base(root, "new", "27C47",
+    -> { xcode },
+    -> { busy },
+    -> do
+      calls << (Dir.exists?("#{root}/new") ? "build over a partial base" : "build")
+      base(root, "new") if builds
+      builds
+    end,
+    -> : String? do
+      calls << "verify"
+      wrong.empty? ? nil : wrong
+    end)
+end
+
+test "a new macOS base replaces the old one only after it verifies" do
+  tmp = make_temp_dir("base")
+  root = "#{tmp}/base"
+  calls = [] of String
+  # A Mac without a base never starts one.
+  assert run_base(root, calls).nil?
+  assert calls.empty?
+
+  base(root, "old")
+  mismatch = run_base(root, calls, "26A1")
+  assert !mismatch.nil? && mismatch.retry && mismatch.message.includes?("27C47")
+  assert calls.empty?
+
+  write("#{root}/new/disk.img", "interrupted")
+  building = run_base(root, calls, "27C47", true, "", true)
+  assert !building.nil? && building.retry
+  assert File.exists?("#{root}/new/disk.img") && calls.empty?
+
+  failed = run_base(root, calls, "27C47", false)
+  assert !failed.nil? && !failed.retry
+  assert calls == ["build"]
+  assert Dir.exists?("#{root}/old")
+
+  calls = [] of String
+  unverified = run_base(root, calls, "27C47", true, "bad base")
+  assert !unverified.nil? && unverified.message.includes?("bad base")
+  assert Dir.exists?("#{root}/old")
+
+  calls = [] of String
+  assert run_base(root, calls).nil?
+  assert calls == ["verify"]
+  assert Dir.children(root) == ["new"]
+  FileUtils.rm_rf(tmp)
+end
+
+test "the Windows supervisor restarts the agent until it ends for good" do
+  codes = [1, -1, 1, 0]
+  pauses = [] of Int32
+  ran = [0]
+  result = supervise(-> : Int32? do
+    code = codes[ran[0]]
+    ran[0] = ran[0] + 1
+    code < 0 ? nil : code
+  end, ->(seconds : Int32) do
+    pauses << seconds
+    true
+  end)
+  assert result == 0
+  assert ran[0] == 4
+  assert pauses == [5, 5, 5]
+  assert supervise(-> : Int32? { 2 }, ->(seconds : Int32) { true }) == 2
+end

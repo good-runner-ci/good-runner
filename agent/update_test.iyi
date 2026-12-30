@@ -8,7 +8,7 @@ import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
 import std/random::{Random}
-import agent/update::{ReleaseError, parse_update_metadata, stage_macos_bundle, update_signed_bytes, validate_macos_artifact_hashes, verify_macos_bundle, verify_update}
+import agent/update::{RELEASE_BASE, ReleaseError, ReleaseFile, UpdateGate, confirm_update, install_release, note_agent_start, parse_update_metadata, prune_release_leftovers, stage_macos_bundle, swap_file, update_refused?, update_signed_bytes, validate_macos_artifact_hashes, verify_component_metadata, verify_macos_bundle, verify_update}
 import wire/sync::{UpdateInfo}
 
 SEED = "0123456789abcdef0123456789abcdef"
@@ -76,16 +76,29 @@ end
   end
 {% end %}
 
+def asset_url(version : String, name : String) : String
+  "#{RELEASE_BASE}/v#{version}/#{name}"
+end
+
+def signed(version : String, url : String, artifact : String) : UpdateInfo
+  digest = SHA256.hexdigest(artifact)
+  signature = Base64.encode(Ed25519.sign(SEED, update_signed_bytes(UpdateInfo.new(version, url, digest, ""))))
+  UpdateInfo.new(version, url, digest, signature)
+end
+
 test "signed update rejects tampered bytes, metadata and downgrade" do
   artifact = "trusted binary"
   key = Ed25519.public_key(SEED)
-  unsigned = UpdateInfo.new("0.2.0", "https://example.test/agent", SHA256.hexdigest(artifact), "")
-  signature = Base64.encode(Ed25519.sign(SEED, update_signed_bytes(unsigned)))
-  update = UpdateInfo.new(unsigned.version, unsigned.url, unsigned.sha256, signature)
+  update = signed("0.2.0", asset_url("0.2.0", "agent"), artifact)
+  signature = update.signature
   assert verify_update(key, "0.1.0", update, artifact).nil?
   assert verify_update(key, "0.1.0", update, "tampered").is_a?(ReleaseError)
   assert verify_update(key, "0.2.0", update, artifact).is_a?(ReleaseError)
-  changed = UpdateInfo.new(update.version, "https://example.test/other", update.sha256, signature)
+  elsewhere = signed("0.2.0", "https://example.test/agent", artifact)
+  assert verify_update(key, "0.1.0", elsewhere, artifact).is_a?(ReleaseError)
+  other_release = signed("0.2.0", asset_url("0.3.0", "agent"), artifact)
+  assert verify_update(key, "0.1.0", other_release, artifact).is_a?(ReleaseError)
+  changed = UpdateInfo.new(update.version, asset_url("0.2.0", "other"), update.sha256, signature)
   assert verify_update(key, "0.1.0", changed, artifact).is_a?(ReleaseError)
   assert parse_update_metadata("{}").is_a?(ReleaseError)
   parsed = parse_update_metadata(update.to_json)
@@ -93,4 +106,211 @@ test "signed update rejects tampered bytes, metadata and downgrade" do
   if parsed.is_a?(UpdateInfo)
     assert verify_update(key, "0.1.0", parsed, artifact).nil?
   end
+end
+
+test "component metadata names exactly one artifact of one release" do
+  key = Ed25519.public_key(SEED)
+  url = asset_url("0.2.0", "good-runner-linux-x64")
+  update = signed("0.2.0", url, "helper")
+  assert verify_component_metadata(key, "0.2.0", url, update).nil?
+  assert verify_component_metadata(key, "0.3.0", url, update).is_a?(ReleaseError)
+  assert verify_component_metadata(key, "0.2.0", asset_url("0.2.0", "gr-engine-linux-x64"), update).is_a?(ReleaseError)
+  forged = UpdateInfo.new(update.version, url, SHA256.hexdigest("other"), update.signature)
+  assert verify_component_metadata(key, "0.2.0", url, forged).is_a?(ReleaseError)
+end
+
+private def fresh_dir(label : String) : String
+  dir = "/tmp/gr-#{label}-#{Random::Secure.hex(8)}"
+  Dir.mkdir(dir, 0o700)
+  dir
+end
+
+private def text(dir : String, name : String) : String
+  path = Path[dir, name].to_s
+  File.exists?(path) ? File.read(path) : ""
+end
+
+test "a swap replaces the file, and a failed rename-aside swap puts the old one back" do
+  dir = fresh_dir("swap")
+  defer FileUtils.rm_rf(dir)
+  target = Path[dir, "agent"].to_s
+  staged = Path[dir, "staged"].to_s
+  [false, true].each do |aside|
+    File.write(target, "old")
+    File.write(staged, "new")
+    assert swap_file(staged, target, aside).nil?
+    assert text(dir, "agent") == "new"
+    assert Dir.children(dir) == ["agent"]
+    # Nothing to move in: the rename fails and the running file must survive.
+    assert swap_file(staged, target, aside).is_a?(ReleaseError)
+    assert text(dir, "agent") == "new"
+    assert Dir.children(dir) == ["agent"]
+  end
+end
+
+{% unless flag?(:win32) %}
+  private def script(version : String) : String
+    "#!/bin/sh\necho 'good-runner #{version} (test-host)'\n"
+  end
+
+  private def release(version : String) : Array(ReleaseFile)
+    [
+      ReleaseFile.new("images.manifest", "manifest #{version}", 0o644),
+      ReleaseFile.new("gr-engine", "engine #{version}", 0o755),
+      ReleaseFile.new("good-runner", script(version), 0o755),
+    ]
+  end
+
+  private def installed(label : String) : String
+    dir = fresh_dir(label)
+    release("0.1.0").each do |file|
+      File.write(Path[dir, file.name].to_s, file.content)
+      File.chmod(Path[dir, file.name].to_s, file.mode)
+    end
+    dir
+  end
+
+  private def holds(dir : String, version : String) : Bool
+    text(dir, "images.manifest") == "manifest #{version}" && text(dir, "gr-engine") == "engine #{version}" && text(dir, "good-runner") == script(version)
+  end
+
+  test "an install swaps every file and keeps the previous version" do
+    [false, true].each do |aside|
+      dir = installed("install")
+      Dir.mkdir(Path[dir, "previous-0.0.9"].to_s)
+      File.write(Path[dir, "previous-0.0.9", "gr-engine"].to_s, "ancient")
+      assert install_release(dir, "0.1.0", "0.2.0", release("0.2.0"), rename_aside: aside).nil?
+      assert holds(dir, "0.2.0")
+      assert holds(Path[dir, "previous-0.1.0"].to_s, "0.1.0")
+      assert !Dir.exists?(Path[dir, "previous-0.0.9"].to_s)
+      assert File.executable?(Path[dir, "good-runner"].to_s)
+      FileUtils.rm_rf(dir)
+    end
+  end
+
+  test "a new agent that cannot report its version changes nothing" do
+    dir = installed("badagent")
+    defer FileUtils.rm_rf(dir)
+    assert install_release(dir, "0.1.0", "0.2.0", release("0.3.0")).is_a?(ReleaseError)
+    assert holds(dir, "0.1.0")
+    assert !File.exists?(Path[dir, "update.pending"].to_s)
+  end
+
+  test "a failure after files were swapped puts every old file back" do
+    [false, true].each do |aside|
+      dir = installed("midway")
+      # No macOS release here, so staging its bundle fails after the other swaps.
+      assert install_release(dir, "0.1.0", "0.2.0", release("0.2.0"), "unused key", aside).is_a?(ReleaseError)
+      assert holds(dir, "0.1.0")
+      assert !File.exists?(Path[dir, "update.pending"].to_s)
+      FileUtils.rm_rf(dir)
+    end
+  end
+
+  test "the fifth start without a sync restores the previous version and refuses the bad one" do
+    dir = installed("rollback")
+    defer FileUtils.rm_rf(dir)
+    assert install_release(dir, "0.1.0", "0.2.0", release("0.2.0")).nil?
+    4.times do
+      assert note_agent_start(dir, "0.2.0").nil?
+      assert holds(dir, "0.2.0")
+    end
+    assert note_agent_start(dir, "0.2.0").is_a?(String)
+    assert holds(dir, "0.1.0")
+    assert File.executable?(Path[dir, "good-runner"].to_s)
+    assert note_agent_start(dir, "0.1.0").nil?
+    assert update_refused?(dir, "0.2.0")
+    assert !update_refused?(dir, "0.2.1")
+    # A newer release installs and lifts the refusal.
+    assert install_release(dir, "0.1.0", "0.2.1", release("0.2.1")).nil?
+    assert !update_refused?(dir, "0.2.0")
+  end
+
+  test "a completed sync keeps the new version however often it restarts" do
+    dir = installed("confirm")
+    defer FileUtils.rm_rf(dir)
+    assert install_release(dir, "0.1.0", "0.2.0", release("0.2.0")).nil?
+    assert note_agent_start(dir, "0.2.0").nil?
+    confirm_update(dir)
+    10.times { assert note_agent_start(dir, "0.2.0").nil? }
+    assert holds(dir, "0.2.0")
+  end
+
+  test "a pending record for a version that is not running is dropped" do
+    dir = installed("stale")
+    defer FileUtils.rm_rf(dir)
+    assert install_release(dir, "0.1.0", "0.2.0", release("0.2.0")).nil?
+    10.times { assert note_agent_start(dir, "0.9.0").nil? }
+    assert !File.exists?(Path[dir, "update.pending"].to_s)
+    assert holds(dir, "0.2.0")
+  end
+{% end %}
+
+test "failed updates back off from a minute to an hour and newer releases start over" do
+  dir = fresh_dir("gate")
+  defer FileUtils.rm_rf(dir)
+  gate = UpdateGate.new(Ed25519.public_key(SEED), "0.1.0", dir)
+  update = signed("0.2.0", asset_url("0.2.0", "agent"), "binary")
+  now = 1000_i64
+  gate.offer(update, now)
+  assert !gate.due(now).nil?
+  [60_i64, 120_i64, 240_i64, 480_i64, 960_i64, 1920_i64, 3600_i64, 3600_i64].each do |delay|
+    gate.failed("no route", now)
+    # Later syncs naming the same release do not shorten the wait.
+    gate.offer(update, now + 1_i64)
+    assert gate.due(now + delay - 1_i64).nil?
+    assert !gate.due(now + delay).nil?
+    assert gate.error == "update to 0.2.0 failed: no route"
+    now = now + delay
+  end
+  gate.failed("no route", now)
+  gate.offer(signed("0.3.0", asset_url("0.3.0", "agent"), "binary"), now)
+  assert !gate.due(now).nil?
+  assert gate.error == ""
+  # The running version, which the coordinator names on every sync, is no update.
+  gate.offer(signed("0.1.0", asset_url("0.1.0", "agent"), "binary"), now)
+  assert gate.due(now).nil?
+  assert gate.error == ""
+end
+
+test "a badly signed or rolled back release is reported and never drains the machine" do
+  dir = fresh_dir("refused")
+  defer FileUtils.rm_rf(dir)
+  gate = UpdateGate.new(Ed25519.public_key(SEED), "0.1.0", dir)
+  good = signed("0.2.0", asset_url("0.2.0", "agent"), "binary")
+  gate.offer(UpdateInfo.new(good.version, good.url, SHA256.hexdigest("other"), good.signature), 0_i64)
+  assert gate.due(0_i64).nil?
+  assert gate.error != ""
+  File.write(Path[dir, "update.refused"].to_s, "0.2.0\n")
+  gate.offer(good, 10000_i64)
+  assert gate.due(10000_i64).nil?
+  assert gate.error.includes?("rolled back")
+  gate.offer(signed("0.2.1", asset_url("0.2.1", "agent"), "binary"), 10000_i64)
+  assert !gate.due(10000_i64).nil?
+end
+
+test "pruning keeps the installed and previous macOS bundles only" do
+  dir = fresh_dir("prune")
+  defer FileUtils.rm_rf(dir)
+  bundles = Path[dir, "macos-bundles"].to_s
+  previous = Path[dir, "previous-0.1.0"].to_s
+  Dir.mkdir(bundles)
+  Dir.mkdir(previous)
+  File.write(Path[dir, "macos-recipe.json"].to_s, "current")
+  File.write(Path[previous, "macos-recipe.json"].to_s, "previous")
+  ["current", "previous", "ancient"].each do |recipe|
+    bundle = Path[bundles, SHA256.hexdigest(recipe)].to_s
+    Dir.mkdir(bundle)
+    File.write(Path[bundle, "gr-vz"].to_s, recipe)
+  end
+  File.write(Path[dir, "gr-new-gr-vz"].to_s, "leftover")
+  File.write(Path[dir, "gr-old-1234-good-runner"].to_s, "leftover")
+  File.write(Path[dir, "new-donor-file"].to_s, "not ours")
+  prune_release_leftovers(dir)
+  assert Dir.exists?(Path[bundles, SHA256.hexdigest("current")].to_s)
+  assert Dir.exists?(Path[bundles, SHA256.hexdigest("previous")].to_s)
+  assert !Dir.exists?(Path[bundles, SHA256.hexdigest("ancient")].to_s)
+  assert !File.exists?(Path[dir, "gr-new-gr-vz"].to_s)
+  assert !File.exists?(Path[dir, "gr-old-1234-good-runner"].to_s)
+  assert File.exists?(Path[dir, "new-donor-file"].to_s)
 end

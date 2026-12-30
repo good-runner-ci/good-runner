@@ -25,6 +25,21 @@ import wire/sync::{UpdateInfo}
 # Public half of KMS release-ed25519 version 1. The private key stays in KMS.
 pub RELEASE_KEY_BASE64 = "bHKEQGGad41twtKOE494ZCBDSuP8z96jUi+iFfCo72A="
 
+# Every update comes from a release of this repository.
+pub RELEASE_BASE = "https://github.com/good-runner-ci/good-runner/releases/download"
+
+# A new version that has not completed a sync by this many starts is rolled back.
+pub START_LIMIT = 5
+
+pub UPDATE_RETRY_SECONDS     =   60_i64
+pub UPDATE_RETRY_MAX_SECONDS = 3600_i64
+
+private PENDING_FILE    = "update.pending"
+private REFUSED_FILE    = "update.refused"
+private STAGED_PREFIX   = "gr-new-"
+private ASIDE_PREFIX    = "gr-old-"
+private PREVIOUS_PREFIX = "previous-"
+
 pub def release_public_key : String | ReleaseError
   key = Base64.decode?(RELEASE_KEY_BASE64)
   return ReleaseError.new("invalid embedded release key") if key.is_a?(Base64Error)
@@ -87,22 +102,40 @@ private def version_parts(version : String) : Array(Int32)?
   numbers
 end
 
-pub def verify_update_metadata(public_key : String, current_version : String, update : UpdateInfo) : Nil | ReleaseError
-  current = version_parts(current_version)
-  proposed = version_parts(update.version)
-  return ReleaseError.new("invalid update version") if current.nil? || proposed.nil?
-  newer = false
+# False when either version is malformed.
+pub def newer_version?(candidate : String, current : String) : Bool
+  have = version_parts(current)
+  proposed = version_parts(candidate)
+  return false if have.nil? || proposed.nil?
   i = 0
   while i < 3
-    if proposed[i] != current[i]
-      newer = proposed[i] > current[i]
-      break
-    end
+    return proposed[i] > have[i] if proposed[i] != have[i]
     i = i + 1
   end
-  return ReleaseError.new("update is not newer") unless newer
-  return ReleaseError.new("update URL must use HTTPS") unless update.url.starts_with?("https://")
+  false
+end
+
+private def verify_release_url(public_key : String, update : UpdateInfo) : Nil | ReleaseError
+  unless update.url.starts_with?("#{RELEASE_BASE}/v#{update.version}/")
+    return ReleaseError.new("update URL is not this release's download")
+  end
   verify_release_signature(public_key, update_signed_bytes(update), update.signature)
+end
+
+pub def verify_update_metadata(public_key : String, current_version : String, update : UpdateInfo) : Nil | ReleaseError
+  if version_parts(current_version).nil? || version_parts(update.version).nil?
+    return ReleaseError.new("invalid update version")
+  end
+  return ReleaseError.new("update is not newer") unless newer_version?(update.version, current_version)
+  verify_release_url(public_key, update)
+end
+
+# Signed metadata for one named artifact of one exact release, checked without
+# the network, as the root helper does with files a donor staged.
+pub def verify_component_metadata(public_key : String, version : String, url : String, update : UpdateInfo) : Nil | ReleaseError
+  return ReleaseError.new("release metadata is for another version") unless update.version == version
+  return ReleaseError.new("release metadata is for another artifact") unless update.url == url
+  verify_release_url(public_key, update)
 end
 
 pub def verify_update(public_key : String, current_version : String, update : UpdateInfo, artifact : String) : Nil | ReleaseError
@@ -144,13 +177,29 @@ private def download(url : String, timeout_ms : Int32 = 30000) : String | Releas
   end
 end
 
-private def install_file(path : String, content : String, mode : Int32) : Nil | ReleaseError
-  tmp = "#{path}.tmp.#{Process.pid}"
-  wrote = File.write?(tmp, content)
-  return ReleaseError.new("cannot write update: #{wrote.message}") if wrote.is_a?(IOError)
-  File.chmod(tmp, mode)
-  File.rename(tmp, path)
-  nil
+# The verified <name>.update.json of one release, as published.
+pub def fetch_release_metadata(name : String, version : String) : String | ReleaseError
+  key = release_public_key
+  return key if key.is_a?(ReleaseError)
+  url = "#{RELEASE_BASE}/v#{version}/#{name}"
+  raw = download("#{url}.update.json")
+  return raw if raw.is_a?(ReleaseError)
+  metadata = parse_update_metadata(raw)
+  return metadata if metadata.is_a?(ReleaseError)
+  checked = verify_component_metadata(key, version, url, metadata)
+  return checked if checked.is_a?(ReleaseError)
+  raw
+end
+
+pub def fetch_release_artifact(name : String, version : String) : String | ReleaseError
+  raw = fetch_release_metadata(name, version)
+  return raw if raw.is_a?(ReleaseError)
+  metadata = parse_update_metadata(raw)
+  return metadata if metadata.is_a?(ReleaseError)
+  artifact = download(metadata.url)
+  return artifact if artifact.is_a?(ReleaseError)
+  return ReleaseError.new("update digest does not match") unless SHA256.hexdigest(artifact) == metadata.sha256
+  artifact
 end
 
 pub def release_file_sha256(path : String) : String | ReleaseError
@@ -257,6 +306,341 @@ pub def verify_macos_bundle(key : String, bundle : String) : Nil | ReleaseError
   validate_macos_artifact_hashes(key, manifest, signature, recipe, helper_hash, tools_hash)
 end
 
+# iyi's file operations panic when the system refuses them, and a panic is only
+# caught at a task boundary. A failed update must be undone, not end the agent.
+# False when the block panicked.
+pub def guarded(&block : -> Nil) : Bool
+  group do |g|
+    task = g.spawn(unit: :same) do
+      block.call
+      true
+    end
+    task.value.is_a?(Bool)
+  end
+end
+
+private def beside(path : String, prefix : String) : String
+  Path[Path[path].parent, "#{prefix}#{Path[path].basename}"].to_s
+end
+
+# Deletes a leftover. Windows will not open a running program for writing, so one
+# still in use stays for a later prune.
+private def remove_file(path : String) : Nil
+  io = File.open?(path, "r+")
+  return if io.is_a?(IOError)
+  io.close
+  _ = guarded { File.delete(path) }
+end
+
+# Replaces *target* with *staged*. Unix renames over it. Windows cannot replace a
+# running program, so with *rename_aside* the old file is moved out of the way
+# first and put back if the new one cannot take its place.
+pub def swap_file(staged : String, target : String, rename_aside : Bool) : Nil | ReleaseError
+  failed = ReleaseError.new("cannot replace #{Path[target].basename}")
+  unless rename_aside
+    return nil if guarded { File.rename(staged, target) }
+    return failed
+  end
+  aside = beside(target, "#{ASIDE_PREFIX}#{Random::Secure.hex(4)}-")
+  moved = File.exists?(target)
+  return failed if moved && !guarded { File.rename(target, aside) }
+  if guarded { File.rename(staged, target) }
+    remove_file(aside) if moved
+    return nil
+  end
+  if moved && !guarded { File.rename(aside, target) }
+    return ReleaseError.new("cannot replace #{Path[target].basename}; the old file is at #{aside}")
+  end
+  failed
+end
+
+# A second name for *source* at *destination*, or a copy where the filesystem
+# has no hard links.
+private def keep_file(source : String, destination : String) : Bool
+  return true if guarded { File.link(source, destination) }
+  partial = "#{destination}.tmp"
+  guarded do
+    FileUtils.cp(source, partial)
+    File.rename(partial, destination)
+  end
+end
+
+# Puts back the files kept in *previous*, the agent binary last so that an
+# interrupted restore is retried by the version that was failing.
+pub def restore_release(previous : String, dir : String, agent : String, rename_aside : Bool = {% if flag?(:win32) %} true {% else %} false {% end %}) : Nil | ReleaseError
+  return ReleaseError.new("no previous version was kept") unless Dir.exists?(previous)
+  names = Dir.children(previous).select { |name| name != agent && !name.ends_with?(".tmp") }
+  names << agent if File.exists?(Path[previous, agent].to_s)
+  names.each do |name|
+    kept = Path[previous, name].to_s
+    target = Path[dir, name].to_s
+    next if File.exists?(target) && File.same?(kept, target)
+    staged = Path[dir, "#{STAGED_PREFIX}#{name}"].to_s
+    remove_file(staged)
+    return ReleaseError.new("cannot restore #{name}") unless keep_file(kept, staged)
+    swapped = swap_file(staged, target, rename_aside)
+    return swapped if swapped.is_a?(ReleaseError)
+  end
+  nil
+end
+
+pub struct ReleaseFile
+  getter name : String
+  getter content : String
+  getter mode : Int32
+
+  def initialize(@name : String, @content : String, @mode : Int32)
+  end
+end
+
+private def write_state(path : String, text : String) : Bool
+  tmp = "#{path}.tmp"
+  return false if File.write?(tmp, text).is_a?(IOError)
+  guarded { File.rename(tmp, path) }
+end
+
+private def read_state(path : String) : String
+  return "" unless File.exists?(path)
+  raw = File.read?(path)
+  raw.is_a?(String) ? raw : ""
+end
+
+private def stage_files(dir : String, files : Array(ReleaseFile)) : Nil | ReleaseError
+  files.each do |file|
+    staged = Path[dir, "#{STAGED_PREFIX}#{file.name}"].to_s
+    remove_file(staged)
+    wrote = File.write?(staged, file.content)
+    return ReleaseError.new("cannot write update: #{wrote.message}") if wrote.is_a?(IOError)
+    return ReleaseError.new("cannot make #{file.name} runnable") unless guarded { File.chmod(staged, file.mode) }
+  end
+  nil
+end
+
+# A binary that cannot even say its version never replaces one that works.
+private def check_staged_agent(path : String, version : String) : Nil | ReleaseError
+  result = Process.run(path, ["version"])
+  unless result.is_a?(ProcessResult) && result.success? && result.stdout.starts_with?("good-runner #{version} (")
+    return ReleaseError.new("the new agent does not run as version #{version}")
+  end
+  nil
+end
+
+private def keep_previous(dir : String, previous : String, files : Array(ReleaseFile)) : Nil | ReleaseError
+  return ReleaseError.new("cannot keep the previous version") unless guarded { Dir.mkdir_p(previous, 0o700) }
+  files.each do |file|
+    target = Path[dir, file.name].to_s
+    kept = Path[previous, file.name].to_s
+    # An interrupted earlier attempt already kept the original.
+    next if !File.exists?(target) || File.exists?(kept)
+    return ReleaseError.new("cannot keep the previous #{file.name}") unless keep_file(target, kept)
+  end
+  nil
+end
+
+private def previous_release?(name : String) : Bool
+  return false unless name.starts_with?(PREVIOUS_PREFIX)
+  size = PREVIOUS_PREFIX.bytesize
+  !version_parts(name[size, name.bytesize - size]).nil?
+end
+
+private def prune_previous(dir : String, keep : String) : Nil
+  Dir.children(dir).each do |name|
+    next unless previous_release?(name) && name != keep
+    old = Path[dir, name].to_s
+    next unless Dir.exists?(old)
+    Dir.children(old).each { |child| remove_file(Path[old, child].to_s) }
+    _ = Dir.delete?(old)
+  end
+end
+
+private def bundle_failure(key : String, dir : String) : ReleaseError?
+  refused = nil.as(ReleaseError?)
+  staged = guarded do
+    bundle = stage_macos_bundle(key, dir)
+    refused = bundle if bundle.is_a?(ReleaseError)
+  end
+  return ReleaseError.new("cannot stage the macOS release bundle") unless staged
+  refused
+end
+
+# Replaces the installed release in *dir* with *files*, whose last entry is the
+# agent binary. Either every file is replaced or the old ones are put back.
+# *bundle_key* stages the macOS bundle from the new files before the agent swap.
+pub def install_release(dir : String, current_version : String, next_version : String, files : Array(ReleaseFile), bundle_key : String? = nil, rename_aside : Bool = {% if flag?(:win32) %} true {% else %} false {% end %}) : Nil | ReleaseError
+  return ReleaseError.new("nothing to install") if files.empty?
+  agent = files[files.size - 1].name
+  staged = stage_files(dir, files)
+  return staged if staged.is_a?(ReleaseError)
+  checked = check_staged_agent(Path[dir, "#{STAGED_PREFIX}#{agent}"].to_s, next_version)
+  return checked if checked.is_a?(ReleaseError)
+  previous = Path[dir, "#{PREVIOUS_PREFIX}#{current_version}"].to_s
+  kept = keep_previous(dir, previous, files)
+  return kept if kept.is_a?(ReleaseError)
+
+  failure = nil.as(ReleaseError?)
+  i = 0
+  while i < files.size - 1 && failure.nil?
+    name = files[i].name
+    swapped = swap_file(Path[dir, "#{STAGED_PREFIX}#{name}"].to_s, Path[dir, name].to_s, rename_aside)
+    failure = swapped if swapped.is_a?(ReleaseError)
+    i = i + 1
+  end
+  if failure.nil? && bundle_key
+    failure = bundle_failure(bundle_key, dir)
+  end
+  pending = Path[dir, PENDING_FILE].to_s
+  if failure.nil? && !write_state(pending, "#{next_version}\n#{current_version}\n#{agent}\n0\n")
+    failure = ReleaseError.new("cannot record the pending update")
+  end
+  if failure.nil?
+    swapped = swap_file(Path[dir, "#{STAGED_PREFIX}#{agent}"].to_s, Path[dir, agent].to_s, rename_aside)
+    failure = swapped if swapped.is_a?(ReleaseError)
+  end
+  if failure
+    remove_file(pending)
+    restored = restore_release(previous, dir, agent, rename_aside)
+    return ReleaseError.new("#{failure.message}; restoring the old version also failed: #{restored.message}") if restored.is_a?(ReleaseError)
+    return failure
+  end
+  remove_file(Path[dir, REFUSED_FILE].to_s)
+  prune_previous(dir, "#{PREVIOUS_PREFIX}#{current_version}")
+  nil
+end
+
+# Call once as the agent starts. A message means the new version kept dying, the
+# previous one has been put back, and this process must exit to be restarted.
+pub def note_agent_start(bin_dir : String, current_version : String) : String?
+  return nil if bin_dir.empty?
+  path = Path[bin_dir, PENDING_FILE].to_s
+  return nil unless File.exists?(path)
+  lines = read_state(path).split('\n')
+  # Written by an install that did not take, or left behind by an installer.
+  if lines.size < 4 || lines[0] != current_version
+    remove_file(path)
+    return nil
+  end
+  previous_version = lines[1]
+  agent = lines[2]
+  starts = (lines[3].to_i? || 0) + 1
+  if starts < START_LIMIT
+    _ = write_state(path, "#{current_version}\n#{previous_version}\n#{agent}\n#{starts}\n")
+    return nil
+  end
+  previous = Path[bin_dir, "#{PREVIOUS_PREFIX}#{previous_version}"].to_s
+  unless File.exists?(Path[previous, agent].to_s)
+    STDERR.puts "cannot roll back #{current_version}: #{previous_version} was not kept"
+    remove_file(path)
+    return nil
+  end
+  _ = write_state(Path[bin_dir, REFUSED_FILE].to_s, "#{current_version}\n")
+  restored = restore_release(previous, bin_dir, agent)
+  if restored.is_a?(ReleaseError)
+    STDERR.puts "cannot roll back #{current_version}: #{restored.message}"
+    return nil
+  end
+  remove_file(path)
+  "version #{current_version} failed to start; restored #{previous_version}"
+end
+
+# The running version has reached the coordinator, so it stays.
+pub def confirm_update(bin_dir : String) : Nil
+  remove_file(Path[bin_dir, PENDING_FILE].to_s)
+end
+
+# True until a release newer than the one that was rolled back appears.
+pub def update_refused?(bin_dir : String, version : String) : Bool
+  refused = read_state(Path[bin_dir, REFUSED_FILE].to_s).strip
+  !refused.empty? && !newer_version?(version, refused)
+end
+
+private def recipe_digest(dir : String) : String?
+  recipe = read_state(Path[dir, "macos-recipe.json"].to_s)
+  recipe.empty? ? nil : SHA256.hexdigest(recipe)
+end
+
+# Removes staging and renamed-aside files, and every macOS bundle but those of
+# the installed and the previous release.
+pub def prune_release_leftovers(bin_dir : String) : Nil
+  return unless Dir.exists?(bin_dir)
+  keep = [] of String
+  Dir.children(bin_dir).each do |name|
+    if name.starts_with?(STAGED_PREFIX) || name.starts_with?(ASIDE_PREFIX)
+      remove_file(Path[bin_dir, name].to_s)
+    elsif previous_release?(name)
+      if digest = recipe_digest(Path[bin_dir, name].to_s)
+        keep << digest
+      end
+    end
+  end
+  root = Path[bin_dir, "macos-bundles"].to_s
+  current = recipe_digest(bin_dir)
+  return if current.nil? || !Dir.exists?(root)
+  keep << current
+  Dir.children(root).each do |name|
+    next if name.starts_with?(".") || keep.includes?(name)
+    path = Path[root, name].to_s
+    _ = guarded { FileUtils.rm_rf(path) }
+  end
+end
+
+# Which offered release to install and when to try again after a failure.
+pub class UpdateGate
+  getter error : String
+
+  @offered : UpdateInfo?
+  @version : String
+  @delay : Int64
+  @retry_at : Int64
+
+  def initialize(@public_key : String, @current_version : String, @bin_dir : String)
+    @offered = nil
+    @version = ""
+    @error = ""
+    @delay = 0_i64
+    @retry_at = 0_i64
+  end
+
+  # Takes the release named by the latest sync, which may be the running one.
+  def offer(update : UpdateInfo?, now : Int64) : Nil
+    @offered = nil
+    if update.nil? || !newer_version?(update.version, @current_version)
+      reset("")
+      return
+    end
+    reset(update.version) if update.version != @version
+    if !@bin_dir.empty? && update_refused?(@bin_dir, update.version)
+      @error = "version #{update.version} kept failing to start and was rolled back; waiting for a newer release"
+      return
+    end
+    checked = verify_update_metadata(@public_key, @current_version, update)
+    if checked.is_a?(ReleaseError)
+      failed(checked.message, now) if now >= @retry_at
+      return
+    end
+    @offered = update
+  end
+
+  # The release to install now. While there is one, the agent drains.
+  def due(now : Int64) : UpdateInfo?
+    now >= @retry_at ? @offered : nil
+  end
+
+  def failed(message : String, now : Int64) : Nil
+    doubled = @delay == 0_i64 ? UPDATE_RETRY_SECONDS : @delay * 2_i64
+    @delay = doubled > UPDATE_RETRY_MAX_SECONDS ? UPDATE_RETRY_MAX_SECONDS : doubled
+    @retry_at = now + @delay
+    @error = "update to #{@version} failed: #{message}"
+    STDERR.puts "#{@error}; retrying in #{@delay} s"
+  end
+
+  private def reset(version : String) : Nil
+    @version = version
+    @error = ""
+    @delay = 0_i64
+    @retry_at = 0_i64
+  end
+end
+
 # Download and verify everything before changing files. After this succeeds the
 # service manager restarts the idle agent so it runs the replacement binary.
 pub def apply_update(update : UpdateInfo, current_version : String) : Nil | ReleaseError
@@ -264,27 +648,17 @@ pub def apply_update(update : UpdateInfo, current_version : String) : Nil | Rele
   return key if key.is_a?(ReleaseError)
   metadata = verify_update_metadata(key, current_version, update)
   return metadata if metadata.is_a?(ReleaseError)
+  executable = Process.executable
+  return ReleaseError.new("cannot resolve agent executable") if executable.nil?
   binary = download(update.url)
   return binary if binary.is_a?(ReleaseError)
   checked = verify_update(key, current_version, update, binary)
   return checked if checked.is_a?(ReleaseError)
-  slash = update.url.rindex('/')
-  return ReleaseError.new("update URL has no directory") if slash.nil?
-  base = update.url[0, slash]
-  filename = update.url[slash + 1, update.url.bytesize - slash - 1]
+  base = "#{RELEASE_BASE}/v#{update.version}"
+  filename = update.url[base.bytesize + 1, update.url.bytesize - base.bytesize - 1]
   return ReleaseError.new("unexpected update filename") unless filename.starts_with?("good-runner-")
-  engine_url = "#{base}/gr-engine-#{filename[12, filename.bytesize - 12]}"
-  engine_metadata_raw = download("#{engine_url}.update.json")
-  return engine_metadata_raw if engine_metadata_raw.is_a?(ReleaseError)
-  engine_metadata = parse_update_metadata(engine_metadata_raw)
-  return engine_metadata if engine_metadata.is_a?(ReleaseError)
-  return ReleaseError.new("engine release mismatch") unless engine_metadata.version == update.version && engine_metadata.url == engine_url
-  checked_engine_metadata = verify_update_metadata(key, current_version, engine_metadata)
-  return checked_engine_metadata if checked_engine_metadata.is_a?(ReleaseError)
-  engine = download(engine_url)
+  engine = fetch_release_artifact("gr-engine-#{filename[12, filename.bytesize - 12]}", update.version)
   return engine if engine.is_a?(ReleaseError)
-  checked_engine = verify_update(key, current_version, engine_metadata, engine)
-  return checked_engine if checked_engine.is_a?(ReleaseError)
   manifest = download("#{base}/images.manifest")
   return manifest if manifest.is_a?(ReleaseError)
   signature = download("#{base}/images.manifest.sig")
@@ -307,25 +681,19 @@ pub def apply_update(update : UpdateInfo, current_version : String) : Nil | Rele
     mac_checked = validate_macos_artifact_hashes(key, manifest, signature, mac_recipe, SHA256.hexdigest(mac_helper), SHA256.hexdigest(mac_tools))
     return mac_checked if mac_checked.is_a?(ReleaseError)
   {% end %}
-  executable = Process.executable
-  return ReleaseError.new("cannot resolve agent executable") if executable.nil?
-  dir = Path[executable].parent
-  err = install_file(Path[dir, "images.manifest"].to_s, manifest, 0o644)
-  return err if err.is_a?(ReleaseError)
-  err = install_file(Path[dir, "images.manifest.sig"].to_s, signature, 0o644)
-  return err if err.is_a?(ReleaseError)
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
-  err = install_file(Path[dir, engine_name].to_s, engine, 0o755)
-  return err if err.is_a?(ReleaseError)
+  files = [
+    ReleaseFile.new("images.manifest", manifest, 0o644),
+    ReleaseFile.new("images.manifest.sig", signature, 0o644),
+    ReleaseFile.new(engine_name, engine, 0o755),
+  ]
+  bundle_key = nil.as(String?)
   {% if flag?(:darwin) && flag?(:aarch64) %}
-    err = install_file(Path[dir, "macos-recipe.json"].to_s, mac_recipe, 0o644)
-    return err if err.is_a?(ReleaseError)
-    err = install_file(Path[dir, "gr-vz"].to_s, mac_helper, 0o755)
-    return err if err.is_a?(ReleaseError)
-    err = install_file(Path[dir, "macos-tools.img"].to_s, mac_tools, 0o644)
-    return err if err.is_a?(ReleaseError)
-    bundle = stage_macos_bundle(key, dir.to_s)
-    return bundle if bundle.is_a?(ReleaseError)
+    files << ReleaseFile.new("macos-recipe.json", mac_recipe, 0o644)
+    files << ReleaseFile.new("gr-vz", mac_helper, 0o755)
+    files << ReleaseFile.new("macos-tools.img", mac_tools, 0o644)
+    bundle_key = key
   {% end %}
-  install_file(executable, binary, 0o755)
+  files << ReleaseFile.new(Path[executable].basename, binary, 0o755)
+  install_release(Path[executable].parent.to_s, current_version, update.version, files, bundle_key)
 end

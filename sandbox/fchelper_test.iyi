@@ -4,10 +4,14 @@ import std/base64::{Base64}
 import std/curve25519::{Ed25519}
 import std/dir::{Dir}
 import std/file::{File}
-import std/process::{Process, ProcessResult}
+import std/process::{Process, ProcessResult, ChildProcess, Redirect}
 import std/random::{Random}
+import agent/pins::{FIRECRACKER_VERSION}
+import agent/sysinfo::{AGENT_VERSION}
+import agent/update::{RELEASE_BASE}
 import sandbox/driver::{SandboxError}
-import sandbox/fchelper::{KERNEL_MARKER, ROOTFS_MARKER, expected_guest, install_guest, installed_guest, sha256_file, valid_lease_id?}
+import sandbox/fchelper::{FC_TOOLS_ARCH, FcHelperState, HELPER_ASSET, KERNEL_MARKER, ROOTFS_MARKER, expected_guest, helper_staging, install_guest, installed_guest, installed_tools, publish_staged_helper, publish_staged_tools, sha256_file, stage_helper_update, stage_tools, valid_lease_id?, verify_staged_helper, verify_staged_tools}
+import sandbox/firecracker::{FirecrackerDriver, FirecrackerSandbox}
 
 SEED = "0123456789abcdef0123456789abcdef"
 
@@ -77,3 +81,175 @@ test "install refuses a symlinked guest file" do
   assert !File.exists?("#{root}/guest/vmlinux")
   _ = Process.run("rm", ["-rf", root])
 end
+
+# Replacing the helper uses GNU dd and mv; it only ever runs on Linux.
+{% if flag?(:linux) %}
+  NEWER  = "999.0.0"
+  HELPER = "#!/bin/sh\necho 'good-runner 999.0.0 (linux-x64)'\n"
+
+  def installed_helper : String
+    root = scratch
+    Dir.mkdir_p("#{root}/lib")
+    _ = File.write?("#{root}/lib/good-runner", "running helper")
+    root
+  end
+
+  def sign_release(root : String, version : String, asset : String, bytes : String) : Nil
+    _ = File.write?("#{root}/source/good-runner", bytes)
+    sha = sha256_file("#{root}/source/good-runner") || ""
+    url = "#{RELEASE_BASE}/v#{version}/#{asset}"
+    signature = Base64.encode(Ed25519.sign(SEED, "good-runner-update-v1\n#{version}\n#{url}\n#{sha}")).strip
+    _ = File.write?("#{root}/source/good-runner.update.json", "{\"version\":\"#{version}\",\"url\":\"#{url}\",\"sha256\":\"#{sha}\",\"signature\":\"#{signature}\"}")
+  end
+
+  def helper_state(root : String) : FcHelperState
+    driver = FirecrackerDriver.new("#{root}/vmlinux", "#{root}/lib/firecracker", "#{root}/lib/jailer", "#{root}/jail", 1, 1)
+    FcHelperState.new(driver, "#{root}/guest", Ed25519.public_key(SEED), "#{root}/lib")
+  end
+
+  def assert_refused(root : String) : Nil
+    reply = helper_state(root).handle("update #{root}/source")
+    assert reply.starts_with?("err ")
+    assert File.read?("#{root}/lib/good-runner").to_s == "running helper"
+    assert !Dir.exists?(helper_staging("#{root}/lib"))
+  end
+
+  test "the helper replaces itself with a newer signed release, once" do
+    root = installed_helper
+    sign_release(root, NEWER, HELPER_ASSET, HELPER)
+    state = helper_state(root)
+    assert state.handle("version") == "ok #{AGENT_VERSION} none"
+    assert state.handle("update #{root}/source") == "ok"
+    assert File.read?("#{root}/lib/good-runner").to_s == HELPER
+    ran = Process.run("#{root}/lib/good-runner", ["version"])
+    assert ran.is_a?(ProcessResult) && ran.success?
+    # It is about to restart: no second swap and no new VM.
+    assert state.handle("update #{root}/source") == "err busy"
+    assert state.handle("start lease 1 512 1024") == "err busy"
+    _ = Process.run("rm", ["-rf", root])
+  end
+
+  test "the helper refuses a release that is not newer" do
+    root = installed_helper
+    ["0.0.0", AGENT_VERSION].each do |version|
+      sign_release(root, version, HELPER_ASSET, "#!/bin/sh\necho 'good-runner #{version} (linux-x64)'\n")
+      assert_refused(root)
+    end
+    _ = Process.run("rm", ["-rf", root])
+  end
+
+  test "the helper refuses another asset's valid signature" do
+    root = installed_helper
+    engine = "gr-engine-#{HELPER_ASSET[12, HELPER_ASSET.bytesize - 12]}"
+    sign_release(root, NEWER, engine, HELPER)
+    assert_refused(root)
+    _ = Process.run("rm", ["-rf", root])
+  end
+
+  test "the helper refuses a symlinked update or metadata" do
+    ["good-runner", "good-runner.update.json"].each do |name|
+      root = installed_helper
+      sign_release(root, NEWER, HELPER_ASSET, HELPER)
+      _ = Process.run("mv", ["#{root}/source/#{name}", "#{root}/elsewhere"])
+      linked = Process.run("ln", ["-s", "#{root}/elsewhere", "#{root}/source/#{name}"])
+      assert linked.is_a?(ProcessResult) && linked.success?
+      assert_refused(root)
+      _ = Process.run("rm", ["-rf", root])
+    end
+  end
+
+  test "the helper refuses bytes changed since signing, and installs only what it copied" do
+    root = installed_helper
+    sign_release(root, NEWER, HELPER_ASSET, HELPER)
+    _ = File.write?("#{root}/source/good-runner", "#{HELPER}id\n")
+    assert_refused(root)
+
+    # Changed after the copy: what was checked is what is installed.
+    sign_release(root, NEWER, HELPER_ASSET, HELPER)
+    assert stage_helper_update("#{root}/source", "#{root}/lib", Ed25519.public_key(SEED)).nil?
+    _ = File.write?("#{root}/source/good-runner", "swapped")
+    _ = File.write?("#{root}/source/good-runner.update.json", "swapped")
+    assert verify_staged_helper("#{root}/lib", Ed25519.public_key(SEED)).nil?
+    assert publish_staged_helper("#{root}/lib").nil?
+    assert File.read?("#{root}/lib/good-runner").to_s == HELPER
+    _ = Process.run("rm", ["-rf", root])
+  end
+
+  test "the helper refuses another key and a binary that reports another version" do
+    root = installed_helper
+    sign_release(root, "999.0.1", HELPER_ASSET, HELPER)
+    assert_refused(root)
+    sign_release(root, NEWER, HELPER_ASSET, HELPER)
+    # Metadata that does not verify: the executable is never read.
+    wrong = Ed25519.public_key("abcdefghijklmnopqrstuvwxyz012345")
+    assert stage_helper_update("#{root}/source", "#{root}/lib", wrong).is_a?(SandboxError)
+    assert !File.exists?("#{helper_staging("#{root}/lib")}/good-runner")
+    assert File.read?("#{root}/lib/good-runner").to_s == "running helper"
+    _ = Process.run("rm", ["-rf", root])
+  end
+
+  test "nothing is replaced while a VM exists" do
+    root = installed_helper
+    sign_release(root, NEWER, HELPER_ASSET, HELPER)
+    state = helper_state(root)
+    child = Process.spawn("true", [] of String, input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+    assert child.is_a?(ChildProcess)
+    if child.is_a?(ChildProcess)
+      driver = FirecrackerDriver.new("#{root}/vmlinux", "#{root}/lib/firecracker", "#{root}/lib/jailer", "#{root}/jail", 1, 1)
+      state.sandboxes["lease"] = FirecrackerSandbox.new(driver, "lease", child, "#{root}/socket", false)
+      assert state.handle("update #{root}/source") == "err busy"
+      assert state.handle("tools #{root}/source") == "err busy"
+      assert File.read?("#{root}/lib/good-runner").to_s == "running helper"
+    end
+    _ = Process.run("rm", ["-rf", root])
+  end
+
+  test "VMs are refused only while a verified replacement is published" do
+    root = installed_helper
+    sign_release(root, NEWER, HELPER_ASSET, "#!/bin/sh\nsleep 2\necho 'good-runner 999.0.0 (linux-x64)'\n")
+    state = helper_state(root)
+    child = Process.spawn("true", [] of String, input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+    assert child.is_a?(ChildProcess)
+    if child.is_a?(ChildProcess)
+      driver = FirecrackerDriver.new("#{root}/vmlinux", "#{root}/lib/firecracker", "#{root}/lib/jailer", "#{root}/jail", 1, 1)
+      group do |g|
+        update = g.spawn(unit: :same) { state.handle("update #{root}/source") }
+        _ = sleep(500)
+        # Still checking the copy: a start reaches the driver's own checks.
+        assert state.handle("start lease 1 512 1024") == "err no Linux guest installed"
+        state.sandboxes["lease"] = FirecrackerSandbox.new(driver, "lease", child, "#{root}/socket", false)
+        reply = update.value
+        assert reply.is_a?(String) && reply == "err busy"
+      end
+      assert File.read?("#{root}/lib/good-runner").to_s == "running helper"
+    end
+    _ = Process.run("rm", ["-rf", root])
+  end
+
+  test "tools installs Firecracker only from the archive with the pinned digest" do
+    root = installed_helper
+    release = "release-#{FIRECRACKER_VERSION}-#{FC_TOOLS_ARCH}"
+    Dir.mkdir_p("#{root}/pack/#{release}")
+    ["firecracker", "jailer"].each do |tool|
+      _ = File.write?("#{root}/pack/#{release}/#{tool}-#{FIRECRACKER_VERSION}-#{FC_TOOLS_ARCH}", "new #{tool}")
+    end
+    packed = Process.run("tar", ["-czf", "#{root}/source/firecracker.tgz", "-C", "#{root}/pack", release])
+    assert packed.is_a?(ProcessResult) && packed.success?
+
+    # Not the compiled pin, so the verb refuses it and keeps the old record.
+    _ = File.write?("#{root}/lib/firecracker", "old firecracker")
+    _ = File.write?("#{root}/lib/firecracker.sha256", "#{"a" * 64}\n")
+    assert helper_state(root).handle("tools #{root}/source").starts_with?("err ")
+    assert File.read?("#{root}/lib/firecracker").to_s == "old firecracker"
+    assert installed_tools("#{root}/lib") == "a" * 64
+
+    sha = sha256_file("#{root}/source/firecracker.tgz") || ""
+    assert stage_tools("#{root}/source", "#{root}/lib").nil?
+    assert verify_staged_tools("#{root}/lib", sha).nil?
+    assert publish_staged_tools("#{root}/lib", sha).nil?
+    assert File.read?("#{root}/lib/firecracker").to_s == "new firecracker"
+    assert File.read?("#{root}/lib/jailer").to_s == "new jailer"
+    assert installed_tools("#{root}/lib") == sha
+    _ = Process.run("rm", ["-rf", root])
+  end
+{% end %}

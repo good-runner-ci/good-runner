@@ -1,0 +1,69 @@
+module agent/appdir_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import agent/appdir::{app_executable, current_app, publish_app, version_newer}
+import agent/stub::{make_temp_dir}
+
+private def unpack(root : String, version : String) : Nil
+  executable = app_executable(root, version)
+  Dir.mkdir_p(Path[executable].parent.to_s)
+  _ = File.write?(executable, version)
+end
+
+private def published(root : String) : String
+  app = current_app(root)
+  app.nil? ? "" : app.version
+end
+
+test "only a plain, strictly higher version counts as newer" do
+  assert version_newer("0.0.24", "0.0.23")
+  assert version_newer("0.0.10", "0.0.9")
+  assert version_newer("1.0.0", "0.99.99")
+  assert !version_newer("0.0.23", "0.0.23")
+  assert !version_newer("0.0.22", "0.0.23")
+  assert !version_newer("0.0.024", "0.0.23")
+  assert !version_newer("0.1", "0.0.23")
+end
+
+test "current names a version only once its program is there" do
+  root = make_temp_dir("appdir")
+  defer FileUtils.rm_rf(root)
+  assert current_app(root).nil?
+  _ = File.write?(Path[root, "current"].to_s, "0.0.24\n")
+  assert current_app(root).nil?
+  unpack(root, "0.0.24")
+  app = current_app(root)
+  if app.nil?
+    assert false
+  else
+    assert app.version == "0.0.24"
+    assert app.executable == app_executable(root, "0.0.24")
+  end
+  _ = File.write?(Path[root, "current"].to_s, "0.0.24/../0.0.24\n")
+  assert current_app(root).nil?
+end
+
+test "publishing keeps the new and previous versions and nothing older" do
+  root = make_temp_dir("appdir-prune")
+  defer FileUtils.rm_rf(root)
+  assert !publish_app(root, "0.0.23").nil?
+  assert !publish_app(root, "../0.0.23").nil?
+  unpack(root, "0.0.23")
+  assert publish_app(root, "0.0.23").nil?
+  assert published(root) == "0.0.23"
+  unpack(root, "0.0.24")
+  assert publish_app(root, "0.0.24").nil?
+  Dir.mkdir_p(Path[root, ".staging-1"].to_s)
+  unpack(root, "0.0.25")
+  assert publish_app(root, "0.0.25").nil?
+  assert published(root) == "0.0.25"
+  assert !Dir.exists?(Path[root, "0.0.23"].to_s)
+  assert Dir.exists?(Path[root, "0.0.24"].to_s)
+  assert Dir.exists?(Path[root, ".staging-1"].to_s)
+  # Publishing what is already current must not drop the one before it.
+  assert publish_app(root, "0.0.25").nil?
+  assert Dir.exists?(Path[root, "0.0.24"].to_s)
+end

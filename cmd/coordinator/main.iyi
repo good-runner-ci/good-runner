@@ -12,6 +12,7 @@ import miyrate/miyrate/errors::{MiyrateError}
 import coordinator/api::{CoordinatorConfig, GoogleOidcTickVerifier, SystemClock, api_routes}
 import coordinator/github::{GitHubApiClient}
 import coordinator/kms::{CloudKmsSigner}
+import coordinator/releases::{ReleaseFeed}
 import coordinator/schedule::{Scheduler, SchedulerConfig}
 import coordinator/store::{Store}
 import coordinator/web/data::{WebStore}
@@ -128,7 +129,7 @@ def main : Nil
   sched_cfg = SchedulerConfig.new(runner_version, linux_arm64_image, linux_x64_image, first_env(["GOOD_RUNNER_MACOS_ARM64_IMAGE"]), first_env(["GOOD_RUNNER_WINDOWS_X64_IMAGE"]))
   scheduler = Scheduler.new(store, github, sched_cfg)
 
-  coord_cfg = CoordinatorConfig.new(base_url, webhook_secret, releases_json: ENV["GOOD_RUNNER_RELEASES_JSON"]? || "")
+  coord_cfg = CoordinatorConfig.new(base_url, webhook_secret, releases: ReleaseFeed.new)
   tick_auth = GoogleOidcTickVerifier.new(scheduler_audience, scheduler_email)
 
   site_url = base_url.rstrip('/')

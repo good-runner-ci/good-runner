@@ -60,11 +60,6 @@ resource "google_cloud_run_v2_service" "coordinator" {
       }
 
       env {
-        name  = "GOOD_RUNNER_RELEASES_JSON"
-        value = var.releases_json
-      }
-
-      env {
         name  = "GOOD_RUNNER_LINUX_ARM64_IMAGE"
         value = var.linux_arm64_image
       }

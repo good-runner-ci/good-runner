@@ -25,30 +25,89 @@ if ($Package) {
 }
 # A running agent holds its files open, so an upgrade stops it first.
 Stop-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue
-# Stopping the task returns before the processes have gone.
-Get-Process good-runner, gr-engine -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$bin\*" } | ForEach-Object {
-    Stop-Process -InputObject $_ -Force -ErrorAction SilentlyContinue
-    Wait-Process -InputObject $_ -Timeout 30 -ErrorAction SilentlyContinue
-}
+# Stopping the task returns before the processes have gone. All are stopped
+# before waiting, so a supervising agent cannot start its child again.
+$running = @(Get-Process good-runner, gr-engine -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$bin\*" })
+$running | Stop-Process -Force -ErrorAction SilentlyContinue
+$running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
-foreach ($name in @('good-runner.exe', 'gr-engine.exe', 'images.manifest', 'images.manifest.sig')) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $bin $name) -Force
-}
-$node = Join-Path $PSScriptRoot 'node\node.exe'
-if (Test-Path -LiteralPath $node) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $bin 'node') | Out-Null
-    Copy-Item -LiteralPath $node -Destination (Join-Path $bin 'node\node.exe') -Force
-}
 $exe = Join-Path $bin 'good-runner.exe'
+$packaged = Join-Path $PSScriptRoot 'good-runner.exe'
+
+# This window is elevated and good-runner looks up docker, powershell and curl by
+# name, so it never runs here: it runs as the donor, without administrator
+# rights, through a one-off task. Shows its output and leaves its exit code in
+# $LASTEXITCODE.
+function Invoke-Donor {
+    param([string]$Program, [string]$Arguments, [switch]$Quiet)
+    $name = 'good-runner-setup-step'
+    $log = Join-Path (Split-Path -Parent $bin) 'setup-step.txt'
+    Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+    try {
+        $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument ('/d /c ""{0}" {1} > "{2}" 2>&1"' -f $Program, $Arguments, $log)
+        $limited = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType S4U -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName $name -Action $action -Principal $limited -Settings $settings -Force | Out-Null
+        Start-ScheduledTask -TaskName $name
+        $startBy = [DateTime]::UtcNow.AddSeconds(60)
+        $shown = 0
+        do {
+            Start-Sleep -Milliseconds 500
+            $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
+            $running = (Get-ScheduledTask -TaskName $name).State -eq 'Running'
+            if (-not $running -and $result -in 267011, 267045 -and [DateTime]::UtcNow -gt $startBy) {
+                throw "Could not run $Program $Arguments as $($identity.Name)."
+            }
+            $lines = @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue)
+            for (; $shown -lt $lines.Count; $shown++) {
+                if (-not $Quiet) { Write-Host $lines[$shown] }
+            }
+        } while ($running -or $result -in 267009, 267011, 267045)
+        $global:LASTEXITCODE = $result
+        if ($Quiet) { $lines }
+    } finally {
+        Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+    }
+}
+# The agent updates itself, so a package can be older than what is installed. A
+# binary that cannot print a version counts as older and is replaced.
+function Get-AgentVersion($Program) {
+    if (-not (Test-Path -LiteralPath $Program)) { return }
+    try {
+        $line = @(Invoke-Donor $Program 'version' -Quiet)[0]
+        if ("$line" -match '^good-runner (\d+\.\d+\.\d+)') { [version]$Matches[1] }
+    } catch {
+        Write-Warning "Cannot read the version of ${Program}: $($_.Exception.Message)"
+    }
+}
+$installed = Get-AgentVersion $exe
+$offered = Get-AgentVersion $packaged
+$keep = $installed -and $offered -and $installed -gt $offered
+if ($keep) {
+    Write-Host "Keeping good-runner $installed, which is newer than this package ($offered)."
+} else {
+    foreach ($name in @('good-runner.exe', 'gr-engine.exe', 'images.manifest', 'images.manifest.sig')) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $bin $name) -Force
+    }
+    $node = Join-Path $PSScriptRoot 'node\node.exe'
+    if (Test-Path -LiteralPath $node) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $bin 'node') | Out-Null
+        Copy-Item -LiteralPath $node -Destination (Join-Path $bin 'node\node.exe') -Force
+    }
+}
 if ($BareMetal) {
-    & $exe bare-metal on --state $state
+    Invoke-Donor $packaged ('bare-metal on --state "{0}"' -f $state)
     if ($LASTEXITCODE -ne 0) { throw 'Could not record the no-sandbox choice.' }
 }
 
 # Linux jobs run in a Hyper-V Linux VM. Windows Home has no Hyper-V.
 $version = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $homeEdition = $version.EditionID -like 'Core*'
-$hasLinux = Select-String -LiteralPath (Join-Path $bin 'images.manifest') -SimpleMatch 'goodrunner.dev/linux-x64-hyperv@sha256:' -Quiet
+# Administrator decisions read the package's manifest, not the donor's copy.
+$manifest = Join-Path $PSScriptRoot 'images.manifest'
+$hasLinux = Select-String -LiteralPath $manifest -SimpleMatch 'goodrunner.dev/linux-x64-hyperv@sha256:' -Quiet
 $restartNeeded = $false
 if ($hasLinux -and -not $homeEdition) {
     try {
@@ -69,9 +128,10 @@ if ($hasLinux -and -not $homeEdition) {
         if (-not (Get-LocalGroupMember -Group $hyperVAdmins -Member $identity.Name -ErrorAction SilentlyContinue)) {
             Add-LocalGroupMember -Group $hyperVAdmins -Member $identity.Name
         }
-        # After a restart the agent fetches the guest itself.
-        if (-not $restartNeeded -and (Get-Command New-VM -ErrorAction SilentlyContinue)) {
-            & $exe hyperv-image pull
+        # After a restart the agent fetches the guest itself, as a newer agent does
+        # when it starts.
+        if (-not $keep -and -not $restartNeeded -and (Get-Command New-VM -ErrorAction SilentlyContinue)) {
+            Invoke-Donor $packaged 'hyperv-image pull'
             if ($LASTEXITCODE -ne 0) { Write-Warning 'Linux guest not downloaded yet; the agent will try again when it starts.' }
         }
     } catch {
@@ -83,7 +143,7 @@ $global:LASTEXITCODE = 0
 # Windows container jobs need Docker Engine: it starts containers through the same
 # Windows service containerd would, without Docker Desktop. An existing Docker is
 # left as it is.
-$hasImage = Select-String -LiteralPath (Join-Path $bin 'images.manifest') -SimpleMatch '-job:windows@sha256:' -Quiet
+$hasImage = Select-String -LiteralPath $manifest -SimpleMatch '-job:windows@sha256:' -Quiet
 if ($hasImage -and -not $homeEdition -and -not (Get-Service docker, com.docker.service -ErrorAction SilentlyContinue)) {
     try {
         Write-Host 'Installing Docker Engine for Windows container jobs...'
@@ -96,12 +156,19 @@ if ($hasImage -and -not $homeEdition -and -not (Get-Service docker, com.docker.s
         }
         $pins = @{}
         Get-Content -LiteralPath (Join-Path $PSScriptRoot 'pins.env') | Where-Object { $_ -match '^([A-Za-z0-9_]+)=(.*)$' } | ForEach-Object { $pins[$Matches[1]] = $Matches[2] }
-        $zip = Join-Path $env:TEMP "docker-$($pins.DOCKER_VERSION).zip"
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest "https://download.docker.com/win/static/stable/x86_64/docker-$($pins.DOCKER_VERSION).zip" -OutFile $zip -UseBasicParsing
-        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $pins.DOCKER_SHA256) { throw 'Docker download does not match its checksum.' }
-        Expand-Archive -LiteralPath $zip -DestinationPath $env:ProgramFiles -Force
-        Remove-Item -LiteralPath $zip
+        # Only administrators can write under Program Files, so the archive
+        # cannot change between the check and the unpacking.
+        $staging = Join-Path $env:ProgramFiles "good-runner-docker-$([guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $staging | Out-Null
+        try {
+            $zip = Join-Path $staging "docker-$($pins.DOCKER_VERSION).zip"
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest "https://download.docker.com/win/static/stable/x86_64/docker-$($pins.DOCKER_VERSION).zip" -OutFile $zip -UseBasicParsing
+            if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $pins.DOCKER_SHA256) { throw 'Docker download does not match its checksum.' }
+            Expand-Archive -LiteralPath $zip -DestinationPath $env:ProgramFiles -Force
+        } finally {
+            Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+        }
         if (-not (Get-LocalGroup -Name docker-users -ErrorAction SilentlyContinue)) { New-LocalGroup -Name docker-users | Out-Null }
         if (-not (Get-LocalGroupMember -Group docker-users -Member $identity.Name -ErrorAction SilentlyContinue)) {
             Add-LocalGroupMember -Group docker-users -Member $identity.Name
@@ -116,11 +183,11 @@ if ($hasImage -and -not $homeEdition -and -not (Get-Service docker, com.docker.s
 }
 $global:LASTEXITCODE = 0
 if (-not $Package -and -not (Test-Path -LiteralPath $state)) {
-    & $exe enrol --state $state
+    Invoke-Donor $packaged ('enrol --state "{0}"' -f $state)
     if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed.' }
 }
 if (Test-Path -LiteralPath $state) {
-    & $exe status --state $state
+    Invoke-Donor $packaged ('status --state "{0}"' -f $state)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot load enrolled state.' }
 }
 # The agent pulls the Windows job image itself once Docker answers.

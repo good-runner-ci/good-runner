@@ -34,6 +34,7 @@ launchctl print "gui/$(id -u)/dev.goodrunner.agent" | grep -F 'state = running'
 grep -F 'already connected' "$HOME/.local/state/good-runner/setup.log"
 launchctl print "gui/$(id -u)/dev.goodrunner.app" | grep -F 'state = running'
 '/Applications/Good Runner.app/Contents/MacOS/good-runner-app' status
+codesign --verify --strict '/Applications/Good Runner.app'
 
 GOOD_RUNNER_CONFIRMED=yes '/Applications/Uninstall Good Runner.app/Contents/MacOS/run'
 if launchctl print "gui/$(id -u)/dev.goodrunner.agent" >/dev/null 2>&1; then echo 'The agent is still loaded' >&2; exit 1; fi

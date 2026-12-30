@@ -1,0 +1,19 @@
+# The third-party files this release expects beside it, the same values the
+# installers use from packaging/pins.env. A test requires the two to match, so a
+# version and its checksum move together in both.
+module agent/pins
+
+pub NODE_VERSION             = "24.24.0"
+pub NODE_SHA256_DARWIN_ARM64 = "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
+pub NODE_SHA256_LINUX_ARM64  = "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"
+pub NODE_SHA256_LINUX_X64    = "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"
+pub NODE_SHA256_WIN_X64      = "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc"
+
+pub FIRECRACKER_VERSION      = "v1.10.1"
+pub FIRECRACKER_SHA256       = "36112969952b0e34fadcfca769d48a55dc22cbba99af17e02bd0e24fc35adc77"
+pub FIRECRACKER_SHA256_ARM64 = "9e3641071de140979afaac0c52fdc107baeba398bdb5709c12f77ee469207fcd"
+
+# GIT_VERSION names the release, GIT_ASSET_VERSION the file inside it.
+pub GIT_VERSION       = "2.56.1.windows.2"
+pub GIT_ASSET_VERSION = "2.56.1.2"
+pub GIT_SHA256        = "61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391"

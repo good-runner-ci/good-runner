@@ -1,0 +1,112 @@
+module coordinator/releases_test
+
+import std/http::{Response, Server}
+import std/mutex::{Mutex}
+import std/socket::{IyiSocket}
+import std/time::{Time}
+import coordinator/releases::{ReleaseFeed, release_for_platform}
+
+test "release metadata is selected by machine platform and absent when unset" do
+  assert release_for_platform("", "linux", "x64").nil?
+  raw = %({"linux-x64":{"version":"1.2.3","url":"https://example.test/bin","sha256":"abc","signature":"sig"}})
+  update = release_for_platform(raw, "linux", "x64")
+  assert !update.nil?
+  if update
+    assert update.version == "1.2.3"
+    assert update.url == "https://example.test/bin"
+    assert update.sha256 == "abc"
+    assert update.signature == "sig"
+  end
+  assert release_for_platform(raw, "macos", "arm64").nil?
+  assert release_for_platform(%({"linux-x64":{"version":"1"}}), "linux", "x64").nil?
+end
+
+def release_document(version : String, platforms : Array(String) = ["macos-arm64", "linux-arm64", "linux-x64", "windows-x64"]) : String
+  entries = platforms.map do |platform|
+    %("#{platform}":{"version":"#{version}","url":"https://example.test/#{platform}","sha256":"abc","signature":"sig"})
+  end
+  "{#{entries.join(",")}}"
+end
+
+class Origin
+  property status : Int32
+  property body : String
+  property hits : Int32
+  property seen_during_fetch : String
+
+  def initialize(@body : String)
+    @status = 200
+    @hits = 0
+    @seen_during_fetch = ""
+  end
+end
+
+test "the feed caches for 60 s, keeps the last good copy and never queues callers behind a fetch" do
+  first = release_document("1.0.0")
+  second = release_document("2.0.0")
+  third = release_document("3.0.0")
+  partial = release_document("9.0.0", ["macos-arm64", "linux-arm64", "linux-x64"])
+  origin = Mutex.new { Origin.new(first) }
+
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  port = listener.local_port
+  feed = ReleaseFeed.new("http://127.0.0.1:#{port}/latest")
+
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(listener, workers: 1) do |req|
+        if req.path == "/latest"
+          # Another caller arriving while this fetch is in flight is answered at once.
+          during = feed.current(Time.unix(0_i64))
+          _ = origin.lock do |o|
+            o.hits += 1
+            o.seen_during_fetch = during
+          end
+          Response.new(302, "", {"Location" => "/asset"})
+        else
+          answer = origin.get { |o| {o.status, o.body} }
+          if answer.is_a?(Tuple(Int32, String))
+            Response.new(answer[0], answer[1])
+          else
+            Response.new(500, "")
+          end
+        end
+      end
+      0
+    end
+
+    assert feed.current(Time.unix(1000_i64)) == first
+    assert origin.get { |o| o.hits } == 1
+
+    _ = origin.lock { |o| o.body = second }
+    assert feed.current(Time.unix(1059_i64)) == first
+    assert origin.get { |o| o.hits } == 1
+
+    assert feed.current(Time.unix(1060_i64)) == second
+    assert origin.get { |o| o.hits } == 2
+    assert origin.get { |o| o.seen_during_fetch } == first
+
+    _ = origin.lock { |o| o.status = 500 }
+    assert feed.current(Time.unix(1120_i64)) == second
+    assert origin.get { |o| o.hits } == 3
+    assert feed.current(Time.unix(1149_i64)) == second
+    assert origin.get { |o| o.hits } == 3
+    assert feed.current(Time.unix(1150_i64)) == second
+    assert origin.get { |o| o.hits } == 4
+
+    _ = origin.lock do |o|
+      o.status = 200
+      o.body = partial
+    end
+    assert feed.current(Time.unix(1180_i64)) == second
+    assert origin.get { |o| o.hits } == 5
+
+    _ = origin.lock { |o| o.body = third }
+    assert feed.current(Time.unix(1210_i64)) == third
+
+    listener.close
+  end
+
+  # GitHub unreachable: the last good document is still served.
+  assert feed.current(Time.unix(2000_i64)) == third
+end

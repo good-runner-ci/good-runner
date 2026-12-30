@@ -39,10 +39,56 @@ Docker Engine and containerd drive Windows containers through the same Windows H
 - `good-runner bare-metal on|off` records the donor's consent beside the state file. `run` reads it. The website opt-in is still required as well.
 - The engine looks for `node` in `GOOD_RUNNER_NODE`, then `node/` beside itself, then `PATH`.
 - `run` fetches any guest image the signed manifest names and the machine can use but lacks, so work that needed a restart finishes by itself.
+- On Windows, `run` stays as a parent that starts the agent again when it exits, because Task Scheduler does not restart a program that fails.
+- `good-runner app` starts the newest menu app: the donor's copy if there is one, otherwise the installed one.
+
+## Updates
+
+A donor installs once. After that each machine moves to the release marked **latest** on its own.
+
+### The feed
+
+The coordinator reads [`releases.json`](https://github.com/good-runner-ci/good-runner/releases/latest/download/releases.json) from the latest release, one signed entry per platform, and offers the machine's entry in its sync reply. Each instance keeps it for 60 s, retries 30 s after a failed fetch, keeps the last good copy, and refuses one that is missing a platform. `GET https://goodrunner.dev/v1/release` returns what it is serving, or 503 before its first good fetch.
+
+### On the machine
+
+- The agent installs only a newer version whose signature, URL and checksum match. While one is waiting it takes no new jobs, and it swaps files once its current jobs end.
+- The new agent must report its own version before it replaces the old one. The old files are kept in `previous-<version>/`.
+- A failed update changes nothing. The menu app says why, and the agent retries after 1 minute, doubling to 1 hour.
+- When the new agent starts, it brings forward what an installer put beside it: the menu app (a copy the donor owns, under `good-runner/app/`), Node, Git on Windows, and on Linux the root helper with Firecracker. A Mac that had built a macOS VM image builds the new one if its Xcode matches, and otherwise says which Xcode it needs.
+- Docker Engine on Windows and Apple's `container` on a Mac are not updated.
+- A package or setup program older than the installed agent leaves the newer one in place.
+
+Machines installed from 0.0.23 or earlier: a Mac needs nothing. A Linux agent updates, and one run of a newer package brings the root helper and the app forward. Windows needs one run of a newer setup program.
+
+### Rollback
+
+A new version that reaches its fifth start without one successful sync is replaced by the previous one and not installed again. The machine takes the next higher version.
+
+To stop a bad release that is already latest, mark the previous release latest, then ship a higher version. Agents never accept a downgrade, so machines that already moved stay until that version arrives.
+
+### Frozen asset names
+
+Installed agents build these URLs themselves, so renaming or removing one strands every machine that expects it. `<p>` is `linux-x64`, `linux-arm64`, `macos-arm64` or `windows-x64`; the Windows programs end in `.exe`.
+
+| Asset | Notes |
+|---|---|
+| `good-runner-<p>`, `gr-engine-<p>`, and each with `.update.json` | Agent and engine |
+| `gr-app-<p>.tar.gz` and `.update.json` | Menu app. macOS: `Good Runner.app/`; Linux: `good-runner-app`, `good-runner.png`; Windows: `good-runner-app.exe`, `good-runner.ico` |
+| `images.manifest`, `images.manifest.sig` | Signed image references |
+| `macos-recipe.json`, `gr-vz-macos-arm64`, `macos-tools.img` | macOS jobs |
+| `releases.json` | The feed |
 
 ## Release
 
-`release.yml` builds the installers on tags and publishes the release once all of them are attached. Signing runs only there:
+`release.yml` runs on version tags, in this order:
+
+1. Build and sign every platform, then attach the installers to a draft release.
+2. Publish it as a **prerelease**. Its assets are public at their signed URLs, and no machine is offered it.
+3. On hosted Ubuntu x64, Ubuntu arm64, macOS and Windows, install the current public release, serve the candidate from a loopback coordinator and touch nothing. Each must reach the candidate from its real URLs. A base release without the `gr-app-*` archives skips the Windows run, and on Linux the helper and running-app checks.
+4. Promote: refuse a version older than latest, mark it latest, and wait until `/v1/release` offers it.
+
+A release that fails step 3 stays a prerelease. Signing runs only in this workflow:
 
 | Name | What it is |
 |---|---|
@@ -55,6 +101,8 @@ The Mac values and the notary key are repository secrets. Pull requests build un
 ## Proof
 
 CI installs each package silently on a clean hosted runner, checks the service is registered and waiting, then uninstalls and checks nothing is left running. Hosted runners can't start Apple VMs, so the Mac's first job is proven on a real Mac.
+
+For updates, `packaging/test-update.sh` and `test-update.ps1` run on Ubuntu x64, macOS and Windows in pull requests: two builds signed with a test key, the first installed with its real installer, the second offered. They also require a tampered release to be refused and a crashing one to roll back. A macOS VM image rebuild needs a real Mac.
 
 ## Order
 
