@@ -59,8 +59,10 @@ pub struct Departure
   # Empty for an install, which GitHub finishes without a challenge.
   getter verifier : String
   getter back : String
+  # The donation the visitor asked for before leaving, finished on return.
+  getter wish : String
 
-  def initialize(@state : String, @verifier : String, @back : String)
+  def initialize(@state : String, @verifier : String, @back : String, @wish : String = "")
   end
 end
 
@@ -99,6 +101,23 @@ pub class Signin
     !session.empty? && !sent.empty? && Subtle.constant_time_compare(form_token(session), sent)
   end
 
+  # The same for a form on a page read signed out: bound to a cookie only this
+  # site can set, so a form on another site has no token to send.
+  pub def visit_token(env : Context) : String
+    visit = env.cookies[cookie("gr_visit")]? || ""
+    if visit.empty?
+      visit = Random::Secure.hex(24)
+      env.set_cookie(cookie("gr_visit"), visit, http_only: true, secure: config.secure?, max_age: SESSION_SECONDS.to_i, same_site: "Lax")
+    end
+    HMAC.hexdigest(SHA256, config.session_secret, "visit:" + visit)
+  end
+
+  pub def visit_token?(env : Context, sent : String) : Bool
+    visit = env.cookies[cookie("gr_visit")]? || ""
+    return false if visit.empty? || sent.empty?
+    Subtle.constant_time_compare(HMAC.hexdigest(SHA256, config.session_secret, "visit:" + visit), sent)
+  end
+
   # One line said on the next page, then gone.
   pub def say(env : Context, words : String) : Nil
     env.set_cookie(cookie("gr_said"), words, http_only: true, secure: config.secure?, max_age: 60, same_site: "Lax")
@@ -112,9 +131,9 @@ pub class Signin
 
   # ---- Going to GitHub and coming back ----
 
-  pub def leave_to_sign_in(env : Context, back : String) : Nil
+  pub def leave_to_sign_in(env : Context, back : String, wish : String = "") : Nil
     verifier = Random::Secure.urlsafe_base64(48)
-    departure = Departure.new(Random::Secure.hex(24), verifier, own_path(back))
+    departure = Departure.new(Random::Secure.hex(24), verifier, own_path(back), wish)
     remember(env, departure)
     challenge = unpadded(Base64.urlsafe_encode(String.new(SHA256.digest(verifier))))
     env.redirect(config.github_url + "/login/oauth/authorize?client_id=" + URI.encode_www_form(config.client_id) +
@@ -129,7 +148,7 @@ pub class Signin
   end
 
   private def remember(env : Context, departure : Departure) : Nil
-    value = departure.state + "|" + departure.verifier + "|" + departure.back
+    value = departure.state + "|" + departure.verifier + "|" + departure.back + "|" + departure.wish
     env.set_cookie(cookie("gr_oauth"), value, http_only: true, secure: config.secure?, max_age: 900, same_site: "Lax")
   end
 
@@ -137,12 +156,14 @@ pub class Signin
   # browser left with. It can be used once.
   pub def returned(env : Context) : Departure?
     value = env.cookies[cookie("gr_oauth")]? || ""
-    env.delete_cookie(cookie("gr_oauth"), secure: config.secure?) unless value.empty?
-    parts = value.split('|', 3)
-    return nil unless parts.size == 3 && !parts[0].empty?
+    parts = value.split('|', 4)
+    return nil unless parts.size >= 3 && !parts[0].empty?
     sent = env.params.query["state"]? || ""
+    # A callback with another state leaves the departure for its own: anyone can
+    # send this browser to the callback.
     return nil unless Subtle.constant_time_compare(parts[0], sent)
-    Departure.new(parts[0], parts[1], own_path(parts[2]))
+    env.delete_cookie(cookie("gr_oauth"), secure: config.secure?)
+    Departure.new(parts[0], parts[1], own_path(parts[2]), parts[3]? || "")
   end
 
   # ---- GitHub, as the person signing in ----

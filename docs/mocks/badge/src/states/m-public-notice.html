@@ -1,0 +1,35 @@
+<body class="maint">
+<header class="band"><div class="in">
+  <a class="mark" href="/setup"><svg viewBox="0 0 100 17" role="img" aria-label="good-runner">
+<path transform="translate(3 1) skewX(-10)" d="M7 11H3.5a3.5 3.5 0 0 1 0-7H6a1 1 0 0 1 1 1v7a3 3 0 0 1-3 3H0.7M14 4a3.5 3.5 0 0 1 0 7a3.5 3.5 0 0 1 0-7zM23.9 4a3.5 3.5 0 0 1 0 7a3.5 3.5 0 0 1 0-7zM37.6 4H34.1a3.5 3.5 0 0 0 0 7H36.6a1 1 0 0 0 1-1V0M40.9 7.5h2.6M46.9 11V6.5A2.5 2.5 0 0 1 49.4 4h.7M53.6 4v4.5A2.5 2.5 0 0 0 56.1 11h1A2.5 2.5 0 0 0 59.6 8.5V4M63.4 11V6.5A2.5 2.5 0 0 1 65.9 4h1A2.5 2.5 0 0 1 69.4 6.5V11M73.2 11V6.5A2.5 2.5 0 0 1 75.7 4h1A2.5 2.5 0 0 1 79.2 6.5V11M82.7 7.5h7a3.5 3.5 0 1 0-1.4 2.8M93.4 11V6.5A2.5 2.5 0 0 1 95.9 4h.7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+</a>
+  <nav class="switch" aria-label="Side"><a href="/repos">Donor</a><a href="/setup" aria-current="true">Maintainer</a></nav>
+  <nav class="nav" aria-label="Pages">
+    <a href="/setup" aria-current="page">Your repos</a>
+    <a href="/donors">Requests</a>
+  </nav>
+  <div class="who"><span class="typed">hollis-tan</span><form method="post" action="/signout"><button class="link">Sign out</button></form></div>
+</div></header>
+<main class="in"><div class="notice"><a class="back" href="/setup/kerbline/routes">Back to setup</a>
+<div class="head"><div><h1>Public help means strangers run your jobs</h1><p class="lede">For <span class="typed">kerbline/routes</span>. This is public help notice version 1.</p></div></div>
+<ul class="terms">
+  <li><h2>They can read your secrets</h2><p>The machine’s owner can read the code, the job’s <span class="typed">GITHUB_TOKEN</span> and every secret the job is given.</p></li>
+  <li><h2>They can fake a result</h2><p>A green check from a donated machine is not release evidence. good-runner can’t detect a faked one. Rerun on a runner you trust before you ship.</p></li>
+  <li><h2>They can poison caches</h2><p>A cache saved by a donated job can be restored later by your release job.</p></li>
+  <li><h2>There is no check per job</h2><p>Every job in this repo that asks for a good-runner label may go to any donor who chose the repo.</p></li>
+  <li><h2>There are no guarantees</h2><p>good-runner sandboxes jobs as well as it can. There are no guarantees, for the project or for the donor.</p></li></ul>
+<form class="sign" method="post" action="/setup/kerbline/routes/public-help"><input type="hidden" name="notice" value="public-1">
+  <label class="tick"><input type="checkbox" name="reads" value="yes" required=""><span>I understand that any donor can read what these jobs can read, including secrets.</span></label>
+  <label class="tick"><input type="checkbox" name="evidence" value="yes" required=""><span>I won’t treat a donated result as release evidence.</span></label>
+  <label class="tick"><input type="checkbox" name="risk" value="yes" required=""><span>I accept this risk for <span class="typed">kerbline/routes</span>.</span></label>
+  <p class="err" role="alert"></p>
+  <div class="row"><button class="btn" data-gated="">Accept and turn on public help</button><a class="link" href="/setup/kerbline/routes">Leave it off</a></div>
+  <p class="soft">Your login, the date and the notice version are recorded. You can turn it off at any time.</p></form></div>
+</main>
+<footer class="foot"><div class="in"><span>Signed in as <span class="typed">hollis-tan</span></span><form method="post" action="/signout"><button class="link">Sign out</button></form><button type="button" class="link" command="show-modal" commandfor="write">Report abuse</button><a href="https://github.com/good-runner-ci/good-runner">Source on GitHub</a></div></footer>
+<dialog id="write" aria-labelledby="write-t"><form method="post" action="/write"><h2 id="write-t">Write to the maintainer of good-runner</h2><p>Abuse reports and suspensions are read by a person.</p><label class="field">Message<input type="text" name="message" autocomplete="off" maxlength="2000" required=""></label><div class="row"><button class="btn">Send</button><button type="button" class="link" command="close" commandfor="write">Cancel</button></div></form></dialog>
+<div id="toast" role="status" class=""></div>
+
+
+</body>

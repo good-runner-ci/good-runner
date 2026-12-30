@@ -1,0 +1,9 @@
+<ul class="terms">
+  <li><h2>Jobs run code you haven’t read</h2><p>good-runner puts each job in a VM with no network card and destroys the VM afterwards.</p></li>
+  <li><h2>There are no guarantees</h2><p>good-runner sandboxes jobs as well as it can. There are no guarantees, for you or for the project.</p></li>
+  <li><h2>Jobs use your connection</h2><p>They can reach public addresses on ports 80 and 443, and they can see your public IP address. good-runner refuses connections to your home network. You see a link to every run and can block a repo at any time.</p></li>
+  <li><h2>You can see what the job sees</h2><p>As the machine’s owner you can read the code and secrets of the jobs it runs. <%= r.open? ? "The maintainer was told this before letting any donor help." : "The maintainer is told this before approving your machine." %></p></li>
+<% if r.is_private -%>
+  <li><h2>This repo is private</h2><p><%= r.open? ? "Its maintainer lets any donor run its jobs." : raw((r.invited_by.empty? ? "Its maintainer" : typed(r.invited_by)) + " approves each machine separately.") %> good-runner’s connection to GitHub uses iyi’s own TLS, which has not been independently audited.</p></li>
+<% end -%>
+</ul>

@@ -17,7 +17,7 @@
 <% else -%>
   <p>No jobs are waiting.<% if r.minutes > 0 %> A job here usually takes <%= plural(r.minutes, "minute") %>.<% end %></p>
 <% end -%>
-</section><section><h2>Who helps</h2><p><%= r.donors == 0 ? "No donors yet" : plural(r.donors, "donor") %>. <%= r.open? ? "The maintainer has turned on public help, so any donor can add this repo." : "The maintainer approves each machine by name." %></p>
+</section><section><h2>Who helps</h2><p><%= r.donors == 0 ? "No donors yet" : plural(r.donors, "donor") %>. <%= r.open? ? "The maintainer lets any donor add this repo." : "The maintainer approves each machine by name." %></p>
   <p><%= r.open? ? "A job is stopped after 60 minutes on a machine the maintainer hasn’t approved, and after 360 on one they have." : "Approved machines may run a job for up to 360 minutes." %></p></section></div>
 <% if r.listed? -%>
 <section class="sec"><h2>What your machines did for it</h2>

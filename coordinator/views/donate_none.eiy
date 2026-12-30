@@ -1,0 +1,7 @@
+<div class="head"><div><h1>good-runner can’t show you <%= t_repo(name) %></h1><p class="lede">Either it isn’t on good-runner, or it is private and not open to you. This page reads the same both ways, so it never gives a private repo away.</p></div></div>
+<p class="after">Were you sent here by its maintainer? <% if frame %>Ask them to invite <%= t(frame.me.login) %>, your GitHub login.<% else %>Sign in, in case they have already invited you by your GitHub login.<% end %></p>
+<% if frame -%>
+<a class="btn" href="/find">Find another repo</a>
+<% else -%>
+<a class="btn" href="<%= back %>">Sign in with GitHub</a>
+<% end -%>

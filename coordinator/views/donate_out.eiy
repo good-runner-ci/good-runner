@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head>
+<%= render "_head.eiy" %>
+<%= render "_share.eiy" %>
+<% unless named -%>
+<meta name="robots" content="noindex">
+<% end -%>
+</head>
+<body class="donor out">
+<header class="band"><div class="in"><a class="mark" href="/"><%= render "_wordmark.eiy" %></a></div></header>
+<main class="in"><%= content %></main>
+<footer class="foot"><div class="in"><a href="/">What good-runner is</a><a href="<%= SOURCE_URL %>">Source on GitHub, Apache-2.0</a></div></footer>
+</body>
+</html>

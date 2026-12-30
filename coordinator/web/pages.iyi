@@ -6,11 +6,12 @@ module coordinator/web/pages
 import std/html::{HTML}
 import std/list::{List}
 import std/time::{Span, Time}
+import std/uri::{URI}
 import web/iyi_web/templates::{SafeHTML, raw, render}
 import wire/sign::{fingerprint_groups}
-import coordinator/notice::{APPLE_NOTICE_VERSION}
-import coordinator/web/data::{Account, Approval, DONOR_NOTICE_VERSION, DonatedJob, Kept, PUBLIC_HELP_VERSION, PendingEnrolment, Run}
-import coordinator/web/model::{Donor, MachineView, MachineState, Next, Outcome, RepoView, RunningJob, driver_name, os_name, outcome, plural, sentence_list, typed}
+import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
+import coordinator/web/data::{Account, Approval, DonatedJob, Kept, PRIVATE_HELP_VERSION, PUBLIC_HELP_VERSION, PendingEnrolment, Run, help_notice}
+import coordinator/web/model::{CLOSED_NAME, Donor, MachineView, MachineState, Next, Outcome, RepoView, RunningJob, driver_name, os_name, outcome, plural, sentence_list, typed}
 
 pub GITHUB_URL = "https://github.com"
 # The same place whoever owns the repo now.
@@ -133,6 +134,7 @@ def icon(name : String) : SafeHTML
 end
 
 def run_link(repo : String, run_id : Int64) : SafeHTML
+  return raw("") if repo == CLOSED_NAME
   raw("<a href=\"#{GITHUB_URL}/#{HTML.escape(repo)}/actions/runs/#{run_id}\">Open on GitHub</a>")
 end
 
@@ -242,13 +244,14 @@ end
 # What a donor can do about a repo they are looking at.
 def repo_action(frame : Frame, r : RepoView) : SafeHTML
   return raw("") if frame.me.suspended?
+  return raw("<a class=\"btn\" href=\"#{r.path}/notice\">Accept the private notice</a>") if r.lapsed? && r.state == "active"
   return raw("<span class=\"onlist\">#{icon("pass")}Number #{r.rank} on your list</span>") if r.listed?
   return post_button(frame, r.path + "/unblock", "Unblock", "btn plain") if r.blocked
   return raw("<span class=\"onlist\">Waiting for the maintainer</span>") if r.asked
   return raw("<a class=\"btn\" href=\"#{r.path}/notice\">Accept the invitation</a>") if r.invited
   return raw("") unless r.state == "active"
   if r.open?
-    return raw("<a class=\"btn\" href=\"#{r.path}/notice\">Add to my list</a>") unless frame.me.noticed?
+    return raw("<a class=\"btn\" href=\"#{r.path}/notice\">Add to my list</a>") if r.needs_notice?(frame.me.noticed?)
     return post_button(frame, r.path + "/add", "Add to my list", "btn")
   end
   return raw("<a class=\"btn plain\" href=\"#{r.path}/notice\">Ask to help</a>") unless frame.me.noticed?
@@ -295,6 +298,13 @@ pub struct Share
       path, "share-maintainers.png", "good-runner: donated machines for your repo. A person working at a laptop on a kitchen table.")
   end
 
+  # For a public repo's donate page. A private one is never named here.
+  pub def self.donate(full_name : String) : Share
+    new("Donate idle time to #{full_name}",
+      "good-runner turns a machine you aren’t using into a GitHub Actions runner for the repos you pick.",
+      "/donate/" + full_name, "share-donors.png", DONORS_ALT)
+  end
+
   # Only for a repo whose maintainer asked everyone for help.
   pub def self.repo(full_name : String) : Share
     new("#{full_name} on good-runner",
@@ -335,6 +345,56 @@ pub class Pages
     assets = @assets
     site = @base_url
     render "../views/sign_in.eiy"
+  end
+
+  # ---- Donating from a badge ----
+
+  # Offers the one button. Without a frame the visitor isn't signed in, so
+  # nothing here depends on who they are.
+  pub def donate_ask(r : RepoView, helping : Int32, token : String, frame : Frame? = nil) : String
+    notice = r.needs_notice?(frame ? frame.me.noticed? : false)
+    asking = r.offer == "ask"
+    words = case r.offer
+            when "accept" then "Accept the invitation"
+            when "ask"    then notice ? "Accept and ask to help" : "Ask to help"
+            else               notice ? "Accept and donate idle time" : "Donate idle time"
+            end
+    around(frame, r.is_private ? nil : r, raw(render("../views/donate_ask.eiy")))
+  end
+
+  pub def donate_done(frame : Frame, donor : Donor, r : RepoView, helping : Int32) : String
+    list = donor.list
+    machines = donor.machines
+    place = (list.index { |x| x.id == r.id } || 0) + 1
+    working = machines.any? { |m| donor.taking?(m) && donor.allowed?(r, m) }
+    standing = if r.open? || machines.any? { |m| donor.allowed?(r, m) }
+                 r.waiting == 0 ? "It has no jobs waiting right now. Your machines keep checking" : donor.standing(r, donor.plan)
+               elsif machines.all? { |m| m.refused.includes?(r.id) }
+                 "Its maintainer turned down your machines"
+               else
+                 "Waiting for #{r.approver} to approve your machines"
+               end
+    wrap(frame, raw(render("../views/donate_done.eiy")))
+  end
+
+  # A public repo that takes no donated machines now, to someone signed out.
+  pub def donate_off(r : RepoView) : String
+    around(nil, r, raw(render("../views/donate_off.eiy")))
+  end
+
+  # One page for a repo that isn't here, and for a private one that isn't open
+  # to this visitor. Only the name they typed is in it.
+  pub def donate_none(name : String, frame : Frame? = nil) : String
+    back = "/auth/github?to=" + URI.encode_www_form("/donate/" + name)
+    around(frame, nil, raw(render("../views/donate_none.eiy")))
+  end
+
+  private def around(frame : Frame?, named : RepoView?, content : SafeHTML) : String
+    return wrap(frame, content) if frame
+    assets = @assets
+    site = @base_url
+    share = named ? Share.donate(named.name) : Share.donors("/")
+    render "../views/donate_out.eiy"
   end
 
   # A page for someone who may not be signed in: a refusal or a failure.
@@ -491,6 +551,8 @@ pub class Pages
     label = "good-runner/#{platform}/${{ github.run_id }}"
     state = kept_state(k)
     bad = k.bad_run
+    page = "#{@base_url}/donate/#{k.full_name}"
+    snippet = "[![Donate idle time with good-runner](#{@base_url}/badge/#{k.full_name}.svg)](#{page})"
     # The system the ignored job meant, when its label says.
     meant = LABEL_PLATFORMS.find { |p| (k.bad_label || "").includes?(p) } || platform
     now_at = if !k.installed
@@ -506,6 +568,7 @@ pub class Pages
   end
 
   pub def public_help(frame : Frame, k : Kept, problem : String = "") : String
+    return wrap(frame, raw(render("../views/private_help.eiy"))) if k.is_private
     wrap(frame, raw(render("../views/public_help.eiy")))
   end
 

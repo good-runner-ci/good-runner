@@ -28,6 +28,8 @@ The SVGs are the sources. `render.sh` makes the PNGs from them.
 
 `render.sh` also makes what the site itself serves. The header's wordmark, `coordinator/views/_wordmark.eiy`, comes from `wordmark-light` and takes the colour of the text around it. `favicon.svg` and `favicon.ico` come from `tray-windows`, and `apple-touch-icon.png` from `touch-icon`.
 
+The README badge is drawn by `coordinator/web/badge.iyi`: the g and r of `tray-windows`, and words set in Encode Sans at weight 660, 11px, converted to outlines with `hb-vector`.
+
 Colours are forest `#1d6b38`, leaf `#a9d1b3`, pale `#dcecdf` and ink `#14241c`, from `docs/mocks/src/tokens.css`. In the logos the name is set in Encode Sans at weight 850 and width 122, converted to outlines, so no font is needed.
 
 The wordmark is drawn, not set. It carries on from the g and r in `tray`: every letter is an even stroke 2 wide with round ends, on an x-height of 7, leaning 10 degrees. Keep it to one colour: forest or white, or ink on pink. The previews place the same path, so a change to one is a change to all of them.

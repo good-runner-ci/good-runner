@@ -17,3 +17,13 @@ To change it, edit the files in `src/` and rebuild with `node docs/mocks/src/bui
 - `src/style.css`: everything else about how the screens look. Work happens on white.
 - `src/img/`: generated photographs, screened to one ink with `src/halftone.mjs`. They show places and causes, never a donor's own machine.
 - `src/fonts/`: Encode Sans and Courier Prime, SIL Open Font License 1.1, licence texts alongside.
+
+## Donate badge
+
+Open `badge/index.html`. It starts at the badge in a README, light and dark. Click one to follow it through, or pick any screen from the bar at the top: every state of the donate page, the badge on the maintainer's page, and both help notices, the private repo's own among them.
+
+To change it, edit `badge/src/` and rebuild with `node docs/mocks/badge/src/build.mjs`.
+
+- `states/`: one file per screen, taken from the pages the coordinator renders. Repos and people are invented.
+- `flow.js`: the list of screens and where each control leads.
+- The colours, type and layout come straight from `coordinator/public/`.

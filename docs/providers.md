@@ -35,7 +35,7 @@ verify(connection)            -> can we reach it and is the token still good
 - `coordinator/store.iyi`: a `connection` row (provider, base URL, encrypted token, repo, owner) and a `provider` column on jobs and repos. Tokens are encrypted with the key already used in `coordinator/kms.iyi`, never logged and never sent to a donor machine. Only the single-use credential reaches the guest.
 - `sandbox/`: no driver changes. The guest image carries the three runner binaries, checksum pinned in `packaging/pins.env`.
 - Labels: Forgejo and GitLab jobs ask for `good-runner-<os>-<arch>`; Buildkite uses the queue `good-runner` with the same platform tag.
-- Trust: the existing rule holds. Private repos use only invited donors. A self-managed instance is untrusted input: HTTPS only, no private or link-local addresses, response size and time limits.
+- Trust: the existing rule holds. Private repos use only invited donors, unless the maintainer has opened the repo to any donor. A self-managed instance is untrusted input: HTTPS only, no private or link-local addresses, response size and time limits.
 - Egress: the guest may reach the connection's own host in addition to the public internet, never the donor's network.
 
 ## Slices

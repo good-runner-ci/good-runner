@@ -7,9 +7,12 @@ import std/html::{HTML}
 import std/time::{Span, Time}
 import wire/lease::{ISOLATION_HOST, ISOLATION_VM}
 import wire/sync::{Offer}
-import coordinator/notice::{APPLE_NOTICE_VERSION}
+import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
 
-pub ALL_HOURS = 16777215
+# Shown in place of a private repo's name to someone no longer told it. It has
+# spaces, so it can never be a repo's.
+pub CLOSED_NAME = "a private repo"
+pub ALL_HOURS   = 16777215
 # 19:00 to 07:00.
 pub NIGHT_HOURS = 16253055
 # An idle agent is held on a sync for 20 s, so two minutes is several missed.
@@ -93,6 +96,7 @@ pub class RepoView
   getter oldest : Time?
   getter minutes : Int32
   getter queue : Hash(String, Int32)
+  getter private_notice : Int32
 
   def initialize(
     @id : Int64,
@@ -111,12 +115,46 @@ pub class RepoView
     @oldest : Time? = nil,
     @minutes : Int32 = 0,
     @queue : Hash(String, Int32) = {} of String => Int32,
+    # The version of the private repo notice accepted for this repo, or 0.
+    @private_notice : Int32 = 0,
   )
+  end
+
+  # A private repo on the list whose private notice was never accepted: it was
+  # added while the repo was public, and sends nothing until it is.
+  pub def lapsed? : Bool
+    is_private && listed? && private_notice < DONOR_NOTICE_VERSION
   end
 
   # Any donor who picks the repo may run its jobs.
   pub def open? : Bool
-    public_help && !is_private
+    public_help
+  end
+
+  # The donor reads the notice before the first repo they take on, and again
+  # before every private one, whose code isn't theirs to pass on.
+  pub def needs_notice?(noticed : Bool) : Bool
+    !noticed || is_private || invited
+  end
+
+  # The donor notice as this repo shows it: a private one says more.
+  pub def notice : String
+    is_private ? "#{DONOR_NOTICE_VERSION}-private" : DONOR_NOTICE_VERSION.to_s
+  end
+
+  # Whether a maintainer hears about a donor before the repo joins their list.
+  pub def asks_first? : Bool
+    !open? && !invited && !is_private
+  end
+
+  # What a donor may do about it: donate, accept an invitation, ask, or nothing.
+  pub def offer : String
+    return "" if blocked || state != "active"
+    return "donate" if lapsed?
+    return "" if listed? || asked
+    return "donate" if open?
+    return "accept" if invited
+    asks_first? ? "ask" : "donate"
   end
 
   pub def listed? : Bool
@@ -309,7 +347,10 @@ pub class Donor
   getter suspended : Bool
   getter now : Time
 
-  def initialize(@list : Array(RepoView), @machines : Array(MachineView), @suspended : Bool, @now : Time)
+  # Repos on the list whose names this donor may no longer read.
+  getter closed : Int32
+
+  def initialize(@list : Array(RepoView), @machines : Array(MachineView), @suspended : Bool, @now : Time, @closed : Int32 = 0)
   end
 
   pub def allowed?(repo : RepoView, machine : MachineView) : Bool
@@ -341,7 +382,7 @@ pub class Donor
     machines.each do |m|
       next unless taking?(m)
       list.each do |r|
-        next unless r.state == "active" && allowed?(r, m)
+        next unless r.state == "active" && !r.lapsed? && allowed?(r, m)
         waiting = left[r.id]
         platform = m.platforms.find { |p| (waiting[p]? || 0) > 0 && m.takes?(r.id, p) }
         if platform
@@ -366,6 +407,7 @@ pub class Donor
     return "On hold while your account is suspended" if suspended
     return "Its maintainer has removed good-runner" if repo.state == "deleted"
     return "Suspended after a report" if repo.state == "suspended"
+    return "Waiting for you to accept the <a href=\"#{HTML.escape(repo.path)}/notice\">private repo notice</a>" if repo.lapsed?
     return "No jobs waiting" if repo.waiting == 0
     matching = machines.select { |m| repo.queue.any? { |p, n| n > 0 && m.takes?(repo.id, p) } }
     if matching.empty?
