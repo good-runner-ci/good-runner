@@ -1,0 +1,38 @@
+#!/bin/sh
+# Lets the donor quit Good Runner and open it again without a password. Run by
+# root with the donor's home folder: from install.sh, and once by the app on a
+# computer that was set up before there was a way to quit.
+#   - 86 is the agent's "the donor quit": it is not started again, and the helper
+#     that runs its virtual machines stops with it.
+#   - The agent starts when the donor's app makes the file "open", which the
+#     agent then removes. It runs as the donor, as always.
+set -eu
+home=${1:-}
+case "$home" in /*) ;; *) echo 'The home folder is required.' >&2; exit 2;; esac
+case "$home" in *'"'*|*'\'*|*'%'*|*'$'*|*'&'*|*'<'*|*'>'*|*'
+'*) echo 'Unsupported home directory characters.' >&2; exit 2;; esac
+units=/etc/systemd/system
+[ -f "$units/good-runner.service" ] || { echo 'Good Runner is not installed.' >&2; exit 1; }
+mkdir -p "$units/good-runner.service.d"
+cat > "$units/good-runner.service.d/quit.conf" <<'UNIT'
+[Unit]
+Wants=good-runner-firecracker.service
+[Service]
+ExecStartPre=-/bin/sh -c 'n=0; while [ $$n -lt 10 ] && systemctl is-active -q good-runner-firecracker.service && [ ! -S /run/good-runner/firecracker.sock ]; do n=$$((n + 1)); sleep 1; done'
+RestartPreventExitStatus=86
+SuccessExitStatus=86
+ExecStopPost=+/bin/sh -c 'if [ "$$EXIT_STATUS" = 86 ]; then systemctl stop --no-block good-runner-firecracker.service; fi'
+UNIT
+cat > "$units/good-runner-open.path" <<UNIT
+[Unit]
+Description=Starts good-runner again when its owner opens it
+[Path]
+PathExists=$home/.local/state/good-runner/open
+Unit=good-runner.service
+[Install]
+WantedBy=multi-user.target
+UNIT
+chmod 755 "$units/good-runner.service.d"
+chmod 644 "$units/good-runner.service.d/quit.conf" "$units/good-runner-open.path"
+systemctl daemon-reload
+systemctl enable --now good-runner-open.path

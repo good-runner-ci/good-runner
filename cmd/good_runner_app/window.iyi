@@ -10,7 +10,7 @@ import std/path::{Path}
 import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import std/time::{Location, Time}
 import kilim
-import kilim/kilim/box::{Box}
+import kilim/kilim/box::{Axis, Box}
 import kilim/kilim/button::{Button}
 import kilim/kilim/canvas::{Canvas, Font}
 import kilim/kilim/geom::{Rect, Size}
@@ -23,24 +23,27 @@ import agent/day::{Block, DAY_MINUTES, LIST_ROWS, Stretch, clock, hours_words, j
 import agent/firstrun::{install, move}
 import agent/hours::{ALL_DAY_MASK, read_hours_request, write_hours_request}
 import agent/joblog::{Job, read_jobs}
+import agent/quit::{Quit, read_quit, write_quit}
 import agent/setup::{bare_metal_allowed?, isolation_summary, open_in_browser, write_bare_metal}
 import agent/state::{StateError, StateStore}
-import agent/status::{ConnectInfo, Standing, StorageStatus, Summary, SyncStatus, paused?, read_connect_info, read_sync_status, set_paused, summarise}
+import agent/status::{ConnectInfo, STALE_AFTER_SECONDS, Standing, StorageStatus, Summary, SyncStatus, icon_shown?, paused?, read_connect_info, read_sync_status, set_paused, show_icon, summarise}
 import agent/storage::{STORAGE_FOLDER, StorageConfig, StorageRequest, Volume, drive_name, local_volume, parse_storage_request, read_storage_config, storage_request_text, write_storage_request}
 import agent/sysinfo::{AGENT_VERSION, host_os}
-import cmd/good_runner_app/ask::{Ask}
+import cmd/good_runner_app/ask::{Ask, QuitAnswer, QuitAsk}
 import cmd/good_runner_app/day_strip::{DayStrip, STRIP_H}
 import cmd/good_runner_app/first_run::{FirstRun, Setup, Task, Work}
+import cmd/good_runner_app/frame::{Frame, Grip, caption}
+import cmd/good_runner_app/life::{launch, quit_needs_password?, state_dir, state_path}
 import cmd/good_runner_app/look::{BODY, BODY_BOLD, CODE, DETAIL, Link, PRINT, Press, SANS, Switch, TITLE, TYPED_BODY, Tones, WHITE, baseline, draw_ring, filler, filling, padded, palette, sheet, space, text}
 import cmd/good_runner_app/zone::{ZoneName}
 import sandbox/fchelper::{FC_HELPER_SOCKET}
 import wire/sync::{ZoneHours}
 
 DEFAULT_WEBSITE = "https://goodrunner.dev"
-WIDTH           = 848
+pub WIDTH           = 848
 # Tall enough for the longest thing the column says. The rest scrolls on a PC,
 # where a laptop's screen may have no more room than this.
-HEIGHT = {{ flag?(:darwin) ? 700 : 640 }}
+pub HEIGHT = {{ flag?(:darwin) ? 748 : flag?(:linux) ? 716 : 688 }}
 # kilim keeps this much of a scrolling area for its bar.
 SCROLLBAR = 6_f32
 REFRESH   =  2000
@@ -66,17 +69,23 @@ pub struct View
   getter removed : String
   # No Apple container yet, and the step that brings it has not been done.
   getter setup_left : Bool
+  # Jobs running now, as far as anyone has said lately.
+  getter jobs : Int32
+  getter quit : Quit
 
-  def initialize(@connected : Bool, @paused : Bool, @summary : Summary, @website : String, @sync : SyncStatus?, @removed : String = "", @setup_left : Bool = false)
+  def initialize(@connected : Bool, @paused : Bool, @summary : Summary, @website : String, @sync : SyncStatus?, @removed : String = "", @setup_left : Bool = false, @jobs : Int32 = 0, @quit : Quit = Quit::No)
   end
 end
 
-private def state_path : String
-  ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
-end
-
-private def state_dir : String
-  Path[state_path].parent.to_s
+# What quitting has to say comes before everything else. Once it is over the
+# window goes, so "done" is only seen by one that was opened after it, where Good
+# Runner is on its way back.
+private def with_quit(summary : Summary, quit : Quit, jobs : Int32) : Summary
+  return summary if quit.no? || quit.done?
+  if quit.finishing? && jobs > 0
+    return Summary.new(jobs == 1 ? "Quitting after this job" : "Quitting after these jobs", "No new jobs start. Good Runner quits by itself when #{jobs == 1 ? "it ends" : "they end"}.", Standing::Quitting)
+  end
+  Summary.new("Quitting", "Good Runner is closing.", Standing::Quitting)
 end
 
 # A Mac without Apple container is not broken: this is its status without that
@@ -116,13 +125,15 @@ pub def read_view(now : Int64 = Time.utc.to_unix, mac : Setup = Setup.here) : Vi
   end
   paused = paused?(state_dir)
   sync = read_sync_status(state_dir)
-  return View.new(connected, paused, with_storage(summarise(connected, paused, sync, now, removed), sync), website, sync, removed) unless connected && sync && sync.driver_error.includes?(NO_CONTAINER)
+  quit = read_quit(state_dir)
+  jobs = connected && sync && now - sync.at <= STALE_AFTER_SECONDS ? sync.jobs : 0
+  return View.new(connected, paused, with_quit(with_storage(summarise(connected, paused, sync, now, removed), sync), quit, jobs), website, sync, removed, jobs: jobs, quit: quit) unless connected && sync && sync.driver_error.includes?(NO_CONTAINER)
   sync = without_container(sync)
   summary = with_storage(summarise(connected, paused, sync, now, removed), sync)
   setup_left = !mac.updater.call
   idle = summary.standing.ready? || summary.standing.outside_hours?
   summary = container_words(sync, setup_left) if idle && sync.offers.empty? && !mac.macos_jobs.call
-  View.new(connected, paused, summary, website, sync, removed, setup_left)
+  View.new(connected, paused, with_quit(summary, quit, jobs), website, sync, removed, setup_left, jobs, quit)
 end
 
 # The agent the installers put in the donor's own folder.
@@ -179,6 +190,10 @@ end
 # The same in the middle of a sentence.
 private def here : String
   {% if flag?(:darwin) %} "this Mac" {% else %} "this computer" {% end %}
+end
+
+private def icon_words : String
+  {% if flag?(:darwin) %} "Show in the menu bar" {% else %} "Show in the taskbar" {% end %}
 end
 
 private def install_again : String
@@ -502,12 +517,21 @@ pub class StatusScreen
   getter storage_note : Label
   getter storage_link : Button
   getter version : Label
+  # Whether Good Runner shows an icon, and the way out.
+  getter icon : Switch
+  getter leave : Button
+  getter frame : Frame
+  # Starts this program again to do one thing.
+  property step : Array(String) -> ChildProcess? = ->(args : Array(String)) { launch(args) }
   # Nil once this computer is connected, or when it was not asked for.
   getter first : FirstRun? = nil
 
   # *clock* says what time it is; the day is drawn around it. *mac* answers for the
   # Mac it runs on.
   def initialize(show : Bool = true, @clock : -> Int64 = -> { Time.utc.to_unix }, @mac : Setup = Setup.here)
+    # One opened after a quit is there while Good Runner starts again.
+    @back = read_quit(state_dir).done?
+    @joined = @back ? @clock.call : 0_i64
     Kilim.face = SANS
     @zone = ZoneName.new
     @headline = text("", TITLE)
@@ -538,6 +562,10 @@ pub class StatusScreen
     @storage_area = storage_area
     @version = text("", muted: true)
     @disconnect = Link.new("Disconnect this computer")
+    @icon = Switch.new("")
+    @icon.calm = true
+    @icon.spoken_name = icon_words
+    @leave = Link.new("Quit Good Runner")
     @press = text("", wrap: true)
     @code = text("", CODE)
     @print = text("", PRINT, wrap: true)
@@ -547,10 +575,15 @@ pub class StatusScreen
     @carry_area = Kilim.column(spacing: 0_f32)
     @first_area = Kilim.column(spacing: 0_f32)
     @hours_row = hours_area
-    lower = Kilim.column([@day, @steps, @code_area, @first_area] of Widget)
-    root = Kilim.column([head_area, @carry_area, @strip, @hours_row, Kilim.scroll(lower)] of Widget, spacing: 0_f32)
-    @window = Kilim.window("Good Runner", WIDTH, HEIGHT, root, show: show, app_id: "dev.goodrunner.app")
+    @foot = foot_area
+    root = Kilim.column(spacing: 0_f32)
+    # Shown once it has its frame, so that the system's own is never seen.
+    @window = Kilim.window("Good Runner", WIDTH, HEIGHT, root, show: false, app_id: "dev.goodrunner.app")
     @window.stylesheet = sheet
+    @frame = Frame.new(@window, drawn: !show)
+    lower = Kilim.column([@day, @steps, @code_area, @first_area] of Widget)
+    @frame.around(root, [head_area(@frame), @carry_area, @strip, @hours_row, Kilim.scroll(lower), @foot] of Widget)
+    @frame.resize(WIDTH, HEIGHT)
     @work = Channel(Work).new(4)
     @outcomes = @window.inbox(Outcome) { |outcome| finished(outcome); nil }
     @errands = Channel(Errand).new(4)
@@ -558,17 +591,26 @@ pub class StatusScreen
     self.dark = @window.system_dark?
     wire
     update
+    @window.show if show
   end
 
   pub def dark=(on : Bool) : Nil
     @window.palette = palette(on)
   end
 
-  private def head_area : Widget
+  # The window is moved by all of it but the buttons.
+  private def head_area(frame : Frame) : Widget
     words = Kilim.column([@headline, Kilim.row([@detail] of Widget)] of Widget, spacing: 5_f32, sizing: Sizing.fill)
     stack = Kilim.column([Kilim.row([filler, @cancel, @action] of Widget, spacing: 12_f32), Kilim.row([filler, @disconnect] of Widget)] of Widget, spacing: 4_f32)
     buttons = Kilim.column([filler, stack, filler] of Widget, spacing: 0_f32)
-    Kilim.row([words, buttons] of Widget, spacing: 12_f32, style: "padding 16 24 13 24")
+    says = Kilim.row([words, buttons] of Widget, spacing: 12_f32, style: "padding #{frame.own ? 6 : 16} 24 13 24")
+    Grip.new(frame, Axis::Column, frame.own ? [caption(frame), says] of Widget : [says] of Widget, spacing: 0_f32)
+  end
+
+  # Good Runner itself, whatever the rest of the window is about.
+  private def foot_area : Widget
+    words = padded(text(icon_words), "2 0 0 0")
+    Kilim.row([@icon, words, filler, @leave] of Widget, spacing: 10_f32, classes: "rule", style: "padding 9 24 9 24")
   end
 
   private def hours_area : Widget
@@ -644,6 +686,8 @@ pub class StatusScreen
     @switch.on_change = ->(on : Bool) { ask_host(on); nil }
     @storage_link.on_click = -> { change_storage; nil }
     @disconnect.on_click = -> { ask_disconnect; nil }
+    @icon.on_change = ->(on : Bool) { save_icon(on); nil }
+    @leave.on_click = -> { ask_quit; nil }
     @rows.each_with_index { |row, i| row.on_click = -> { pick_row(i); nil } }
     @window.on_system_dark { |on| self.dark = on }
   end
@@ -651,7 +695,7 @@ pub class StatusScreen
   # Starts with the steps of a new Mac, until it is connected.
   pub def first_run : Nil
     first = FirstRun.new(@mac, bare_metal_allowed?(state_path),
-      ->(question : Widget) { @window.ui.show_modal(question); nil },
+      ->(question : Widget) { ask(question); nil },
       -> { @window.ui.close_modal; nil },
       ->(work : Work) { _ = @work.send(work); nil },
       -> { update; nil })
@@ -691,11 +735,41 @@ pub class StatusScreen
     cancel_connect
   end
 
+  private def ask(question : Widget) : Nil
+    @window.ui.show_modal(@frame.over(question))
+  end
+
+  private def save_icon(on : Bool) : Nil
+    failed = show_icon(state_dir, on)
+    @note = "Couldn't save that choice: #{failed.message}" if failed.is_a?(IOError)
+    update
+  end
+
+  # Running jobs are asked about first. With none, opening Good Runner takes back
+  # everything a quit does, so there is no question.
+  pub def ask_quit : Nil
+    view = look
+    return begin_quit(false) if view.jobs == 0
+    ui = @window.ui
+    ask(QuitAsk.new(view.jobs, ->(answer : QuitAnswer) {
+      ui.close_modal
+      begin_quit(answer.now?) unless answer.cancel?
+      nil
+    }))
+  end
+
+  private def begin_quit(now : Bool) : Nil
+    return unless @quitting.nil?
+    @quitting = step.call(now ? ["quit", "--now"] : ["quit"])
+    @note = quit_needs_password? ? "Waiting for the password. It is needed only this once." : nil
+    update
+  end
+
   # Asks first: the computer is removed from the account.
   pub def ask_disconnect : Nil
     return unless look.connected && @leaving.nil?
     ui = @window.ui
-    ui.show_modal(Ask.new("Disconnect this computer?",
+    ask(Ask.new("Disconnect this computer?",
       ["It is removed from your account and takes no more jobs. Any job running now stops.", "You can connect it again later."],
       "Disconnect", ->(yes : Bool) {
       ui.close_modal
@@ -752,10 +826,10 @@ pub class StatusScreen
 
   private def look(now : Int64 = @clock.call) : View
     view = read_view(now, @mac)
-    return view unless view.summary.standing.not_running? && now - @joined < JOIN_SECONDS
+    return view unless view.connected && (view.summary.standing.not_running? || view.quit.done?) && now - @joined < JOIN_SECONDS
     # The agent has a moment to report before this says that it is not running.
     starting = Summary.new("Almost ready", "Good Runner is starting.", Standing::Ready)
-    View.new(view.connected, view.paused, starting, view.website, view.sync, view.removed)
+    View.new(view.connected, view.paused, starting, view.website, view.sync, view.removed, quit: view.quit)
   end
 
   def act : Nil
@@ -768,6 +842,7 @@ pub class StatusScreen
       return
     end
     case view.summary.standing
+    when Standing::Quitting     then _ = write_quit(state_dir, Quit::No) if view.quit.finishing?
     when Standing::NotConnected then return connect
     when Standing::Held         then return open_website
     when Standing::NotRunning   then repair(restart_agent)
@@ -809,6 +884,11 @@ pub class StatusScreen
       @note = "That didn't work. Check your internet connection and try again." if standing.not_connected? && (status.nil? || !status.success?)
       @setup = nil
     end
+    if (quitting = @quitting) && quitting.ended?
+      status = quitting.status
+      @note = "Good Runner is still running. An administrator has to allow quitting it once." if status.nil? || !status.success?
+      @quitting = nil
+    end
     if (leaving = @leaving) && leaving.ended?
       status = leaving.status
       @note = "Couldn't disconnect this computer. Try again." if status.nil? || !status.success?
@@ -819,6 +899,7 @@ pub class StatusScreen
   private def action_words(view : View, connecting : Bool) : String
     return "Open the page again" if connecting
     case view.summary.standing
+    when Standing::Quitting then view.quit.finishing? && view.jobs > 0 ? "Keep running" : "Quitting…"
     when Standing::NotConnected
       return "Connecting…" unless @setup.nil?
       view.removed.empty? ? "Connect this computer" : "Connect again"
@@ -836,8 +917,17 @@ pub class StatusScreen
   pub def update : Nil
     now = @clock.call
     view = look(now)
+    if view.quit.done?
+      # Good Runner has quit, and this window with it.
+      return @window.close unless @back
+    else
+      @back = false
+    end
     watch(view.summary.standing, now)
     info = connecting(view, now)
+    @icon.checked = icon_shown?(state_dir)
+    @foot.visible = @first.nil?
+    @leave.disabled = !@quitting.nil? || (view.summary.standing.quitting? && !view.quit.finishing?)
     if first = @first
       return show_first(first, view, info, now) unless view.connected && first.step.connect?
       @first = nil
@@ -934,7 +1024,7 @@ pub class StatusScreen
     end
     @blocks = todays_jobs(jobs, now, zone)
     @selected = nil unless @blocks.any? { |block| block.job.id == @selected }
-    stopped = standing.paused? || standing.held? || standing.unreachable? || standing.no_sandbox? || standing.not_running?
+    stopped = standing.paused? || standing.held? || standing.unreachable? || standing.no_sandbox? || standing.not_running? || standing.quitting?
     trouble = nil.as(Float64?)
     if (standing.unreachable? || standing.no_sandbox?) && (sync = view.sync) && (since = sync.trouble_since)
       trouble = minute_of_day(since, now, zone)
@@ -1053,7 +1143,7 @@ pub class StatusScreen
 
   private def ask_storage(title : String, lines : Array(String), confirm : String, request : StorageRequest) : Nil
     ui = @window.ui
-    ui.show_modal(Ask.new(title, lines, confirm, ->(yes : Bool) {
+    ask(Ask.new(title, lines, confirm, ->(yes : Bool) {
       ui.close_modal
       agree_storage(request) if yes
       nil
@@ -1120,7 +1210,7 @@ pub class StatusScreen
 
   private def ask_storage_again(title : String, lines : Array(String), request : StorageRequest) : Nil
     ui = @window.ui
-    ui.show_modal(Ask.new(title, lines, "Try again", ->(yes : Bool) {
+    ask(Ask.new(title, lines, "Try again", ->(yes : Bool) {
       ui.close_modal
       run_soon(Errand.new(request, true)) if yes
       nil
@@ -1136,7 +1226,7 @@ pub class StatusScreen
     lines = ["Jobs can read your files and reach your home network."]
     lines << "The website has to allow it for this computer too." unless !sync.nil? && sync.host_accepted
     ui = @window.ui
-    ui.show_modal(Ask.new("Run jobs without a sandbox?", lines, "Allow", ->(allowed : Bool) {
+    ask(Ask.new("Run jobs without a sandbox?", lines, "Allow", ->(allowed : Bool) {
       ui.close_modal
       save_host(true) if allowed
       nil
@@ -1214,8 +1304,12 @@ pub class StatusScreen
   @storage_area : Widget
   # The password step runs, started from the day.
   @finishing : Bool = false
-  # When the first run ended.
-  @joined : Int64 = 0_i64
+  # When Good Runner was last started: by the first run, or by this window opening
+  # after a quit, which is what *back* says until it is up.
+  @joined : Int64
+  @back : Bool
+  @quitting : ChildProcess? = nil
+  @foot : Widget
   @carry_area : Box
   @first_area : Box
   @hours_row : Widget

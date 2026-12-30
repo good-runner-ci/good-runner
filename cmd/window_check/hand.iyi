@@ -1,0 +1,249 @@
+# A hand on the mouse, for the check of the real window on a hosted runner: it
+# moves the pointer and presses its button as a person does. Never for a computer
+# somebody is using.
+#
+# Linux runners have neither a window manager nor a way to press a real button
+# without another library, so there the press is sent to the window, and what
+# answers the header and the edges is the small stand-in for a window manager
+# below. It proves what our window asks for, and nothing about GNOME or KDE.
+@[Unsafe("moves the pointer, presses its button and stands in for an X window manager")]
+module cmd/window_check/hand
+
+import std/float
+import kilim
+{% if flag?(:win32) %}
+  import kilim/kilim/win32::*
+
+  @[Link("user32")]
+  lib ::LibHand
+    fun SetCursorPos(x : Int32, y : Int32) : Int32
+    fun mouse_event(flags : UInt32, dx : UInt32, dy : UInt32, data : UInt32, extra : UInt64) : Void
+  end
+{% elsif flag?(:darwin) %}
+  @[Link(framework: "ApplicationServices")]
+  lib ::LibHand
+    # On arm64 a CGPoint travels as its two numbers do.
+    fun CGEventCreateMouseEvent(source : Void*, type : UInt32, x : Float64, y : Float64, button : UInt32) : Void*
+    fun CGEventSetIntegerValueField(event : Void*, field : UInt32, value : Int64) : Void
+    fun CGEventPost(tap : UInt32, event : Void*) : Void
+  end
+{% else %}
+  import kilim/kilim/x11::*
+
+  @[Link("X11")]
+  lib ::LibHand
+    fun XWarpPointer(dpy : Void*, from : UInt64, to : UInt64, from_x : Int32, from_y : Int32, from_w : UInt32, from_h : UInt32, x : Int32, y : Int32) : Int32
+    fun XMoveResizeWindow(dpy : Void*, win : UInt64, x : Int32, y : Int32, w : UInt32, h : UInt32) : Int32
+    fun XGetGeometry(dpy : Void*, win : UInt64, root : UInt64*, x : Int32*, y : Int32*, w : UInt32*, h : UInt32*, border : UInt32*, depth : UInt32*) : Int32
+  end
+{% end %}
+
+# A drag, step by step: there, press, ten moves, wait, let go.
+pub STEPS = 15
+
+pub class Hand
+  # What the window asked its manager for last, as _NET_WM_MOVERESIZE counts the
+  # parts of a window; -1 for nothing. Linux only.
+  getter asked : Int32 = -1
+
+  @x : Int32 = 0
+  @y : Int32 = 0
+  @down : Bool = false
+  @last_clicks : Int32 = 1
+  @following : Bool = false
+
+  def initialize
+    {% if flag?(:linux) %}
+      @dpy = LibX11.XOpenDisplay(Pointer(UInt8).new(0_u64))
+      @root = LibX11.XRootWindow(@dpy, LibX11.XDefaultScreen(@dpy))
+      # SubstructureNotifyMask | SubstructureRedirectMask: what makes it the manager.
+      LibX11.XSelectInput(@dpy, @root, 0x180000_i64)
+      able = [atom("_NET_WM_MOVERESIZE"), atom("_NET_WM_STATE")]
+      # 4: ATOM.
+      LibX11.XChangeProperty(@dpy, @root, atom("_NET_SUPPORTED"), 4_u64, 32, 0, able.to_unsafe.as(UInt8*), 2)
+      LibX11.XSync(@dpy, 0)
+    {% end %}
+  end
+
+  # To *x*, *y* on the screen, with the button as it is.
+  def move(x : Int32, y : Int32) : Nil
+    # X tells of a move without the button, which it never saw pressed, and that
+    # takes a press back.
+    return if x == @x && y == @y
+    @x = x
+    @y = y
+    {% if flag?(:darwin) %}
+      post(@down ? 6_u32 : 5_u32)
+    {% elsif flag?(:win32) %}
+      LibHand.SetCursorPos(x, y)
+    {% else %}
+      LibHand.XWarpPointer(@dpy, 0_u64, @root, 0, 0, 0_u32, 0_u32, x, y)
+      LibX11.XSync(@dpy, 0)
+    {% end %}
+  end
+
+  def press(clicks : Int32 = 1) : Nil
+    @down = true
+    @last_clicks = clicks
+    button(true)
+  end
+
+  def release : Nil
+    button(false)
+    @down = false
+    # Letting go ends what the manager does with the window.
+    @following = false
+  end
+
+  def drag(step : Int32, x : Int32, y : Int32, dx : Int32, dy : Int32) : Nil
+    case step
+    when 0     then move(x, y)
+    when 2     then press
+    when 3..12 then move(x + dx * (step - 2) // 10, y + dy * (step - 2) // 10)
+    when 14    then release
+    end
+  end
+
+  # All four at once: Windows holds a press on a header for a moment to see what
+  # it becomes, and nothing in this program runs meanwhile.
+  def double_click : Nil
+    [1, 2].each do |clicks|
+      press(clicks)
+      release
+    end
+  end
+
+  private def button(down : Bool) : Nil
+    {% if flag?(:darwin) %}
+      post(down ? 1_u32 : 2_u32)
+    {% elsif flag?(:win32) %}
+      LibHand.mouse_event(down ? 2_u32 : 4_u32, 0_u32, 0_u32, 0_u32, 0_u64)
+    {% else %}
+      return if @window == 0
+      x, y, _, _ = place
+      ev = uninitialized LibX11::XEvent
+      words = pointerof(ev).as(UInt64*)
+      24.times { |i| words[i] = 0_u64 }
+      words[0] = down ? 4_u64 : 5_u64
+      words[4] = @window
+      words[5] = @root
+      words[7] = LibX11.usleep(0_u32) == 0 ? (@time &+= down && @last_clicks == 1 ? 5000_u64 : 50_u64) : 0_u64
+      words[8] = both(@x - x, @y - y)
+      words[9] = both(@x, @y)
+      words[10] = 1_u64 << 32
+      words[11] = 1_u64
+      LibX11.XSendEvent(@dpy, @window, 0, down ? 4_i64 : 8_i64, pointerof(ev))
+      LibX11.XSync(@dpy, 0)
+    {% end %}
+  end
+
+  {% if flag?(:darwin) %}
+    private def post(type : UInt32) : Nil
+      nothing = Pointer(Void).new(0_u64)
+      ev = LibHand.CGEventCreateMouseEvent(nothing, type, @x.to_f64, @y.to_f64, 0_u32)
+      # kCGMouseEventClickState.
+      LibHand.CGEventSetIntegerValueField(ev, 1_u32, @last_clicks.to_i64)
+      LibHand.CGEventPost(0_u32, ev)
+    end
+  {% end %}
+
+  # What a window manager does between two events. Nothing on the other systems.
+  def manage : Nil
+    {% if flag?(:linux) %}
+      while LibX11.XPending(@dpy) > 0
+        ev = uninitialized LibX11::XEvent
+        LibX11.XNextEvent(@dpy, pointerof(ev))
+        words = pointerof(ev).as(UInt64*)
+        case words[0] & 0xFFFF_FFFF_u64
+        when 20_u64 # MapRequest: parent w4, window w5
+          @window = words[5]
+          LibX11.XMapWindow(@dpy, @window)
+        when 23_u64 # ConfigureRequest: parent w4, window w5, (x, y) w6, (width, height) w7
+          _, _, w, h = @window == words[5] ? place : {0, 0, 0, 0}
+          w = low(words[7]) if low(words[7]) > 0
+          h = high(words[7]) if high(words[7]) > 0
+          LibX11.XResizeWindow(@dpy, words[5], w.to_u32, h.to_u32)
+        when 33_u64 # ClientMessage: window w4, message w5, longs from w7
+          take_request(words)
+        end
+      end
+      follow if @following
+      LibX11.XSync(@dpy, 0)
+    {% end %}
+  end
+
+  def forget : Nil
+    @asked = -1
+  end
+
+  {% if flag?(:linux) %}
+    private def atom(name : String) : UInt64
+      LibX11.XInternAtom(@dpy, name, 0)
+    end
+
+    private def low(word : UInt64) : Int32
+      (word & 0xFFFF_FFFF_u64).to_u32.unsafe_to_i32
+    end
+
+    private def high(word : UInt64) : Int32
+      (word >> 32).to_u32.unsafe_to_i32
+    end
+
+    private def both(first : Int32, second : Int32) : UInt64
+      first.unsafe_to_u32.to_u64 | (second.unsafe_to_u32.to_u64 << 32)
+    end
+
+    private def place : Tuple(Int32, Int32, Int32, Int32)
+      root = 0_u64
+      x = 0
+      y = 0
+      w = 0_u32
+      h = 0_u32
+      border = 0_u32
+      depth = 0_u32
+      LibHand.XGetGeometry(@dpy, @window, pointerof(root), pointerof(x), pointerof(y), pointerof(w), pointerof(h), pointerof(border), pointerof(depth))
+      {x, y, w.to_i, h.to_i}
+    end
+
+    private def take_request(words : UInt64*) : Nil
+      if words[5] == atom("_NET_WM_MOVERESIZE")
+        @asked = words[9].to_i
+        @following = @down
+        @hold = {words[7].to_i, words[8].to_i}
+        @from = place
+      elsif words[5] == atom("_NET_WM_STATE")
+        @following = false
+        full = [words[8], words[9]]
+        if words[7] == 1
+          @before = place
+          LibX11.XChangeProperty(@dpy, @window, atom("_NET_WM_STATE"), 4_u64, 32, 0, full.to_unsafe.as(UInt8*), 2)
+          LibHand.XMoveResizeWindow(@dpy, @window, 0, 0, 1000_u32, 760_u32)
+        else
+          x, y, w, h = @before
+          LibX11.XChangeProperty(@dpy, @window, atom("_NET_WM_STATE"), 4_u64, 32, 0, full.to_unsafe.as(UInt8*), 0)
+          LibHand.XMoveResizeWindow(@dpy, @window, x, y, w.to_u32, h.to_u32)
+        end
+      end
+    end
+
+    # The window goes with the pointer: all of it, or the bottom right corner.
+    private def follow : Nil
+      x, y, w, h = @from
+      dx = @x - @hold[0]
+      dy = @y - @hold[1]
+      case @asked
+      when 8 then LibHand.XMoveResizeWindow(@dpy, @window, x + dx, y + dy, w.to_u32, h.to_u32)
+      when 4 then LibHand.XMoveResizeWindow(@dpy, @window, x, y, (w + dx).to_u32, (h + dy).to_u32)
+      end
+    end
+
+    @dpy : Void* = Pointer(Void).new(0_u64)
+    @root : UInt64 = 0_u64
+    @window : UInt64 = 0_u64
+    @from : Tuple(Int32, Int32, Int32, Int32) = {0, 0, 0, 0}
+    # Where it was before it was made large.
+    @before : Tuple(Int32, Int32, Int32, Int32) = {0, 0, 0, 0}
+    @hold : Tuple(Int32, Int32) = {0, 0}
+    @time : UInt64 = 10_000_u64
+  {% end %}
+end

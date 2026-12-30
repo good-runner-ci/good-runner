@@ -2,7 +2,9 @@
 # a fixed clock, and checks what no unit test can: the pixels, and that dragging
 # the hours saves them. It is not shipped. packaging/test-window.sh runs it.
 #
-#   window-check FOLDER   pictures go into FOLDER, one .bmp for each state
+#   window-check FOLDER         pictures go into FOLDER, one .bmp for each state
+#   window-check FOLDER live    one window on the screen, used with the mouse; only
+#                               on a hosted runner
 module cmd/window_check/main
 
 import std/dir::{Dir}
@@ -12,6 +14,7 @@ import std/file_utils::{FileUtils}
 import std/float
 import std/io
 import std/path::{Path}
+import std/process::{ChildProcess}
 import std/time::{Location}
 import kilim
 import kilim/kilim/canvas::{Color}
@@ -20,13 +23,16 @@ import kilim/kilim/geom::{Rect}
 import agent/day::{Block, DAY_MINUTES}
 import agent/hours::{read_hours_request, write_hours_request}
 import agent/joblog::{Job, write_jobs}
+import agent/quit::{Quit, read_quit, write_quit}
 import agent/setup::{bare_metal_allowed?, write_bare_metal}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateError, StateStore}
-import agent/status::{ConnectInfo, StorageStatus, SyncStatus, set_paused, write_connect_info, write_sync_status}
+import agent/status::{ConnectInfo, StorageStatus, SyncStatus, icon_shown?, set_paused, write_connect_info, write_sync_status}
 import agent/storage::{StorageConfig, StorageRequest, parse_storage_request, storage_request_text, write_storage_config, write_storage_request}
 import cmd/good_runner_app/first_run::{FirstRun, Setup, Task}
 import cmd/good_runner_app/look::{AMBER, STOP, Tones, palette}
-import cmd/good_runner_app/window::{Outcome, StatusScreen, admin_step}
+import cmd/window_check/live::{check_live, drag_apart}
+import cmd/window_check/whole::{shoot_whole}
+import cmd/good_runner_app/window::{HEIGHT, Outcome, StatusScreen, WIDTH, admin_step}
 import wire/sync::{Offer, ZoneHours}
 
 # 21:32 on a January Friday, seven hours behind UTC.
@@ -377,6 +383,117 @@ def check_linking(check : Check, work : String, out_dir : String) : Nil
   screen.window.close
 end
 
+# What the window has this program do, noted in place of being done.
+def record_steps(screen : StatusScreen) : Array(String)
+  asked = [] of String
+  screen.step = ->(args : Array(String)) { asked << args.join(" "); nil.as(ChildProcess?) }
+  asked
+end
+
+def check_quitting(check : Check, work : String, out_dir : String) : Nil
+  dir = folder(work, "quit")
+  _ = write_jobs(dir, FINISHED, NOW)
+  write_sync_status(dir, status)
+  screen = open
+  asked = record_steps(screen)
+  at = screen.leave.bounds
+  click(screen, at.x + 10, at.y + 12)
+  check.that(screen.window.ui.modal.nil? && asked == ["quit"], "quitting with nothing running asked for #{asked}")
+  screen.window.close
+
+  _ = write_jobs(dir, FINISHED + [LIVE], NOW)
+  write_sync_status(dir, status(jobs: 1))
+  # Cancel, then each of the other two, by the keyboard alone.
+  [{0, ""}, {1, "quit --now"}, {2, "quit"}].each do |(tabs, want)|
+    screen = open
+    asked = record_steps(screen)
+    click(screen, screen.leave.bounds.x + 10, screen.leave.bounds.y + 12)
+    settle(screen)
+    check.that(!screen.window.ui.modal.nil? && asked.empty?, "quitting did not ask about the running job")
+    tabs.times { press(screen, Key::Tab) }
+    press(screen, Key::Enter)
+    check.that(screen.window.ui.modal.nil? && asked.join == want, "answer #{tabs} to quitting asked for #{asked}")
+    screen.window.close
+  end
+  [false, true].each do |dark|
+    {1, 3}.each do |jobs|
+      write_sync_status(dir, status(jobs: jobs))
+      screen = open(dark)
+      screen.ask_quit
+      settle(screen)
+      _ = shoot(screen, out_dir, "quit-ask-#{jobs}#{dark ? "-dark" : ""}")
+      screen.window.close
+    end
+    write_sync_status(dir, status(jobs: 1))
+    _ = write_quit(dir, Quit::Finishing)
+    screen = open(dark)
+    _ = shoot(screen, out_dir, "quit-after#{dark ? "-dark" : ""}")
+    check.that(screen.headline.text == "Quitting after this job", "after the job: the headline says #{screen.headline.text}")
+    check.that(screen.action.text == "Keep running", "after the job: the button says #{screen.action.text}")
+    screen.act
+    check.that(read_quit(dir).no?, "Keep running did not take the quit back")
+    check.that(screen.headline.text == "Running 1 job", "taken back: the headline says #{screen.headline.text}")
+    _ = write_quit(dir, Quit::Stopping)
+    screen.update
+    _ = shoot(screen, out_dir, "quit-now#{dark ? "-dark" : ""}")
+    check.that(screen.action.disabled && screen.leave.disabled, "a quit under way can be started again")
+    screen.window.close
+    _ = write_quit(dir, Quit::No)
+  end
+
+  # Opened after a quit: on its way back, and it stays.
+  _ = write_quit(dir, Quit::Done)
+  screen = open
+  _ = shoot(screen, out_dir, "quit-back")
+  check.that(screen.detail.text == "Good Runner is starting.", "opened after a quit: it says #{screen.detail.text}")
+  screen.window.close
+  _ = write_quit(dir, Quit::No)
+
+  # One that was open goes when Good Runner has quit.
+  screen = open
+  gone = false
+  _ = screen.window.after(100) { _ = write_quit(dir, Quit::Done); screen.update; nil }
+  _ = screen.window.after(10_000) { gone = true; screen.window.close; nil }
+  screen.run
+  check.that(!gone, "the window outlived Good Runner")
+  _ = write_quit(dir, Quit::No)
+end
+
+def check_icon(check : Check, work : String, out_dir : String) : Nil
+  dir = folder(work, "icon")
+  write_sync_status(dir, status)
+  screen = open
+  check.that(screen.icon.checked, "the icon starts turned off")
+  at = screen.icon.bounds
+  click(screen, at.x + 20, at.y + 12)
+  check.that(!icon_shown?(dir) && !screen.icon.checked, "the switch did not hide the icon")
+  _ = shoot(screen, out_dir, "icon-off")
+  screen.window.close
+  # Kept for the next window, and turned on again from there.
+  screen = open
+  check.that(!screen.icon.checked, "the choice was forgotten")
+  click(screen, at.x + 20, at.y + 12)
+  check.that(icon_shown?(dir) && screen.icon.checked, "the switch did not bring the icon back")
+  screen.window.close
+end
+
+# The header of our own: the system's title bar takes no room above it, and what
+# is in its place is there.
+def check_frame(check : Check, work : String, out_dir : String) : Nil
+  dir = folder(work, "frame")
+  _ = write_jobs(dir, FINISHED + [LIVE], NOW)
+  write_sync_status(dir, status(jobs: 1))
+  [false, true].each do |dark|
+    screen = open(dark)
+    check.that(screen.frame.own && screen.frame.height >= 22, "the window has the system's title bar, #{screen.frame.height} high")
+    check.that(screen.window.size == {WIDTH, HEIGHT}, "the window is #{screen.window.size} inside")
+    check.that(screen.headline.bounds.y >= screen.frame.height, "the headline is under the buttons of the window")
+    name = "whole#{dark ? "-dark" : ""}"
+    check.that(shoot_whole(screen.window, Path[out_dir, "#{name}.bmp"].to_s), "no picture of the whole window")
+    screen.window.close
+  end
+end
+
 # A folder on another drive, the drive's name and whose jobs wait for it, as the
 # agent on each system says them.
 {% if flag?(:darwin) %}
@@ -427,7 +544,8 @@ def check_fit(check : Check, screen : StatusScreen, name : String) : Nil
   {"words" => screen.storage_words, "note" => screen.storage_note, "link" => screen.storage_link, "version" => screen.version}.each do |what, part|
     next unless part.visible
     b = part.bounds
-    check.that(b.x + b.w <= 824.5_f32, "#{name}: the #{what} ends at #{b.x + b.w}")
+    edge = screen.strip.bounds.x + screen.strip.bounds.w - 24
+    check.that(b.x + b.w <= edge + 0.5_f32, "#{name}: the #{what} ends at #{b.x + b.w}")
     check.that(b.y + b.h <= screen.window.size[1], "#{name}: the #{what} is below the window, at #{b.y + b.h}")
   end
 end
@@ -748,6 +866,7 @@ def main : Int32
   Kilim.telemetry = false
   out_dir = Program.args.first?
   return 1 if out_dir == "finish-setup"
+  return drag_apart(Program.args[1..]) if out_dir == "hand"
   if out_dir.nil?
     STDERR.puts "usage: window-check FOLDER"
     return 2
@@ -761,6 +880,12 @@ def main : Int32
   end
   Dir.mkdir_p(out_dir)
   work = Path[out_dir, "state"].to_s
+  if Program.args[1]? == "live"
+    dir = folder(work, "live")
+    _ = write_jobs(dir, FINISHED + [LIVE], NOW)
+    write_sync_status(dir, status(jobs: 1))
+    return check_live(out_dir) { StatusScreen.new(clock: -> { NOW }, mac: mac) }
+  end
   check = Check.new
   check_states(check, work, out_dir)
   check_early(check, work, out_dir)
@@ -769,6 +894,9 @@ def main : Int32
   check_hours(check, work, out_dir)
   check_choices(check, work, out_dir)
   check_storage(check, work, out_dir)
+  check_quitting(check, work, out_dir)
+  check_icon(check, work, out_dir)
+  check_frame(check, work, out_dir)
   check_moving(check, work, out_dir)
   check_first_choices(check, work, out_dir)
   check_first_password(check, work, out_dir)

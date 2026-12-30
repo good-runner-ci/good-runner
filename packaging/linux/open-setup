@@ -1,5 +1,11 @@
 #!/bin/sh
 # Started from the Good Runner icon, as the person at the desktop.
+# Once it is set up the icon opens the window, which also starts Good Runner again
+# after a quit.
+if [ -x "$HOME/.local/share/good-runner/bin/good-runner" ] && [ -f /etc/systemd/system/good-runner.service ]; then
+  setsid -f /usr/lib/good-runner/good-runner-app window >/dev/null 2>&1
+  exit 0
+fi
 if pkexec /usr/lib/good-runner/install.sh && "$HOME/.local/share/good-runner/bin/good-runner" setup; then
   # The status icon now, rather than at the next login.
   pkill -x good-runner-app || true

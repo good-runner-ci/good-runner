@@ -16,10 +16,12 @@ import agent/appdir::{app_root, current_app}
 import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, reload_launch_agent, supervise}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, ask_standing, disconnect_machine, enrol}
+import agent/firstrun::{pause_macos_download, resume_macos_download}
 import agent/hours::{write_private}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, StartupRecovery}
 import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
 import agent/policy::{valid_policy}
+import agent/quit::{QUIT_EXIT, QUIT_UNITS, Quit, QuitStep, answer_quit, read_quit, take_start, write_quit}
 import agent/setup::{bare_metal_allowed?, connect_page, open_in_browser, write_bare_metal}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateError, StateStore}
 import agent/status::{ConnectInfo, read_sync_status, remove_connect_info, write_connect_info}
@@ -45,6 +47,9 @@ import wire/sign::{fingerprint_groups}
 import wire/sync::{Offer}
 
 DEFAULT_COORDINATOR_URL = "https://goodrunner.dev"
+AGENT_LABEL             = "dev.goodrunner.agent"
+# How long jobs get to end once the donor has said to quit now.
+QUIT_SECONDS = 60
 
 def main : Int32
   args = Program.args
@@ -87,6 +92,10 @@ def main : Int32
     cmd_status(args)
   when "policy"
     cmd_policy(args)
+  when "quit-units"
+    # What install.sh has root run on Linux.
+    print QUIT_UNITS
+    0
   when "storage"
     cmd_storage(args)
   when "firecracker-storage"
@@ -366,7 +375,8 @@ private def cmd_run(args : Array(String)) : Int32
     return cmd_supervise(args) unless supervised
   {% end %}
 
-  wait_until_connected(state_path)
+  state_dir = Path[state_path].parent.to_s
+  return leave(state_dir) unless take_start(state_dir) && wait_until_connected(state_path, state_dir)
 
   lock = acquire_agent_lock(host_lock_path)
   if lock.is_a?(AgentLockError)
@@ -382,6 +392,74 @@ private def cmd_run(args : Array(String)) : Int32
     return 1
   end
 
+  code = 0
+  group do |g|
+    watch = QuitWatch.new
+    g.spawn(unit: :same) do
+      watch_quit(state_dir, watch)
+      0
+    end
+    {% if flag?(:darwin) %}
+      resume_macos_download
+    {% end %}
+    code = run_connected(state_path, coordinator_url, AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms, allow_bare_metal: allow_bare_metal), watch)
+    g.cancel_children
+    0
+  end
+  code
+end
+
+# The agent a quit is told to, once there is one.
+private class QuitWatch
+  property agent : RunnerAgent? = nil
+end
+
+# Looks every second whether the donor is quitting. Before there is an agent
+# nothing runs that would have to be ended first.
+private def watch_quit(state_dir : String, watch : QuitWatch) : Nil
+  under_way = QuitStep::Nothing
+  stopping = 0
+  until sleep(1000).is_a?(Cancelled)
+    step = answer_quit(state_dir, under_way)
+    under_way = step.stay? ? QuitStep::Nothing : step unless step.nothing?
+    agent = watch.agent
+    if agent.nil?
+      exit leave(state_dir) if under_way.finish? || under_way.stop?
+    else
+      agent.quit(step)
+    end
+    stopping += 1 if under_way.stop?
+    exit leave(state_dir) if stopping > QUIT_SECONDS
+  end
+end
+
+# The end of a quit: nothing starts this program again until the donor does, or
+# until they sign in or restart. Answers the code to end with.
+private def leave(state_dir : String) : Int32
+  {% if flag?(:darwin) %}
+    pause_macos_download
+  {% end %}
+  told = write_quit(state_dir, Quit::Done)
+  print_err("cannot record that Good Runner has quit: #{told.message}") if told.is_a?(IOError)
+  puts "Good Runner has quit. Open it to start it again."
+  {% if flag?(:darwin) %}
+    # launchd starts this job again whenever it ends, unless it lets go of it.
+    if ENV["XPC_SERVICE_NAME"]? == AGENT_LABEL
+      id = Process.run("/usr/bin/id", ["-u"])
+      _ = Process.run("/bin/launchctl", ["bootout", "gui/#{id.stdout.strip}/#{AGENT_LABEL}"]) if id.is_a?(ProcessResult)
+      _ = sleep(20_000)
+    end
+    0
+  {% elsif flag?(:linux) %}
+    QUIT_EXIT
+  {% else %}
+    # The supervisor ends with this one.
+    0
+  {% end %}
+end
+
+# Runs the agent of a computer that has been connected, until it ends.
+private def run_connected(state_path : String, coordinator_url : String, cfg : AgentConfig, watch : QuitWatch) : Int32
   store = StateStore.load(state_path)
   if store.is_a?(StateError)
     print_err("state error: #{store.message}")
@@ -405,9 +483,9 @@ private def cmd_run(args : Array(String)) : Int32
   add_bundled_tools_to_path(donor_path)
   refresh_windows_image
   # The agent reads the donor's recorded choice again on every sync.
-  drivers = build_drivers(allow_bare_metal || bare_metal_allowed?(state_path), state_dir)
-  cfg = AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms, allow_bare_metal: allow_bare_metal)
+  drivers = build_drivers(cfg.allow_bare_metal || bare_metal_allowed?(state_path), state_dir)
   agent = RunnerAgent.new(store, drivers, cfg, HostEgress.new, host_system_update, storage)
+  watch.agent = agent
   stop_ch = Channel(Bool).new(1)
 
   group do |g|
@@ -433,6 +511,8 @@ private def cmd_run(args : Array(String)) : Int32
     end
 
     res = agent.run(stop_ch)
+    # What else this program started ends with it.
+    exit leave(state_dir) if res.is_a?(AgentError) && res.kind == AgentErrorKind::Quit
     g.cancel_children
     if res.is_a?(AgentError)
       if res.kind == AgentErrorKind::Updated || res.kind == AgentErrorKind::Restart
@@ -555,18 +635,23 @@ end
 
 # A service installed before anyone connected the machine stays up and picks the
 # connection up, rather than exiting and being restarted by the OS forever.
-private def wait_until_connected(state_path : String) : Nil
+# False when the donor quits meanwhile.
+private def wait_until_connected(state_path : String, state_dir : String) : Bool
   told = false
   loop do
     if File.exists?(state_path)
       store = StateStore.load(state_path)
-      return unless store.is_a?(StateStore) && !store.enrolled?
+      return true unless store.is_a?(StateStore) && !store.enrolled?
     end
     unless told
       puts "Waiting for this computer to be connected: run 'good-runner setup'"
       told = true
     end
-    _ = sleep(5000)
+    5.times do
+      _ = sleep(1000)
+      step = answer_quit(state_dir, QuitStep::Nothing)
+      return false if step.finish? || step.stop?
+    end
   end
 end
 

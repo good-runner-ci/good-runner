@@ -100,12 +100,27 @@ Root writes only to `good-runner-vm` at the drive's mount point, which it owns, 
 | `connect.json` | reads the code and fingerprint while setup waits; Cancel deletes it |
 | `hours.request.json` | writes new hours here, and the agent sends them with its next sync |
 | `policy`, `bare-metal` | writes pause and the choice to run jobs without a sandbox |
+| `icon` | writes `off` to hide the icon; the program behind it stays, looks every second and shows it again on `on` |
+| `quit` | writes and reads a quit; see below |
 
 - Hours are drawn in the computer's own time and saved with the name of its zone. If the system names no zone, the window sends the donor to the website instead of guessing.
 - Hours set in several pieces on the website are shown without handles. **All day** and **Nights only** replace them.
 - Project and job names come from strangers. They are drawn as plain text, and a job links only to `https://github.com/<owner>/<name>/actions/runs/<id>`.
 - **Restart Good Runner** runs `launchctl kickstart` on a Mac, `pkexec systemctl restart` on Linux and the `good-runner` task on Windows. If the system refuses, the window says to restart the computer.
 - The typefaces are embedded. `good-runner-app licences` prints their licences.
+- The window has no system title bar: the header moves it, and a double click there does what the system does with one. A Mac keeps AppKit's own three lights. Windows keeps its border, shadow, round corners and snapping, with our Minimise and Close. On Linux the window manager is asked for no decorations and does the moving and resizing; where none offers that (`_NET_WM_MOVERESIZE`), the window keeps the frame it is given.
+
+## Quitting
+
+**Quit Good Runner** ends the agent, its jobs' engines, the icon and any window, and nothing starts them again until the donor opens Good Runner, signs in or restarts. The app writes `after-jobs` or `now` to `quit` beside the state file. The agent looks every second, answers there, takes no more jobs, tells the coordinator, and writes `done` last; everything of the app ends when it reads that. The next start removes the file. A macOS download that was under way ends too and is taken up again by the next start.
+
+| | How it stays down | How opening the app starts it | Password |
+|---|---|---|---|
+| macOS | the agent has launchd let go of its job; the plist stays for the next sign-in | the job is loaded again | none |
+| Windows | the startup task ends, and Task Scheduler does not repeat it | the app runs the task, which setup lets the donor do | none; a PC set up with 0.0.29 or earlier may ask for approval when Good Runner is opened after a quit, until a newer installer is run |
+| Linux | the agent exits with 86, which `good-runner.service` does not restart after; `good-runner-firecracker.service` stops with it | the app makes the file `open`, and `good-runner-open.path` starts the service | none; a computer set up with 0.0.29 or earlier asks for an administrator's password the first time it quits |
+
+The administrator's updater on Windows and macOS is not part of this: it still runs for a moment every hour.
 
 ## Updates
 

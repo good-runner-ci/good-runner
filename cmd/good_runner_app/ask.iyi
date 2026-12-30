@@ -52,6 +52,49 @@ pub class Ask < Box
   @done : Bool -> Nil
 end
 
+pub enum QuitAnswer
+  Cancel
+  Now
+  AfterJobs
+end
+
+# Asked only while jobs run. Letting them finish is the filled button.
+pub class QuitAsk < Box
+  def initialize(jobs : Int32, @done : QuitAnswer -> Nil)
+    done = @done
+    one = jobs == 1
+    no = Press.new("Cancel", -> { done.call(QuitAnswer::Cancel) })
+    now = Press.new("Quit now", -> { done.call(QuitAnswer::Now) })
+    now.add_class("stop")
+    later = Press.new(one ? "Finish the job, then quit" : "Finish the jobs, then quit", -> { done.call(QuitAnswer::AfterJobs) }, primary: true)
+    super(Axis::Column, [
+      text("Quit Good Runner?", ASK_TITLE),
+      space(6_f32),
+      text("#{one ? "1 job is" : "#{jobs} jobs are"} running. Good Runner can finish #{one ? "it" : "them"} and then quit by itself. If you quit now, #{one ? "it has" : "they have"} to start over on another computer.", wrap: true),
+      space(6_f32),
+      text("Open Good Runner to start it again. It also starts when you sign in.", wrap: true),
+      space(16_f32),
+      Kilim.row([filler, no, now, later] of Widget, spacing: 10_f32),
+    ] of Widget)
+  end
+
+  pub def style_type : String
+    "dialog"
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(470_f32, super.h)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless e.is_a?(KeyDown) && e.key.escape?
+    @done.call(QuitAnswer::Cancel)
+    true
+  end
+
+  @done : QuitAnswer -> Nil
+end
+
 # The mark in a small box: a step that is done, or a sentence agreed to.
 pub def mark_tick(c : Canvas, box : Rect, color : Kilim::Canvas::Color) : Nil
   tick = Path.new.move_to(2_f32, 6.5_f32).line_to(5_f32, 9.5_f32).line_to(10_f32, 3_f32)

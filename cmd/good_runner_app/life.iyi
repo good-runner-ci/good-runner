@@ -1,0 +1,175 @@
+# Quitting Good Runner and starting it again: what the menu and the window have
+# done, and the program behind the icon. The agent ends itself (agent/quit); what
+# is here asks it to, and asks the system to start it.
+module cmd/good_runner_app/life
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File, FileIO, IOError}
+import std/path::{Path}
+import std/process::{ChildProcess, Process, ProcessResult, Redirect}
+import agent/bounded::{run_bounded}
+import agent/components::{reload_launch_agent}
+import agent/lock::{acquire_agent_lock}
+import agent/quit::{OPEN_PATH_UNIT, QUIT_UNITS, Quit, ask_open, read_quit, write_quit}
+import agent/state::{StateStore}
+
+AGENT_JOB = "dev.goodrunner.agent"
+ICON_JOB  = "dev.goodrunner.app"
+# The agent looks every second. One that has said nothing for this long is not
+# running, or is on its way out.
+ANSWER_SECONDS = 20
+# How long a start may take before it is tried again.
+START_SECONDS = 15
+START_TRIES   =  4
+
+pub def state_path : String
+  ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+end
+
+pub def state_dir : String
+  Path[state_path].parent.to_s
+end
+
+# This program again, doing one thing, and on its own once started.
+pub def launch(args : Array(String)) : ChildProcess?
+  program = Process.executable || return nil
+  started = Process.spawn(program, args: args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+  return started if started.is_a?(ChildProcess)
+  STDERR.puts "could not start #{program}: #{started.message}"
+  nil
+end
+
+{% if flag?(:darwin) %}
+  private def job(label : String) : String
+    id = run_bounded("/usr/bin/id", ["-u"], 30)
+    "gui/#{id.nil? ? "" : id.stdout.strip}/#{label}"
+  end
+
+  private def plist(label : String) : String
+    Path[[ENV["HOME"]? || ".", "Library", "LaunchAgents", "#{label}.plist"]].to_s
+  end
+
+  private def launchctl(args : Array(String)) : Bool
+    ran = run_bounded("/bin/launchctl", args, 60)
+    !ran.nil? && ran.success?
+  end
+{% end %}
+
+# Whether launchd keeps the icon here, as it does once Good Runner is installed.
+pub def icon_installed? : Bool
+  {% if flag?(:darwin) %}
+    File.exists?(plist(ICON_JOB))
+  {% else %}
+    true
+  {% end %}
+end
+
+# Starts the program behind the icon, unless it is there already. That program
+# knows whether the donor wants to see it.
+pub def start_icon : Nil
+  {% if flag?(:darwin) %}
+    return unless icon_installed?
+    service = job(ICON_JOB)
+    return if launchctl(["kickstart", service])
+    _ = launchctl(["bootstrap", Path[service].parent.to_s, plist(ICON_JOB)])
+  {% else %}
+    held = icon_lock
+    held.close if held
+    # After a quit the one that holds it is about to go.
+    _ = launch([] of String) if held || read_quit(state_dir).done?
+  {% end %}
+end
+
+private def icon_lock : FileIO?
+  Dir.mkdir_p(state_dir)
+  lock = acquire_agent_lock(Path[state_dir, "icon.lock"].to_s)
+  lock.is_a?(FileIO) ? lock : nil
+end
+
+# One icon at a time. The last one may still be going, so this waits a little.
+pub def hold_icon : FileIO?
+  40.times do
+    lock = icon_lock
+    return lock if lock
+    break if sleep(250).is_a?(Cancelled)
+  end
+  nil
+end
+
+# Linux set up before there was a way to quit: systemd has to be told once, and
+# only an administrator can.
+pub def quit_needs_password? : Bool
+  {% if flag?(:linux) %}
+    !File.exists?(OPEN_PATH_UNIT)
+  {% else %}
+    false
+  {% end %}
+end
+
+private def let_quit : Bool
+  return true unless quit_needs_password?
+  allowed = Process.run("pkexec", ["/bin/sh", "-c", QUIT_UNITS, "sh", ENV["HOME"]? || ""])
+  return true if allowed.is_a?(ProcessResult) && allowed.success?
+  STDERR.puts "Good Runner keeps running: an administrator has to allow quitting it once."
+  false
+end
+
+# `good-runner-app quit [--now]`. Returns once the agent has the request; the rest
+# is up to it, so nothing of the app has to stay for a job to finish.
+pub def quit(now : Bool) : Int32
+  return 1 unless let_quit
+  dir = state_dir
+  asked = write_quit(dir, now ? Quit::Now : Quit::AfterJobs)
+  if asked.is_a?(IOError)
+    STDERR.puts "could not quit: #{asked.message}"
+    return 1
+  end
+  (ANSWER_SECONDS * 4).times do
+    said = read_quit(dir)
+    return 0 unless said.after_jobs? || said.now?
+    break if sleep(250).is_a?(Cancelled)
+  end
+  {% if flag?(:darwin) %}
+    # launchd may be about to start it again.
+    _ = launchctl(["bootout", job(AGENT_JOB)])
+  {% end %}
+  _ = write_quit(dir, Quit::Done)
+  0
+end
+
+private def start_agent(first : Bool) : Nil
+  {% if flag?(:darwin) %}
+    _ = reload_launch_agent(plist(AGENT_JOB), AGENT_JOB)
+  {% elsif flag?(:win32) %}
+    ran = Process.run("schtasks.exe", ["/Run", "/TN", "good-runner"])
+    return if !first || (ran.is_a?(ProcessResult) && ran.success?)
+    # A startup task made before the donor was let start it: Windows asks.
+    _ = Process.run("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Start-Process schtasks.exe -ArgumentList '/Run','/TN','good-runner' -Verb RunAs -WindowStyle Hidden"])
+  {% else %}
+    _ = ask_open(state_dir)
+  {% end %}
+end
+
+# `good-runner-app start`: has the system start the agent after a quit. The agent
+# takes "done" away as it starts, which is how this knows.
+pub def start_again : Int32
+  dir = state_dir
+  START_TRIES.times do |tried|
+    return 0 unless read_quit(dir).done?
+    start_agent(tried == 0)
+    (START_SECONDS * 4).times do
+      return 0 unless read_quit(dir).done?
+      return 1 if sleep(250).is_a?(Cancelled)
+    end
+  end
+  STDERR.puts "Good Runner did not start. Restart your computer, or install it again."
+  1
+end
+
+# The donor opened Good Runner: what a quit ended, or an earlier version's
+# "Close this menu", comes back.
+pub def opened : Nil
+  _ = launch(["start"]) if read_quit(state_dir).done?
+  start_icon
+end
