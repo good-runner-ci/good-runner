@@ -419,7 +419,7 @@ def storage_screen(check : Check, work : String, name : String, storage : Storag
     offers << Offer.new("windows", "x64", "vm", "docker") if storage.waiting.empty?
   {% end %}
   write_sync_status(dir, status(storage: storage, offers: offers))
-  {open(dark, setup: mac(macos_jobs: true)), dir}
+  {open(dark, setup: mac(macos_jobs: {{ flag?(:darwin) ? true : false }})), dir}
 end
 
 # Nothing in the column may reach past its edge or the bottom of the window.
