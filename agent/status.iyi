@@ -14,6 +14,31 @@ import wire/sync::{Offer, ZoneHours}
 # The agent retries at least every 30 s, so five quiet minutes means stopped.
 pub STALE_AFTER_SECONDS = 300_i64
 
+# Where job data is kept, for the window and the command line.
+pub struct StorageStatus
+  # "builtin", "ready", "waiting", "refused" or "moving".
+  getter state : String
+  # The drive's name; "" for this computer's own disk.
+  getter place : String
+  getter path : String
+  # One sentence for the donor: what is wrong, or what to know.
+  getter detail : String
+  # The space job data takes.
+  getter bytes : Int64
+  # The systems whose jobs are waiting for the drive.
+  getter waiting : Array(String)
+
+  def initialize(
+    @state : String = "builtin",
+    @place : String = "",
+    @path : String = "",
+    @detail : String = "",
+    @bytes : Int64 = 0_i64,
+    @waiting : Array(String) = [] of String,
+  )
+  end
+end
+
 pub struct SyncStatus
   getter at : Int64
   getter jobs : Int32
@@ -38,6 +63,8 @@ pub struct SyncStatus
   # held back to update it.
   getter system_note : String
   getter updating : Bool
+  # Nil where the agent that wrote it could not keep job data elsewhere.
+  getter storage : StorageStatus?
 
   def initialize(
     @at : Int64,
@@ -56,6 +83,7 @@ pub struct SyncStatus
     @waiting_version : String = "",
     @system_note : String = "",
     @updating : Bool = false,
+    @storage : StorageStatus? = nil,
   )
   end
 end
@@ -125,13 +153,23 @@ pub def write_sync_status(dir : String, status : SyncStatus) : Nil
       json.field("waiting_version", status.waiting_version)
       json.field("system_note", status.system_note)
       json.field("updating", status.updating)
+      if storage = status.storage
+        json.field("storage") do
+          json.object do
+            json.field("state", storage.state)
+            json.field("place", storage.place)
+            json.field("path", storage.path)
+            json.field("detail", storage.detail)
+            json.field("bytes", storage.bytes)
+            json.field("waiting") do
+              json.array { storage.waiting.each { |name| json.string(name) } }
+            end
+          end
+        end
+      end
     end
   end
-  path = status_path(dir)
-  tmp = "#{path}.tmp"
-  return if File.write?(tmp, text).is_a?(IOError)
-  File.chmod(tmp, 0o600)
-  File.rename(tmp, path)
+  _ = write_private(status_path(dir), text)
 end
 
 private def text_field(obj : Hash(String, Any), key : String) : String
@@ -165,6 +203,22 @@ private def parse_offers(value : Any?) : Array(Offer)
   offers
 end
 
+private def parse_storage_status(value : Any) : StorageStatus?
+  obj = value.as_h?
+  return nil if obj.nil?
+  waiting = [] of String
+  if found = obj["waiting"]?
+    if items = found.as_a?
+      items.each do |item|
+        name = item.as_s?
+        waiting << name if name
+      end
+    end
+  end
+  StorageStatus.new(text_field(obj, "state"), text_field(obj, "place"), text_field(obj, "path"),
+    text_field(obj, "detail"), number_field(obj, "bytes") || 0_i64, waiting)
+end
+
 pub def read_sync_status(dir : String) : SyncStatus?
   parsed = read_json_file(status_path(dir))
   return nil if parsed.nil?
@@ -185,6 +239,10 @@ pub def read_sync_status(dir : String) : SyncStatus?
   if value = obj["updating"]?
     updating = value.as_bool? || false
   end
+  storage = nil.as(StorageStatus?)
+  if value = obj["storage"]?
+    storage = parse_storage_status(value)
+  end
   SyncStatus.new(
     at,
     jobs.to_i32,
@@ -201,7 +259,8 @@ pub def read_sync_status(dir : String) : SyncStatus?
     hours,
     text_field(obj, "waiting_version"),
     text_field(obj, "system_note"),
-    updating
+    updating,
+    storage
   )
 end
 
@@ -268,11 +327,7 @@ pub def set_paused(dir : String, paused : Bool) : Nil | IOError
     saved = policy_text(remembered)
     next_policy = saved unless saved.empty?
   end
-  tmp = "#{policy}.tmp"
-  wrote = File.write?(tmp, "#{next_policy}\n")
-  return wrote if wrote.is_a?(IOError)
-  File.rename(tmp, policy)
-  nil
+  write_private(policy, "#{next_policy}\n")
 end
 
 private def held_detail(hold : String) : String

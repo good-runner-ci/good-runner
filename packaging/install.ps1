@@ -13,15 +13,19 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Open PowerShell as administrator to register the startup task.'
 }
 if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required.' }
+# Never opened from here: see donor.ps1.
 $bin = Join-Path $env:LOCALAPPDATA 'good-runner\bin'
 $state = Join-Path $env:LOCALAPPDATA 'good-runner\state.json'
-foreach ($name in @('good-runner.exe', 'gr-engine.exe', 'images.manifest', 'images.manifest.sig')) {
+# Only administrators can write here.
+$records = Join-Path $env:ProgramFiles 'Good Runner'
+foreach ($name in @('donor.ps1', 'good-runner.exe', 'gr-engine.exe', 'images.manifest', 'images.manifest.sig')) {
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) { throw "Missing release file: $name" }
 }
+. (Join-Path $PSScriptRoot 'donor.ps1')
 # The setup program hides this window, so keep what was said.
 if ($Package) {
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $bin) | Out-Null
-    Start-Transcript -Path (Join-Path (Split-Path -Parent $bin) 'install.log') -Force | Out-Null
+    New-Item -ItemType Directory -Force -Path $records | Out-Null
+    Start-Transcript -Path (Join-Path $records 'install.log') -Force | Out-Null
 }
 # A step that fails below must not leave an already registered agent stopped.
 trap { Start-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue; break }
@@ -39,53 +43,17 @@ Stop-ScheduledTask -TaskName 'good-runner-updater' -ErrorAction SilentlyContinue
 $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$updater\*" })
 $running | Stop-Process -Force -ErrorAction SilentlyContinue
 $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $bin | Out-Null
 $exe = Join-Path $bin 'good-runner.exe'
 $packaged = Join-Path $PSScriptRoot 'good-runner.exe'
 
 # This window is elevated and good-runner looks up docker, powershell and curl by
-# name, so it never runs here: it runs as the donor, without administrator
-# rights, through a one-off task. Shows its output and leaves its exit code in
-# $LASTEXITCODE.
-function Invoke-Donor {
-    param([string]$Program, [string]$Arguments, [switch]$Quiet)
-    $name = 'good-runner-setup-step'
-    $log = Join-Path (Split-Path -Parent $bin) 'setup-step.txt'
-    Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
-    try {
-        $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument ('/d /c ""{0}" {1} > "{2}" 2>&1"' -f $Program, $Arguments, $log)
-        $limited = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType S4U -RunLevel Limited
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-        Register-ScheduledTask -TaskName $name -Action $action -Principal $limited -Settings $settings -Force | Out-Null
-        Start-ScheduledTask -TaskName $name
-        $startBy = [DateTime]::UtcNow.AddSeconds(60)
-        $shown = 0
-        do {
-            Start-Sleep -Milliseconds 500
-            $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
-            $running = (Get-ScheduledTask -TaskName $name).State -eq 'Running'
-            if (-not $running -and $result -in 267011, 267045 -and [DateTime]::UtcNow -gt $startBy) {
-                throw "Could not run $Program $Arguments as $($identity.Name)."
-            }
-            $lines = @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue)
-            for (; $shown -lt $lines.Count; $shown++) {
-                if (-not $Quiet) { Write-Host $lines[$shown] }
-            }
-        } while ($running -or $result -in 267009, 267011, 267045)
-        $global:LASTEXITCODE = $result
-        if ($Quiet) { $lines }
-    } finally {
-        Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
-    }
-}
+# name, so it never runs here: it runs as the donor, as does everything done in
+# the donor's profile.
 # The agent updates itself, so a package can be older than what is installed. A
 # binary that cannot print a version counts as older and is replaced.
 function Get-AgentVersion($Program) {
-    if (-not (Test-Path -LiteralPath $Program)) { return }
     try {
-        $line = @(Invoke-Donor $Program 'version' -Quiet)[0]
+        $line = @(Invoke-Donor ('if exist "{0}" "{0}" version' -f $Program) -Quiet)[0]
         if ("$line" -match '^good-runner (\d+\.\d+\.\d+)') { [version]$Matches[1] }
     } catch {
         Write-Warning "Cannot read the version of ${Program}: $($_.Exception.Message)"
@@ -97,17 +65,19 @@ $keep = $installed -and $offered -and $installed -gt $offered
 if ($keep) {
     Write-Host "Keeping good-runner $installed, which is newer than this package ($offered)."
 } else {
-    foreach ($name in @('good-runner.exe', 'gr-engine.exe', 'images.manifest', 'images.manifest.sig')) {
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $bin $name) -Force
+    $files = @('good-runner.exe', 'gr-engine.exe', 'images.manifest', 'images.manifest.sig')
+    $folders = @($bin)
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'node\node.exe')) {
+        $files += 'node\node.exe'
+        $folders += Join-Path $bin 'node'
     }
-    $node = Join-Path $PSScriptRoot 'node\node.exe'
-    if (Test-Path -LiteralPath $node) {
-        New-Item -ItemType Directory -Force -Path (Join-Path $bin 'node') | Out-Null
-        Copy-Item -LiteralPath $node -Destination (Join-Path $bin 'node\node.exe') -Force
-    }
+    $steps = @($folders | ForEach-Object { '(if not exist "{0}" mkdir "{0}")' -f $_ })
+    $steps += $files | ForEach-Object { 'copy /y /b "{0}" "{1}" >nul' -f (Join-Path $PSScriptRoot $_), (Join-Path $bin $_) }
+    Invoke-Donor ('({0}) || exit 1' -f ($steps -join ' && '))
+    if ($LASTEXITCODE -ne 0) { throw "Could not copy Good Runner into $bin." }
 }
 if ($BareMetal) {
-    Invoke-Donor $packaged ('bare-metal on --state "{0}"' -f $state)
+    Invoke-Donor ('"{0}" bare-metal on --state "{1}"' -f $packaged, $state)
     if ($LASTEXITCODE -ne 0) { throw 'Could not record the no-sandbox choice.' }
 }
 
@@ -141,16 +111,14 @@ if ($hasLinux) {
         $hyperVAdmins = Get-LocalGroup -SID 'S-1-5-32-578'
         if (-not (Get-LocalGroupMember -Group $hyperVAdmins -Member $identity.Name -ErrorAction SilentlyContinue)) {
             Add-LocalGroupMember -Group $hyperVAdmins -Member $identity.Name
-            # Only what setup added is removed on uninstall. Kept where only
-            # administrators can write.
-            $records = Join-Path $env:ProgramFiles 'Good Runner'
+            # Only what setup added is removed on uninstall.
             New-Item -ItemType Directory -Force -Path $records | Out-Null
             Add-Content -LiteralPath (Join-Path $records 'hyperv-admin-added') -Value $identity.User.Value
         }
         # After a restart the agent fetches the guest itself, as a newer agent does
         # when it starts.
         if (-not $keep -and -not $restartNeeded -and (Get-Service vmcompute -ErrorAction SilentlyContinue)) {
-            Invoke-Donor $packaged 'hyperv-image pull'
+            Invoke-Donor ('"{0}" hyperv-image pull' -f $packaged)
             if ($LASTEXITCODE -ne 0) { Write-Warning 'Linux guest not downloaded yet; the agent will try again when it starts.' }
         }
     } catch {
@@ -245,14 +213,12 @@ if ($fromSetup) { try {
     Write-Warning "Automatic updates of Docker are off: $($_.Exception.Message)"
 } }
 $global:LASTEXITCODE = 0
-if (-not $Package -and -not (Test-Path -LiteralPath $state)) {
-    Invoke-Donor $packaged ('enrol --state "{0}"' -f $state)
+if (-not $Package) {
+    Invoke-Donor ('if not exist "{1}" "{0}" enrol --state "{1}"' -f $packaged, $state)
     if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed.' }
 }
-if (Test-Path -LiteralPath $state) {
-    Invoke-Donor $packaged ('status --state "{0}"' -f $state)
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot load enrolled state.' }
-}
+Invoke-Donor ('if exist "{1}" "{0}" status --state "{1}"' -f $packaged, $state)
+if ($LASTEXITCODE -ne 0) { throw 'Cannot load enrolled state.' }
 # The agent pulls the Windows job image itself once Docker answers.
 $action = New-ScheduledTaskAction -Execute $exe -Argument ('run --state "{0}"' -f $state)
 # Sign-in starts it too, should it have stopped since the last boot; a running

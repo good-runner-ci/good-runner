@@ -39,7 +39,9 @@ await() { # seconds description command...
 
 absent "$image"
 hdiutil attach -quiet -nobrowse -readonly "$dmg"
-trap 'hdiutil detach -quiet "$image" 2>/dev/null || :' EXIT
+# A drive of the donor's, for job data the removal must take with it.
+drive='/Volumes/GR Uninstall'
+trap 'hdiutil detach -quiet "$image" 2>/dev/null || :; hdiutil detach -quiet "$drive" 2>/dev/null || :' EXIT
 [ -L "$image/Applications" ] || fail 'the image has no Applications shortcut'
 mounted="$image/Good Runner.app/Contents/MacOS/good-runner-app"
 same 'where the image copy says it is' disk-image "$("$mounted" place)"
@@ -77,11 +79,41 @@ absent /Library/LaunchDaemons/dev.goodrunner.updater.plist
 absent '/Library/Application Support/Good Runner'
 same 'package receipts' '' "$(pkgutil --pkgs | grep -i goodrunner || :)"
 
+# Job data on a drive, as the agent leaves it once moved there, and a drive that
+# was being moved from and is now away. The move itself is test-storage-macos.sh's.
+absent "$drive"
+hdiutil create -quiet -size 200m -type SPARSE -fs APFS -volname 'GR Uninstall' "$work/drive"
+hdiutil attach -quiet -nobrowse "$work/drive.sparseimage"
+kept="$drive/jobs/good-runner"
+id=0123456789abcdef0123456789abcdef
+mkdir -p "$kept/vz/base/k1"
+echo 'a macOS image' >"$kept/vz/base/k1/disk.img"
+printf '{"id":"%s"}' "$id" >"$kept/storage-id.json"
+echo 'the donor keeps this' >"$drive/jobs/neighbour.txt"
+away='/Volumes/GR Gone/good-runner'
+printf '{"version":1,"path":"%s","id":"%s","previous":{"path":"%s","id":"%s"},"rebuild_macos":false,"macos_base":true}' \
+  "$kept" "$id" "$away" "$id" >"$HOME/.local/state/good-runner/storage.json"
+
 # Removing it must not ask for a password either.
 mkdir -p "$work/no-sudo"
 printf '#!/bin/sh\necho "sudo was asked for" >&2\nexit 1\n' > "$work/no-sudo/sudo"
 chmod 755 "$work/no-sudo/sudo"
-PATH="$work/no-sudo:$PATH" GOOD_RUNNER_CONFIRMED=yes "$program" uninstall
+PATH="$work/no-sudo:$PATH" GOOD_RUNNER_CONFIRMED=yes "$program" uninstall >"$work/removed" 2>&1 ||
+  { cat "$work/removed" >&2; fail 'uninstall failed'; }
+cat "$work/removed"
+grep -qxF "Removed job data from $kept" "$work/removed" || fail 'the job data was not reported as removed'
+grep -qxF "The drive is away, so job data is left in $away" "$work/removed" || fail 'the folder left behind was not named'
+absent "$kept"
+same 'the donor file on the drive' 'the donor keeps this' "$(cat "$drive/jobs/neighbour.txt")"
+# Nothing of ours still holds the drive: a plain eject, never forced. macOS's own
+# indexer may look at a new volume for a moment, so it is asked again.
+ejected() { hdiutil detach "$drive" >/dev/null 2>&1; }
+tries=0
+until ejected; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 30 ] || { lsof +f -- "$drive" >&2 || :; fail "the drive would not eject"; }
+  sleep 1
+done
 for label in dev.goodrunner.agent dev.goodrunner.app; do
   if launchctl print "gui/$uid/$label" >/dev/null 2>&1; then fail "$label is still loaded"; fi
 done

@@ -430,7 +430,7 @@ jobs:
           mkdir -p "$dir"
           cp out/good-runner-windows-x64.exe "$dir/good-runner.exe"
           cp out/gr-engine-windows-x64.exe "$dir/gr-engine.exe"
-          cp out/images.manifest out/images.manifest.sig packaging/install.ps1 packaging/pins.env "$dir/"
+          cp out/images.manifest out/images.manifest.sig packaging/install.ps1 packaging/donor.ps1 packaging/pins.env "$dir/"
           tar -C "$dir" -czf out/good-runner-windows-x64.tar.gz .
       - name: Verify published signatures
         shell: bash
@@ -608,7 +608,7 @@ jobs:
           $said = & (Join-Path $env:LOCALAPPDATA 'good-runner\bin\good-runner.exe') version
           if ($setup.ExitCode -ne 0 -or "$said" -notmatch [regex]::Escape($env:GITHUB_REF_NAME.Substring(1))) {
               Get-Content $log -Tail 60
-              Get-Content (Join-Path $env:LOCALAPPDATA 'good-runner\install.log') -ErrorAction SilentlyContinue
+              Get-Content (Join-Path $env:ProgramFiles 'Good Runner\install.log') -ErrorAction SilentlyContinue
               throw "Setup exited $($setup.ExitCode) and the agent says '$said'."
           }
           Start-Sleep -Seconds 5

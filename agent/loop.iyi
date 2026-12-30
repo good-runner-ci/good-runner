@@ -24,7 +24,8 @@ import agent/policy::{old_policy_hours, policy_allows_jobs, policy_paused, retir
 import agent/setup::{bare_metal_allowed?}
 import agent/update::{ReleaseError, UpdateGate, apply_update, confirm_update, prune_release_leftovers, release_public_key}
 import agent/state::{PersistedLease, REMOVED_BY_ACCOUNT, StateError, StateStore, end_reason_wire}
-import agent/status::{STALE_AFTER_SECONDS, SyncStatus, read_sync_status, write_sync_status}
+import agent/storage::{Storage}
+import agent/status::{STALE_AFTER_SECONDS, StorageStatus, SyncStatus, read_sync_status, write_sync_status}
 import agent/system_update::{SystemUpdate}
 import agent/sysinfo::{AGENT_VERSION}
 
@@ -39,6 +40,8 @@ pub enum AgentErrorKind
   StateFailure
   Cancelled
   Updated
+  # Job data moved, or its drive came back: start again.
+  Restart
 end
 
 pub struct AgentError
@@ -273,6 +276,9 @@ pub class RunnerAgent
   @updates : UpdateGate
   # Third-party software the admin-level updater replaces; nil where there is none.
   @software : SystemUpdate?
+  # Where job data is kept; nil where it cannot be moved. Its owner has called
+  # `start` on it.
+  @storage : Storage?
   @startup_error : String
   @update_confirmed : Bool
   # The state directory, shared with the app.
@@ -294,6 +300,7 @@ pub class RunnerAgent
     @cfg : AgentConfig = AgentConfig.new,
     @egress : GuestEgress? = nil,
     @software : SystemUpdate? = nil,
+    @storage : Storage? = nil,
   )
     @active = {} of String => ActiveLease
     @last_observed_ip = ""
@@ -341,7 +348,7 @@ pub class RunnerAgent
   def slots_free : Int32
     now = Time.utc.to_unix
     # Draining for an update, so a busy machine still gets one.
-    return 0 unless !stopped_by_donor? && !holding_for_software? && in_hours?(now) && @updates.due(now).nil?
+    return 0 unless !stopped_by_donor? && !holding_for_software? && !holding_for_storage? && in_hours?(now) && @updates.due(now).nil?
     rem = @max_slots - @active.size
     rem > 0 ? rem : 0
   end
@@ -349,6 +356,51 @@ pub class RunnerAgent
   private def holding_for_software? : Bool
     software = @software
     !software.nil? && software.holding
+  end
+
+  private def holding_for_storage? : Bool
+    storage = @storage
+    !storage.nil? && storage.holding_jobs?
+  end
+
+  # Drivers whose files are on a drive that cannot be used now.
+  private def held_drivers : Array(String)
+    storage = @storage
+    storage ? storage.held_drivers : [] of String
+  end
+
+  # "os-arch" that must not run without a sandbox while their VM cannot.
+  private def withheld_targets : Array(String)
+    storage = @storage
+    storage ? storage.withheld_targets : [] of String
+  end
+
+  private def unavailable_drivers : Array(String)
+    @recovery_failures.keys + held_drivers
+  end
+
+  # Takes up a storage request, and ends the jobs a lost drive was serving.
+  private def tend_storage(g : IyiGroup) : Nil
+    storage = @storage
+    return nil if storage.nil?
+    storage.tick(g, @active.empty?, @cfg.allow_bare_metal || bare_metal_allowed?(@store.path))
+    return nil unless storage.lost?
+    held = storage.held_drivers
+    @active.keys.each do |id|
+      al = @active[id]?
+      next if al.nil? || !held.includes?(al.driver_name)
+      _ = stop_lease(id, EndReason::DriverError, storage.lease_detail)
+    end
+  end
+
+  private def storage_status : StorageStatus?
+    storage = @storage
+    storage ? storage.status : nil
+  end
+
+  private def shutdown_storage : Nil
+    storage = @storage
+    storage.shutdown if storage
   end
 
   private def tend_software : Nil
@@ -376,7 +428,7 @@ pub class RunnerAgent
   # recover any persisted active leases into pending MachineLost reports.
   def startup_recover : StartupRecovery | AgentError
     live = active_lease_ids
-    reaped = @drivers.reap_available(live, @recovery_failures)
+    reaped = @drivers.reap_available(live, @recovery_failures, held_drivers)
     recovered = @store.recover_crashed_leases(@recovery_failures.keys, live)
     if recovered.is_a?(StateError)
       return AgentError.new(AgentErrorKind::StateFailure, recovered.message)
@@ -489,7 +541,8 @@ pub class RunnerAgent
     note = software ? software.note : ""
     write_sync_status(@dir, SyncStatus.new(now, @active.size, error, driver_error, update_error,
       @trouble_since, @offers, @said_slots, @cpus, @memory_mb, @hold, @host_accepted,
-      read_hours_request(@dir) || @hours, @updates.waiting_version, note, holding_for_software?))
+      read_hours_request(@dir) || @hours, @updates.waiting_version, note, holding_for_software?,
+      storage_status))
   end
 
   # The first sync this process completes proves the installed version works.
@@ -505,6 +558,7 @@ pub class RunnerAgent
     @drivers.set_bare_metal(@cfg.allow_bare_metal || bare_metal_allowed?(@store.path))
     # First, so what follows finds Apple's container started again.
     tend_software
+    tend_storage(g)
     unless @recovery_failures.empty?
       recovered = startup_recover
       return recovered if recovered.is_a?(AgentError)
@@ -533,7 +587,10 @@ pub class RunnerAgent
       end
     end
 
-    probed = @drivers.probe_offers(@recovery_failures.keys)
+    probed = @drivers.probe_offers(unavailable_drivers, withheld_targets)
+    if storage = @storage
+      probed = storage.without_bare_fallback(probed)
+    end
     if image = local_macos_image
       probed = probed.map do |offer|
         if offer.os == "macos" && offer.arch == "arm64" && offer.isolation == "vm"
@@ -613,9 +670,13 @@ pub class RunnerAgent
     # Recovery needs Apple's container running.
     tend_software
     _ = startup_recover!
+    storage = @storage
+    storage.finish_move if storage
     backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
 
     group do |g|
+      # A move under way ends with the agent.
+      defer shutdown_storage
       loop do
         if stop_requested?(stop_ch)
           shutdown_active_leases
@@ -643,6 +704,9 @@ pub class RunnerAgent
           next
         end
         record_status(step)
+        if storage && storage.restart_due?(@active.empty?)
+          return AgentError.new(AgentErrorKind::Restart, "job data moved or its drive came back; restarting")
+        end
         wait_ms = @cfg.default_retry_ms
         case step
         in AgentError
@@ -659,7 +723,8 @@ pub class RunnerAgent
           next_b = backoff_ms * 2
           backoff_ms = next_b > @cfg.max_backoff_ms ? @cfg.max_backoff_ms : next_b
         in SyncStepResult
-          if @active.empty?
+          # An update restarts the agent, so it waits for a move to finish.
+          if @active.empty? && !(storage && storage.moving?)
             if update = @updates.due(Time.utc.to_unix)
               applied = apply_update(update, AGENT_VERSION)
               return AgentError.new(AgentErrorKind::Updated, "signed update installed; restart required") if applied.nil?
@@ -836,7 +901,7 @@ pub class RunnerAgent
   private def start_lease(g : IyiGroup, lease : Lease) : Bool
     return false if @active.has_key?(lease.id)
 
-    if stopped_by_donor? || holding_for_software? || @active.size >= @max_slots
+    if stopped_by_donor? || holding_for_software? || holding_for_storage? || @active.size >= @max_slots
       return refuse_lease(lease.id, "the agent is paused, draining, or has no free slot")
     end
     unless in_hours?(Time.utc.to_unix)
@@ -857,9 +922,19 @@ pub class RunnerAgent
       return refuse_lease(lease.id, refusal)
     end
 
-    drv = @drivers.select_driver(lease, @recovery_failures.keys)
+    # The drive may have gone since this check-in looked, with the offers
+    # already made: looked at again before anything runs without a sandbox.
+    bare = lease.isolation == ISOLATION_HOST ? @storage : nil
+    bare.recheck if bare
+    drv = @drivers.select_driver(lease, unavailable_drivers, withheld_targets)
     if drv.is_a?(DriverPolicyError)
       return refuse_lease(lease.id, drv.message)
+    end
+    if bare && bare.config.external?
+      allowed = bare.without_bare_fallback(@drivers.probe_offers(unavailable_drivers, withheld_targets))
+      unless allowed.any? { |offer| offer.isolation == ISOLATION_HOST && offer.os == lease.os && offer.arch == lease.arch }
+        return refuse_lease(lease.id, "no VM can run now, so this job will not run without a sandbox")
+      end
     end
 
     # Persist Offered before calling driver.start so crash mid-start leaves a trace.

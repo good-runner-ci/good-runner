@@ -1,0 +1,1531 @@
+# Where job data is kept. The donor may move what Good Runner's own sandboxes
+# write to a folder on another drive. storage.json, which only the agent writes,
+# says where it is; storage.request.json is a change on its way there.
+#
+# Nothing is ever written to the internal disk in place of a drive that is away,
+# and no link is ever made from one to the other.
+module agent/storage
+
+import std/dir::{Dir}
+import std/env::{ENV}
+{% if flag?(:win32) %}
+  import std/user::{User}
+{% end %}
+import std/file::{File, IOError}
+import std/file_utils::{FileUtils}
+import std/json::{Any, JSON}
+import std/path::{Path}
+import std/process::{Process, ProcessError, ProcessResult}
+import std/random::{Random}
+import std/time::{Time}
+import agent/bounded::{run_bounded, run_within}
+import agent/hours::{read_json_file, write_private}
+import agent/status::{StorageStatus}
+import agent/update::{guarded}
+import wire/lease::{ISOLATION_HOST, ISOLATION_VM}
+import wire/sync::{Offer}
+
+# The folder made inside the one the donor picks.
+pub STORAGE_FOLDER = "good-runner"
+# Looking at a drive the agent already uses.
+pub STORAGE_TICK_SECONDS = 15
+# The first look at a new one, which may wait for the donor to answer a prompt.
+pub STORAGE_SET_SECONDS = 600
+# Room jobs may grow into, and what is always left free.
+pub STORAGE_GROWTH_BYTES  = 21474836480_i64
+pub STORAGE_RESERVE_BYTES = 10737418240_i64
+
+# How often the size of the job data is measured again.
+private SIZE_SECONDS = 600_i64
+
+pub enum StorageKind
+  Builtin
+  Ready
+  Waiting
+  Refused
+  Moving
+end
+
+# A folder job data is kept in. The built-in one has an empty path and id.
+pub struct StoragePlace
+  getter path : String
+  getter id : String
+
+  def initialize(@path : String = "", @id : String = "")
+  end
+end
+
+pub struct StorageConfig
+  getter path : String
+  getter id : String
+  # Where the data was before the last move, until the new copy is verified.
+  getter previous : StoragePlace?
+  getter rebuild_macos : Bool
+  # Whether there is a macOS image to build again if the drive is lost.
+  getter macos_base : Bool
+
+  def initialize(
+    @path : String = "",
+    @id : String = "",
+    @previous : StoragePlace? = nil,
+    @rebuild_macos : Bool = false,
+    @macos_base : Bool = false,
+  )
+  end
+
+  def external? : Bool
+    !@path.empty?
+  end
+end
+
+pub struct StorageRequest
+  # "set", "builtin", "abandon" or "rebuild".
+  getter action : String
+  # For "set", the folder the donor picked.
+  getter folder : String
+
+  def initialize(@action : String, @folder : String = "")
+  end
+end
+
+# What a drive is, as `gr-vz volume` and `good-runner storage volume` print it.
+pub struct Volume
+  getter filesystem : String
+  getter local : Bool
+  getter read_only : Bool
+  getter owners : Bool
+  getter encrypted : Bool
+  getter clones : Bool
+  getter free : Int64
+  # A Windows folder that is compressed or encrypted by the file system.
+  getter compressed : Bool
+  getter efs : Bool
+  # A Linux mount no program may run from.
+  getter noexec : Bool
+
+  def initialize(
+    @filesystem : String,
+    @local : Bool = true,
+    @read_only : Bool = false,
+    @owners : Bool = true,
+    @encrypted : Bool = true,
+    @clones : Bool = true,
+    @free : Int64 = 0_i64,
+    @compressed : Bool = false,
+    @efs : Bool = false,
+    @noexec : Bool = false,
+  )
+  end
+
+  def to_json : String
+    JSON.build do |json|
+      json.object do
+        json.field("filesystem", @filesystem)
+        json.field("local", @local)
+        json.field("read_only", @read_only)
+        json.field("owners", @owners)
+        json.field("encrypted", @encrypted)
+        json.field("clones", @clones)
+        json.field("free", @free)
+        json.field("compressed", @compressed)
+        json.field("efs", @efs)
+        json.field("noexec", @noexec)
+      end
+    end
+  end
+end
+
+pub enum ProbeKind
+  # Not there.
+  Missing
+  # The system will not let Good Runner look.
+  Denied
+  # No answer before the deadline.
+  Silent
+  Failed
+end
+
+pub struct ProbeFailure
+  getter kind : ProbeKind
+  getter message : String
+
+  def initialize(@kind : ProbeKind, @message : String = "")
+  end
+end
+
+private def flag_field(obj : Hash(String, Any), key : String, fallback : Bool) : Bool
+  value = obj[key]?
+  return fallback if value.nil?
+  flag = value.as_bool?
+  flag.nil? ? fallback : flag
+end
+
+private def string_field(obj : Hash(String, Any), key : String) : String
+  value = obj[key]?
+  return "" if value.nil?
+  value.as_s? || ""
+end
+
+# The six facts every probe states are required; the rest are false unless said.
+pub def parse_volume(text : String) : Volume?
+  parsed = JSON.parse?(text.strip)
+  return nil if parsed.nil?
+  obj = parsed.as_h?
+  return nil if obj.nil?
+  filesystem = string_field(obj, "filesystem")
+  value = obj["free"]?
+  free = value ? value.as_i64? : nil
+  return nil if filesystem.empty? || free.nil?
+  ["local", "read_only", "owners", "encrypted", "clones"].each do |key|
+    found = obj[key]?
+    return nil if found.nil? || found.as_bool?.nil?
+  end
+  Volume.new(
+    filesystem,
+    flag_field(obj, "local", false),
+    flag_field(obj, "read_only", true),
+    flag_field(obj, "owners", false),
+    flag_field(obj, "encrypted", false),
+    flag_field(obj, "clones", false),
+    free,
+    flag_field(obj, "compressed", false),
+    flag_field(obj, "efs", false),
+    flag_field(obj, "noexec", false))
+end
+
+# Asks *program* about a folder, in a child that is ended at the deadline, so a
+# permission prompt or a hung drive cannot hold the agent.
+pub def command_probe(program : String, args : Array(String)) : Proc(String, Int32, Volume | ProbeFailure)
+  ->(path : String, seconds : Int32) : Volume | ProbeFailure do
+    result = run_within(program, args + ["--path", path], seconds)
+    case result
+    in Cancelled
+      ProbeFailure.new(ProbeKind::Silent, "the drive did not answer")
+    in ProcessError
+      ProbeFailure.new(ProbeKind::Failed, "cannot run the drive check")
+    in ProcessResult
+      said = result.stderr.strip
+      if !result.success?
+        kind = ProbeKind::Failed
+        # PowerShell writes "Cannot find drive", with a capital.
+        kind = ProbeKind::Missing if said.includes?("No such file") || said.downcase.includes?("cannot find")
+        kind = ProbeKind::Denied if said.includes?("not permitted") || said.includes?("denied")
+        ProbeFailure.new(kind, said)
+      else
+        volume = parse_volume(result.stdout)
+        volume.nil? ? ProbeFailure.new(ProbeKind::Failed, "the drive check gave no answer") : volume
+      end
+    end
+  end
+end
+
+# /proc/mounts writes a space, tab, newline or backslash as its octal code.
+private def unescape_mount(text : String) : String
+  text.gsub("\\040", " ").gsub("\\011", "\t").gsub("\\012", "\n").gsub("\\134", "\\")
+end
+
+# The type, options and device of the mount *path* is on.
+pub def mount_of(mounts : String, path : String) : {String, String, String}?
+  best = nil.as({String, String, String}?)
+  longest = -1
+  mounts.each_line do |line|
+    fields = line.split(' ')
+    next if fields.size < 4
+    point = unescape_mount(fields[1])
+    under = point == "/" || path == point || path.starts_with?("#{point}/")
+    next unless under && point.bytesize >= longest
+    longest = point.bytesize
+    best = {fields[2], fields[3], unescape_mount(fields[0])}
+  end
+  best
+end
+
+private def linux_volume(path : String) : Volume | ProbeFailure
+  df = Process.run("df", ["-Pk", path])
+  return ProbeFailure.new(ProbeKind::Failed, "cannot run df") unless df.is_a?(ProcessResult)
+  return ProbeFailure.new(ProbeKind::Failed, df.stderr.strip) unless df.success?
+  lines = df.stdout.strip.split('\n')
+  fields = [] of String
+  lines[lines.size - 1].split(' ').each { |field| fields << field unless field.empty? }
+  free = fields.size < 4 ? nil : fields[3].to_i64?
+  mounts = File.read?("/proc/self/mounts")
+  return ProbeFailure.new(ProbeKind::Failed, "cannot read the mounts") unless mounts.is_a?(String) && !free.nil?
+  found = mount_of(mounts, path)
+  return ProbeFailure.new(ProbeKind::Missing, "No such file or directory") if found.nil?
+  type, options, device = found
+  flags = options.split(',')
+  crypt = Process.run("lsblk", ["-rsno", "TYPE", device])
+  encrypted = crypt.is_a?(ProcessResult) && crypt.stdout.split('\n').includes?("crypt")
+  remote = ["nfs", "nfs4", "cifs", "smb3", "sshfs", "fuse.sshfs", "9p", "ceph", "glusterfs"].includes?(type)
+  Volume.new(type, !remote, flags.includes?("ro"), true, encrypted, false, free * 1024_i64, false, false, flags.includes?("noexec"))
+end
+
+private WINDOWS_VOLUME = [
+  "$ErrorActionPreference='Stop'",
+  "try{$item=Get-Item -LiteralPath $env:GR_PATH}catch{[Console]::Error.WriteLine($_.Exception.Message);exit 1}",
+  "$root=[System.IO.Path]::GetPathRoot($item.FullName)",
+  "$drive=New-Object System.IO.DriveInfo($root)",
+  "$locker=0",
+  "try{$locker=(New-Object -ComObject Shell.Application).NameSpace($root).Self.ExtendedProperty('System.Volume.BitLockerProtection')}catch{}",
+  "$a=$item.Attributes",
+  "@{filesystem=$drive.DriveFormat;local=($drive.DriveType -ne 'Network');read_only=$false;owners=$true;encrypted=(1,3,5 -contains $locker);clones=$false;free=$drive.AvailableFreeSpace;compressed=(($a -band [System.IO.FileAttributes]::Compressed) -ne 0);efs=(($a -band [System.IO.FileAttributes]::Encrypted) -ne 0)}|ConvertTo-Json -Compress",
+].join(";")
+
+private def windows_volume(path : String) : Volume | ProbeFailure
+  result = Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_VOLUME], env: {"GR_PATH" => path})
+  return ProbeFailure.new(ProbeKind::Failed, "cannot run PowerShell") unless result.is_a?(ProcessResult)
+  unless result.success?
+    said = result.stderr.strip
+    kind = said.includes?("cannot find") || said.includes?("does not exist") ? ProbeKind::Missing : ProbeKind::Failed
+    return ProbeFailure.new(kind, said)
+  end
+  volume = parse_volume(result.stdout)
+  volume.nil? ? ProbeFailure.new(ProbeKind::Failed, "the drive check gave no answer") : volume
+end
+
+# What `good-runner storage volume` answers on Linux and Windows; macOS asks
+# `gr-vz volume` instead. Run in a child: it may block.
+pub def local_volume(os : String, path : String) : Volume | ProbeFailure
+  case os
+  when "linux"   then linux_volume(path)
+  when "windows" then windows_volume(path)
+  else                ProbeFailure.new(ProbeKind::Failed, "macOS drives are checked by gr-vz")
+  end
+end
+
+# A name the donor knows the drive by, from the folder they picked.
+pub def drive_name(os : String, folder : String) : String
+  if os == "windows"
+    return folder[0, 2] if folder.bytesize >= 2 && folder.byte_at(1) == 58_u8
+  end
+  spelled = folder
+  {% if flag?(:win32) %}
+    spelled = folder.gsub("\\", "/")
+  {% end %}
+  parts = spelled.split('/').reject { |part| part.empty? }
+  if os == "macos" && parts.size >= 2 && parts[0] == "Volumes"
+    return parts[1]
+  end
+  if os == "linux"
+    return parts[2] if parts.size >= 3 && parts[0] == "media"
+    return parts[3] if parts.size >= 4 && parts[0] == "run" && parts[1] == "media"
+    return parts[1] if parts.size >= 2 && parts[0] == "mnt"
+  end
+  parts.empty? ? folder : parts[parts.size - 1]
+end
+
+private def gigabytes(bytes : Int64) : Int64
+  bytes // 1073741824_i64
+end
+
+# Why *folder* on *volume* cannot hold job data, in a sentence for the donor.
+pub def volume_refusal(os : String, folder : String, volume : Volume, needed : Int64, bare_metal : Bool) : String?
+  name = drive_name(os, folder)
+  case os
+  when "macos"
+    if folder.includes?("/Library/CloudStorage") || folder.includes?("/Library/Mobile Documents")
+      return "A cloud folder cannot hold job data. Choose a folder on a drive."
+    end
+    return "“#{name}” is a network drive. Job data needs a drive plugged into this Mac." unless volume.local
+    return "“#{name}” is formatted as #{volume.filesystem}. Job data needs APFS." unless volume.filesystem.downcase == "apfs"
+    return "“#{name}” cannot clone files. Job data needs an APFS drive that can." unless volume.clones
+  when "windows"
+    return "Choose a folder on a drive with a letter, such as D:." unless folder.bytesize >= 3 && folder.byte_at(1) == 58_u8
+    return "“#{name}” is a network drive. Job data needs a drive in this PC." unless volume.local
+    return "“#{name}” is formatted as #{volume.filesystem}. Job data needs NTFS." unless volume.filesystem.upcase == "NTFS"
+    return "That folder is compressed. Choose one that is not." if volume.compressed
+    return "That folder is encrypted by Windows (EFS). Choose one that is not." if volume.efs
+  else
+    return "“#{name}” is a network drive. Job data needs a drive in this computer." unless volume.local
+    unless ["ext4", "xfs", "btrfs"].includes?(volume.filesystem)
+      return "“#{name}” is formatted as #{volume.filesystem}. Job data needs ext4, xfs or btrfs."
+    end
+    if volume.noexec && bare_metal
+      return "Programs cannot run from “#{name}” (mounted noexec), which jobs without a sandbox need."
+    end
+  end
+  return "“#{name}” is read-only." if volume.read_only
+  if volume.free < needed
+    return "“#{name}” has #{gigabytes(volume.free)} GB free. Job data needs #{gigabytes(needed)} GB."
+  end
+  nil
+end
+
+private def volume_notice(os : String, folder : String, volume : Volume) : String
+  name = drive_name(os, folder)
+  unless volume.owners
+    return "“#{name}” ignores file ownership, so other accounts on this Mac can read job data."
+  end
+  return "" if volume.encrypted
+  "“#{name}” is not encrypted. Anyone holding the drive can read job data."
+end
+
+private def config_path(dir : String) : String
+  Path[dir, "storage.json"].to_s
+end
+
+private def request_path(dir : String) : String
+  Path[dir, "storage.request.json"].to_s
+end
+
+private def marker_path(root : String) : String
+  Path[root, "storage-id.json"].to_s
+end
+
+# A folder as storage.json records one: both of its fields, as strings, both
+# empty for the built-in place or neither.
+private def place_field(obj : Hash(String, Any)) : StoragePlace?
+  path = obj["path"]?
+  id = obj["id"]?
+  return nil if path.nil? || id.nil?
+  place = path.as_s?
+  chosen = id.as_s?
+  return nil if place.nil? || chosen.nil? || place.empty? != chosen.empty?
+  StoragePlace.new(place, chosen)
+end
+
+# The built-in place when there is no storage.json. A file that cannot be
+# understood, down to any one field, is an error, never the built-in place.
+pub def read_storage_config(dir : String) : StorageConfig | String
+  path = config_path(dir)
+  # A link to nothing is something there, not nothing.
+  return StorageConfig.new unless File.info?(path, follow_symlinks: false)
+  problem = "storage.json cannot be read"
+  value = read_json_file(path)
+  return problem if value.nil?
+  obj = value.as_h?
+  return problem if obj.nil?
+  version = obj["version"]?
+  number = version ? version.as_i64? : nil
+  return problem unless number == 1_i64
+  place = place_field(obj)
+  return problem if place.nil?
+  found = obj["previous"]?
+  return problem if found.nil?
+  previous = nil.as(StoragePlace?)
+  unless found.raw.nil?
+    before = found.as_h?
+    previous = before ? place_field(before) : nil
+    return problem if previous.nil?
+  end
+  rebuild = obj["rebuild_macos"]?
+  base = obj["macos_base"]?
+  return problem if rebuild.nil? || base.nil?
+  rebuild_macos = rebuild.as_bool?
+  macos_base = base.as_bool?
+  return problem if rebuild_macos.nil? || macos_base.nil?
+  StorageConfig.new(place.path, place.id, previous, rebuild_macos, macos_base)
+end
+
+# Only the agent calls this.
+pub def write_storage_config(dir : String, config : StorageConfig) : Nil | IOError
+  path = config_path(dir)
+  previous = config.previous
+  if !config.external? && previous.nil? && !config.rebuild_macos && !config.macos_base
+    File.delete(path) if File.exists?(path)
+    return nil
+  end
+  text = JSON.build do |json|
+    json.object do
+      json.field("version", 1)
+      json.field("path", config.path)
+      json.field("id", config.id)
+      json.field("previous") do
+        if previous
+          json.object do
+            json.field("path", previous.path)
+            json.field("id", previous.id)
+          end
+        else
+          json.null
+        end
+      end
+      json.field("rebuild_macos", config.rebuild_macos)
+      json.field("macos_base", config.macos_base)
+    end
+  end
+  write_private(path, text)
+end
+
+# How the app and the command line ask the agent for a change.
+pub def write_storage_request(dir : String, request : StorageRequest) : Nil | IOError
+  text = JSON.build do |json|
+    json.object do
+      json.field("action", request.action)
+      json.field("folder", request.folder)
+    end
+  end
+  write_private(request_path(dir), text)
+end
+
+pub def parse_storage_request(text : String) : StorageRequest?
+  parsed = JSON.parse?(text)
+  return nil if parsed.nil?
+  obj = parsed.as_h?
+  return nil if obj.nil?
+  action = string_field(obj, "action")
+  folder = string_field(obj, "folder")
+  return nil unless ["set", "builtin", "abandon", "rebuild"].includes?(action)
+  return nil if action == "set" && folder.empty?
+  StorageRequest.new(action, folder)
+end
+
+# The request as written, so that the one acted on can be told from a later one.
+pub def storage_request_text(dir : String) : String?
+  path = request_path(dir)
+  return nil unless File.exists?(path)
+  raw = File.read?(path)
+  return nil unless raw.is_a?(String) && parse_storage_request(raw)
+  raw
+end
+
+# Deletes the request if it still reads *sent*. It is taken aside and compared
+# again, so a change the app makes meanwhile is never deleted with it.
+pub def clear_storage_request(dir : String, sent : String) : Nil
+  return nil unless storage_request_text(dir) == sent
+  path = request_path(dir)
+  taken = "#{path}.sent.#{Process.pid}"
+  return nil unless guarded { File.rename(path, taken) }
+  current = File.read?(taken)
+  unless current.is_a?(String) && current == sent
+    unless File.exists?(path)
+      _ = guarded { File.rename(taken, path) }
+      return nil
+    end
+  end
+  _ = guarded { File.delete(taken) }
+  nil
+end
+
+# The folder job data is under: *home*, where it has always been, or the
+# donor's. *dir* holds storage.json. With one that cannot be read, a path that
+# does not exist, so that nothing falls back to the internal disk.
+pub def storage_root(dir : String, home : String) : String
+  config = read_storage_config(dir)
+  return Path[dir, "storage-unreadable"].to_s if config.is_a?(String)
+  config.external? ? config.path : home
+end
+
+pub def vz_data_dir(dir : String, home : String) : String
+  Path[storage_root(dir, home), "vz"].to_s
+end
+
+pub def hyperv_data_dir(dir : String, home : String) : String
+  Path[storage_root(dir, home), "hyperv"].to_s
+end
+
+# Where jobs without a sandbox work. On macOS it never leaves the internal disk:
+# moving it would let every such job read the donor's removable drives.
+pub def host_work_root(dir : String, home : String, os : String) : String
+  Path[os == "macos" ? home : storage_root(dir, home), "host"].to_s
+end
+
+private def real_directory?(path : String) : Bool
+  info = File.info?(path, follow_symlinks: false)
+  !info.nil? && info.directory?
+end
+
+# The first link or junction at *path* or above it, or nil. One directly in "/"
+# is the system's own, such as macOS's /var: only root can make one there. A
+# check by name: what it saw may be changed before the path is used.
+pub def linked_path(path : String) : String?
+  current = path
+  loop do
+    info = File.info?(current, follow_symlinks: false)
+    parent = Path[current].parent.to_s
+    if info && info.symlink?
+      system = false
+      {% unless flag?(:win32) %}
+        system = parent == "/"
+      {% end %}
+      return current unless system
+    end
+    break if parent == current || parent.empty? || parent == "."
+    current = parent
+  end
+  nil
+end
+
+# Whether *path* is *root* or below it, however its separators are written.
+private def within?(path : String, root : String) : Bool
+  inner = path
+  outer = root
+  {% if flag?(:win32) %}
+    inner = path.gsub("\\", "/")
+    outer = root.gsub("\\", "/")
+  {% end %}
+  inner == outer || inner.starts_with?("#{outer}/")
+end
+
+# Why a driver may not make, change or remove anything at *path* now, or nil.
+# storage.json in *dir* is read at each use. A path in a chosen drive's folder
+# needs that folder to still be the one chosen, and no link or junction at or
+# above the path. Paths elsewhere are not held to either.
+pub def drive_path_problem(dir : String, path : String) : String?
+  config = read_storage_config(dir)
+  return config if config.is_a?(String)
+  places = [StoragePlace.new(config.path, config.id)]
+  if previous = config.previous
+    places << previous
+  end
+  places.each do |place|
+    next if place.path.empty? || !within?(path, place.path)
+    if problem = storage_root_problem(place.path, place.id)
+      return problem
+    end
+    if link = linked_path(path)
+      return "#{link} is a link"
+    end
+  end
+  nil
+end
+
+private def marker_id(root : String) : String
+  value = read_json_file(marker_path(root))
+  return "" if value.nil?
+  obj = value.as_h?
+  obj.nil? ? "" : string_field(obj, "id")
+end
+
+private ROOT_DIRECTORIES = {"vz", "vz/base", "vz/run", "vz/incoming", "hyperv", "hyperv/images", "hyperv/vms", "host"}
+
+# Why *root* is not the drive folder that was chosen, or nil. A folder without
+# the matching marker is absent, which covers stray mount folders and reused
+# drive letters.
+pub def storage_root_problem(root : String, id : String) : String?
+  return "the folder is not there" unless File.info?(root, follow_symlinks: false)
+  return "the folder is a link" unless real_directory?(root)
+  if link = linked_path(root)
+    return "#{link} is a link"
+  end
+  return "the folder is not the one that was chosen" unless !id.empty? && marker_id(root) == id
+  ROOT_DIRECTORIES.each do |name|
+    path = "#{root}/#{name}"
+    return "#{name} is a link" if File.info?(path, follow_symlinks: false) && !real_directory?(path)
+  end
+  nil
+end
+
+# Makes the folder, or takes it over, with these permissions from the first
+# moment: SYSTEM, Administrators and the donor, none inherited, the donor its
+# owner. Setting them replaces every entry that was there in one step.
+private WINDOWS_ROOT = [
+  "$ErrorActionPreference='Stop'",
+  "$p=$env:GR_PATH",
+  "if(-not(Test-Path -LiteralPath (Split-Path -Parent $p))){throw 'the folder above is not there'}",
+  "$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+  "$acl=New-Object System.Security.AccessControl.DirectorySecurity",
+  "$acl.SetSecurityDescriptorSddlForm(\"O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$me)\")",
+  "[System.IO.Directory]::CreateDirectory($p,$acl)|Out-Null",
+  "[System.IO.Directory]::SetAccessControl($p,$acl)",
+].join(";")
+
+# Nothing under the folder may keep an owner or a permission of its own.
+private WINDOWS_DESCENDANTS = [
+  "$ErrorActionPreference='Stop'",
+  "$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+  "$sid=[Security.Principal.SecurityIdentifier]",
+  "Get-ChildItem -LiteralPath $env:GR_PATH -Recurse -Force|ForEach-Object{$s=if($_.PSIsContainer){[System.IO.Directory]::GetAccessControl($_.FullName)}else{[System.IO.File]::GetAccessControl($_.FullName)};if($s.GetOwner($sid).Value -ne $me -or @($s.GetAccessRules($true,$false,$sid)).Count -ne 0){throw \"$($_.FullName) keeps its own permissions\"}}",
+].join(";")
+
+# The first link or junction anywhere under the folder.
+private def link_under(path : String) : String?
+  Dir.children(path).each do |name|
+    child = "#{path}/#{name}"
+    info = File.info?(child, follow_symlinks: false)
+    next if info.nil?
+    return child if info.symlink?
+    if info.directory?
+      if found = link_under(child)
+        return found
+      end
+    end
+  end
+  nil
+end
+
+{% if flag?(:win32) %}
+  private def windows_script(script : String, path : String) : Bool
+    result = Process.run("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], env: {"GR_PATH" => path})
+    result.is_a?(ProcessResult) && result.success?
+  end
+{% end %}
+
+# Windows: a drive's own permissions often let every account read and change
+# what is on it. The storage root inherits none of them, and what is already in
+# it is given the donor as owner and only what it inherits from the root.
+pub def restrict_storage_root(path : String) : String?
+  if link = linked_path(path)
+    return "#{link} is a link"
+  end
+  {% if flag?(:win32) %}
+    failed = "cannot keep other accounts out of #{path}"
+    return failed unless windows_script(WINDOWS_ROOT, path)
+    return nil if Dir.children(path).empty?
+    if link = link_under(path)
+      return "#{link} is a link"
+    end
+    icacls = "#{ENV["SystemRoot"]? || "C:\\Windows"}\\System32\\icacls.exe"
+    within = "#{path}\\*"
+    [
+      [within, "/setowner", "*#{User.current.id}", "/T", "/C", "/L", "/Q"],
+      [within, "/reset", "/T", "/C", "/L", "/Q"],
+    ].each do |args|
+      result = Process.run(icacls, args)
+      return failed unless result.is_a?(ProcessResult) && result.success?
+    end
+    return failed unless windows_script(WINDOWS_DESCENDANTS, path)
+  {% end %}
+  nil
+end
+
+# One level only, under a parent that already exists.
+pub def make_storage_dir(path : String) : String?
+  return nil if real_directory?(path)
+  return "#{path} is not a folder" if File.info?(path, follow_symlinks: false)
+  {% if flag?(:win32) %}
+    return "cannot create #{path}" unless Dir.exists?(Path[path].parent.to_s)
+    return "cannot create #{path}" unless guarded { Dir.mkdir(path) }
+  {% else %}
+    result = Process.run("mkdir", [path])
+    unless result.is_a?(ProcessResult) && result.success?
+      return "cannot create #{path}"
+    end
+  {% end %}
+  nil
+end
+
+# The space *path* takes, not its apparent size: VM disks are sparse.
+private def tree_bytes(path : String) : Int64
+  info = File.info?(path, follow_symlinks: false)
+  return 0_i64 if info.nil?
+  {% if flag?(:win32) %}
+    return info.size unless info.directory?
+    total = 0_i64
+    Dir.children(path).each { |name| total = total + tree_bytes("#{path}/#{name}") }
+    total
+  {% else %}
+    result = run_bounded("du", ["-sk", path], STORAGE_TICK_SECONDS)
+    return 0_i64 if result.nil?
+    kib = result.stdout.split('\t')[0].strip.to_i64?
+    kib.nil? ? 0_i64 : kib * 1024_i64
+  {% end %}
+end
+
+# What moves out of the state directory on each system. Elsewhere in it are
+# sockets, locks and records, which stay.
+private def builtin_data(os : String) : Array(String)
+  case os
+  when "macos"   then ["vz/base", "vz/run", "vz/incoming"]
+  when "windows" then ["hyperv/images", "hyperv/vms", "hyperv/installed", "hyperv/download.vhdx", "hyperv/download.kernel", "host"]
+  else                ["host"]
+  end
+end
+
+# The space job data takes where it is now.
+pub def storage_bytes(home : String, os : String, config : StorageConfig) : Int64
+  total = 0_i64
+  if config.external?
+    ["vz", "hyperv", "host"].each { |name| total = total + tree_bytes("#{config.path}/#{name}") }
+  else
+    builtin_data(os).each { |name| total = total + tree_bytes("#{home}/#{name}") }
+  end
+  total
+end
+
+private def remove_entry(path : String) : Nil
+  FileUtils.rm_rf(path) if File.info?(path, follow_symlinks: false)
+end
+
+# Deletes the job data kept at *place*, and nothing else. False when the drive is
+# not there, so the data is still on it.
+private def delete_place(home : String, os : String, place : StoragePlace) : Bool
+  if place.path.empty?
+    builtin_data(os).each do |name|
+      parent = Path["#{home}/#{name}"].parent.to_s
+      remove_entry("#{home}/#{name}") if real_directory?(parent)
+    end
+    return true
+  end
+  return false unless storage_root_problem(place.path, place.id).nil?
+  ["vz", "hyperv", "host"].each { |name| remove_entry("#{place.path}/#{name}") }
+  remove_entry(marker_path(place.path))
+  # Only when empty: anything else in it is the donor's.
+  _ = Dir.delete?(place.path)
+  true
+end
+
+private def claims_path(dir : String) : String
+  Path[dir, "storage.claims.json"].to_s
+end
+
+# The id this computer gave each drive folder it has started to use.
+private def read_claims(dir : String) : Hash(String, String)
+  claims = {} of String => String
+  value = read_json_file(claims_path(dir))
+  obj = value ? value.as_h? : nil
+  return claims if obj.nil?
+  obj.each do |path, id|
+    if chosen = id.as_s?
+      claims[path] = chosen
+    end
+  end
+  claims
+end
+
+# Recorded before the folder is written to, so that a move cut short can be
+# taken up again, and so that no other folder with things in it ever is.
+private def claim(dir : String, place : StoragePlace) : String?
+  return nil if place.path.empty?
+  claims = read_claims(dir)
+  claims[place.path] = place.id
+  text = JSON.build do |json|
+    json.object do
+      claims.each { |path, id| json.field(path, id) }
+    end
+  end
+  wrote = write_private(claims_path(dir), text)
+  wrote.is_a?(IOError) ? "cannot record the folder: #{wrote.message}" : nil
+end
+
+# For the uninstaller, run as the donor once the agent has stopped. What it
+# says, one line each, is for the donor.
+pub def erase_storage(dir : String, os : String) : Array(String) | String
+  config = read_storage_config(dir)
+  return config if config.is_a?(String)
+  places = [] of StoragePlace
+  places << StoragePlace.new(config.path, config.id) if config.external?
+  if previous = config.previous
+    places << previous unless previous.path.empty?
+  end
+  lines = [] of String
+  places.each do |place|
+    # Only drive folders reach this, so *home* is never touched.
+    if delete_place(dir, os, place)
+      lines << "Removed job data from #{place.path}"
+    else
+      lines << "The drive is away, so job data is left in #{place.path}"
+    end
+  end
+  wrote = write_storage_config(dir, StorageConfig.new)
+  return "cannot forget the folder: #{wrote.message}" if wrote.is_a?(IOError)
+  request = request_path(dir)
+  File.delete(request) if File.exists?(request)
+  lines
+end
+
+private def files_match(source : String, copy : String) : Bool
+  if real_directory?(source)
+    return false unless real_directory?(copy)
+    Dir.children(source).each do |name|
+      return false unless files_match("#{source}/#{name}", "#{copy}/#{name}")
+    end
+    return true
+  end
+  result = Process.run("/usr/bin/cmp", [source, copy])
+  result.is_a?(ProcessResult) && result.success?
+end
+
+# macOS: copies one image and compares it byte for byte. Apple's `cp`, by path:
+# another one earlier in PATH writes a sparse disk out in full.
+pub def copy_and_compare(source : String, destination : String) : String?
+  result = Process.run("/bin/cp", ["-Rp", source, destination])
+  unless result.is_a?(ProcessResult) && result.success?
+    said = result.is_a?(ProcessResult) ? result.stderr.strip : "cp did not run"
+    return "copying failed: #{said}"
+  end
+  return "the copy does not match" unless files_match(source, destination)
+  nil
+end
+
+# What the agent's own programs do for a move. Each is replaceable, so a test can
+# stand in for a drive.
+pub struct StorageTools
+  # Facts about a folder, within a deadline in seconds.
+  getter probe : Proc(String, Int32, Volume | ProbeFailure)
+  # Copies a macOS image and checks the copy; what went wrong, or nil.
+  getter copy : Proc(String, String, String?)
+  # Fetches a signed guest into the new root, given the old; nil when done.
+  getter fetch : Proc(String, String, String?)
+  # What is wrong with the new root's images, given the old, or nil.
+  getter verify : Proc(String, String, String?)
+  # Why a move cannot start now, or nil.
+  getter busy : Proc(String?)
+  # Called as each step of a move ends; false stops dead, as a killed agent does.
+  getter checkpoint : Proc(String, Bool)
+
+  def initialize(
+    @probe : Proc(String, Int32, Volume | ProbeFailure),
+    @copy : Proc(String, String, String?) = ->(source : String, destination : String) : String? { copy_and_compare(source, destination) },
+    @fetch : Proc(String, String, String?) = ->(root : String, old : String) : String? { nil.as(String?) },
+    @verify : Proc(String, String, String?) = ->(root : String, old : String) : String? { nil.as(String?) },
+    @busy : Proc(String?) = -> : String? { nil.as(String?) },
+    @checkpoint : Proc(String, Bool) = ->(step : String) : Bool { true },
+  )
+  end
+end
+
+# The drivers whose data is kept in the chosen folder.
+pub def storage_drivers(os : String) : Array(String)
+  case os
+  when "macos"   then ["vz"]
+  when "windows" then ["hyperv", "host"]
+  else                ["firecracker", "host"]
+  end
+end
+
+# The VMs that need it. Jobs of these kinds are not offered without a sandbox
+# while the VM cannot be, or a stranger's job would run outside it.
+pub def storage_vm_targets(os : String, arch : String) : Array(String)
+  case os
+  when "macos"   then ["macos-arm64"]
+  when "windows" then ["linux-x64"]
+  else                ["linux-#{arch}"]
+  end
+end
+
+private def os_title(os : String) : String
+  case os
+  when "macos"   then "macOS"
+  when "windows" then "Windows"
+  else                "Linux"
+  end
+end
+
+private def folder_of(root : String) : String
+  Path[root].parent.to_s
+end
+
+# True when *path* or a folder above it is *within*.
+private def inside?(path : String, within : String) : Bool
+  current = path
+  loop do
+    return true if current == within || (File.exists?(current) && File.exists?(within) && File.same?(current, within))
+    parent = Path[current].parent.to_s
+    return false if parent == current || parent.empty?
+    current = parent
+  end
+  false
+end
+
+# Where job data is, what that allows, and the moving of it. Held by the running
+# agent, which calls `start` once and then `tick` before every check-in.
+pub class Storage
+  getter dir : String
+  # Where job data is when no drive was chosen.
+  getter home : String
+  getter os : String
+  getter drivers : Array(String)
+  getter vm_targets : Array(String)
+  getter config : StorageConfig
+
+  @tools : StorageTools
+  @kind : StorageKind
+  @detail : String
+  @notice : String
+  # The folder and reason of the last request that was turned down.
+  @refused_folder : String
+  @refusal : String
+  # A move under way, and whether it has passed its checks and holds new jobs.
+  @moving : Bool
+  @holding : Bool
+  @moving_detail : String
+  @restart : Bool
+  # The checkpoint said to die here.
+  @dead : Bool
+  # storage.json could not be read; nothing changes until the agent restarts.
+  @unreadable : Bool
+  @idle : Bool
+  @bytes : Int64
+  @sized_at : Int64
+  @stop : Channel(Bool)
+
+  def initialize(@dir : String, @os : String, @drivers : Array(String), @vm_targets : Array(String), @tools : StorageTools, home : String? = nil)
+    @home = home || @dir
+    @config = StorageConfig.new
+    @kind = StorageKind::Builtin
+    @detail = ""
+    @notice = ""
+    @refused_folder = ""
+    @refusal = ""
+    @moving = false
+    @holding = false
+    @moving_detail = ""
+    @restart = false
+    @dead = false
+    @unreadable = false
+    @idle = true
+    @bytes = 0_i64
+    @sized_at = 0_i64
+    @stop = Channel(Bool).new(1)
+  end
+
+  def kind : StorageKind
+    @moving ? StorageKind::Moving : @kind
+  end
+
+  def detail : String
+    return @moving_detail if @moving
+    return @detail if lost?
+    @refusal.empty? ? @notice : @refusal
+  end
+
+  # The chosen drive cannot be used.
+  def lost? : Bool
+    @kind == StorageKind::Waiting || @kind == StorageKind::Refused
+  end
+
+  def place : String
+    @config.external? ? drive_name(@os, folder_of(@config.path)) : ""
+  end
+
+  # Drivers that must not be asked anything: their data cannot be used now.
+  def held_drivers : Array(String)
+    lost? || @holding || @restart ? @drivers : [] of String
+  end
+
+  # Kinds of job that must not run without a sandbox now.
+  def withheld_targets : Array(String)
+    lost? || @holding || @restart ? @vm_targets : [] of String
+  end
+
+  # *offers* without the jobs that would fall back to running outside a sandbox.
+  # macOS keeps those on this computer's own disk, so with the images on a
+  # chosen drive nothing but the VM offer itself says the VM can still run.
+  def without_bare_fallback(offers : Array(Offer)) : Array(Offer)
+    return offers unless @os == "macos" && (@config.external? || @unreadable)
+    sandboxed = offers.select { |offer| offer.isolation == ISOLATION_VM }.map { |offer| "#{offer.os}-#{offer.arch}" }
+    offers.reject do |offer|
+      target = "#{offer.os}-#{offer.arch}"
+      offer.isolation == ISOLATION_HOST && @vm_targets.includes?(target) && !sandboxed.includes?(target)
+    end
+  end
+
+  # Looks at the drive again, as a job without a sandbox is about to start. One
+  # already lost is left to `tick`, which restarts the agent when it returns.
+  def recheck : Nil
+    look unless @unreadable || @moving || lost?
+  end
+
+  # Whether no new job of any kind should start.
+  def holding_jobs? : Bool
+    @holding || @restart
+  end
+
+  def moving? : Bool
+    @moving
+  end
+
+  # The service manager should start the agent again, once no job runs.
+  def restart_due?(idle : Bool) : Bool
+    @restart && idle && !@moving
+  end
+
+  def lease_detail : String
+    "the drive \"#{place}\" was disconnected"
+  end
+
+  def rebuild_macos? : Bool
+    @config.rebuild_macos
+  end
+
+  # The macOS image the lost drive held has been built again.
+  def rebuilt_macos : Nil
+    return unless @config.rebuild_macos
+    _ = save(StorageConfig.new(@config.path, @config.id, @config.previous, false, true))
+  end
+
+  def shutdown : Nil
+    if !@stop.closed? && @stop.send_ready?
+      _ = @stop.send(true)
+    end
+  end
+
+  def status : StorageStatus
+    moving = @moving
+    refused = !moving && !lost? && !@refusal.empty?
+    state = case kind
+            in StorageKind::Builtin then refused ? "refused" : "builtin"
+            in StorageKind::Ready   then refused ? "refused" : "ready"
+            in StorageKind::Waiting then "waiting"
+            in StorageKind::Refused then "refused"
+            in StorageKind::Moving  then "moving"
+            end
+    named = place
+    path = @config.path
+    if refused && !@refused_folder.empty?
+      named = drive_name(@os, @refused_folder)
+      path = @refused_folder
+    end
+    waiting = [] of String
+    if lost?
+      waiting << os_title(@os) if @drivers.includes?("host")
+      @vm_targets.each do |target|
+        title = os_title(target.split('-')[0])
+        waiting << title unless waiting.includes?(title)
+      end
+    end
+    StorageStatus.new(state, named, path, detail, @bytes, waiting)
+  end
+
+  # Once, before anything is reaped or offered: reads where the data is and
+  # looks at the drive.
+  def start : Nil
+    read = read_storage_config(@dir)
+    if read.is_a?(String)
+      @unreadable = true
+      @kind = StorageKind::Refused
+      @detail = read
+      return
+    end
+    @config = read
+    look
+    measure
+  end
+
+  # Takes up a request and looks at the drive again. *group* carries a move,
+  # which outlives many check-ins.
+  def tick(group : IyiGroup, idle : Bool, bare_metal : Bool) : Nil
+    @idle = idle
+    return if @dead || @moving
+    was_lost = lost?
+    unless @unreadable
+      look
+      # A drive that came back is used by a fresh agent, which reaps first.
+      @restart = true if was_lost && !lost?
+    end
+    measure if was_lost != lost? || Time.utc.to_unix - @sized_at >= SIZE_SECONDS
+    return if @restart
+    # A request withdrawn while it waited holds nothing.
+    @holding = false
+    sent = storage_request_text(@dir)
+    return if sent.nil?
+    request = parse_storage_request(sent)
+    return if request.nil?
+    @refusal = ""
+    @refused_folder = ""
+    return abandon(sent, idle) if request.action == "abandon"
+    if @unreadable
+      return refuse(sent, "", "storage.json cannot be read. To use this computer's disk: good-runner storage abandon --yes")
+    end
+    return rebuild(sent) if request.action == "rebuild"
+    @moving = true
+    @moving_detail = "Checking the folder."
+    group.spawn(unit: :same) do
+      run_move(request, sent, bare_metal)
+      0
+    end
+  end
+
+  # A move in a child group, so stopping the agent ends the copy with it.
+  private def run_move(request : StorageRequest, sent : String, bare_metal : Bool) : Nil
+    done = Channel(Bool).new(1)
+    group do |g|
+      g.spawn(unit: :same) do
+        # A drive pulled out mid-move panics a file operation; the move fails,
+        # not the agent. Not `guarded`: the app calls that from a second thread,
+        # and the compiler takes any block given to it to run there too.
+        ended = group do |inner|
+          task = inner.spawn(unit: :same) do
+            move(request, sent, bare_metal)
+            true
+          end
+          task.value.is_a?(Bool)
+        end
+        unless ended
+          refuse(sent, request.folder, "The move failed. Check that the drive is connected and choose again.")
+        end
+        done.send(true)
+        0
+      end
+      select
+      when done.receive
+        nil
+      when @stop.receive
+        g.cancel_children
+      end
+    end
+    @moving = false
+  end
+
+  private def reached(step : String) : Bool
+    return true if @tools.checkpoint.call(step)
+    @dead = true
+    false
+  end
+
+  private def refuse(sent : String, folder : String, message : String) : Nil
+    @refusal = message
+    @refused_folder = folder
+    @holding = false
+    clear_storage_request(@dir, sent)
+  end
+
+  private def probe_sentence(folder : String, failure : ProbeFailure) : String
+    name = drive_name(@os, folder)
+    case failure.kind
+    in ProbeKind::Missing then "“#{name}” is not there. Connect the drive and choose again."
+    in ProbeKind::Denied
+      return "macOS did not let Good Runner use “#{name}”. Allow it in System Settings, Privacy & Security, Files & Folders." if @os == "macos"
+      "Good Runner is not allowed to use “#{name}”."
+    in ProbeKind::Silent then "“#{name}” did not answer."
+    in ProbeKind::Failed then "“#{name}” could not be checked: #{failure.message}"
+    end
+  end
+
+  private def root_of(place : StoragePlace) : String
+    place.path.empty? ? @home : place.path
+  end
+
+  # Why the drive folders among *places* cannot be used, or nil.
+  private def places_problem(places : Array(StoragePlace)) : String?
+    places.each do |place|
+      next if place.path.empty?
+      if problem = storage_root_problem(place.path, place.id)
+        return "“#{drive_name(@os, folder_of(place.path))}” cannot be used: #{problem}."
+      end
+    end
+    nil
+  end
+
+  # The id *target* is to be kept under: a new one for a folder that is absent or
+  # empty, or the one this computer gave it before. nil for any other folder.
+  private def target_id(target : String) : String?
+    if File.info?(target, follow_symlinks: false)
+      return nil unless real_directory?(target)
+      id = marker_id(target)
+      unless id.empty?
+        current = @config
+        previous = current.previous
+        return id if read_claims(@dir)[target]? == id
+        return id if previous && previous.path == target && previous.id == id
+      end
+      return nil unless Dir.children(target).empty?
+    end
+    Random::Secure.hex(16)
+  end
+
+  # Holds new jobs and waits for those running. False when the move must stop.
+  private def hold_until_idle : Bool
+    @holding = true
+    @moving_detail = "Waiting for jobs to finish."
+    until @idle
+      return false if sleep(100).is_a?(Cancelled)
+    end
+    reached("idle")
+  end
+
+  # The checks, the copy and the new storage.json. Until that file is written
+  # the source is the one in use, and nothing in it is changed. A copy that did
+  # not check out never replaces the one before it.
+  private def move(request : StorageRequest, sent : String, bare_metal : Bool) : Nil
+    current = @config
+    builtin = request.action == "builtin"
+    folder = builtin ? "" : request.folder
+    target = builtin ? "" : Path[folder, STORAGE_FOLDER].to_s
+    if target == current.path
+      clear_storage_request(@dir, sent)
+      return
+    end
+    if lost?
+      return refuse(sent, folder, "Connect “#{place}” first, or give it up with: good-runner storage abandon --yes")
+    end
+    if reason = @tools.busy.call
+      return refuse(sent, folder, reason)
+    end
+    here = StoragePlace.new(current.path, current.id)
+    previous = current.previous
+    # The copy before the last move is kept until the new one checks out.
+    if previous && previous.path != current.path
+      wrong = @tools.verify.call(root_of(here), root_of(previous))
+      if target == previous.path
+        return if go_back(sent, folder, previous, wrong)
+      elsif wrong
+        return refuse(sent, folder, "The last move did not check out (#{wrong}). Move the job data back first.")
+      end
+    end
+    old_root = current.external? ? current.path : @home
+    data = storage_bytes(@home, @os, current)
+    needed = data + STORAGE_GROWTH_BYTES + STORAGE_RESERVE_BYTES
+    looked_at = builtin ? @home : folder
+    # Before the drive is asked about: a junction would have it answer for
+    # another volume than the one the path reads as.
+    unless builtin
+      if link = linked_path(folder)
+        return refuse(sent, folder, "Choose a folder that is not reached through a link. “#{link}” is one.")
+      end
+    end
+    volume = @tools.probe.call(looked_at, STORAGE_SET_SECONDS)
+    if volume.is_a?(ProbeFailure)
+      return refuse(sent, folder, probe_sentence(looked_at, volume))
+    end
+    taken = "“#{target}” already holds other files."
+    if builtin
+      if volume.free < needed
+        return refuse(sent, folder, "This computer's disk has #{gigabytes(volume.free)} GB free. Job data needs #{gigabytes(needed)} GB.")
+      end
+    else
+      info = File.info?(folder, follow_symlinks: false)
+      return refuse(sent, folder, "Choose a folder, not a file or a link.") unless Path[folder].absolute? && info && info.directory?
+      if refusal = volume_refusal(@os, folder, volume, needed, bare_metal)
+        return refuse(sent, folder, refusal)
+      end
+      if inside?(target, @dir) || inside?(target, @home) || (current.external? && inside?(target, current.path))
+        return refuse(sent, folder, "Choose a folder outside Good Runner's own.")
+      end
+      return refuse(sent, folder, taken) if target_id(target).nil?
+    end
+    return unless reached("checked")
+    return unless hold_until_idle
+
+    # The wait may have been long: what was checked is checked again.
+    if problem = places_problem([here])
+      return refuse(sent, folder, problem)
+    end
+    @moving_detail = builtin ? "Moving job data back." : "Moving job data to “#{drive_name(@os, folder)}”."
+    new_root = builtin ? @home : target
+    id = ""
+    unless builtin
+      if link = linked_path(target)
+        return refuse(sent, folder, "“#{link}” is a link.")
+      end
+      chosen = target_id(target)
+      return refuse(sent, folder, taken) if chosen.nil?
+      id = chosen
+      if failed = claim(@dir, StoragePlace.new(target, id))
+        return refuse(sent, folder, failed)
+      end
+      if failed = make_root(target)
+        return refuse(sent, folder, failed)
+      end
+      marker = JSON.build do |json|
+        json.object { json.field("id", id) }
+      end
+      if link = linked_path(marker_path(target))
+        return refuse(sent, folder, "“#{link}” is a link.")
+      end
+      wrote = File.write?(marker_path(target), marker)
+      return refuse(sent, folder, "cannot write to the folder: #{wrote.message}") if wrote.is_a?(IOError)
+      ["vz", "hyperv", "host"].each do |name|
+        if failed = make_storage_dir("#{target}/#{name}")
+          return refuse(sent, folder, failed)
+        end
+      end
+    end
+    return unless reached("created")
+
+    there = StoragePlace.new(target, id)
+    macos_base = current.macos_base
+    if @os == "macos"
+      copied = copy_bases(old_root, new_root, [here, there])
+      return if @dead
+      if copied.is_a?(String)
+        return refuse(sent, folder, copied)
+      end
+      macos_base = true if copied
+    else
+      if problem = places_problem([here, there])
+        return refuse(sent, folder, problem)
+      end
+      if failed = @tools.fetch.call(new_root, old_root)
+        return refuse(sent, folder, failed)
+      end
+    end
+    return unless reached("copied")
+
+    # A copy already checked, but not yet deleted, is forgotten here and left.
+    if previous
+      if failed = claim(@dir, previous)
+        return refuse(sent, folder, failed)
+      end
+    end
+    next_config = StorageConfig.new(target, id, here, current.rebuild_macos, macos_base)
+    if failed = save(next_config)
+      return refuse(sent, folder, failed)
+    end
+    return unless reached("written")
+    clear_storage_request(@dir, sent)
+    @restart = true
+  end
+
+  # A move back to where the data was before a move that is not finished. The
+  # copy kept there is used again as it stands: nothing is written over it.
+  # False when it does not check out and the one in use does, so the ordinary
+  # copy may replace it.
+  private def go_back(sent : String, folder : String, previous : StoragePlace, wrong_here : String?) : Bool
+    current = @config
+    if problem = places_problem([previous])
+      refuse(sent, folder, problem)
+      return true
+    end
+    return true unless reached("checked")
+    return true unless hold_until_idle
+    here = StoragePlace.new(current.path, current.id)
+    @moving_detail = "Checking the earlier copy."
+    wrong = @tools.verify.call(root_of(previous), root_of(here))
+    if wrong
+      return false unless wrong_here
+      refuse(sent, folder, "Neither copy of the job data checks out: #{wrong}. Both are kept.")
+      return true
+    end
+    if failed = save(StorageConfig.new(previous.path, previous.id, here, current.rebuild_macos, current.macos_base))
+      refuse(sent, folder, failed)
+      return true
+    end
+    return true unless reached("written")
+    clear_storage_request(@dir, sent)
+    @restart = true
+    true
+  end
+
+  private def make_root(path : String) : String?
+    {% if flag?(:win32) %}
+      restrict_storage_root(path)
+    {% else %}
+      make_storage_dir(path) || restrict_storage_root(path)
+    {% end %}
+  end
+
+  # Each complete image goes to `incoming`, is compared there, and only then
+  # takes its place. True when there was one. The drive folders are checked
+  # again before anything in them is written or removed.
+  private def copy_bases(old_root : String, new_root : String, places : Array(StoragePlace)) : Bool | String
+    bases = "#{old_root}/vz/base"
+    incoming = "#{new_root}/vz/incoming"
+    if problem = places_problem(places)
+      return problem
+    end
+    remove_entry(incoming) if real_directory?("#{new_root}/vz")
+    return false unless real_directory?(bases)
+    names = Dir.children(bases).select { |name| real_directory?("#{bases}/#{name}") && File.exists?("#{bases}/#{name}/base.json") }
+    return false if names.empty?
+    ["#{new_root}/vz", "#{new_root}/vz/base", incoming].each do |path|
+      if failed = make_storage_dir(path)
+        return failed
+      end
+    end
+    names.each do |name|
+      if problem = places_problem(places)
+        return problem
+      end
+      if failed = @tools.copy.call("#{bases}/#{name}", "#{incoming}/#{name}")
+        remove_entry(incoming) unless places_problem(places)
+        return failed
+      end
+      return "stopped" unless reached("copying")
+      if problem = places_problem(places)
+        return problem
+      end
+      placed = "#{new_root}/vz/base/#{name}"
+      # A leftover of an earlier try; the source in use is elsewhere.
+      remove_entry(placed)
+      return "the copy could not be put in place" unless guarded { File.rename("#{incoming}/#{name}", placed) }
+    end
+    if problem = places_problem(places)
+      return problem
+    end
+    remove_entry(incoming)
+    true
+  end
+
+  private def save(config : StorageConfig) : String?
+    wrote = write_storage_config(@dir, config)
+    return "cannot record the folder: #{wrote.message}" if wrote.is_a?(IOError)
+    @config = config
+    nil
+  end
+
+  private def abandon(sent : String, idle : Bool) : Nil
+    unless @config.external? || @unreadable
+      clear_storage_request(@dir, sent)
+      return
+    end
+    # The same hold as a move: nothing new starts, and it happens when idle.
+    @holding = true
+    return unless idle
+    rebuild = @os == "macos" && @config.macos_base
+    # So that the drive, if it turns up, can be chosen again.
+    if failed = claim(@dir, StoragePlace.new(@config.path, @config.id))
+      return refuse(sent, "", failed)
+    end
+    if failed = save(StorageConfig.new("", "", nil, rebuild, false))
+      return refuse(sent, "", failed)
+    end
+    clear_storage_request(@dir, sent)
+    @restart = true
+  end
+
+  private def rebuild(sent : String) : Nil
+    if failed = save(StorageConfig.new(@config.path, @config.id, @config.previous, true, @config.macos_base))
+      return refuse(sent, "", failed)
+    end
+    clear_storage_request(@dir, sent)
+    @restart = true
+  end
+
+  # Whether the chosen drive is there now.
+  private def look : Nil
+    @notice = ""
+    unless @config.external?
+      @kind = StorageKind::Builtin
+      @detail = ""
+      return
+    end
+    name = place
+    targets = [] of String
+    @vm_targets.each { |target| targets << os_title(target.split('-')[0]) }
+    waiting = "#{targets.uniq.join(" and ")} jobs are waiting for “#{name}”."
+    volume = @tools.probe.call(@config.path, STORAGE_TICK_SECONDS)
+    if volume.is_a?(ProbeFailure)
+      if volume.kind == ProbeKind::Denied
+        @kind = StorageKind::Refused
+        @detail = probe_sentence(folder_of(@config.path), volume)
+      else
+        @kind = StorageKind::Waiting
+        @detail = volume.kind == ProbeKind::Silent ? "#{waiting} It is not answering." : "#{waiting} Connect it."
+      end
+      return
+    end
+    if storage_root_problem(@config.path, @config.id)
+      @kind = StorageKind::Waiting
+      @detail = "#{waiting} Connect it."
+      return
+    end
+    if volume.read_only
+      @kind = StorageKind::Refused
+      @detail = "“#{name}” is read-only."
+      return
+    end
+    @kind = StorageKind::Ready
+    @detail = ""
+    @notice = volume_notice(@os, folder_of(@config.path), volume)
+  end
+
+  # After a move's restart, once orphans are reaped: deletes the old copy, only
+  # when the new one verifies.
+  def finish_move : Nil
+    previous = @config.previous
+    return if previous.nil? || lost?
+    done = StorageConfig.new(@config.path, @config.id, nil, @config.rebuild_macos, @config.macos_base)
+    if previous.path == @config.path
+      _ = save(done)
+      return
+    end
+    new_root = @config.external? ? @config.path : @home
+    old_root = previous.path.empty? ? @home : previous.path
+    if wrong = @tools.verify.call(new_root, old_root)
+      @notice = "The moved data did not check out, so the old copy is kept: #{wrong}"
+      return
+    end
+    return unless reached("verified")
+    return unless delete_place(@home, @os, previous)
+    return unless reached("deleted")
+    _ = save(done)
+    measure
+  end
+
+  private def measure : Nil
+    @sized_at = Time.utc.to_unix
+    @bytes = lost? ? @bytes : storage_bytes(@home, @os, @config)
+  end
+end

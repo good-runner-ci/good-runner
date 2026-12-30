@@ -3,6 +3,7 @@ module agent/policy
 
 import std/file::{File}
 import std/path::{Path}
+import agent/hours::{write_private}
 import wire/sync::{ZoneHours}
 
 pub def valid_policy(raw : String) : Bool
@@ -109,10 +110,7 @@ end
 pub def retire_old_policy(dir : String) : Nil
   policy = Path[dir, "policy"].to_s
   if old_hours(policy)
-    tmp = "#{policy}.tmp"
-    return nil if File.write?(tmp, "run\n").is_a?(Error)
-    File.chmod(tmp, 0o600)
-    File.rename(tmp, policy)
+    return nil if write_private(policy, "run\n").is_a?(Error)
   end
   remembered = Path[dir, "policy.resume"].to_s
   File.delete(remembered) if File.exists?(remembered)

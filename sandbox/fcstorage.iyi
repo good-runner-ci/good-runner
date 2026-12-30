@@ -1,0 +1,445 @@
+# The drive the root helper keeps microVM disks on. An administrator names it with
+# `good-runner firecracker-storage`; the helper's socket never carries a path.
+#
+# The path given only picks a filesystem, which is recorded by UUID. Root writes
+# nowhere on it but <mount root>/good-runner-vm, and only through a bind mount of
+# that folder that it has checked: whoever owns the mount root can swap the
+# folder, and the check comes after the mount, so a swap cannot get past it. The
+# bind goes over the jail folder, so every path the jailer sees stays the same.
+module sandbox/fcstorage
+
+import agent/lock::{AgentLockError, acquire_agent_lock}
+import std/dir::{Dir}
+import std/file::{File, FileIO, IOError}
+import std/process::{Process, ProcessResult}
+import std/random::{Random}
+import std/text
+import sandbox/firecracker::{has_instance_id}
+
+pub FC_STORAGE_CONFIG = "/etc/good-runner/storage"
+pub FC_STORAGE_JAIL   = "/var/lib/good-runner/jail"
+# The only folder root writes to on the drive.
+pub FC_VM_FOLDER = "good-runner-vm"
+# The command line mounts the folder here to write to it or remove it.
+private STAGING = "/run/good-runner-storage"
+# And the drive's own root here, to make or remove the folder in it.
+private PINNED = "/run/good-runner-storage-root"
+private MARKER = "storage-id"
+
+# What FC_STORAGE_CONFIG records: the filesystem, the directory of it its mount
+# shows ("/" but for a subvolume), and what the folder's marker must say.
+pub struct FcStorageRecord
+  getter uuid : String
+  getter id : String
+  getter fsroot : String
+
+  def initialize(@uuid : String, @id : String, @fsroot : String)
+  end
+
+  def to_line : String
+    "#{@uuid} #{@id} #{@fsroot}\n"
+  end
+end
+
+pub def parse_storage_record(text : String) : FcStorageRecord?
+  line = text.strip
+  words = line.split(' ')
+  return nil if words.size < 3
+  uuid = words[0]
+  id = words[1]
+  start = uuid.bytesize + id.bytesize + 2
+  fsroot = line[start, line.bytesize - start]
+  return nil if uuid.empty? || id.bytesize != 32 || !fsroot.starts_with?("/") || fsroot.includes?("\n")
+  FcStorageRecord.new(uuid, id, fsroot)
+end
+
+# One line of /proc/self/mountinfo.
+pub struct FcMount
+  getter device : String
+  getter root : String
+  getter point : String
+  getter options : String
+  getter fstype : String
+  getter source : String
+
+  def initialize(@device : String, @root : String, @point : String, @options : String, @fstype : String, @source : String)
+  end
+end
+
+# mountinfo writes a space, tab, newline or backslash as its octal code.
+private def unescape(text : String) : String
+  text.gsub("\\040", " ").gsub("\\011", "\t").gsub("\\012", "\n").gsub("\\134", "\\")
+end
+
+pub def parse_mounts(text : String) : Array(FcMount)
+  mounts = [] of FcMount
+  text.each_line do |line|
+    fields = line.split(' ')
+    # The optional fields between the options and the type end with "-".
+    dash = 6
+    while dash < fields.size && fields[dash] != "-"
+      dash = dash + 1
+    end
+    next if dash + 2 >= fields.size
+    mounts << FcMount.new(fields[2], unescape(fields[3]), unescape(fields[4]), fields[5], fields[dash + 1], unescape(fields[dash + 2]))
+  end
+  mounts
+end
+
+private def read_mounts : Array(FcMount)
+  text = File.read?("/proc/self/mountinfo")
+  text.is_a?(String) ? parse_mounts(text) : [] of FcMount
+end
+
+# The mount seen at *point*: the last one made there covers the others.
+pub def mount_at(mounts : Array(FcMount), point : String) : FcMount?
+  found = nil.as(FcMount?)
+  mounts.each { |mount| found = mount if mount.point == point }
+  found
+end
+
+# The mount *path* is on.
+pub def mount_holding(mounts : Array(FcMount), path : String) : FcMount?
+  found = nil.as(FcMount?)
+  mounts.each do |mount|
+    under = mount.point == "/" || path == mount.point || path.starts_with?("#{mount.point}/")
+    best = found
+    found = mount if under && (best.nil? || mount.point.bytesize >= best.point.bytesize)
+  end
+  found
+end
+
+private def below(directory : String, name : String) : String
+  directory == "/" ? "/#{name}" : "#{directory}/#{name}"
+end
+
+# A bind this module made, as against something an administrator mounted there.
+pub def vm_mount?(mount : FcMount) : Bool
+  mount.root.ends_with?("/#{FC_VM_FOLDER}")
+end
+
+# *bound* shows the folder of *drive* itself, not where a link led or another disk.
+pub def bound_to?(bound : FcMount, drive : FcMount) : Bool
+  bound.device == drive.device && bound.root == below(drive.root, FC_VM_FOLDER)
+end
+
+private def output(program : String, args : Array(String)) : String?
+  result = Process.run(program, args)
+  return nil unless result.is_a?(ProcessResult) && result.success?
+  result.stdout.strip
+end
+
+private def run?(program : String, args : Array(String)) : Bool
+  !output(program, args).nil?
+end
+
+private def canonical(path : String) : String
+  output("readlink", ["-f", "--", path]) || path
+end
+
+# Read from the disk itself, so it needs neither udev nor blkid's cache.
+private def filesystem_uuid(device : String) : String
+  output("blkid", ["-c", "/dev/null", "-p", "-s", "UUID", "-o", "value", device]) || ""
+end
+
+private def usable_type?(fstype : String) : Bool
+  fstype == "ext4" || fstype == "xfs" || fstype == "btrfs"
+end
+
+# Where the recorded filesystem is mounted now, or nil when its disk is away.
+private def drive_mount(mounts : Array(FcMount), record : FcStorageRecord) : FcMount?
+  mounts.each do |mount|
+    next unless usable_type?(mount.fstype) && mount.root == record.fsroot && mount.source.starts_with?("/dev/")
+    return mount if filesystem_uuid(mount.source) == record.uuid
+  end
+  nil
+end
+
+private def unmount(point : String, lazy : Bool = false) : Bool
+  return true if run?("umount", ["--", point])
+  lazy && run?("umount", ["-l", "--", point])
+end
+
+# The helper holds this while a VM is in the jail or going into it, so the
+# command line never unmounts under one.
+private def jail_lock(jail : String) : FileIO | AgentLockError
+  _ = run?("mkdir", ["-p", "--", File.dirname(jail)])
+  acquire_agent_lock("#{jail}.lock")
+end
+
+# What `stat` says of *path* itself, never of where a link leads: {owner, mode, kind}.
+private def inspect_path(path : String) : {String, String, String}?
+  said = output("stat", ["-c", "%u %a %F", "--", path])
+  return nil if said.nil?
+  words = said.split(' ')
+  return nil if words.size < 3
+  start = words[0].bytesize + words[1].bytesize + 2
+  {words[0], words[1], said[start, said.bytesize - start]}
+end
+
+private def root_file?(path : String) : Bool
+  found = inspect_path(path)
+  !found.nil? && found[0] == "0" && found[2].starts_with?("regular")
+end
+
+# Why the folder mounted at *point* may not be written to. *id* is what its marker
+# must say; without one, an empty folder or one holding any root marker is taken.
+private def refusal(point : String, drive : FcMount, id : String?) : String?
+  bound = mount_at(read_mounts, canonical(point))
+  return "is not a folder on that drive" if bound.nil? || !bound_to?(bound, drive)
+  found = inspect_path(point)
+  return "cannot be inspected" if found.nil?
+  return "is not a folder" unless found[2] == "directory"
+  return "is not owned by root" unless found[0] == "0"
+  # A set-group-ID bit inherited from the drive's root gives nobody anything.
+  return "is open to other accounts" unless found[1] == "700" || found[1] == "2700"
+  marker = "#{point}/#{MARKER}"
+  if id
+    said = root_file?(marker) ? File.read?(marker) : nil
+    return "does not carry this drive's marker" unless said.is_a?(String) && said.strip == id
+  elsif !root_file?(marker) && !Dir.children(point).empty?
+    return "holds files Good Runner did not put there"
+  end
+  nil
+end
+
+# Mounts *folder* over *point* and keeps it there only if it passes. Nil when it
+# does; else why not, with nothing left mounted and nothing written.
+private def bind_folder(folder : String, point : String, drive : FcMount, id : String?) : String?
+  return "cannot be mounted" unless run?("mount", ["--bind", "--", folder, point])
+  why = refusal(point, drive, id)
+  # The jailer makes /dev/kvm inside the jail and runs Firecracker from it.
+  why ||= "cannot be mounted for programs and devices" unless run?("mount", ["-o", "remount,bind,dev,exec", point])
+  _ = unmount(point, true) if why
+  why
+end
+
+# Removes what is in *directory*, and nothing on another filesystem below it.
+private def empty_folder(directory : String, keep_marker : Bool) : Bool
+  kept = keep_marker ? ["!", "-name", MARKER] : [] of String
+  run?("find", [directory, "-mindepth", "1", "-maxdepth", "1"] + kept + ["-exec", "rm", "-rf", "--one-file-system", "--", "{}", "+"])
+end
+
+# Whether a VM recorded in *jail* is still running.
+private def vm_running?(jail : String) : Bool
+  records = "#{jail}/.good-runner"
+  return false unless Dir.exists?(records)
+  ids = Dir.children(records)
+  return false if ids.empty?
+  Dir.children("/proc").each do |entry|
+    next if entry.to_i?.nil?
+    cmdline = File.read?("/proc/#{entry}/cmdline")
+    next unless cmdline.is_a?(String)
+    ids.each { |id| return true if has_instance_id(cmdline, id) }
+  end
+  false
+end
+
+private def read_record(config : String) : FcStorageRecord?
+  text = File.read?(config)
+  text.is_a?(String) ? parse_storage_record(text) : nil
+end
+
+# The helper's side. It binds before the first VM and unbinds after the last, so
+# an idle drive ejects. The caller makes sure only one of these runs at a time.
+pub class FcStorage
+  @held : FileIO? = nil
+
+  def initialize(@jail : String, @config : String = FC_STORAGE_CONFIG)
+  end
+
+  # Puts the jail where the administrator said, before a VM goes into it. *idle*
+  # says no VM is in it. Answers why no VM may start: the folder underneath is
+  # never used in place of a drive that was chosen.
+  def prepare(idle : Bool) : String?
+    return place_jail(idle) unless @held.nil?
+    lock = jail_lock(@jail)
+    return "the drive is being changed; try again" if lock.is_a?(AgentLockError)
+    refused = place_jail(idle)
+    if refused
+      lock.close
+    else
+      @held = lock
+    end
+    refused
+  end
+
+  private def place_jail(idle : Bool) : String?
+    point = canonical(@jail)
+    mounts = read_mounts
+    top = mount_at(mounts, point)
+    bound = top && vm_mount?(top) ? top : nil
+    unless File.exists?(@config)
+      return nil unless bound
+      return "the drive is let go when the running jobs finish" unless idle
+      return unmount(point, true) ? nil : "cannot let go of the drive"
+    end
+    record = read_record(@config)
+    return "#{@config} cannot be read" if record.nil?
+    drive = drive_mount(mounts, record)
+    return nil if bound && drive && bound_to?(bound, drive)
+    return "the drive changes when the running jobs finish" unless idle
+    return "cannot let go of the old drive" if bound && !unmount(point, true)
+    return "the drive that keeps microVM disks is not connected" if drive.nil?
+    return "cannot create #{@jail}" unless run?("mkdir", ["-p", "--", @jail])
+    # What an unclean stop left underneath would be hidden by the mount, and
+    # keep its space on this disk.
+    _ = run?("rm", ["-rf", "--one-file-system", "--", "#{@jail}/firecracker", "#{@jail}/.good-runner"])
+    folder = below(drive.point, FC_VM_FOLDER)
+    why = bind_folder(folder, point, drive, record.id)
+    return "#{folder} #{why}" if why
+    return nil if empty_folder(point, true)
+    _ = unmount(point, true)
+    "cannot clear #{folder}"
+  end
+
+  # Unbinds, once no VM is in the jail or going into it.
+  def release : Nil
+    point = canonical(@jail)
+    top = mount_at(read_mounts, point)
+    if top && vm_mount?(top)
+      STDERR.puts("good-runner helper: cannot let go of #{@jail}; it stays mounted") unless unmount(point, lost?)
+    end
+    if lock = @held
+      lock.close
+      @held = nil
+    end
+  end
+
+  # The jail is still mounted from a disk that has gone.
+  def lost? : Bool
+    mounts = read_mounts
+    top = mount_at(mounts, canonical(@jail))
+    return false unless top && vm_mount?(top)
+    record = read_record(@config)
+    !record.nil? && drive_mount(mounts, record).nil?
+  end
+end
+
+# Binds the folder at STAGING, checked, for the command line to work in.
+private def stage(folder : String, drive : FcMount, id : String?) : String?
+  return "cannot create #{STAGING}" unless run?("mkdir", ["-p", "-m", "700", "--", STAGING])
+  bind_folder(folder, STAGING, drive, id)
+end
+
+private def unstage : Nil
+  _ = unmount(STAGING, true)
+  _ = run?("rmdir", ["--", STAGING])
+end
+
+# Binds the root of *drive* at PINNED and checks it is that: the mount path may
+# have been swapped, or the drive gone, since the mount table was read. What root
+# then makes or removes below PINNED is on the chosen drive.
+private def pin(drive : FcMount) : Bool
+  return false unless run?("mkdir", ["-p", "-m", "700", "--", PINNED])
+  return false unless run?("mount", ["--bind", "--", drive.point, PINNED])
+  bound = mount_at(read_mounts, canonical(PINNED))
+  return true if bound && bound.device == drive.device && bound.root == drive.root
+  unpin
+  false
+end
+
+private def unpin : Nil
+  _ = unmount(PINNED, true)
+  _ = run?("rmdir", ["--", PINNED])
+end
+
+# Removes the folder of a drive no longer used, unless a VM still runs from it.
+private def forget_folder(record : FcStorageRecord) : Nil
+  drive = drive_mount(read_mounts, record)
+  return if drive.nil? || !pin(drive)
+  folder = "#{PINNED}/#{FC_VM_FOLDER}"
+  unless stage(folder, drive, record.id)
+    removed = !vm_running?(STAGING) && empty_folder(STAGING, false)
+    unstage
+    _ = run?("rmdir", ["--", folder]) if removed
+  end
+  unpin
+end
+
+private def say(message : String) : Int32
+  STDERR.puts(message)
+  1
+end
+
+private def set_storage(path : String, jail : String, config : String) : Int32
+  resolved = output("readlink", ["-e", "--", path])
+  return say("#{path} is not there.") if resolved.nil?
+  drive = mount_holding(read_mounts, resolved)
+  return say("cannot tell which drive #{path} is on.") if drive.nil? || vm_mount?(drive)
+  unless usable_type?(drive.fstype) && drive.source.starts_with?("/dev/")
+    return say("#{path} is on a #{drive.fstype} filesystem. MicroVM disks need ext4, xfs or btrfs on a disk in this computer.")
+  end
+  return say("#{path} is on a read-only drive.") if drive.options.split(',').includes?("ro")
+  uuid = filesystem_uuid(drive.source)
+  return say("cannot identify the drive #{path} is on.") if uuid.empty?
+
+  old = read_record(config)
+  same = old && old.uuid == uuid && old.fsroot == drive.root
+  kept = old && same ? old.id : nil
+  folder = below(drive.point, FC_VM_FOLDER)
+  return say("#{path} changed while it was being set. Try again.") unless pin(drive)
+  pinned = "#{PINNED}/#{FC_VM_FOLDER}"
+  # Fails if anything is there, a link included; what is there is checked next.
+  _ = run?("mkdir", ["-m", "700", "--", pinned])
+  why = stage(pinned, drive, kept)
+  unpin
+  return say("#{folder} #{why}. Move it away and try again.") if why
+  id = kept || Random::Secure.hex(16)
+  marker = "#{STAGING}/#{MARKER}"
+  marked = File.write?(marker, "#{id}\n").nil? && run?("chmod", ["600", "--", marker])
+  unstage
+  return say("cannot write to #{folder}.") unless marked
+
+  record = FcStorageRecord.new(uuid, id, drive.root)
+  staged = "#{config}.new"
+  saved = run?("mkdir", ["-p", "--", File.dirname(config)]) && File.write?(staged, record.to_line).nil? &&
+          run?("chmod", ["600", "--", staged]) && run?("mv", ["-f", "-T", "--", staged, config])
+  return say("cannot write #{config}.") unless saved
+  forget_folder(old) if old && !same
+  puts "MicroVM disks are now kept in #{folder}."
+  0
+end
+
+private def later : Int32
+  puts "MicroVM disks go back to this computer's own disk when the running jobs finish."
+  0
+end
+
+private def builtin_storage(jail : String, config : String) : Int32
+  record = read_record(config)
+  return say("cannot remove #{config}.") unless run?("rm", ["-f", "--", config])
+  point = canonical(jail)
+  top = mount_at(read_mounts, point)
+  if top && vm_mount?(top)
+    present = record && !drive_mount(read_mounts, record).nil?
+    lock = jail_lock(jail)
+    # Held by the helper: it lets go itself once nothing runs or starts.
+    return later if lock.is_a?(AgentLockError)
+    defer lock.close
+    return later if present && vm_running?(point)
+    return say("cannot let go of #{jail}.") unless unmount(point, !present)
+  end
+  if record
+    puts "The drive is away, so its #{FC_VM_FOLDER} folder is left there." if drive_mount(read_mounts, record).nil?
+    forget_folder(record)
+  end
+  puts "MicroVM disks are kept on this computer's own disk."
+  0
+end
+
+# `good-runner firecracker-storage set PATH | builtin`; args[0] is the command.
+pub def run_firecracker_storage(args : Array(String)) : Int32
+  action = args.size > 1 ? args[1] : ""
+  unless (action == "set" && args.size == 3 && !args[2].empty?) || (action == "builtin" && args.size == 2)
+    STDERR.puts("usage: good-runner firecracker-storage set FOLDER | builtin")
+    return 2
+  end
+  {% unless flag?(:linux) %}
+    return say("choosing where microVM disks are kept needs Linux.")
+  {% end %}
+  unless output("id", ["-u"]) == "0"
+    return say("only an administrator can do this: pkexec /usr/local/lib/good-runner/good-runner firecracker-storage #{action}")
+  end
+  action == "set" ? set_storage(args[2], FC_STORAGE_JAIL, FC_STORAGE_CONFIG) : builtin_storage(FC_STORAGE_JAIL, FC_STORAGE_CONFIG)
+end

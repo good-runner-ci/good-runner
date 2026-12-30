@@ -37,9 +37,31 @@ case "$download" in
   '' | *[!0-9]*) ;;
   *) if ps -o command= -p "$download" | grep -q 'good-runner macos setup'; then kill -s TERM -- "-$download" 2>/dev/null || true; fi ;;
 esac
+# Job data on a drive the donor chose goes too, while the program that knows
+# where it is and the note of it are still here.
+left=
+program="$HOME/.local/share/good-runner/bin/good-runner"
+if [ -f "$HOME/.local/state/good-runner/storage.json" ] && [ -x "$program" ]; then
+  erased=
+  # launchd answers before the agent it stopped has let go of its lock.
+  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if said=$("$program" storage erase 2>&1); then
+      erased=1
+      break
+    fi
+    sleep 1
+  done
+  if [ -z "$erased" ]; then
+    left="Job data on the other drive was not removed: $said"
+  else
+    left=$(printf '%s\n' "$said" | grep 'job data is left in') || left=
+  fi
+  [ -z "$said" ] || printf '%s\n' "$said"
+fi
 rm -rf "$HOME/.local/share/good-runner" "$HOME/.local/state/good-runner" '/Applications/Good Runner.app' "$HOME/Applications/Good Runner.app"
 if [ "${GOOD_RUNNER_CONFIRMED:-}" != yes ]; then
-  osascript -e 'display alert "Good Runner is removed" message "Remove this Mac on goodrunner.dev too."'
+  osascript -e 'on run argv' -e 'display alert "Good Runner is removed" message (item 1 of argv)' -e 'end run' \
+    "Remove this Mac on goodrunner.dev too.${left:+ $left}"
 fi
 # Last: stopping the icon's job also ends this script when the menu started it.
 launchctl bootout "gui/$(id -u)/dev.goodrunner.app" 2>/dev/null || true

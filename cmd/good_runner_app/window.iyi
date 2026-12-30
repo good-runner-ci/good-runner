@@ -18,24 +18,29 @@ import kilim/kilim/inbox::{Inbox}
 import kilim/kilim/label::{Label}
 import kilim/kilim/widget::{Sizing, Widget}
 import kilim/kilim/wrap::{shorten}
+import agent/bounded::{run_bounded}
 import agent/day::{Block, DAY_MINUTES, LIST_ROWS, Stretch, clock, hours_words, job_url, length_words, listed, minute_of_day, offset_minutes, plain, state_word, stretches, todays_jobs}
 import agent/firstrun::{install, move}
 import agent/hours::{ALL_DAY_MASK, read_hours_request, write_hours_request}
 import agent/joblog::{Job, read_jobs}
 import agent/setup::{bare_metal_allowed?, isolation_summary, open_in_browser, write_bare_metal}
 import agent/state::{StateError, StateStore}
-import agent/status::{ConnectInfo, Standing, Summary, SyncStatus, paused?, read_connect_info, read_sync_status, set_paused, summarise}
-import agent/sysinfo::{AGENT_VERSION}
+import agent/status::{ConnectInfo, Standing, StorageStatus, Summary, SyncStatus, paused?, read_connect_info, read_sync_status, set_paused, summarise}
+import agent/storage::{STORAGE_FOLDER, StorageConfig, StorageRequest, Volume, drive_name, local_volume, parse_storage_request, read_storage_config, storage_request_text, write_storage_request}
+import agent/sysinfo::{AGENT_VERSION, host_os}
 import cmd/good_runner_app/ask::{Ask}
 import cmd/good_runner_app/day_strip::{DayStrip, STRIP_H}
 import cmd/good_runner_app/first_run::{FirstRun, Setup, Task, Work}
 import cmd/good_runner_app/look::{BODY, BODY_BOLD, CODE, DETAIL, Link, PRINT, Press, SANS, Switch, TITLE, TYPED_BODY, Tones, WHITE, baseline, draw_ring, filler, filling, padded, palette, sheet, space, text}
 import cmd/good_runner_app/zone::{ZoneName}
+import sandbox/fchelper::{FC_HELPER_SOCKET}
 import wire/sync::{ZoneHours}
 
 DEFAULT_WEBSITE = "https://goodrunner.dev"
 WIDTH           = 848
-HEIGHT          = 578
+# Tall enough for the longest thing the column says. The rest scrolls on a PC,
+# where a laptop's screen may have no more room than this.
+HEIGHT = {{ flag?(:darwin) ? 700 : 640 }}
 # kilim keeps this much of a scrolling area for its bar.
 SCROLLBAR = 6_f32
 REFRESH   =  2000
@@ -77,13 +82,26 @@ end
 # A Mac without Apple container is not broken: this is its status without that
 # trouble, so that whatever else it runs is what the window talks about.
 private def without_container(sync : SyncStatus) : SyncStatus
-  SyncStatus.new(sync.at, sync.jobs, sync.error, "", sync.update_error, sync.error.empty? ? nil : sync.trouble_since, sync.offers, sync.slots, sync.cpus, sync.memory_mb, sync.hold, sync.host_accepted, sync.hours, sync.waiting_version, sync.system_note, sync.updating)
+  SyncStatus.new(sync.at, sync.jobs, sync.error, "", sync.update_error, sync.error.empty? ? nil : sync.trouble_since, sync.offers, sync.slots, sync.cpus, sync.memory_mb, sync.hold, sync.host_accepted, sync.hours, sync.waiting_version, sync.system_note, sync.updating, sync.storage)
 end
 
 private def container_words(sync : SyncStatus, setup_left : Bool) : Summary
   return Summary.new("Not taking jobs yet", "Linux jobs need Apple container. Finish setup to install it.", Standing::NoSandbox) if setup_left
   note = sync.updating || sync.system_note.empty? ? "Installing Apple container." : sync.system_note
   Summary.new("Almost ready", note, Standing::Ready)
+end
+
+# While all new jobs are held for a move, or none can run without the drive that
+# is away, the headline says so rather than that it is ready.
+private def with_storage(summary : Summary, sync : SyncStatus?) : Summary
+  return summary unless summary.standing.ready? || summary.standing.outside_hours?
+  storage = sync.nil? ? nil : sync.storage
+  return summary if sync.nil? || storage.nil?
+  if storage.state == "moving" && storage.detail.starts_with?("Moving")
+    return Summary.new("Moving job data", "No new jobs start until it has moved.", Standing::Ready)
+  end
+  return summary if storage.waiting.empty? || !sync.offers.empty?
+  Summary.new("Not taking jobs", storage_trouble(storage), Standing::NoSandbox)
 end
 
 pub def read_view(now : Int64 = Time.utc.to_unix, mac : Setup = Setup.here) : View
@@ -98,9 +116,9 @@ pub def read_view(now : Int64 = Time.utc.to_unix, mac : Setup = Setup.here) : Vi
   end
   paused = paused?(state_dir)
   sync = read_sync_status(state_dir)
-  return View.new(connected, paused, summarise(connected, paused, sync, now, removed), website, sync, removed) unless connected && sync && sync.driver_error.includes?(NO_CONTAINER)
+  return View.new(connected, paused, with_storage(summarise(connected, paused, sync, now, removed), sync), website, sync, removed) unless connected && sync && sync.driver_error.includes?(NO_CONTAINER)
   sync = without_container(sync)
-  summary = summarise(connected, paused, sync, now, removed)
+  summary = with_storage(summarise(connected, paused, sync, now, removed), sync)
   setup_left = !mac.updater.call
   idle = summary.standing.ready? || summary.standing.outside_hours?
   summary = container_words(sync, setup_left) if idle && sync.offers.empty? && !mac.macos_jobs.call
@@ -158,6 +176,11 @@ private def this_computer : String
   {% if flag?(:darwin) %} "This Mac" {% else %} "This computer" {% end %}
 end
 
+# The same in the middle of a sentence.
+private def here : String
+  {% if flag?(:darwin) %} "this Mac" {% else %} "this computer" {% end %}
+end
+
 private def install_again : String
   {% if flag?(:darwin) %} "Open it from the disk image again." {% else %} "Run the installer again." {% end %}
 end
@@ -206,6 +229,186 @@ def version_words(sync : SyncStatus?) : String
   waiting = sync.nil? ? "" : sync.waiting_version
   return "Version #{AGENT_VERSION}" if sync.nil? || waiting.empty?
   sync.jobs > 0 ? "#{waiting} installs after this job" : "Installing #{waiting}"
+end
+
+private def size_words(bytes : Int64) : String
+  bytes < 1073741824_i64 ? "under 1 GB" : "#{bytes // 1073741824_i64} GB"
+end
+
+# The agent's sentence, except where it names a file only a programmer knows.
+private def storage_trouble(storage : StorageStatus) : String
+  storage.detail.includes?("storage.json") ? "Good Runner can't tell where job data is." : storage.detail
+end
+
+# The drive job data is on; empty for this computer's own disk.
+private def storage_drive(config : StorageConfig | String) : String
+  return "" if config.is_a?(String) || !config.external?
+  drive_name(host_os, Path[config.path].parent.to_s)
+end
+
+# What the "Job data" part of the column says.
+struct StorageRow
+  getter words : String
+  getter note : String
+  # The words tell the donor something is wrong; or only the note does.
+  getter wrong_words : Bool
+  getter wrong_note : Bool
+  # What the link says and asks the agent for; both empty when there is none.
+  getter link : String
+  getter action : String
+
+  def initialize(@words : String, @note : String = "", @link : String = "", @action : String = "", @wrong_words : Bool = false, @wrong_note : Bool = false)
+  end
+end
+
+private def asked_row(asked : StorageRequest) : StorageRow?
+  note = "It waits for running jobs to finish."
+  case asked.action
+  when "set"     then StorageRow.new("Asked Good Runner to move it to “#{drive_name(host_os, asked.folder)}”.", note)
+  when "builtin" then StorageRow.new("Asked Good Runner to move it back.", note)
+  when "abandon" then StorageRow.new("Asked Good Runner to use #{here}'s disk.", note)
+  else                nil
+  end
+end
+
+# A drive's name stays on one line, unless it is most of a line by itself.
+private def unbroken(words : String) : String
+  parts = words.split('“')
+  parts.each_with_index do |part, i|
+    ends = i == 0 ? nil : part.index('”')
+    next if ends.nil? || ends > 20
+    parts[i] = "#{part[0, ends].gsub(" ", "\u00a0")}#{part[ends, part.bytesize - ends]}"
+  end
+  parts.join("“")
+end
+
+def storage_row(storage : StorageStatus, config : StorageConfig | String, asked : StorageRequest?) : StorageRow
+  if storage.state == "moving"
+    note = "No new jobs start until it has moved."
+    note = {{ flag?(:darwin) ? "If macOS asks, choose Allow." : "" }} if storage.detail.starts_with?("Checking")
+    # The headline says the rest by then.
+    note = "" if storage.detail.starts_with?("Moving")
+    return StorageRow.new(storage.detail, note)
+  end
+  if asked && (row = asked_row(asked))
+    return row
+  end
+  unless storage.waiting.empty?
+    return StorageRow.new(storage_trouble(storage), "", "Use #{here}'s disk instead", "abandon", wrong_words: storage.state == "refused")
+  end
+  drive = storage_drive(config)
+  size = storage.bytes > 0 ? ": #{size_words(storage.bytes)}" : ""
+  words = drive.empty? ? "On #{here}'s disk#{size}." : "On “#{drive}”#{size}."
+  link = drive.empty? ? "Keep it on another drive" : "Move it back"
+  StorageRow.new(words, storage.detail, link, drive.empty? ? "set" : "builtin", wrong_note: storage.state == "refused")
+end
+
+# What is said before job data moves to *folder*.
+private def move_lines(folder : String, bytes : Int64, unencrypted : Bool) : Array(String)
+  lines = [] of String
+  size = bytes > 0 ? " (#{size_words(bytes)})" : ""
+  waits = "jobs"
+  {% if flag?(:darwin) %}
+    lines << "The copy of macOS that jobs use#{size} is kept there. Linux jobs stay on this Mac's own disk."
+    waits = "macOS jobs"
+  {% elsif flag?(:win32) %}
+    lines << "The virtual machines jobs run in and the files they write#{size} are kept there."
+  {% else %}
+    lines << "The files jobs write#{size} are kept there."
+  {% end %}
+  lines << "Running jobs finish first, and no new ones start until it has moved."
+  lines << "Keep the drive connected. Without it, #{waits} wait."
+  {% if flag?(:darwin) %}
+    lines << "macOS will ask if Good Runner may use a removable drive. Choose Allow." if folder.starts_with?("/Volumes/")
+  {% elsif flag?(:linux) %}
+    lines << "Once it has moved, you will be asked for an administrator's password." if File.exists?(FC_HELPER_SOCKET)
+  {% end %}
+  lines << "“#{drive_name(host_os, folder)}” isn't encrypted. Anyone who has the drive can read job data." if unencrypted
+  lines
+end
+
+private def give_up_lines(drive : String) : Array(String)
+  lines = [] of String
+  {% if flag?(:darwin) %}
+    lines << "The copy of macOS that jobs use has to be built again on this Mac. macOS jobs wait until it is."
+  {% elsif flag?(:win32) %}
+    lines << "What jobs need has to be downloaded again."
+  {% end %}
+  lines << "What Good Runner left on #{drive.empty? ? "the drive" : "“#{drive}”"} stays there. You can delete it yourself."
+  lines
+end
+
+# True only when the system says so. macOS is asked about the drive, not for
+# anything on it, so this program needs no permission of its own.
+private def unencrypted?(folder : String) : Bool
+  {% if flag?(:darwin) %}
+    return false unless folder.starts_with?("/Volumes/")
+    told = run_bounded("/usr/sbin/diskutil", ["info", "-plist", "/Volumes/#{folder.split('/')[2]}"], 15)
+    return false if told.nil? || !told.success?
+    parts = told.stdout.split("<key>Encryption</key>")
+    parts.size > 1 && parts[1].lstrip.starts_with?("<false")
+  {% else %}
+    volume = local_volume(host_os, folder)
+    volume.is_a?(Volume) && !volume.encrypted
+  {% end %}
+end
+
+# On Linux the administrator's part of a move is due only once the agent, which
+# checks the folder again, has recorded it: nothing is changed as root for a move
+# that is refused. Answers "run", "wait" or "drop". Read *asked* before *config*:
+# the agent records a move before it clears the request.
+pub def admin_step(pending : StorageRequest, asked : StorageRequest?, config : StorageConfig | String) : String
+  return "wait" if config.is_a?(String)
+  done = pending.action == "set" ? config.path == Path[pending.folder, STORAGE_FOLDER].to_s : !config.external?
+  return "run" if done
+  asked && asked.action == pending.action && asked.folder == pending.folder ? "wait" : "drop"
+end
+
+# Kept on disk, so a window closed during a long move asks when it is opened again.
+private def admin_step_path(state : String) : String
+  Path[state, "storage.admin"].to_s
+end
+
+private def pending_admin_step(state : String) : StorageRequest?
+  text = File.read?(admin_step_path(state))
+  return nil unless text.is_a?(String)
+  lines = text.split('\n')
+  lines.size < 2 ? nil : StorageRequest.new(lines[0], lines[1])
+end
+
+private def forget_admin_step(state : String) : Nil
+  File.delete(admin_step_path(state)) if File.exists?(admin_step_path(state))
+end
+
+# A storage request on the window's second thread: before the donor is asked, a
+# look at the folder; after the agent has moved, on Linux, the administrator's part.
+struct Errand
+  getter request : StorageRequest
+  getter agreed : Bool
+
+  def initialize(@request : StorageRequest, @agreed : Bool)
+  end
+end
+
+struct ErrandDone
+  getter errand : Errand
+  getter unencrypted : Bool
+  getter failure : String
+
+  def initialize(@errand : Errand, @unencrypted : Bool = false, @failure : String = "")
+  end
+end
+
+private def run_errand(errand : Errand) : ErrandDone
+  request = errand.request
+  return ErrandDone.new(errand, unencrypted?(request.folder)) unless errand.agreed
+  args = ["/usr/local/lib/good-runner/good-runner", "firecracker-storage"]
+  request.action == "set" ? args.concat(["set", request.folder]) : args.push("builtin")
+  done = Process.run("pkexec", args)
+  return ErrandDone.new(errand) if done.is_a?(ProcessResult) && done.success?
+  # pkexec's own two answers: the password was refused, or never asked for.
+  said = done.is_a?(ProcessResult) && done.exit_code < 126 ? done.stderr.strip : ""
+  ErrandDone.new(errand, failure: said.empty? ? "Nothing was changed: it needs an administrator's password." : said)
 end
 
 # One job in the list. A button, so Tab and a screen reader find it, drawn as cells
@@ -294,6 +497,11 @@ pub class StatusScreen
   getter detail : Label
   getter action : Button
   getter switch : Switch
+  # Where job data is kept.
+  getter storage_words : Label
+  getter storage_note : Label
+  getter storage_link : Button
+  getter version : Label
   # Nil once this computer is connected, or when it was not asked for.
   getter first : FirstRun? = nil
 
@@ -324,6 +532,10 @@ pub class StatusScreen
     @switch.spoken_name = "Jobs without a sandbox"
     @later = text("macOS jobs start once macOS has downloaded.", wrap: true)
     @finish = Link.new("Finish setup for Linux jobs")
+    @storage_words = text("", wrap: true)
+    @storage_note = text("", wrap: true)
+    @storage_link = Link.new("")
+    @storage_area = storage_area
     @version = text("", muted: true)
     @disconnect = Link.new("Disconnect this computer")
     @press = text("", wrap: true)
@@ -341,6 +553,8 @@ pub class StatusScreen
     @window.stylesheet = sheet
     @work = Channel(Work).new(4)
     @outcomes = @window.inbox(Outcome) { |outcome| finished(outcome); nil }
+    @errands = Channel(Errand).new(4)
+    @errands_done = @window.inbox(ErrandDone) { |done| errand_done(done); nil }
     self.dark = @window.system_dark?
     wire
     update
@@ -362,12 +576,19 @@ pub class StatusScreen
     Kilim.row([words, @all_day, @nights, @elsewhere] of Widget, spacing: 18_f32, classes: "rule-under", style: "padding 8 24 9 24")
   end
 
+  private def storage_area : Widget
+    Kilim.column([
+      space(12_f32),
+      Kilim.column([text("Job data", BODY_BOLD), @storage_words, @storage_note, Kilim.row([@storage_link] of Widget)] of Widget, spacing: 2_f32, classes: "rule", style: "padding 13 0 0 0"),
+    ] of Widget, spacing: 0_f32)
+  end
+
   private def day_area : Widget
     jobs = [padded(text("Today", BODY_BOLD), "0 8 6 8")] of Widget
     @rows.each { |row| jobs << row }
     jobs << padded(@no_jobs, "0 8")
-    jobs << padded(@jobs_link, "6 8 0 8")
-    setting = Kilim.column([text("Jobs without a sandbox", BODY_BOLD, wrap: true), @host_words] of Widget, spacing: 6_f32, sizing: Sizing.fill)
+    jobs << Kilim.row([@jobs_link, filler, padded(@version, "3 0 0 0")] of Widget, style: "padding 6 8 0 8")
+    setting = filling(text("Jobs without a sandbox", BODY_BOLD, wrap: true))
     switch = Kilim.column([@switch] of Widget)
     mac = Kilim.column([
       text(this_computer, BODY_BOLD),
@@ -377,12 +598,13 @@ pub class StatusScreen
       @later,
       Kilim.row([@finish] of Widget),
       Kilim.row([@limits] of Widget),
+      @storage_area,
       space(12_f32),
       Kilim.row([setting, switch] of Widget, spacing: 16_f32, classes: "rule", style: "padding 13 0 0 0"),
-      space(12_f32),
-      Kilim.row([@version] of Widget, classes: "rule", style: "padding 11 0 0 0"),
+      space(4_f32),
+      @host_words,
     ] of Widget, spacing: 0_f32, sizing: Sizing.fixed(204_f32))
-    Kilim.row([Kilim.column(jobs, spacing: 0_f32, sizing: Sizing.fill), mac] of Widget, spacing: 16_f32, style: "padding 16 #{24 - SCROLLBAR} 14 16")
+    Kilim.row([Kilim.column(jobs, spacing: 0_f32, sizing: Sizing.fill), mac] of Widget, spacing: 16_f32, style: "padding 16 #{24 - SCROLLBAR} 10 16")
   end
 
   private def halves(left : Array(Widget)) : Widget
@@ -420,6 +642,7 @@ pub class StatusScreen
     @limits.on_click = -> { open_website; nil }
     @jobs_link.on_click = -> { open_jobs; nil }
     @switch.on_change = ->(on : Bool) { ask_host(on); nil }
+    @storage_link.on_click = -> { change_storage; nil }
     @disconnect.on_click = -> { ask_disconnect; nil }
     @rows.each_with_index { |row, i| row.on_click = -> { pick_row(i); nil } }
     @window.on_system_dark { |on| self.dark = on }
@@ -744,7 +967,11 @@ pub class StatusScreen
     sync = view.sync
     @takes.text = takes_words(sync)
     macos = !sync.nil? && sync.offers.any? { |offer| offer.os == "macos" }
-    @later.visible = !macos && @mac.macos_jobs.call
+    storage = sync.nil? ? nil : sync.storage
+    # It has downloaded; it is on a drive that is away, or on its way to one.
+    elsewhere = !storage.nil? && (storage.state == "moving" || !storage.waiting.empty?)
+    @later.visible = !macos && !elsewhere && @mac.macos_jobs.call
+    show_storage(storage)
     @finish.visible = view.setup_left && !view.summary.standing.no_sandbox?
     @version.text = version_words(sync)
     words = @leaving.nil? ? "Disconnect this computer" : "Disconnecting…"
@@ -767,6 +994,138 @@ pub class StatusScreen
       @host_words.remove_class("danger")
       @host_words.add_class("muted")
     end
+  end
+
+  # An agent from before job data could move says nothing about it, and could not
+  # act on a request either.
+  private def show_storage(storage : StorageStatus?) : Nil
+    @storage_area.visible = !storage.nil?
+    return if storage.nil?
+    take_admin_step
+    row = storage_row(storage, read_storage_config(state_dir), storage_asked)
+    if errand = @errand
+      row = errand.agreed ? StorageRow.new("Waiting for the password.") : StorageRow.new("Checking “#{drive_name(host_os, errand.request.folder)}”.")
+    end
+    @storage_words.text = unbroken(row.words)
+    @storage_words.remove_class("danger")
+    @storage_words.add_class("danger") if row.wrong_words
+    @storage_note.text = unbroken(row.note)
+    @storage_note.visible = !row.note.empty?
+    @storage_note.remove_class(row.wrong_note ? "muted" : "danger")
+    @storage_note.add_class(row.wrong_note ? "danger" : "muted")
+    @storage_link.text = row.link unless @storage_link.text == row.link
+    @storage_link.visible = !row.link.empty?
+    @storage_action = row.action
+  end
+
+  # What the agent was asked for and has not taken up yet.
+  private def storage_asked : StorageRequest?
+    sent = storage_request_text(state_dir)
+    sent.nil? ? nil : parse_storage_request(sent)
+  end
+
+  private def change_storage : Nil
+    case @storage_action
+    when "set"
+      start_in = {{ flag?(:darwin) ? "/Volumes" : nil }}
+      @window.open_folder(title: "Choose a folder on another drive", folder: start_in) do |folder|
+        run_soon(Errand.new(StorageRequest.new("set", folder), false))
+      end
+    when "builtin"
+      sync = look.sync
+      storage = sync.nil? ? nil : sync.storage
+      bytes = storage.nil? ? 0_i64 : storage.bytes
+      lines = [bytes > 0 ? "#{size_words(bytes)} goes back on #{here}'s own disk." : "It is kept on #{here}'s own disk again.",
+               "Running jobs finish first, and no new ones start until it has moved."]
+      ask_storage("Move job data back?", lines, "Move it back", StorageRequest.new("builtin"))
+    when "abandon"
+      ask_storage("Use #{here}'s disk instead?", give_up_lines(storage_drive(read_storage_config(state_dir))), "Use #{here}", StorageRequest.new("abandon"))
+    end
+  end
+
+  # The donor picked *folder*, and it has been looked at.
+  pub def ask_move(folder : String, unencrypted : Bool) : Nil
+    sync = look.sync
+    storage = sync.nil? ? nil : sync.storage
+    return if storage.nil?
+    ask_storage("Keep job data on “#{drive_name(host_os, folder)}”?", move_lines(folder, storage.bytes, unencrypted), "Move it", StorageRequest.new("set", folder))
+  end
+
+  private def ask_storage(title : String, lines : Array(String), confirm : String, request : StorageRequest) : Nil
+    ui = @window.ui
+    ui.show_modal(Ask.new(title, lines, confirm, ->(yes : Bool) {
+      ui.close_modal
+      agree_storage(request) if yes
+      nil
+    }))
+  end
+
+  private def agree_storage(request : StorageRequest) : Nil
+    {% if flag?(:linux) %}
+      # Only an administrator may tell the part that runs VMs where to keep them.
+      if File.exists?(FC_HELPER_SOCKET)
+        saved = File.write?(admin_step_path(state_dir), "#{request.action}\n#{request.folder}\n")
+        if saved.is_a?(IOError)
+          @note = "Couldn't save that choice: #{saved.message}"
+          return update
+        end
+      end
+    {% end %}
+    tell_agent(request)
+  end
+
+  # Asks for the password once the agent has moved; drops the step if it refused.
+  private def take_admin_step : Nil
+    pending = pending_admin_step(state_dir)
+    return if pending.nil? || !@errand.nil?
+    asked = storage_asked
+    case admin_step(pending, asked, read_storage_config(state_dir))
+    when "run"
+      forget_admin_step(state_dir)
+      run_soon(Errand.new(pending, true))
+    when "drop"
+      forget_admin_step(state_dir)
+    end
+  end
+
+  private def tell_agent(request : StorageRequest) : Nil
+    wrote = write_storage_request(state_dir, request)
+    @note = wrote.is_a?(IOError) ? "Couldn't save that choice: #{wrote.message}" : nil
+    update
+  end
+
+  private def run_soon(errand : Errand) : Nil
+    return unless @errand.nil?
+    @errand = errand
+    _ = @errands.send(errand)
+    update
+  end
+
+  private def errand_done(done : ErrandDone) : Nil
+    @errand = nil
+    request = done.errand.request
+    if !done.errand.agreed
+      ask_move(request.folder, done.unencrypted)
+    elsif !done.failure.empty?
+      return ask_admin_again(request, done.failure)
+    end
+    update
+  end
+
+  # Job data has moved and the administrator's part has not: say so, and offer it again.
+  private def ask_admin_again(request : StorageRequest, failure : String) : Nil
+    lines = [failure, "Job data has moved. The disks of Linux jobs stay where they were until an administrator allows it."]
+    ask_storage_again("Move Linux job disks too?", lines, request)
+  end
+
+  private def ask_storage_again(title : String, lines : Array(String), request : StorageRequest) : Nil
+    ui = @window.ui
+    ui.show_modal(Ask.new(title, lines, "Try again", ->(yes : Bool) {
+      ui.close_modal
+      run_soon(Errand.new(request, true)) if yes
+      nil
+    }))
+    update
   end
 
   private def ask_host(on : Bool) : Nil
@@ -824,6 +1183,8 @@ pub class StatusScreen
     keep_current
     work = @work
     outcomes = @outcomes
+    errands = @errands
+    errands_done = @errands_done
     # Closing the window lets what was started finish, so nothing is left half done.
     group do |g|
       g.spawn(unit: :new) do
@@ -831,14 +1192,26 @@ pub class StatusScreen
           break unless outcomes.send(perform(next_up))
         end
       end
+      g.spawn(unit: :new) do
+        while (errand = errands.receive).is_a?(Errand)
+          break unless errands_done.send(run_errand(errand))
+        end
+      end
       @window.run
       work.close
+      errands.close
     end
   end
 
   @mac : Setup
   @work : Channel(Work)
   @outcomes : Inbox(Outcome)
+  @errands : Channel(Errand)
+  @errands_done : Inbox(ErrandDone)
+  # The one under way, and what the link asks for once it is pressed.
+  @errand : Errand? = nil
+  @storage_action : String = ""
+  @storage_area : Widget
   # The password step runs, started from the day.
   @finishing : Bool = false
   # When the first run ended.
@@ -862,7 +1235,6 @@ pub class StatusScreen
   @takes : Label
   @limits : Button
   @host_words : Label
-  @version : Label
   @disconnect : Button
   @press : Label
   @code : Label

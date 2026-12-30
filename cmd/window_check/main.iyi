@@ -22,10 +22,11 @@ import agent/hours::{read_hours_request, write_hours_request}
 import agent/joblog::{Job, write_jobs}
 import agent/setup::{bare_metal_allowed?, write_bare_metal}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateError, StateStore}
-import agent/status::{ConnectInfo, SyncStatus, set_paused, write_connect_info, write_sync_status}
+import agent/status::{ConnectInfo, StorageStatus, SyncStatus, set_paused, write_connect_info, write_sync_status}
+import agent/storage::{StorageConfig, StorageRequest, parse_storage_request, storage_request_text, write_storage_config, write_storage_request}
 import cmd/good_runner_app/first_run::{FirstRun, Setup, Task}
 import cmd/good_runner_app/look::{AMBER, STOP, Tones, palette}
-import cmd/good_runner_app/window::{Outcome, StatusScreen}
+import cmd/good_runner_app/window::{Outcome, StatusScreen, admin_step}
 import wire/sync::{Offer, ZoneHours}
 
 # 21:32 on a January Friday, seven hours behind UTC.
@@ -92,9 +93,11 @@ FINISHED = [
 ]
 LIVE = job("live", "iyilang/iyi", "ci / std (linux-arm64)", 1281.0, nil)
 
-def status(jobs : Int32 = 0, error : String = "", driver_error : String = "", trouble : Int64? = nil, hold : String = "", mask : Int32 = EVENINGS, accepted : Bool = false) : SyncStatus
-  SyncStatus.new(NOW - 5, jobs, error, driver_error, trouble_since: trouble, offers: [Offer.new("linux", "arm64", "vm", "applecontainer")],
-    slots: 1, cpus: 4, memory_mb: 8192, hold: hold, host_accepted: accepted, hours: ZoneHours.new(mask, "America/Denver", OFFSET))
+OWN_DISK = StorageStatus.new(bytes: 46_736_000_000_i64)
+
+def status(jobs : Int32 = 0, error : String = "", driver_error : String = "", trouble : Int64? = nil, hold : String = "", mask : Int32 = EVENINGS, accepted : Bool = false, storage : StorageStatus? = OWN_DISK, offers : Array(Offer) = [Offer.new("linux", "arm64", "vm", "applecontainer")]) : SyncStatus
+  SyncStatus.new(NOW - 5, jobs, error, driver_error, trouble_since: trouble, offers: offers,
+    slots: 1, cpus: 4, memory_mb: 8192, hold: hold, host_accepted: accepted, hours: ZoneHours.new(mask, "America/Denver", OFFSET), storage: storage)
 end
 
 # A folder as the agent would leave it.
@@ -374,6 +377,172 @@ def check_linking(check : Check, work : String, out_dir : String) : Nil
   screen.window.close
 end
 
+# A folder on another drive, the drive's name and whose jobs wait for it, as the
+# agent on each system says them.
+{% if flag?(:darwin) %}
+  PICKED  = "/Volumes/Ext 2"
+  DRIVE   = "Ext 2"
+  WAITING = ["macOS"]
+  NOTICE  = "“Ext 2” ignores file ownership, so other accounts on this Mac can read job data."
+  REFUSAL = "“Ext 2” is formatted as exfat. Job data needs APFS."
+  LOST    = "macOS did not let Good Runner use “Ext 2”. Allow it in System Settings, Privacy & Security, Files & Folders."
+{% elsif flag?(:win32) %}
+  PICKED  = "D:\\Jobs"
+  DRIVE   = "D:"
+  WAITING = ["Windows", "Linux"]
+  NOTICE  = "“D:” is not encrypted. Anyone holding the drive can read job data."
+  REFUSAL = "“D:” is formatted as exFAT. Job data needs NTFS."
+  LOST    = "“D:” is read-only."
+{% else %}
+  PICKED  = "/media/ana/Ext 2"
+  DRIVE   = "Ext 2"
+  WAITING = ["Linux"]
+  NOTICE  = "“Ext 2” is not encrypted. Anyone holding the drive can read job data."
+  REFUSAL = "“Ext 2” is formatted as exfat. Job data needs ext4, xfs or btrfs."
+  LOST    = "“Ext 2” is read-only."
+{% end %}
+ROOT = Path[PICKED, "good-runner"].to_s
+
+# A computer whose job data is as *storage* says; *external* when a drive is chosen.
+def storage_screen(check : Check, work : String, name : String, storage : StorageStatus, external : Bool, dark : Bool = false, folder_path : String = ROOT, nothing : Bool = false) : {StatusScreen, String}
+  dir = folder(work, name)
+  _ = write_jobs(dir, FINISHED, NOW)
+  if external
+    wrote = write_storage_config(dir, StorageConfig.new(folder_path, "0123456789abcdef0123456789abcdef", macos_base: true))
+    check.that(wrote.nil?, "#{name}: no storage.json")
+  end
+  # What needs the drive is not offered while it is away.
+  offers = nothing ? [] of Offer : [Offer.new("linux", "arm64", "vm", "applecontainer")]
+  {% if flag?(:darwin) %}
+    offers << Offer.new("macos", "arm64", "vm", "vz") if storage.waiting.empty?
+  {% elsif flag?(:win32) %}
+    offers << Offer.new("windows", "x64", "vm", "docker") if storage.waiting.empty?
+  {% end %}
+  write_sync_status(dir, status(storage: storage, offers: offers))
+  {open(dark, setup: mac(macos_jobs: {{ flag?(:darwin) ? true : false }})), dir}
+end
+
+# Nothing in the column may reach past its edge or the bottom of the window.
+def check_fit(check : Check, screen : StatusScreen, name : String) : Nil
+  {"words" => screen.storage_words, "note" => screen.storage_note, "link" => screen.storage_link, "version" => screen.version}.each do |what, part|
+    next unless part.visible
+    b = part.bounds
+    check.that(b.x + b.w <= 824.5_f32, "#{name}: the #{what} ends at #{b.x + b.w}")
+    check.that(b.y + b.h <= screen.window.size[1], "#{name}: the #{what} is below the window, at #{b.y + b.h}")
+  end
+end
+
+def asked(dir : String) : StorageRequest?
+  sent = storage_request_text(dir)
+  sent.nil? ? nil : parse_storage_request(sent)
+end
+
+def check_storage(check : Check, work : String, out_dir : String) : Nil
+  size = OWN_DISK.bytes
+  here = {{ flag?(:darwin) ? "this Mac" : "this computer" }}
+  lost = "#{WAITING[WAITING.size - 1]} jobs are waiting for “#{DRIVE}”. Connect it."
+  long = "Ana's very long drive name for backups"
+  long_root = {{ flag?(:win32) ? "D:\\Jobs\\good-runner" : nil }} || ROOT.sub("Ext 2", long)
+  {
+    "builtin"     => {OWN_DISK, false, "On #{here}'s disk: 43 GB.", "Keep it on another drive"},
+    "moving"      => {StorageStatus.new("moving", detail: "Moving job data to “#{DRIVE}”.", bytes: size), false, "Moving job data to “#{DRIVE}”.", ""},
+    "checking"    => {StorageStatus.new("moving", detail: "Checking the folder.", bytes: size), false, "Checking the folder.", ""},
+    "ready"       => {StorageStatus.new("ready", DRIVE, ROOT, NOTICE, size), true, "On “#{DRIVE}”: 43 GB.", "Move it back"},
+    "waiting"     => {StorageStatus.new("waiting", DRIVE, ROOT, lost, size, WAITING), true, lost, "Use #{here}'s disk instead"},
+    "refused"     => {StorageStatus.new("refused", DRIVE, PICKED, REFUSAL, size), false, "On #{here}'s disk: 43 GB.", "Keep it on another drive"},
+    "not-allowed" => {StorageStatus.new("refused", DRIVE, ROOT, LOST, size, WAITING), true, LOST, "Use #{here}'s disk instead"},
+    "long-name"   => {StorageStatus.new("ready", long, long_root, NOTICE.sub(DRIVE, long), size), true, "", "Move it back"},
+  }.each do |state, (storage, external, words, link)|
+    [false, true].each do |dark|
+      name = "storage-#{state}#{dark ? "-dark" : ""}"
+      screen, _ = storage_screen(check, work, name, storage, external, dark, folder_path: state == "long-name" ? long_root : ROOT)
+      shot = shoot(screen, out_dir, name)
+      # A drive's name is kept on one line by spaces that do not break.
+      check.that(words.empty? || screen.storage_words.text.gsub("\u00a0", " ") == words, "#{name}: it says #{screen.storage_words.text}")
+      check.that(link.empty? ? !screen.storage_link.visible : screen.storage_link.text == link, "#{name}: the link says #{screen.storage_link.text}")
+      headline = state == "moving" ? "Moving job data" : "Ready for jobs"
+      check.that(screen.headline.text == headline, "#{name}: the headline says #{screen.headline.text}")
+      check.that(shot.count(screen.strip.bounds, AMBER) == 0, "#{name}: amber for a drive")
+      check_fit(check, screen, name)
+      screen.window.close
+    end
+  end
+
+  # With nothing else to run, the headline cannot say it is ready.
+  waiting = StorageStatus.new("waiting", DRIVE, ROOT, lost, size, WAITING)
+  screen, _ = storage_screen(check, work, "storage-nothing-runs", waiting, true, nothing: true)
+  _ = shoot(screen, out_dir, "storage-nothing-runs")
+  check.that(screen.headline.text == "Not taking jobs" && screen.detail.text == lost, "a computer without its drive says #{screen.headline.text}")
+  screen.window.close
+
+  # An older agent could not act on a request.
+  dir = folder(work, "storage-older")
+  write_sync_status(dir, SyncStatus.new(NOW - 5, 0))
+  screen = open
+  check.that(screen.storage_link.bounds.w == 0, "an agent that cannot move job data is offered it")
+  screen.window.close
+
+  check_storage_questions(check, work, out_dir, waiting)
+  check_admin_step(check)
+end
+
+# On Linux nothing is changed as root until the agent has recorded the move.
+def check_admin_step(check : Check) : Nil
+  set = StorageRequest.new("set", PICKED)
+  back = StorageRequest.new("builtin")
+  own = StorageConfig.new("", "")
+  moved = StorageConfig.new(ROOT, "0123456789abcdef0123456789abcdef")
+  check.that(admin_step(set, set, own) == "wait", "the password is asked before the agent has moved")
+  check.that(admin_step(set, nil, own) == "drop", "a move the agent refused is still carried out as root")
+  check.that(admin_step(set, back, own) == "drop", "a replaced move is still carried out as root")
+  check.that(admin_step(set, nil, moved) == "run", "a recorded move never asks for the password")
+  check.that(admin_step(back, back, moved) == "wait", "moving back asks before the agent has moved")
+  check.that(admin_step(back, nil, own) == "run", "a recorded move back never asks for the password")
+  check.that(admin_step(set, nil, "storage.json cannot be read") == "wait", "an unreadable record is taken as an answer")
+end
+
+# Every question is refused first, by Enter alone, and then agreed to.
+def check_storage_questions(check : Check, work : String, out_dir : String, waiting : StorageStatus) : Nil
+  ready = StorageStatus.new("ready", DRIVE, ROOT, NOTICE, OWN_DISK.bytes)
+  {
+    "set"     => {OWN_DISK, false},
+    "builtin" => {ready, true},
+    "abandon" => {waiting, true},
+  }.each do |action, (storage, external)|
+    [false, true].each do |dark|
+      name = "storage-ask-#{action}#{dark ? "-dark" : ""}"
+      screen, dir = storage_screen(check, work, name, storage, external, dark)
+      2.times do |round|
+        if action == "set"
+          # In place of the system's own folder dialog.
+          screen.ask_move(PICKED, true)
+        else
+          at = screen.storage_link.bounds
+          click(screen, at.x + 10, at.y + 12)
+        end
+        settle(screen)
+        check.that(!screen.window.ui.modal.nil?, "#{name}: nothing was asked")
+        if round == 0
+          _ = shoot(screen, out_dir, name)
+          press(screen, Key::Enter)
+          check.that(screen.window.ui.modal.nil? && asked(dir).nil?, "#{name}: Enter alone moved job data")
+        else
+          press(screen, Key::Tab)
+          press(screen, Key::Enter)
+        end
+      end
+      # Where the helper that needs an administrator runs, nothing is asked here.
+      sent = asked(dir)
+      check.that(!sent.nil? && sent.action == action && sent.folder == (action == "set" ? PICKED : ""), "#{name}: the agent was asked for #{sent.nil? ? "nothing" : sent.action}")
+      settle(screen)
+      _ = shoot(screen, out_dir, "storage-asked-#{action}") unless dark
+      check.that(!screen.storage_link.visible, "#{name}: it can be asked for twice")
+      check_fit(check, screen, name)
+      screen.window.close
+    end
+  end
+end
+
 CODE_INFO = ConnectInfo.new("HTPC3N8V", "a30d 71ce 5f82 0b94 e6c1 38fa d247 9e05 1cb8 64f3 802a d75e 49b0 c61f 0e93 b52d", "https://goodrunner.example/connect", NOW + 600)
 
 # Opens a new Mac at its first step and lets *walk* take it on from there.
@@ -599,6 +768,7 @@ def main : Int32
   check_linking(check, work, out_dir)
   check_hours(check, work, out_dir)
   check_choices(check, work, out_dir)
+  check_storage(check, work, out_dir)
   check_moving(check, work, out_dir)
   check_first_choices(check, work, out_dir)
   check_first_password(check, work, out_dir)

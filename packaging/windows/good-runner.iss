@@ -38,6 +38,7 @@ Source: "{#Release}\node\node.exe"; DestDir: "{app}\node"; Flags: ignoreversion
 Source: "{#Release}\node\LICENSE"; DestDir: "{app}\node"; Flags: ignoreversion
 Source: "..\install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\pins.env"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\donor.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -61,6 +62,7 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\git"
+Type: files; Name: "{app}\install.log"
 
 [Code]
 var
@@ -120,6 +122,25 @@ begin
     RestartRequired := True
   else if Code <> 0 then
     RaiseException('Good Runner could not finish setting up (code ' + IntToStr(Code) + ').');
+end;
+
+// What uninstall.ps1 could not remove from a drive the donor chose.
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  Report, Text: String;
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Report := ExpandConstant('{app}\job-data-left.txt');
+  if (Step <> usPostUninstall) or not LoadStringsFromFile(Report, Lines) then
+    Exit;
+  Text := '';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    Text := Text + Lines[I] + #13#10;
+  Log(Text);
+  SuppressibleMsgBox(Text, mbInformation, MB_OK, IDOK);
+  DeleteFile(Report);
+  RemoveDir(ExpandConstant('{app}'));
 end;
 
 function NeedRestart: Boolean;

@@ -1,0 +1,69 @@
+module engine/host_control_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/random::{Random}
+import std/socket::{IyiSocket}
+import engine/host_control::{run_host_control}
+import wire/guest::{HelloReply}
+
+{% unless flag?(:win32) %}
+  private def connect(path : String) : IyiSocket?
+    200.times do
+      socket = IyiSocket.connect_unix(path)
+      return socket if socket.is_a?(IyiSocket)
+      _ = sleep(10)
+    end
+    nil
+  end
+
+  # A line, or "" once the other end has closed.
+  private def read_line(socket : IyiSocket) : String
+    line = String::Builder.new
+    loop do
+      part = socket.read(1)
+      break unless part.is_a?(String) && !part.empty? && part != "\n"
+      line << part
+    end
+    line.to_s
+  end
+
+  test "a job folder that went during the handshake is not made again" do
+    tmp = "/tmp/gr-hc-#{Random::Secure.hex(6)}"
+    drive = Path[tmp, "drive"].to_s
+    work = Path[drive, "job", "work"].to_s
+    tools = Path[drive, "job", "tools"].to_s
+    Dir.mkdir_p(work)
+    Dir.mkdir_p(tools)
+    sock = Path[tmp, "s"].to_s
+    group do |g|
+      g.spawn(unit: :same) do
+        _ = run_host_control(sock, work, tools, "/usr/bin/true")
+        0
+      end
+      socket = connect(sock)
+      assert !socket.nil?
+      if socket
+        assert !read_line(socket).empty?
+        File.rename(drive, "#{drive}.away")
+        _ = socket.write("#{HelloReply.new("l1", "jit", "2.339.0").to_json}\n")
+        # No "listening": the engine gives the job up.
+        assert read_line(socket).empty?
+        socket.close
+      end
+      assert !Dir.exists?(drive)
+      g.cancel_children
+    end
+    FileUtils.rm_rf(tmp)
+  end
+
+  test "the engine does not start for a folder that is not there" do
+    tmp = "/tmp/gr-hc-#{Random::Secure.hex(6)}"
+    Dir.mkdir_p(tmp)
+    assert run_host_control(Path[tmp, "s"].to_s, "#{tmp}/work", "#{tmp}/tools", "/usr/bin/true") == 3
+    assert !Dir.exists?("#{tmp}/work")
+    FileUtils.rm_rf(tmp)
+  end
+{% end %}

@@ -28,6 +28,8 @@ Names carry no version so `releases/latest/download/<name>` always works.
 | Extra | macOS VM setup if chosen | Except on Home: Hyper-V, and Docker Engine for Windows container jobs unless Docker is already there | |
 | Remove | Remove Good Runner in the menu | Windows Settings, Apps | the software centre or `apt remove` |
 
+Removing also deletes job data kept on [another drive](#job-data-on-another-drive).
+
 Windows Home support is new and not yet tried on a Home PC; it would run Linux jobs only. The installer adds the account to Hyper-V Administrators, whose members can manage any virtual machine on the PC; on Windows that is close to administrator access, and the job itself runs inside the VM, not as that account.
 
 Docker Engine and containerd drive Windows containers through the same Windows Host Compute Service, so switching to containerd would not make jobs faster. The overhead worth avoiding is Docker Desktop, which the installer never brings.
@@ -47,6 +49,33 @@ The disk image holds Good Runner and an Applications shortcut. The app carries w
 **Remove Good Runner** in the menu (`good-runner-app uninstall`) removes the agent, its files and the app. It asks for a password only when something belongs to an administrator. Apple's `container` stays.
 
 Releases up to 0.0.27 shipped a `.pkg`. Those Macs need nothing: the agent and menu app update as before, the menu shows **Finish setup**, and that one password installs the updater and clears away what the package left as root. Their **Uninstall Good Runner** app keeps working.
+
+## Job data on another drive
+
+A donor picks a folder on another drive, in the status window or with `good-runner storage set FOLDER`. Good Runner keeps a `good-runner` folder there. Only what its own drivers write moves; what a container service shared with the donor stores stays.
+
+| | Moves | Stays on the internal disk |
+|---|---|---|
+| macOS | The macOS VM image (`vz/base`), each macOS job's disk (`vz/run`) and the base-build download | The agent, engine, `gr-vz`, tools image and Node; sockets and locks; workspaces of jobs without a sandbox; Apple `container` data, so all Linux jobs |
+| Windows | The Linux guest and its download (`hyperv/images`), each VM's disk (`hyperv/vms`), and the `work` and `tools` of jobs without a sandbox | The agent, Node and Git; sockets and process records; Docker data, so Windows container jobs |
+| Linux | The `work` and `tools` of jobs without a sandbox, and each Firecracker job's disk after the administrator step | The guest image and its download (about 306 MB compressed), the helper and Firecracker, sockets and process records |
+
+The drive must be APFS on a Mac, NTFS on a drive letter on Windows (not a compressed or encrypted folder), or ext4, xfs or btrfs on Linux, and local. It needs room for the data, 20 GB of growth and a 10 GB reserve. An unencrypted drive, or one that ignores file ownership, is allowed with a notice. While it is away, jobs that need it wait and the window names the drive; jobs of the same kind are not run without a sandbox instead. `good-runner storage builtin` moves the data back, and `good-runner storage abandon --yes` gives up a lost drive.
+
+The folder you choose, and every folder above it, must be a real folder, not a link or a junction. Good Runner takes over an existing `good-runner` folder only if it is empty or this computer made it. On a Mac with job data on a drive, macOS jobs run without a sandbox only while the macOS VM can run them too. If a moved copy does not check out, the old copy is kept and moving back uses it as it is.
+
+On Linux, Firecracker's disks are the root helper's, so only an administrator names the drive, or takes it back:
+
+```sh
+pkexec /usr/local/lib/good-runner/good-runner firecracker-storage set FOLDER
+pkexec /usr/local/lib/good-runner/good-runner firecracker-storage builtin
+```
+
+The window asks for the password after the agent has recorded the move, so a move it refuses changes nothing for root. From the command line, run the step once `good-runner storage status` shows the new folder.
+
+Root writes only to `good-runner-vm` at the drive's mount point, which it owns, and bind-mounts it over `/var/lib/good-runner/jail`.
+
+**Removing Good Runner** deletes the known folders under the `good-runner` folder that carries this installation's marker, and leaves everything else. It runs `good-runner storage erase` as the donor. On Windows, setup and removal read, write and delete everything under the donor's profile through one-off tasks without administrator rights, so a junction there leads them nowhere the donor couldn't go; the setup log is `%ProgramFiles%\Good Runner\install.log`. On Linux it also empties `good-runner-vm` and lets the drive go before anything is removed. If the drive is away, the uninstaller says which folder is left (on Linux, `good-runner-vm` is not named: only the drive's identity is recorded).
 
 ## Agent contracts
 
@@ -137,7 +166,7 @@ The Mac values and the notary key are repository secrets. Pull requests build un
 
 ## Proof
 
-CI installs each installer silently on a clean hosted runner, checks the service is registered and waiting, then uninstalls and checks nothing is left running. On the Mac, `packaging/test-dmg.sh` moves the app out of the mounted image, installs without the password step, and checks that nothing belongs to root and that removal asks for no password. `packaging/test-updater.sh` starts from the old package's layout and runs the password step and the updater as root. Hosted runners can't start Apple VMs, so the Mac's first job is proven on a real Mac.
+CI installs each installer silently on a clean hosted runner, checks the service is registered and waiting, then uninstalls and checks nothing is left running. Each also uninstalls with job data on a second volume and requires it gone, with a file beside it untouched. On the Mac, `packaging/test-dmg.sh` moves the app out of the mounted image, installs without the password step, and checks that nothing belongs to root and that removal asks for no password. `packaging/test-updater.sh` starts from the old package's layout and runs the password step and the updater as root. Hosted runners can't start Apple VMs, so the Mac's first job is proven on a real Mac.
 
 `packaging/test-window.sh` draws the status window off screen on Ubuntu, macOS and Windows, from invented files and a fixed clock. It checks that closed hours are not green, a failed job is hollow and amber appears only with trouble, then drags a handle and reads back `hours.request.json`. It draws every step of the first run on a Mac too, from the disk image to connected, with each failure a donor can meet. The pictures are uploaded as `status-window-<os>`; compare them with the mock by eye.
 

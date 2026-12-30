@@ -188,11 +188,17 @@ struct BuildBase {
             try fm.copyItem(at: recipe.restore_url, to: restore)
         } else {
             try require(recipe.restore_url.scheme == "https", "restore URL must use HTTPS")
-            let (temporary, response) = try await URLSession.shared.download(
-                from: recipe.restore_url)
-            try require(
-                (response as? HTTPURLResponse)?.statusCode == 200, "restore download failed")
-            try fm.moveItem(at: temporary, to: restore)
+            // Straight into the staging folder, which may be on another drive:
+            // URLSession collects a download on this Mac's own disk first.
+            let status = try await command(
+                "/usr/bin/curl",
+                [
+                    "-q", "--fail", "--location", "--silent", "--show-error", "--globoff",
+                    "--proto", "=https", "--proto-redir", "=https",
+                    "--output", restore.path, "--write-out", "%{http_code}",
+                    recipe.restore_url.absoluteString,
+                ])
+            try require(status == "200", "restore download failed")
         }
         try require(
             try sha256(restore) == recipe.restore_sha256.lowercased(), "restore digest mismatch")

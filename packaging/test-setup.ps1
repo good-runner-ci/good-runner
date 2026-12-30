@@ -53,10 +53,10 @@ if (-not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $docker = Join-Path $env:ProgramFiles 'docker\docker.exe'
 $service = Get-Service docker -ErrorAction SilentlyContinue
 if (-not $service -or $service.Status -ne 'Running') {
-    Get-Content (Join-Path $env:LOCALAPPDATA 'good-runner\install.log')
+    Get-Content (Join-Path $env:ProgramFiles 'Good Runner\install.log')
     throw 'Docker Engine is not running.'
 }
-Get-Content (Join-Path $env:LOCALAPPDATA 'good-runner\install.log')
+Get-Content (Join-Path $env:ProgramFiles 'Good Runner\install.log')
 $said = & $docker run --rm --isolation=hyperv mcr.microsoft.com/windows/nanoserver:ltsc2022 cmd /c echo from-hyperv
 if ($LASTEXITCODE -ne 0 -or $said -notmatch 'from-hyperv') { throw 'A Hyper-V container did not run on the installed Docker Engine.' }
 $deadline = [DateTime]::UtcNow.AddSeconds(30)
@@ -67,7 +67,26 @@ do {
 } while ([DateTime]::UtcNow -lt $deadline)
 if ($task.State -ne 'Running') { Get-Content $log -Tail 60; throw 'The agent is not running.' }
 
-$uninstall = Start-Process -FilePath "$app\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+# Job data on another drive (the runner's D:), as the agent leaves it once moved
+# there: the folder is the donor's alone, by its permissions. A second folder, on
+# a drive that is now away, is what a move from it would leave behind.
+$drive = Join-Path $env:RUNNER_TEMP 'Job drive'
+$kept = Join-Path $drive 'good-runner'
+if ((Split-Path -Qualifier $kept) -eq (Split-Path -Qualifier $env:LOCALAPPDATA)) { throw "$kept is not on another drive." }
+$id = '0123456789abcdef0123456789abcdef'
+New-Item -ItemType Directory -Force -Path "$kept\hyperv\vms\gr-1", "$kept\host\work" | Out-Null
+[IO.File]::WriteAllText("$kept\hyperv\vms\gr-1\disk.vhdx", 'a job disk')
+[IO.File]::WriteAllText("$kept\storage-id.json", (@{ id = $id } | ConvertTo-Json -Compress))
+[IO.File]::WriteAllText("$drive\neighbour.txt", 'the donor keeps this')
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+& icacls $kept /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($identity.User.Value):(OI)(CI)F" /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Could not restrict the job data folder.' }
+$away = 'Q:\gone\good-runner'
+$config = @{ version = 1; path = $kept; id = $id; previous = @{ path = $away; id = $id }; rebuild_macos = $false; macos_base = $false }
+[IO.File]::WriteAllText((Join-Path $env:LOCALAPPDATA 'good-runner\storage.json'), ($config | ConvertTo-Json -Compress))
+
+$removal = Join-Path $work 'uninstall.log'
+$uninstall = Start-Process -FilePath "$app\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$removal" -Wait -PassThru
 if ($uninstall.ExitCode -ne 0) { throw "Uninstall exited $($uninstall.ExitCode)." }
 # The uninstaller re-launches itself from a copy, so give it a moment to finish.
 $deadline = [DateTime]::UtcNow.AddSeconds(60)
@@ -75,7 +94,11 @@ while ((Test-Path -LiteralPath $app) -and [DateTime]::UtcNow -lt $deadline) { St
 if (Get-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue) { throw 'The startup task is still registered.' }
 if (Get-Service docker -ErrorAction SilentlyContinue) { throw 'The Docker service setup installed is still registered.' }
 if (Get-Process good-runner-app -ErrorAction SilentlyContinue) { throw 'The notification area app is still running.' }
-foreach ($path in @($app, (Join-Path $env:LOCALAPPDATA 'good-runner'))) {
-    if (Test-Path -LiteralPath $path) { throw "Still present after uninstall: $path" }
+foreach ($path in @($app, (Join-Path $env:LOCALAPPDATA 'good-runner'), $kept)) {
+    if (Test-Path -LiteralPath $path) { Get-Content $removal -Tail 60; throw "Still present after uninstall: $path" }
 }
+if ([IO.File]::ReadAllText("$drive\neighbour.txt") -ne 'the donor keeps this') { throw "The donor's file on the drive was touched." }
+# The folder left on the drive that is away is named, and nothing else went wrong.
+$told = Get-Content -LiteralPath $removal -Raw
+if (-not $told.Contains("job data is left in $away") -or $told -match 'was not removed') { Get-Content $removal -Tail 60; throw 'The folder left behind was not named.' }
 Write-Host 'Windows setup installs, runs and uninstalls cleanly.'

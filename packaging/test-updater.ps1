@@ -363,7 +363,7 @@ exit main
     & "$env:SystemRoot\System32\sc.exe" query docker
     Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 10 -ErrorAction SilentlyContinue | Format-List TimeCreated, Message
     Write-Host '--- install.log'
-    Get-Content -LiteralPath (Join-Path $data 'install.log') -Tail 60 -ErrorAction SilentlyContinue
+    Get-Content -LiteralPath (Join-Path $app 'install.log') -Tail 60 -ErrorAction SilentlyContinue
     Write-Host '--- last syncs'
     Get-Content -LiteralPath $log -Tail 5 -ErrorAction SilentlyContinue
     throw

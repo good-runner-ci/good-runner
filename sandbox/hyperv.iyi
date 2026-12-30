@@ -18,6 +18,7 @@ import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
 import std/text
 import std/user::{User}
+import agent/storage::{drive_path_problem, make_storage_dir}
 import agent/update::{ReleaseError, guarded, release_file_sha256, verify_release_signature}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 {% if flag?(:win32) %}
@@ -298,8 +299,15 @@ end
   end
 {% end %}
 
-private def vm_directory(state_dir : String, id : String) : String
-  Path[state_dir, "vms", id].to_s
+private def vm_directory(data_dir : String, id : String) : String
+  Path[data_dir, "vms", id].to_s
+end
+
+# One level only: *data_dir* may be under a folder on a drive that is away,
+# which must never be made again on whatever now has its path. A link that
+# stands where the folder should be is refused.
+private def make_level(path : String) : String?
+  make_storage_dir(path)
 end
 
 {% if flag?(:win32) %}
@@ -316,9 +324,10 @@ end
 # disks and removes its files. A system tagged otherwise is left alone. A VM
 # whose last handle just closed may stay listed without its tag while HCS ends
 # it, so an untagged one is waited for. The
-# files stay, so that reap tries again, until the access is gone. Safe to call
+# files stay, so that reap tries again, until the access is gone; with the drive
+# that holds them away, the VM is ended and they wait for it. Safe to call
 # again.
-private def remove_vm(state_dir : String, id : String) : Nil | SandboxError
+private def remove_vm(config_dir : String, state_dir : String, data_dir : String, id : String) : Nil | SandboxError
   {% if flag?(:win32) %}
     api = HcsApi.load
     return api if api.is_a?(SandboxError)
@@ -347,10 +356,15 @@ private def remove_vm(state_dir : String, id : String) : Nil | SandboxError
         ended = true
       end
     end
-    directory = vm_directory(state_dir, id)
+    directory = vm_directory(data_dir, id)
     return nil unless ended || Dir.exists?(directory)
+    # Nothing is read, revoked or deleted through a link or on another drive.
+    if problem = drive_path_problem(config_dir, directory)
+      return nil unless Dir.exists?(directory)
+      return SandboxError.new("the job data folder cannot be used: #{problem}")
+    end
     named = File.read?("#{directory}/image")
-    generation = named.is_a?(String) ? named : hyperv_generation(state_dir, hyperv_installed(state_dir))
+    generation = named.is_a?(String) ? named : hyperv_generation(data_dir, hyperv_installed(data_dir))
     disk = Path[directory, "disk.vhdx"].to_s
     refused = nil.as(SandboxError?)
     [generation.empty? ? "" : "#{generation}/base.vhdx", disk].each do |file|
@@ -449,7 +463,7 @@ end
 pub class HyperVSandbox
   getter vm_id : String
 
-  def initialize(@vm_id : String, @state_dir : String, @socket_path : String, @bridge : ChildProcess)
+  def initialize(@vm_id : String, @config_dir : String, @state_dir : String, @data_dir : String, @socket_path : String, @bridge : ChildProcess)
     @destroyed = false
   end
 end
@@ -479,7 +493,7 @@ impl Sandbox for HyperVSandbox
     return nil if @destroyed
     stop_bridge(@bridge)
     File.delete(@socket_path) if File.exists?(@socket_path)
-    removed = remove_vm(@state_dir, @vm_id)
+    removed = remove_vm(@config_dir, @state_dir, @data_dir, @vm_id)
     return removed if removed.is_a?(SandboxError)
     @destroyed = true
     nil
@@ -488,32 +502,35 @@ end
 
 # Where the guest with these "DISK KERNEL" digests lives. Each one has its own
 # directory, so a new guest never touches the files a VM is using.
-pub def hyperv_generation(state_dir : String, expected : String) : String
+pub def hyperv_generation(data_dir : String, expected : String) : String
   digests = expected.split(' ')
   return "" unless digests.size == 2 && !digests[0].empty? && !digests[1].empty?
-  "#{state_dir}/images/#{digests[0][0, 16]}-#{digests[1][0, 16]}"
+  "#{data_dir}/images/#{digests[0][0, 16]}-#{digests[1][0, 16]}"
 end
 
 # Removes the guests other than the installed one, once no VM is left that
 # could be using them.
-pub def prune_hyperv_images(state_dir : String) : Nil
-  vms = "#{state_dir}/vms"
+pub def prune_hyperv_images(data_dir : String) : Nil
+  vms = "#{data_dir}/vms"
   return if Dir.exists?(vms) && !Dir.children(vms).empty?
-  keep = hyperv_generation(state_dir, hyperv_installed(state_dir))
+  keep = hyperv_generation(data_dir, hyperv_installed(data_dir))
   return if keep.empty?
-  images = "#{state_dir}/images"
+  images = "#{data_dir}/images"
+  # Not through a link: what it names is not this program's to prune.
+  info = File.info?(images, follow_symlinks: false)
+  return if info.nil? || !info.directory?
   Dir.children(images).each do |name|
     next if "#{images}/#{name}" == keep
     _ = guarded { FileUtils.rm_rf("#{images}/#{name}") }
   end
   # The disk an agent before the HCS driver kept here.
-  old = "#{state_dir}/base.vhdx"
+  old = "#{data_dir}/base.vhdx"
   _ = guarded { File.delete(old) } if File.exists?(old)
 end
 
 # Installs a release-built base disk and kernel once their digests are the ones
 # a signed manifest names. The guest in use stays installed until then.
-pub def install_hyperv_image(public_key : String, manifest : String, signature : String, vhdx : String, kernel : String, state_dir : String) : Nil | SandboxError
+pub def install_hyperv_image(public_key : String, manifest : String, signature : String, vhdx : String, kernel : String, data_dir : String) : Nil | SandboxError
   refused = verify_release_signature(public_key, "good-runner-images-v1\n#{manifest}", signature.strip)
   return SandboxError.new(refused.message) if refused.is_a?(ReleaseError)
   expected = hyperv_expected_guest(manifest)
@@ -523,10 +540,11 @@ pub def install_hyperv_image(public_key : String, manifest : String, signature :
   kernel_digest = release_file_sha256(kernel)
   return SandboxError.new(kernel_digest.message) if kernel_digest.is_a?(ReleaseError)
   return SandboxError.new("the Hyper-V guest does not match the signed manifest") unless "#{disk_digest} #{kernel_digest}" == expected
-  generation = hyperv_generation(state_dir, expected)
-  marker = "#{state_dir}/installed"
+  generation = hyperv_generation(data_dir, expected)
+  marker = "#{data_dir}/installed"
+  made = make_level(data_dir) || make_level("#{data_dir}/images") || make_level(generation)
+  return SandboxError.new("cannot install the Hyper-V guest: #{made}") if made
   published = guarded do
-    Dir.mkdir_p(generation)
     File.rename(vhdx, "#{generation}/base.vhdx")
     File.rename(kernel, "#{generation}/kernel")
     File.write("#{marker}.tmp", "#{expected}\n")
@@ -534,14 +552,14 @@ pub def install_hyperv_image(public_key : String, manifest : String, signature :
     File.rename("#{marker}.tmp", marker)
   end
   return SandboxError.new("cannot install the Hyper-V guest") unless published
-  prune_hyperv_images(state_dir)
+  prune_hyperv_images(data_dir)
   nil
 end
 
 # Whether the installed files still have the digests they were installed with.
 # A file that cannot be read now counts as unchanged.
-private def hyperv_intact(state_dir : String, expected : String) : Bool
-  generation = hyperv_generation(state_dir, expected)
+private def hyperv_intact(data_dir : String, expected : String) : Bool
+  generation = hyperv_generation(data_dir, expected)
   digests = expected.split(' ')
   disk = release_file_sha256("#{generation}/base.vhdx")
   return false if disk.is_a?(String) && disk != digests[0]
@@ -565,7 +583,7 @@ private FETCH_GUEST = <<-'PS'
   PS
 
 # Downloads the disk and kernel this release names and installs them after checking.
-pub def pull_hyperv_image(public_key : String, manifest_dir : String, base_url : String, state_dir : String) : Nil | SandboxError
+pub def pull_hyperv_image(public_key : String, manifest_dir : String, base_url : String, data_dir : String) : Nil | SandboxError
   manifest = File.read?("#{manifest_dir}/images.manifest")
   signature = File.read?("#{manifest_dir}/images.manifest.sig")
   unless manifest.is_a?(String) && signature.is_a?(String)
@@ -573,18 +591,19 @@ pub def pull_hyperv_image(public_key : String, manifest_dir : String, base_url :
   end
   expected = hyperv_expected_guest(manifest)
   return SandboxError.new("this release names no Hyper-V guest") if expected.empty?
-  if hyperv_installed(state_dir) == expected
-    if hyperv_intact(state_dir, expected)
-      prune_hyperv_images(state_dir)
+  if hyperv_installed(data_dir) == expected
+    if hyperv_intact(data_dir, expected)
+      prune_hyperv_images(data_dir)
       return nil
     end
-    File.delete("#{state_dir}/installed")
+    File.delete("#{data_dir}/installed")
   end
-  Dir.mkdir_p(state_dir)
-  urls = {"GR_DIR" => state_dir, "GR_DISK_URL" => "#{base_url}/linux-x64-hyperv.vhdx.gz", "GR_KERNEL_URL" => "#{base_url}/linux-x64-hyperv-kernel"}
+  made = make_level(data_dir)
+  return SandboxError.new(made) if made
+  urls = {"GR_DIR" => data_dir, "GR_DISK_URL" => "#{base_url}/linux-x64-hyperv.vhdx.gz", "GR_KERNEL_URL" => "#{base_url}/linux-x64-hyperv-kernel"}
   fetched = powershell(FETCH_GUEST, urls)
   return fetched if fetched.is_a?(SandboxError)
-  install_hyperv_image(public_key, manifest, signature, "#{state_dir}/download.vhdx", "#{state_dir}/download.kernel", state_dir)
+  install_hyperv_image(public_key, manifest, signature, "#{data_dir}/download.vhdx", "#{data_dir}/download.kernel", data_dir)
 end
 
 private def manifest_digest_after(manifest : String, marker : String) : String
@@ -613,26 +632,30 @@ private def all_hex?(text : String) : Bool
   true
 end
 
-pub def hyperv_installed(state_dir : String) : String
-  text = File.read?("#{state_dir}/installed")
+pub def hyperv_installed(data_dir : String) : String
+  text = File.read?("#{data_dir}/installed")
   return "" unless text.is_a?(String)
-  generation = hyperv_generation(state_dir, text.strip)
+  generation = hyperv_generation(data_dir, text.strip)
   return "" if generation.empty?
   File.exists?("#{generation}/base.vhdx") && File.exists?("#{generation}/kernel") ? text.strip : ""
 end
 
 {% if flag?(:win32) %}
   # Creates, grants and starts one VM, answering its handle and hvsock VM id.
-  private def boot_vm(state_dir : String, id : String, lease_id : String, cpus : Int32, memory_mb : Int32) : {HcsSystem, String} | SandboxError
+  private def boot_vm(config_dir : String, state_dir : String, data_dir : String, id : String, lease_id : String, cpus : Int32, memory_mb : Int32) : {HcsSystem, String} | SandboxError
     api = HcsApi.load
     return api if api.is_a?(SandboxError)
-    directory = vm_directory(state_dir, id)
-    generation = hyperv_generation(state_dir, hyperv_installed(state_dir))
+    directory = vm_directory(data_dir, id)
+    generation = hyperv_generation(data_dir, hyperv_installed(data_dir))
     return SandboxError.new("no Linux guest installed") if generation.empty?
-    # Named before the grant, so that cleanup revokes this guest's disk.
-    return SandboxError.new("cannot record the VM's guest") if File.write?("#{directory}/image", generation).is_a?(Error)
     base = "#{generation}/base.vhdx"
     disk = Path[directory, "disk.vhdx"].to_s
+    # Each is written, or has its permissions changed, by path.
+    if problem = drive_path_problem(config_dir, base) || drive_path_problem(config_dir, disk) || drive_path_problem(config_dir, "#{generation}/kernel")
+      return SandboxError.new("the job data folder cannot be used: #{problem}")
+    end
+    # Named before the grant, so that cleanup revokes this guest's disk.
+    return SandboxError.new("cannot record the VM's guest") if File.write?("#{directory}/image", generation).is_a?(Error)
     made = api.create_differencing(disk, base)
     return made if made
     granted = api.grant(id, base)
@@ -661,9 +684,13 @@ end
 {% end %}
 
 pub struct HyperVDriver
-  # *bridge_exe* runs `hyperv-bridge`. *ready* remembers that this account can
-  # manage VMs.
-  def initialize(@state_dir : String, @expected : String, @bridge_exe : String)
+  # *state_dir* names this installation's VMs and holds its sockets; *data_dir*
+  # holds the guest images and VM files and may be on another drive. *bridge_exe*
+  # runs `hyperv-bridge`. *ready* remembers that this account can manage VMs.
+  # storage.json, which says whether *data_dir* is on a chosen drive, is in
+  # *config_dir*.
+  def initialize(@state_dir : String, @data_dir : String, @expected : String, @bridge_exe : String, config_dir : String = "")
+    @config_dir = config_dir.empty? ? Path[@state_dir].parent.to_s : config_dir
     @ready = [] of Bool
   end
 end
@@ -678,7 +705,7 @@ impl Driver for HyperVDriver
       return [] of String
     {% else %}
       return [] of String if @expected.empty?
-      installed = hyperv_installed(@state_dir)
+      installed = hyperv_installed(@data_dir)
       return [] of String if installed.empty?
       return SandboxError.new("Linux guest out of date; run: good-runner hyperv-image pull") unless installed == @expected
       if @ready.empty?
@@ -697,38 +724,44 @@ impl Driver for HyperVDriver
     unless spec.os == "linux" && spec.arch == "x64" && spec.isolation == "vm" && !spec.lease_id.empty?
       return SandboxError.new("hyperv supports only linux-x64 vm leases")
     end
-    return SandboxError.new("no Linux guest installed") if hyperv_installed(@state_dir).empty?
+    return SandboxError.new("no Linux guest installed") if hyperv_installed(@data_dir).empty?
     id = hcs_vm_id(Random::Secure.hex(16))
-    directory = vm_directory(@state_dir, id)
-    Dir.mkdir_p(directory)
+    directory = vm_directory(@data_dir, id)
+    if problem = drive_path_problem(@config_dir, directory)
+      return SandboxError.new("the job data folder cannot be used: #{problem}")
+    end
+    made = make_level("#{@data_dir}/vms") || make_level(directory)
+    return SandboxError.new(made) if made
     return SandboxError.new("cannot record the VM's lease") if File.write?("#{directory}/lease", spec.lease_id).is_a?(Error)
+    # Sockets stay on this computer's own disk, wherever the guest is.
+    Dir.mkdir_p(@state_dir)
     cpus = spec.limits.cpus > 0 ? spec.limits.cpus : 2
     memory = spec.limits.memory_mb > 0 ? spec.limits.memory_mb : 4096
     sock = Path[@state_dir, "#{Random::Secure.hex(6)}.sock"].to_s
     # The bridge owns the VM and ends it when this pipe closes, so neither
     # can outlive the agent.
-    args = ["hyperv-bridge", @state_dir, id, spec.lease_id, cpus.to_s, memory.to_s, sock]
+    args = ["hyperv-bridge", @state_dir, @data_dir, id, spec.lease_id, cpus.to_s, memory.to_s, sock, @config_dir]
     bridge = Process.spawn(@bridge_exe, args: args, input: Redirect::Pipe, output: Redirect::Pipe, error: Redirect::Inherit)
     unless bridge.is_a?(ChildProcess)
-      _ = remove_vm(@state_dir, id)
+      _ = remove_vm(@config_dir, @state_dir, @data_dir, id)
       return SandboxError.new("starting the Hyper-V bridge failed")
     end
     answer = bridge_answer(bridge)
     unless answer == "ready"
       stop_bridge(bridge)
-      _ = remove_vm(@state_dir, id)
+      _ = remove_vm(@config_dir, @state_dir, @data_dir, id)
       return SandboxError.new(answer.empty? ? "the Hyper-V bridge exited before the VM started" : answer)
     end
-    HyperVSandbox.new(id, @state_dir, sock, bridge)
+    HyperVSandbox.new(id, @config_dir, @state_dir, @data_dir, sock, bridge)
   end
 
   def reap(live : Array(String)) : Int32 | SandboxError
     {% unless flag?(:win32) %}
       return 0
     {% else %}
-      vms = Path[@state_dir, "vms"].to_s
+      vms = Path[@data_dir, "vms"].to_s
       # Whatever the guest's state, files and access a VM left are cleared.
-      return 0 if hyperv_installed(@state_dir).empty? && !Dir.exists?(vms)
+      return 0 if hyperv_installed(@data_dir).empty? && !Dir.exists?(vms)
       # Without computecore.dll there is no VM to reap.
       api = HcsApi.load
       return 0 if api.is_a?(SandboxError)
@@ -737,7 +770,7 @@ impl Driver for HyperVDriver
       failed = nil.as(SandboxError?)
       reaped = 0
       hyperv_reap_targets(hcs_owned(systems, hyperv_owner_prefix(@state_dir)), live).each do |id|
-        removed = remove_vm(@state_dir, id)
+        removed = remove_vm(@config_dir, @state_dir, @data_dir, id)
         if removed.is_a?(SandboxError)
           failed = removed
         else
@@ -749,7 +782,7 @@ impl Driver for HyperVDriver
         Dir.children(vms).each do |id|
           lease = File.read?("#{vms}/#{id}/lease")
           next unless lease.is_a?(String) && !live.includes?(lease)
-          removed = remove_vm(@state_dir, id)
+          removed = remove_vm(@config_dir, @state_dir, @data_dir, id)
           failed = removed if removed.is_a?(SandboxError)
         end
       end
@@ -764,28 +797,30 @@ private def say(line : String) : Nil
   STDOUT.flush
 end
 
-# `good-runner hyperv-bridge STATE_DIR VM_ID LEASE CPUS MEMORY_MB SOCKET`: makes
-# the VM, answers "ready" once SOCKET takes connections, gives each its own
-# hvsock connection, and ends the VM when stdin closes.
+# `good-runner hyperv-bridge STATE_DIR DATA_DIR VM_ID LEASE CPUS MEMORY_MB
+# SOCKET CONFIG_DIR`: makes the VM, answers "ready" once SOCKET takes connections, gives
+# each its own hvsock connection, and ends the VM when stdin closes.
 pub def run_hyperv_bridge(args : Array(String)) : Int32
-  return 2 unless args.size == 7
-  cpus = args[4].to_i?
-  memory_mb = args[5].to_i?
+  return 2 unless args.size == 9
+  cpus = args[5].to_i?
+  memory_mb = args[6].to_i?
   return 2 if cpus.nil? || memory_mb.nil?
   {% if flag?(:win32) %}
     state_dir = args[1]
-    id = args[2]
-    booted = boot_vm(state_dir, id, args[3], cpus, memory_mb)
+    data_dir = args[2]
+    id = args[3]
+    config_dir = args[8]
+    booted = boot_vm(config_dir, state_dir, data_dir, id, args[4], cpus, memory_mb)
     if booted.is_a?(SandboxError)
-      _ = remove_vm(state_dir, id)
+      _ = remove_vm(config_dir, state_dir, data_dir, id)
       say("error: #{booted.message}")
       return 1
     end
     system = booted[0]
-    relay_until_closed(booted[1], args[6])
+    relay_until_closed(booted[1], args[7])
     stopped = system.terminate
     system.close
-    removed = remove_vm(state_dir, id)
+    removed = remove_vm(config_dir, state_dir, data_dir, id)
     STDERR.puts(stopped.message) if stopped
     STDERR.puts(removed.message) if removed.is_a?(SandboxError)
     stopped || removed.is_a?(SandboxError) ? 1 : 0
