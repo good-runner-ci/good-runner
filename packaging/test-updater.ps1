@@ -156,7 +156,9 @@ function Assert-Uninstalls {
     }
 }
 # A base release left to itself would take the newest release on its first run,
-# so GitHub is out of its reach until it is told which one to take.
+# so GitHub is out of its reach until it is told which one to take. Setup itself
+# downloads Git from there, so this starts once setup is done; the task's first
+# run is the one started here, and one that came earlier fails the check for it.
 $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $hostsBefore = $null
 function Block-Releases {
@@ -201,8 +203,8 @@ function Test-Release {
 
     Remove-RunnerDocker
     Start-Feed
-    Block-Releases
     Invoke-Setup
+    Block-Releases
     Update-Feed wait $log $from 600
     Assert-Installed $basePin
     $installed = Join-Path $folder 'good-runner.exe'
