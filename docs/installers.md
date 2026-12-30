@@ -34,7 +34,9 @@ Docker Engine and containerd drive Windows containers through the same Windows H
 
 ## Agent contracts
 
-- `good-runner setup` connects this machine: enrols if needed, writes `connect.html` beside the state file, opens it in the default browser and waits for approval. Already connected, it opens the machines page.
+- `good-runner setup` connects this machine: enrols if needed, writes `connect.html` beside the state file, opens it in the default browser and waits for approval. Already connected, it opens the machines page, unless the account has removed this computer, when it connects it again with a new key. `setup --relink` always does.
+- `good-runner disconnect` asks the coordinator to revoke this computer, then forgets the enrolment whether or not it heard. The old key is kept beside the state file as `state.removed-*.json` and never used again. A running agent notices and waits to be connected again.
+- An agent told its machine is revoked does the same and stays up, waiting.
 - `good-runner run` on a machine that isn't connected yet waits for it instead of exiting.
 - `good-runner bare-metal on|off` records the donor's consent beside the state file. `run` reads it. The website opt-in is still required as well.
 - The engine looks for `node` in `GOOD_RUNNER_NODE`, then `node/` beside itself, then `PATH`.

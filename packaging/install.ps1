@@ -23,6 +23,8 @@ if ($Package) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $bin) | Out-Null
     Start-Transcript -Path (Join-Path (Split-Path -Parent $bin) 'install.log') -Force | Out-Null
 }
+# A step that fails below must not leave an already registered agent stopped.
+trap { Start-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue; break }
 # A running agent holds its files open, so an upgrade stops it first.
 Stop-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue
 # Stopping the task returns before the processes have gone. All are stopped
@@ -215,10 +217,14 @@ if (Test-Path -LiteralPath $state) {
 }
 # The agent pulls the Windows job image itself once Docker answers.
 $action = New-ScheduledTaskAction -Execute $exe -Argument ('run --state "{0}"' -f $state)
-$trigger = New-ScheduledTaskTrigger -AtStartup
+# Sign-in starts it too, should it have stopped since the last boot; a running
+# one is left alone.
+$triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User $identity.Name))
 $taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType S4U -RunLevel Limited
-$settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
-Register-ScheduledTask -TaskName 'good-runner' -Action $action -Trigger $trigger -Principal $taskPrincipal -Settings $settings -Force | Out-Null
+# Without the battery switches a laptop neither starts it nor keeps it running
+# once unplugged.
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+Register-ScheduledTask -TaskName 'good-runner' -Action $action -Trigger $triggers -Principal $taskPrincipal -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName 'good-runner'
 if ($Package) { Stop-Transcript | Out-Null }
 if ($restartNeeded) { exit 3010 }

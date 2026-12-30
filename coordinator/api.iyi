@@ -260,6 +260,28 @@ pub def api_routes(
     end
   end
 
+  # What a machine may ask about itself, and the one thing it may do: give up
+  # its own key.
+  ["/v1/machine/standing", "/v1/machine/disconnect"].each do |route|
+    router.post route do |env|
+      header = parse_header(env.request.headers["Authorization"]? || "")
+      if header.is_a?(SignError)
+        env.response.status_code = 401
+        next env.json(error_json("unauthorized", header.message))
+      end
+      case res = store.machine_standing(header, env.request.method, env.request.path, env.request.body,
+        clock.utc_now, revoke: env.request.path == "/v1/machine/disconnect")
+      in DBError
+        res
+      in SyncAuthFailure
+        env.response.status_code = 401
+        env.json(error_json("unauthorized", res.message))
+      in String
+        env.json(JSON.build { |b| b.object { b.field("state", res) } })
+      end
+    end
+  end
+
   router.post "/v1/machine/sync" do |env|
     auth_raw = env.request.headers["Authorization"]? || ""
     header = parse_header(auth_raw)

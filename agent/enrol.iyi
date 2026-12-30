@@ -6,7 +6,8 @@ import std/json::{JSON}
 import std/socket::{SocketError}
 import std/time::{Time}
 import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
-import agent/state::{StateError, StateStore}
+import wire/sign::{SignError, sign_header}
+import agent/state::{REMOVED_HERE, StateError, StateStore}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 
 pub struct EnrolError
@@ -169,6 +170,50 @@ end
 
 pub def enrol(store : StateStore, cfg : EnrolConfig) : EnrolResult | EnrolError
   enrol(store, cfg) { |_| nil }
+end
+
+# A request only the machine itself can sign. It reserves no sequence number, so
+# it never races the running agent. The answer is the machine's state on the
+# coordinator ("active", "revoked" or "frozen"), or nil when it gave none.
+private def signed_machine_post(coordinator_url : String, machine_id : String, seed : String, seq : Int64, path : String) : String?
+  body = "{}"
+  auth = sign_header(machine_id, seed, "POST", path, Time.utc.to_unix, seq + 1_i64, body)
+  return nil if auth.is_a?(SignError)
+  headers = {
+    "Authorization" => auth,
+    "Content-Type"  => "application/json",
+    "Accept"        => "application/json",
+    "User-Agent"    => "good-runner/#{AGENT_VERSION}",
+  }
+  resp = HTTP.request("POST", "#{trim_slash(coordinator_url)}#{path}", headers: headers, body: body, timeout_ms: 10000)
+  return nil unless resp.is_a?(Response) && resp.status == 200
+  parsed = JSON.parse?(resp.body)
+  return nil if parsed.nil?
+  fields = parsed.as_h?
+  return nil if fields.nil?
+  value = fields["state"]?
+  value.nil? ? nil : value.as_s?
+end
+
+# Whether the coordinator still takes this computer's key.
+pub def ask_standing(store : StateStore) : String?
+  seed = store.seed_bytes
+  return nil if seed.is_a?(StateError)
+  signed_machine_post(store.coordinator_url, store.machine_id, seed, store.seq, "/v1/machine/standing")
+end
+
+# Forgets this computer here, whether or not the coordinator can be told, and
+# asks it to revoke the old key. True when it heard. Forgetting comes first, so
+# the running agent cannot take the revocation for the account's own doing.
+pub def disconnect_machine(store : StateStore) : Bool | StateError
+  seed = store.seed_bytes
+  return seed if seed.is_a?(StateError)
+  url = store.coordinator_url
+  machine_id = store.machine_id
+  seq = store.seq
+  forgot = store.forget(REMOVED_HERE)
+  return forgot if forgot.is_a?(StateError)
+  !signed_machine_post(url, machine_id, seed, seq, "/v1/machine/disconnect").nil?
 end
 
 private def trim_slash(url : String) : String

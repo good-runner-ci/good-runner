@@ -101,6 +101,8 @@ Import rules:
 | `POST /v1/enrolments` | `{public_key, name, os, arch, cpus, memory_mb, agent_version}` | `{user_code, verify_url, poll_secret, expires_at}` |
 | `POST /v1/enrolments/poll` | `{poll_secret}` | `{state: pending\|approved\|denied, machine_id?}` |
 | `POST /v1/machine/sync` (signed) | `{proto:1, agent_version, offers:[{os,arch,isolation,driver}], slots_free, draining, leases:[{id,state,detail}], hours?:{mask,zone}, describe?:[lease_id]}` | `{retry_ms, observed_ip, start:[Lease], stop:[lease_id], update?:{version,url,sha256,signature}, slots?, machine?:{cpus,memory_mb,hold,host_accepted,hours:{mask,zone,offset_minutes}}, jobs?:[{id,name,run_id,conclusion?}]}` |
+| `POST /v1/machine/standing` (signed) | `{}` | `{state}`: the caller's own machine; no `seq` is spent |
+| `POST /v1/machine/disconnect` (signed) | `{}` | `{state}`: revokes the caller's own machine; a frozen one stays `frozen` |
 | `GET /v1/release` | none | the `releases.json` being served, or 503 `release_unavailable` |
 | `POST /webhooks/github` | HMAC-verified, deduplicated by delivery GUID | 202 |
 | `POST /internal/tick` | OIDC from Cloud Scheduler | 204 |

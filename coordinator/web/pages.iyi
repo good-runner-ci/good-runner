@@ -418,7 +418,8 @@ pub class Pages
     wrap(frame, raw(render("../views/donor_notice.eiy")))
   end
 
-  pub def machines(frame : Frame, donor : Donor) : String
+  # *removed* names a machine just revoked, to say how to connect that computer again.
+  pub def machines(frame : Frame, donor : Donor, removed : String? = nil) : String
     all = donor.machines
     up = all.count { |m| donor.taking?(m) }
     groups = [{"Needs you", ["stop", "ask"]}, {"Taking jobs", ["run", "idle"]}, {"Not taking jobs", ["off"]}]

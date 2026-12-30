@@ -21,7 +21,7 @@ import agent/day::{Block, DAY_MINUTES}
 import agent/hours::{read_hours_request, write_hours_request}
 import agent/joblog::{Job, write_jobs}
 import agent/setup::{bare_metal_allowed?, write_bare_metal}
-import agent/state::{StateError, StateStore}
+import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateError, StateStore}
 import agent/status::{ConnectInfo, SyncStatus, set_paused, write_connect_info, write_sync_status}
 import cmd/good_runner_app/look::{AMBER, STOP, Tones, palette}
 import cmd/good_runner_app/window::{StatusScreen}
@@ -328,6 +328,39 @@ def check_choices(check : Check, work : String, out_dir : String) : Nil
   screen.window.close
 end
 
+def check_linking(check : Check, work : String, out_dir : String) : Nil
+  ["removed", "disconnected"].each do |name|
+    dir = folder(work, name)
+    store = StateStore.load(Path[dir, "state.json"].to_s)
+    if store.is_a?(StateError)
+      check.that(false, "#{name}: #{store.message}")
+      next
+    end
+    _ = store.forget(name == "removed" ? REMOVED_BY_ACCOUNT : REMOVED_HERE)
+    screen = open
+    _ = shoot(screen, out_dir, name)
+    check.that(screen.headline.text == "Not connected", "#{name}: the headline says #{screen.headline.text}")
+    want = name == "removed" ? "This computer was removed from your account." : "You disconnected this computer."
+    check.that(screen.detail.text == want, "#{name}: the detail says #{screen.detail.text}")
+    check.that(screen.action.text == "Connect again", "#{name}: the button says #{screen.action.text}")
+    screen.window.close
+  end
+
+  dir = folder(work, "disconnect")
+  state = Path[dir, "state.json"].to_s
+  write_sync_status(dir, status)
+  screen = open
+  screen.ask_disconnect
+  3.times { screen.window.step }
+  _ = shoot(screen, out_dir, "disconnect-ask")
+  check.that(!screen.window.ui.modal.nil?, "disconnecting did not ask first")
+  press(screen, Key::Enter)
+  check.that(screen.window.ui.modal.nil?, "Enter did not close the question")
+  left = StateStore.load(state)
+  check.that(left.is_a?(StateStore) && left.enrolled?, "Enter alone disconnected the computer")
+  screen.window.close
+end
+
 def main : Int32
   Kilim.telemetry = false
   out_dir = Program.args.first?
@@ -348,6 +381,7 @@ def main : Int32
   check_states(check, work, out_dir)
   check_early(check, work, out_dir)
   check_connecting(check, work, out_dir)
+  check_linking(check, work, out_dir)
   check_hours(check, work, out_dir)
   check_choices(check, work, out_dir)
   FileUtils.rm_rf(work)

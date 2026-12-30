@@ -1,0 +1,172 @@
+module agent/link_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/time::{Time}
+import agent/drivers::{DriverRegistry}
+import agent/enrol::{EnrolConfig, EnrolResult, ask_standing, disconnect_machine, enrol}
+import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent}
+import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateStore}
+import agent/stub::{CoordinatorStub, make_temp_dir}
+
+private def connect(stub : CoordinatorStub, path : String) : StateStore
+  store = StateStore.load_or_init(path, stub.base_url, "relink-runner").or_panic
+  done = enrol(store, EnrolConfig.new(stub.base_url, "relink-runner", poll_interval_ms: 10))
+  assert done.is_a?(EnrolResult)
+  store
+end
+
+private def on_disk(path : String) : StateStore
+  StateStore.load(path).or_panic
+end
+
+private def wait_for(& : -> Bool) : Nil
+  deadline = Time.utc.to_unix + 10_i64
+  until yield
+    assert Time.utc.to_unix < deadline, "timed out"
+    _ = sleep(10)
+  end
+end
+
+private def old_keys(dir : String) : Array(String)
+  Dir.children(dir).select { |name| name.starts_with?("state.removed-") }
+end
+
+private def quick : AgentConfig
+  AgentConfig.new(default_retry_ms: 15, link_poll_ms: 15)
+end
+
+test "a removed computer forgets its key, stays up and connects again with a new one" do
+  tmp = make_temp_dir("link_revoked")
+  defer FileUtils.rm_rf(tmp)
+  path = Path[tmp, "state.json"].to_s
+  stub = CoordinatorStub.new(auto_approve: true)
+  group do |g|
+    stub.serve_in(g)
+    store = connect(stub, path)
+    first_key = store.state.seed_b64
+    first_id = store.machine_id
+    agent = RunnerAgent.new(store, DriverRegistry.new, quick)
+    stop_ch = Channel(Bool).new(1)
+    ended = Channel(Bool).new(1)
+    g.spawn(unit: :same) do
+      res = agent.run(stop_ch)
+      _ = ended.send(res.nil?)
+      0
+    end
+
+    wait_for { stub.syncs.size >= 1 }
+    machine = stub.machines[first_id]
+    machine.revoked = true
+    wait_for { !on_disk(path).enrolled? }
+
+    forgotten = on_disk(path)
+    assert forgotten.state.removed == REMOVED_BY_ACCOUNT
+    assert forgotten.state.seed_b64 != first_key
+    kept = old_keys(tmp)
+    assert kept.size == 1
+    assert File.read(Path[tmp, kept[0]].to_s).includes?(first_key)
+
+    # It asks nothing more of the coordinator, and does not give up.
+    seen = stub.syncs.size
+    _ = sleep(100)
+    assert stub.syncs.size == seen
+
+    again = connect(stub, path)
+    assert again.machine_id != first_id
+    wait_for { stub.syncs.size > seen }
+    assert stub.syncs[stub.syncs.size - 1].machine_id == again.machine_id
+    assert on_disk(path).state.removed == ""
+
+    _ = stop_ch.send(true)
+    assert ended.receive == true
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "disconnecting revokes only this computer and the running agent never writes the old key back" do
+  tmp = make_temp_dir("link_disconnect")
+  defer FileUtils.rm_rf(tmp)
+  path = Path[tmp, "state.json"].to_s
+  stub = CoordinatorStub.new(auto_approve: true)
+  stub.register_machine("someone-else", "x")
+  group do |g|
+    stub.serve_in(g)
+    store = connect(stub, path)
+    first_key = store.state.seed_b64
+    first_id = store.machine_id
+    agent = RunnerAgent.new(store, DriverRegistry.new, quick)
+    stop_ch = Channel(Bool).new(1)
+    g.spawn(unit: :same) do
+      _ = agent.run(stop_ch)
+      0
+    end
+    wait_for { stub.syncs.size >= 1 }
+
+    # Another process, as the app and the command line are.
+    assert disconnect_machine(on_disk(path)) == true
+    assert stub.machines[first_id].revoked
+    assert !stub.machines["someone-else"].revoked
+
+    # The agent's own store still holds the old key and may not save it.
+    assert store.save.is_a?(Error)
+    _ = sleep(100)
+    forgotten = on_disk(path)
+    assert !forgotten.enrolled?
+    assert forgotten.state.removed == REMOVED_HERE
+    assert forgotten.state.seed_b64 != first_key
+    assert old_keys(tmp).size == 1
+
+    again = connect(stub, path)
+    seen = stub.syncs.size
+    wait_for { stub.syncs.size > seen }
+    assert stub.syncs[stub.syncs.size - 1].machine_id == again.machine_id
+
+    _ = stop_ch.send(true)
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "a frozen computer still stops, and can be disconnected and connected again" do
+  tmp = make_temp_dir("link_frozen")
+  defer FileUtils.rm_rf(tmp)
+  path = Path[tmp, "state.json"].to_s
+  stub = CoordinatorStub.new(auto_approve: true)
+  group do |g|
+    stub.serve_in(g)
+    store = connect(stub, path)
+    first_id = store.machine_id
+    stub.machines[first_id].frozen = true
+    res = RunnerAgent.new(store, DriverRegistry.new, quick).run(Channel(Bool).new(1))
+    assert res.is_a?(AgentError)
+    if res.is_a?(AgentError)
+      assert res.kind == AgentErrorKind::Frozen
+    end
+    assert on_disk(path).enrolled?
+    assert ask_standing(on_disk(path)) == "frozen"
+
+    assert disconnect_machine(on_disk(path)) == true
+    # The coordinator keeps the freeze on record.
+    assert stub.machines[first_id].frozen && !stub.machines[first_id].revoked
+    assert !on_disk(path).enrolled?
+    assert connect(stub, path).machine_id != first_id
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "disconnecting works when the coordinator cannot be reached" do
+  tmp = make_temp_dir("link_offline")
+  defer FileUtils.rm_rf(tmp)
+  path = Path[tmp, "state.json"].to_s
+  store = StateStore.load_or_init(path, "http://127.0.0.1:1", "offline-runner").or_panic
+  _ = store.set_enrolled("gone", "http://127.0.0.1:1", "offline-runner")
+  assert ask_standing(store).nil?
+  assert disconnect_machine(store) == false
+  assert !on_disk(path).enrolled?
+  assert on_disk(path).state.removed == REMOVED_HERE
+end
