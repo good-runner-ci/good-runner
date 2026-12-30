@@ -1,0 +1,25 @@
+module agent/joblog_test
+
+import std/file_utils::{FileUtils}
+import agent/joblog::{Job, read_jobs, write_jobs}
+import agent/stub::{make_temp_dir}
+
+test "jobs read back, and those older than two days are dropped" do
+  tmp = make_temp_dir("joblog")
+  defer FileUtils.rm_rf(tmp)
+  assert read_jobs(tmp).size == 0
+  now = 1000000_i64
+  old = Job.new("old", "o/r", "linux", false, 1_i64, 2_i64, "completed")
+  done = Job.new("done", "o/r", "linux", false, now - 100_i64, now - 40_i64, "completed", "ci / lint", 42_i64, "success")
+  running = Job.new("running", "o/r", "macos", true, now - 10_i64)
+  _ = write_jobs(tmp, [old, done, running], now)
+  back = read_jobs(tmp)
+  assert back.size == 2
+  assert back[0].id == "done"
+  assert back[0].end_reason == "completed"
+  assert back[0].name == "ci / lint"
+  assert back[0].run_id == 42_i64
+  assert back[0].result == "success"
+  assert back[1].host
+  assert back[1].ended.nil?
+end

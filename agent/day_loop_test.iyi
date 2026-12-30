@@ -1,0 +1,280 @@
+# The path between the coordinator, the agent's files and the window's requests.
+module agent/day_loop_test
+
+import std/base64::{Base64}
+import std/curve25519::{Ed25519}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/time::{Time}
+import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease, Limits}
+import wire/sync::{JobInfo, MachineInfo, SyncRequest, ZoneHours}
+import agent/drivers::{DriverRegistry}
+import agent/enrol::{EnrolConfig, enrol}
+import agent/hours::{ALL_DAY_MASK, read_hours_request, write_hours_request}
+import agent/joblog::{Job, read_jobs, write_jobs}
+import agent/loop::{AgentConfig, RunnerAgent}
+import agent/setup::{write_bare_metal}
+import agent/state::{StateStore}
+import agent/status::{SyncStatus, read_sync_status, write_sync_status}
+import agent/stub::{CoordinatorStub, FakeDriver, make_temp_dir}
+
+private def config : AgentConfig
+  seed = "0123456789abcdef0123456789abcdef"
+  manifest = "ghcr.io/example/job@sha256:abc123\n"
+  sig = Base64.encode(Ed25519.sign(seed, "good-runner-images-v1\n#{manifest}"))
+  AgentConfig.new(dial_retry_ms: 5, image_manifest: manifest, image_signature: sig, image_public_key: Ed25519.public_key(seed))
+end
+
+private def lease(id : String) : Lease
+  Lease.new(id, "brightwater/flood-gauge", "linux", "arm64", ISOLATION_VM, "ghcr.io/example/job@sha256:abc123",
+    "jit", "2.339.0", Time.utc.to_unix + 60_i64, Limits.new(2, 2048, 8192, 60))
+end
+
+private def machine(mask : Int32, zone : String, offset_minutes : Int32) : MachineInfo
+  MachineInfo.new(2, 4096, "", false, ZoneHours.new(mask, zone, offset_minutes))
+end
+
+private def job(dir : String, id : String) : Job?
+  read_jobs(dir).find { |found| found.id == id }
+end
+
+test "a job goes from running to a named, passed entry" do
+  tmp = make_temp_dir("day_names")
+  defer FileUtils.rm_rf(tmp)
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 10)
+  stub.machine = machine(ALL_DAY_MASK, "UTC", 0)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "day-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "day-runner", poll_interval_ms: 10))
+    drv = FakeDriver.new(Path[tmp, "sandboxes"].to_s, "fake", ["linux-arm64"], job_delay_ms: 400, group: g)
+    reg = DriverRegistry.new
+    reg.register(drv)
+    agent = RunnerAgent.new(store, reg, config)
+
+    stub.queue_start(lease("day_1"))
+    assert agent.sync_once(g).or_panic.started_count == 1
+    running = job(tmp, "day_1")
+    assert !running.nil?
+    if running
+      assert running.repo == "brightwater/flood-gauge"
+      assert running.ended.nil?
+      assert running.name.nil?
+      assert !running.host
+    end
+
+    stub.names = [JobInfo.new("day_1", "build / unit", 77_i64)]
+    _ = agent.sync_once(g).or_panic
+    named = job(tmp, "day_1")
+    assert !named.nil?
+    if named
+      assert named.name == "build / unit"
+      assert named.run_id == 77_i64
+      assert named.result.nil?
+    end
+
+    waited = 0
+    while !agent.active_lease_ids.empty? && waited < 5000
+      _ = sleep(20)
+      waited = waited + 20
+    end
+    stub.names = [JobInfo.new("day_1", "build / unit", 77_i64, "success")]
+    _ = agent.sync_once(g).or_panic
+    done = job(tmp, "day_1")
+    assert !done.nil?
+    if done
+      assert !done.ended.nil?
+      assert done.end_reason == "completed"
+      assert done.result == "success"
+    end
+    # Nothing is left to ask about.
+    _ = agent.sync_once(g).or_panic
+    assert stub.syncs.last.req.describe.nil?
+
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "hours set on this computer stop the next job before the coordinator has them" do
+  tmp = make_temp_dir("day_hours")
+  defer FileUtils.rm_rf(tmp)
+  # An older coordinator: no machine in its replies.
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 10)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "day-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "day-runner", poll_interval_ms: 10))
+    drv = FakeDriver.new(Path[tmp, "sandboxes"].to_s, "fake", ["linux-arm64"], group: g)
+    reg = DriverRegistry.new
+    reg.register(drv)
+    agent = RunnerAgent.new(store, reg, config)
+
+    # The donor closes every hour while a sync is out, and the reply brings a job.
+    stub.on_sync = ->(_req : SyncRequest) do
+      _ = write_hours_request(tmp, ZoneHours.new(0, "UTC", 0))
+      nil
+    end
+    stub.queue_start(lease("late"))
+    assert agent.sync_once(g).or_panic.started_count == 0
+    assert drv.sandboxes.empty?
+    assert read_jobs(tmp).empty?
+
+    stub.on_sync = nil
+    _ = agent.sync_once(g).or_panic
+    sent = stub.syncs.last.req
+    assert sent.slots_free == 0
+    assert !sent.draining
+    assert sent.offers.size == 1
+    hours = sent.hours
+    assert !hours.nil? && hours.mask == 0 && hours.zone == "UTC"
+    assert !read_hours_request(tmp).nil?
+
+    # A change made while the last one is being acknowledged is not lost.
+    stub.machine = machine(0, "UTC", 0)
+    stub.on_sync = ->(_req : SyncRequest) do
+      _ = write_hours_request(tmp, ZoneHours.new(ALL_DAY_MASK, "UTC", 0))
+      nil
+    end
+    _ = agent.sync_once(g).or_panic
+    kept = read_hours_request(tmp)
+    assert !kept.nil? && kept.mask == ALL_DAY_MASK
+
+    stub.on_sync = nil
+    stub.machine = machine(ALL_DAY_MASK, "UTC", 0)
+    _ = agent.sync_once(g).or_panic
+    assert read_hours_request(tmp).nil?
+    assert agent.slots_free == 1
+
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "a run 9 17 file moves into the schedule without widening it" do
+  tmp = make_temp_dir("day_migrate")
+  defer FileUtils.rm_rf(tmp)
+  policy = Path[tmp, "policy"].to_s
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 10)
+  stub.machine = machine(ALL_DAY_MASK, "America/Denver", -420)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "day-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "day-runner", poll_interval_ms: 10))
+    agent = RunnerAgent.new(store, DriverRegistry.new, config)
+    _ = File.write?(policy, "run 9 17\n")
+
+    _ = agent.sync_once(g).or_panic
+    # 09:00 to 17:00 UTC is 02:00 to 10:00 in this zone.
+    both = 1020
+    assert File.read?(policy) == "run\n"
+    wanted = read_hours_request(tmp)
+    assert !wanted.nil? && wanted.mask == both
+
+    stub.machine = machine(both, "America/Denver", -420)
+    _ = agent.sync_once(g).or_panic
+    hours = stub.syncs.last.req.hours
+    assert !hours.nil? && hours.mask == both && hours.zone == "America/Denver"
+    assert read_hours_request(tmp).nil?
+    _ = agent.sync_once(g).or_panic
+    assert stub.syncs.last.req.hours.nil?
+
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "a choice to run jobs without a sandbox applies at the next sync" do
+  tmp = make_temp_dir("day_consent")
+  defer FileUtils.rm_rf(tmp)
+  state_path = Path[tmp, "state.json"].to_s
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 10)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(state_path, stub.base_url, "day-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "day-runner", poll_interval_ms: 10))
+    reg = DriverRegistry.new
+    reg.register_with_policy(FakeDriver.new(Path[tmp, "host"].to_s, "host", ["linux-arm64"]), false)
+    agent = RunnerAgent.new(store, reg, config)
+
+    _ = agent.sync_once(g).or_panic
+    assert stub.syncs.last.req.offers.empty?
+    _ = write_bare_metal(state_path, true)
+    _ = agent.sync_once(g).or_panic
+    assert stub.syncs.last.req.offers.size == 1
+    assert stub.syncs.last.req.offers[0].isolation == ISOLATION_HOST
+
+    stub.close
+    g.cancel_children
+  end
+end
+
+private def stop_after(g : IyiGroup, stop_ch : Channel(Bool), ms : Int32) : Nil
+  g.spawn(unit: :same) do
+    _ = sleep(ms)
+    _ = stop_ch.send(true)
+    0
+  end
+end
+
+test "status.json tells the window what the coordinator said, and since when it is in trouble" do
+  tmp = make_temp_dir("day_status")
+  defer FileUtils.rm_rf(tmp)
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 10)
+  stub.machine = machine(ALL_DAY_MASK, "UTC", 0)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "day-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "day-runner", poll_interval_ms: 10))
+    reg = DriverRegistry.new
+    reg.register(FakeDriver.new(Path[tmp, "sandboxes"].to_s, "fake", ["linux-arm64"], group: g))
+
+    stop_ch = Channel(Bool).new(1)
+    stop_after(g, stop_ch, 300)
+    assert RunnerAgent.new(store, reg, config).run(stop_ch).nil?
+    well = read_sync_status(tmp)
+    assert !well.nil?
+    if well
+      assert well.trouble_since.nil?
+      assert well.cpus == 2 && well.memory_mb == 4096 && well.slots == 1
+      assert well.offers.size == 1
+      hours = well.hours
+      assert !hours.nil? && hours.mask == ALL_DAY_MASK
+    end
+
+    stub.close
+    again = Channel(Bool).new(1)
+    stop_after(g, again, 300)
+    before = Time.utc.to_unix
+    assert RunnerAgent.new(store, reg, config).run(again).nil?
+    troubled = read_sync_status(tmp)
+    assert !troubled.nil?
+    if troubled
+      assert !troubled.error.empty?
+      since = troubled.trouble_since
+      assert !since.nil? && since >= before
+      # What was last heard stays while the coordinator cannot be reached.
+      assert troubled.cpus == 2
+      assert troubled.hours != nil
+    end
+
+    g.cancel_children
+  end
+end
+
+test "a job left open by a crash ends when the agent was last seen" do
+  tmp = make_temp_dir("day_crash")
+  defer FileUtils.rm_rf(tmp)
+  now = Time.utc.to_unix
+  store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, "http://127.0.0.1:1", "day-runner").or_panic
+  _ = write_jobs(tmp, [Job.new("gone", "brightwater/flood-gauge", "linux", false, now - 7200_i64)], now)
+  write_sync_status(tmp, SyncStatus.new(now - 3600_i64, 1))
+  _ = RunnerAgent.new(store, DriverRegistry.new).startup_recover.or_panic
+  closed = job(tmp, "gone")
+  assert !closed.nil?
+  if closed
+    assert closed.ended == now - 3600_i64
+    assert closed.end_reason == "machine_lost"
+  end
+end

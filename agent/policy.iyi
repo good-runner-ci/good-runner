@@ -2,6 +2,8 @@
 module agent/policy
 
 import std/file::{File}
+import std/path::{Path}
+import wire/sync::{ZoneHours}
 
 pub def valid_policy(raw : String) : Bool
   fields = raw.strip.split(' ')
@@ -39,6 +41,82 @@ pub def policy_allows_jobs(path : String, now : Int64) : Bool
   else
     hour >= start_hour || hour < end_hour
   end
+end
+
+# Whether the donor has stopped new jobs on this computer. A policy that cannot
+# be read or understood stops them too.
+pub def policy_paused(path : String) : Bool
+  return false unless File.exists?(path)
+  raw = File.read?(path)
+  return true unless raw.is_a?(String)
+  return true unless valid_policy(raw)
+  fields = raw.strip.split(' ')
+  fields[0] == "pause" || fields[0] == "drain"
+end
+
+# The words of "run S E", the daily hours that older versions kept in this
+# file; nil when *path* holds anything else.
+private def old_hours(path : String) : Array(String)?
+  return nil unless File.exists?(path)
+  raw = File.read?(path)
+  return nil unless raw.is_a?(String)
+  return nil unless valid_policy(raw)
+  fields = raw.strip.split(' ')
+  fields[0] == "run" && fields.size == 3 ? fields : nil
+end
+
+# The hours of *server* that the old UTC range also allows. An hour of the
+# schedule is kept only if every UTC hour it touches was allowed, which matters
+# in zones that are not whole hours from UTC.
+private def narrowed_mask(server : ZoneHours, start_hour : Int32, end_hour : Int32) : Int32
+  mask = 0
+  24.times do |hour|
+    next if server.mask & (1 << hour) == 0
+    first = (hour * 60 - server.offset_minutes + 2880) % 1440
+    last = (first + 59) % 1440
+    kept = in_range?(first // 60, start_hour, end_hour) && in_range?(last // 60, start_hour, end_hour)
+    mask = mask | (1 << hour) if kept
+  end
+  mask
+end
+
+private def in_range?(hour : Int32, start_hour : Int32, end_hour : Int32) : Bool
+  if start_hour < end_hour
+    hour >= start_hour && hour < end_hour
+  else
+    hour >= start_hour || hour < end_hour
+  end
+end
+
+# The hours this computer's old policy still restricts, "run S E" either in
+# force or remembered across a pause, as a mask narrowing *server*; nil when
+# there is no old restriction.
+pub def old_policy_hours(dir : String, server : ZoneHours) : ZoneHours?
+  policy = Path[dir, "policy"].to_s
+  fields = old_hours(policy)
+  if fields.nil? && policy_paused(policy)
+    fields = old_hours(Path[dir, "policy.resume"].to_s)
+  end
+  return nil if fields.nil?
+  start_hour = parse_hour(fields[1])
+  end_hour = parse_hour(fields[2])
+  return nil if start_hour.nil? || end_hour.nil?
+  ZoneHours.new(narrowed_mask(server, start_hour, end_hour), server.zone, server.offset_minutes)
+end
+
+# Forgets the old daily range once its hours live in the schedule: "run S E"
+# becomes "run", and a range remembered across a pause is dropped.
+pub def retire_old_policy(dir : String) : Nil
+  policy = Path[dir, "policy"].to_s
+  if old_hours(policy)
+    tmp = "#{policy}.tmp"
+    return nil if File.write?(tmp, "run\n").is_a?(Error)
+    File.chmod(tmp, 0o600)
+    File.rename(tmp, policy)
+  end
+  remembered = Path[dir, "policy.resume"].to_s
+  File.delete(remembered) if File.exists?(remembered)
+  nil
 end
 
 private def parse_hour(value : String) : Int32?

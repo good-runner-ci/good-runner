@@ -27,8 +27,10 @@ pub struct RegisteredDriver
   getter driver : Driver
   getter isolation : String
   getter enabled : Bool
+  # Whether the donor's consent to jobs without a sandbox turns it on and off.
+  getter needs_consent : Bool
 
-  def initialize(@driver : Driver, @isolation : String, @enabled : Bool = true)
+  def initialize(@driver : Driver, @isolation : String, @enabled : Bool = true, @needs_consent : Bool = false)
   end
 end
 
@@ -46,9 +48,21 @@ pub class DriverRegistry
 
   def register_with_policy(driver : Driver, allow_bare_metal : Bool = false) : Nil
     if driver.name == "host"
-      register(driver, ISOLATION_HOST, allow_bare_metal)
+      @entries << RegisteredDriver.new(driver, ISOLATION_HOST, allow_bare_metal, true)
     else
       register(driver, ISOLATION_VM, true)
+    end
+  end
+
+  # Applies the donor's current choice to the drivers that need it.
+  def set_bare_metal(allowed : Bool) : Nil
+    i = 0
+    while i < @entries.size
+      entry = @entries[i]
+      if entry.needs_consent && entry.enabled != allowed
+        @entries[i] = RegisteredDriver.new(entry.driver, entry.isolation, allowed, true)
+      end
+      i = i + 1
     end
   end
 
@@ -91,12 +105,13 @@ pub class DriverRegistry
   end
 
   # Try every driver even if one fails, so one broken hypervisor does not
-  # prevent the others from recovering.
+  # prevent the others from recovering. Jobs left without a sandbox are
+  # cleared even after the donor has turned them off.
   def reap_available(live_ids : Array(String), failures : Hash(String, String)) : Int32
     total = 0
     failures.clear
     @entries.each do |entry|
-      next unless entry.enabled
+      next unless entry.enabled || entry.needs_consent
       result = entry.driver.reap(live_ids)
       if result.is_a?(SandboxError)
         failures[entry.driver.name] = result.message
@@ -110,7 +125,7 @@ pub class DriverRegistry
   def reap_all(live_ids : Array(String)) : Int32 | SandboxError
     total = 0
     @entries.each do |entry|
-      next unless entry.enabled
+      next unless entry.enabled || entry.needs_consent
       res = entry.driver.reap(live_ids)
       return res if res.is_a?(SandboxError)
       total = total + res

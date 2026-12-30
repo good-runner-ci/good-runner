@@ -7,9 +7,10 @@
 #
 #   good-runner-app          the icon and its menu, restarted on a new version
 #   good-runner-app tray     the icon alone, run by the command above
-#   good-runner-app window   the status window
+#   good-runner-app window   the status window; "window connect" also starts the sign-in
 #   good-runner-app status   the same words, printed
 #   good-runner-app snapshot FILE.bmp   the window drawn off screen, for CI
+#   good-runner-app licences the licences of the typefaces it carries
 module cmd/good_runner_app/main
 
 import std/env::{ENV}
@@ -17,22 +18,13 @@ import std/file::{File}
 import std/io
 import std/path::{Path}
 import std/process::{ChildProcess, Process, Redirect}
-import std/time::{Time}
 import kilim
-import kilim/kilim/button::{Button}
-import kilim/kilim/label::{Label}
-import kilim/kilim/widget::{Widget}
-import kilim/kilim/window::{Window}
 import kilim/kilim/tray::{TrayItem, serve_tray}
 import agent/appdir::{CurrentApp, current_app, version_newer}
-import agent/setup::{open_in_browser}
-import agent/state::{StateError, StateStore}
-import agent/status::{Summary, paused?, read_sync_status, set_paused, summarise}
+import cmd/good_runner_app/look::{LICENCES}
+import cmd/good_runner_app/window::{StatusScreen, open_website, read_view, toggle_pause}
 import agent/sysinfo::{AGENT_VERSION}
 
-DEFAULT_WEBSITE = "https://goodrunner.dev"
-# Good Runner's forest green, in light and dark mode alike.
-STYLE        = ":root { --accent: #1d6b38; --on-accent: #ffffff; }"
 OPEN_STATUS  = 1
 TOGGLE_PAUSE = 2
 CONNECT      = 3
@@ -42,67 +34,9 @@ QUIT         = 5
 HANDOVER      = "GOOD_RUNNER_APP_HANDOVER"
 CHECK_SECONDS = 5
 
-struct View
-  getter connected : Bool
-  getter paused : Bool
-  getter summary : Summary
-  getter website : String
-
-  def initialize(@connected : Bool, @paused : Bool, @summary : Summary, @website : String)
-  end
-end
-
-private def state_path : String
-  ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
-end
-
-private def state_dir : String
-  Path[state_path].parent.to_s
-end
-
-private def read_view : View
-  store = StateStore.load(state_path)
-  connected = false
-  website = "#{DEFAULT_WEBSITE}/machines"
-  if store.is_a?(StateStore)
-    connected = store.enrolled?
-    website = "#{store.coordinator_url}/machines" unless store.coordinator_url.empty?
-  end
-  paused = paused?(state_dir)
-  summary = summarise(connected, paused, read_sync_status(state_dir), Time.utc.to_unix)
-  View.new(connected, paused, summary, website)
-end
-
-# The agent the installers put in the donor's own folder.
-private def agent_binary : String
-  {% if flag?(:win32) %}
-    base = ENV["LOCALAPPDATA"]? || "."
-    Path[[base, "good-runner", "bin", "good-runner.exe"]].to_s
-  {% else %}
-    home = ENV["HOME"]? || "."
-    Path[[home, ".local", "share", "good-runner", "bin", "good-runner"]].to_s
-  {% end %}
-end
-
-# Setup opens the connect page in the browser and waits there; no terminal needed.
-private def connect : Nil
-  program = agent_binary
-  return unless File.exists?(program)
-  _ = Process.spawn(program, args: ["setup"], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
-end
-
-private def toggle_pause : Nil
-  result = set_paused(state_dir, !paused?(state_dir))
-  STDERR.puts "could not change the pause setting: #{result.message}" unless result.nil?
-end
-
-private def open_website : Nil
-  _ = open_in_browser(read_view.website)
-end
-
-private def open_window : Nil
+private def open_window(connect : Bool = false) : Nil
   program = Process.executable || return
-  _ = Process.spawn(program, args: ["window"], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+  _ = Process.spawn(program, args: connect ? ["window", "connect"] : ["window"], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
 end
 
 private def icon_path : String
@@ -139,58 +73,9 @@ private def pick(id : Int32) : Nil
   case id
   when OPEN_STATUS  then open_window
   when TOGGLE_PAUSE then toggle_pause
-  when CONNECT      then connect
+  when CONNECT      then open_window(connect: true)
   when OPEN_WEBSITE then open_website
   when QUIT         then exit 0
-  end
-end
-
-class StatusScreen
-  getter headline : Label
-  getter detail : Label
-  getter action : Button
-  getter window : Window
-
-  def initialize(show : Bool = true)
-    @headline = Kilim.label("", size: 24_f32, bold: true, wrap: true)
-    @detail = Kilim.label("", wrap: true, muted: true)
-    @action = Kilim.button("", -> { act; nil }, primary: true)
-    website = Kilim.button("Open website", -> { open_website; nil })
-    buttons = Kilim.row([@action, website] of Widget, spacing: 8_f32)
-    root = Kilim.column([@headline, @detail, buttons] of Widget, padding: 24_f32, spacing: 16_f32)
-    @window = Kilim.window("Good Runner", 380, 220, root, show: show, app_id: "dev.goodrunner.app")
-    @window.stylesheet = Kilim.css(STYLE)
-    update
-  end
-
-  def act : Nil
-    read_view.connected ? toggle_pause : connect
-    update
-  end
-
-  def update : Nil
-    view = read_view
-    @headline.text = view.summary.headline
-    @detail.text = view.summary.detail
-    @action.text = if !view.connected
-                     "Connect this computer"
-                   elsif view.paused
-                     "Resume"
-                   else
-                     "Pause new jobs"
-                   end
-  end
-
-  def keep_current : Nil
-    _ = @window.after(2000) do
-      update
-      keep_current
-    end
-  end
-
-  def run : Nil
-    keep_current
-    @window.run
   end
 end
 
@@ -215,7 +100,7 @@ private def hand_over(command : String?, app : CurrentApp) : Nil
   return unless version_newer(app.version, AGENT_VERSION)
   return if ENV[HANDOVER]? == app.version
   ENV[HANDOVER] = app.version
-  run_instead(app, command == "status" || command == "snapshot")
+  run_instead(app, command == "status" || command == "snapshot" || command == "licences")
 end
 
 private def start_tray(program : String) : ChildProcess?
@@ -284,7 +169,9 @@ def main : Int32
   hand_over(command, published) unless published.nil?
   case command
   when "window"
-    StatusScreen.new.run
+    screen = StatusScreen.new
+    screen.connect if Program.args[1]? == "connect" && !read_view.connected
+    screen.run
   when "snapshot"
     path = Program.args[1]? || "good-runner.bmp"
     screen = StatusScreen.new(show: false)
@@ -294,6 +181,8 @@ def main : Int32
   when "status"
     view = read_view
     puts "#{view.summary.headline}: #{view.summary.detail}"
+  when "licences"
+    puts LICENCES
   when "tray"
     serve_icon
   else

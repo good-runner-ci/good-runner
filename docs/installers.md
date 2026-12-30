@@ -7,7 +7,7 @@ One download per system. A person who has never opened a terminal can install it
 1. Press the download button for their system on the add-a-machine page.
 2. Open the file and follow the wizard. Two optional boxes are unchecked: **run jobs without a sandbox**, and on a Mac **also run macOS jobs**.
 3. A page opens in their browser with the machine's code and fingerprint. They press **Connect**, sign in with GitHub and compare the fingerprint.
-4. Done. Pausing, hours and repos are set on the website.
+4. Done. Repos are chosen on the website. Hours are one schedule, changed there or in the status window, and the last change wins.
 
 ## Downloads
 
@@ -41,6 +41,24 @@ Docker Engine and containerd drive Windows containers through the same Windows H
 - `run` fetches any guest image the signed manifest names and the machine can use but lacks, so work that needed a restart finishes by itself.
 - On Windows, `run` stays as a parent that starts the agent again when it exits, because Task Scheduler does not restart a program that fails.
 - `good-runner app` starts the newest menu app: the donor's copy if there is one, otherwise the installed one.
+
+## The status window
+
+`good-runner-app window` draws today from the files the agent keeps beside its state file. It never calls the coordinator: signed requests share one counter with the agent, and a repeated number freezes the machine.
+
+| File | The window |
+|---|---|
+| `status.json` | reads the state, limits, hours, trouble and waiting version |
+| `jobs.json` | reads the last 48 hours of jobs; only today's are drawn |
+| `connect.json` | reads the code and fingerprint while setup waits; Cancel deletes it |
+| `hours.request.json` | writes new hours here, and the agent sends them with its next sync |
+| `policy`, `bare-metal` | writes pause and the choice to run jobs without a sandbox |
+
+- Hours are drawn in the computer's own time and saved with the name of its zone. If the system names no zone, the window sends the donor to the website instead of guessing.
+- Hours set in several pieces on the website are shown without handles. **All day** and **Nights only** replace them.
+- Project and job names come from strangers. They are drawn as plain text, and a job links only to `https://github.com/<owner>/<name>/actions/runs/<id>`.
+- **Restart Good Runner** runs `launchctl kickstart` on a Mac, `pkexec systemctl restart` on Linux and the `good-runner` task on Windows. If the system refuses, the window says to restart the computer.
+- The typefaces are embedded. `good-runner-app licences` prints their licences.
 
 ## Updates
 
@@ -101,6 +119,8 @@ The Mac values and the notary key are repository secrets. Pull requests build un
 ## Proof
 
 CI installs each package silently on a clean hosted runner, checks the service is registered and waiting, then uninstalls and checks nothing is left running. Hosted runners can't start Apple VMs, so the Mac's first job is proven on a real Mac.
+
+`packaging/test-window.sh` draws the status window off screen on Ubuntu, macOS and Windows, from invented files and a fixed clock. It checks that closed hours are not green, a failed job is hollow and amber appears only with trouble, then drags a handle and reads back `hours.request.json`. The pictures are uploaded as `status-window-<os>`; compare them with the mock by eye.
 
 For updates, `packaging/test-update.sh` and `test-update.ps1` run on Ubuntu x64, macOS and Windows in pull requests: two builds signed with a test key, the first installed with its real installer, the second offered. They also require a tampered release to be refused and a crashing one to roll back. A macOS VM image rebuild needs a real Mac.
 

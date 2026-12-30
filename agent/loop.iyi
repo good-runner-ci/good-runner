@@ -12,16 +12,19 @@ import std/time::{Time}
 import std/uri::{URI}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import wire/guest::{GuestEvent, GuestEventKind}
-import wire/lease::{EndReason, Lease, LeaseState}
+import wire/lease::{EndReason, ISOLATION_HOST, Lease, LeaseState}
 import wire/sign::{SignError, sign_header}
-import wire/sync::{LeaseReport, Offer, SyncRequest, SyncResponse}
+import wire/sync::{DESCRIBE_MAX, Hours, JobInfo, LeaseReport, MachineInfo, Offer, SyncRequest, SyncResponse, ZoneHours}
 import agent/drivers::{DriverPolicyError, DriverRegistry}
 import agent/guest::{GuestEgress, GuestSessionOutcomeKind, run_guest_session}
 import agent/image::{ImageError, validate_lease_image, validate_approved_image}
-import agent/policy::{policy_allows_jobs}
+import agent/hours::{clear_hours_request, hours_allow, hours_request_text, parse_zone_hours, read_hours_request, write_hours_request}
+import agent/joblog::{JOB_KEEP_SECONDS, Job, read_jobs, write_jobs}
+import agent/policy::{old_policy_hours, policy_allows_jobs, policy_paused, retire_old_policy}
+import agent/setup::{bare_metal_allowed?}
 import agent/update::{ReleaseError, UpdateGate, apply_update, confirm_update, prune_release_leftovers, release_public_key}
 import agent/state::{PersistedLease, StateError, StateStore, end_reason_wire}
-import agent/status::{SyncStatus, write_sync_status}
+import agent/status::{STALE_AFTER_SECONDS, SyncStatus, read_sync_status, write_sync_status}
 import agent/sysinfo::{AGENT_VERSION}
 
 pub enum AgentErrorKind
@@ -201,6 +204,9 @@ pub struct AgentConfig
   getter image_public_key : String?
   # Where the agent is installed; its own directory when nil.
   getter install_dir : String?
+  # Jobs without a sandbox allowed on the command line, whatever the donor's
+  # recorded choice.
+  getter allow_bare_metal : Bool
 
   def initialize(
     @max_slots : Int32 = 1,
@@ -213,8 +219,33 @@ pub struct AgentConfig
     @image_signature : String? = nil,
     @image_public_key : String? = nil,
     @install_dir : String? = nil,
+    @allow_bare_metal : Bool = false,
   )
   end
+end
+
+# How long after a job ends its result is still asked for.
+private RESULT_WAIT_SECONDS = 1800_i64
+
+private def wire_hours(request : String?) : Hours?
+  return nil if request.nil?
+  value = JSON.parse?(request)
+  return nil if value.nil?
+  hours = parse_zone_hours(value)
+  hours.nil? ? nil : Hours.new(hours.mask, hours.zone)
+end
+
+# The leases to have named: running ones until they have a name, ended ones
+# until they have a result or it is too late. The newest come first.
+private def unnamed_jobs(jobs : Array(Job), now : Int64) : Array(String)
+  ids = [] of String
+  jobs.reverse_each do |job|
+    ended = job.ended
+    wanted = ended.nil? ? job.name.nil? : job.result.nil? && now - ended <= RESULT_WAIT_SECONDS
+    ids << job.id if wanted
+    break if ids.size >= DESCRIBE_MAX
+  end
+  ids
 end
 
 pub class RunnerAgent
@@ -233,6 +264,18 @@ pub class RunnerAgent
   @updates : UpdateGate
   @startup_error : String
   @update_confirmed : Bool
+  # The state directory, shared with the app.
+  @dir : String
+  # The coordinator's schedule, as last heard.
+  @hours : ZoneHours?
+  # What status.json last said, kept across restarts and failed syncs.
+  @offers : Array(Offer)
+  @said_slots : Int32
+  @cpus : Int32
+  @memory_mb : Int32
+  @hold : String
+  @host_accepted : Bool
+  @trouble_since : Int64?
 
   def initialize(
     @store : StateStore,
@@ -252,6 +295,25 @@ pub class RunnerAgent
     @updates = UpdateGate.new(key.is_a?(String) ? key : "", AGENT_VERSION, @install_dir)
     @startup_error = ""
     @update_confirmed = false
+    @dir = Path[@store.path].parent.to_s
+    @hours = nil
+    @offers = [] of Offer
+    @said_slots = 0
+    @cpus = 0
+    @memory_mb = 0
+    @hold = ""
+    @host_accepted = false
+    @trouble_since = nil
+    if last = read_sync_status(@dir)
+      @hours = last.hours
+      @offers = last.offers
+      @said_slots = last.slots
+      @cpus = last.cpus
+      @memory_mb = last.memory_mb
+      @hold = last.hold
+      @host_accepted = last.host_accepted
+      @trouble_since = last.trouble_since if Time.utc.to_unix - last.at <= STALE_AFTER_SECONDS
+    end
   end
 
   # A startup step that failed, shown in the status until the updater has its
@@ -265,16 +327,27 @@ pub class RunnerAgent
   end
 
   def slots_free : Int32
+    now = Time.utc.to_unix
     # Draining for an update, so a busy machine still gets one.
-    return 0 unless accepting_jobs? && @updates.due(Time.utc.to_unix).nil?
+    return 0 unless !stopped_by_donor? && in_hours?(now) && @updates.due(now).nil?
     rem = @max_slots - @active.size
     rem > 0 ? rem : 0
   end
 
-  private def accepting_jobs? : Bool
-    return false if @draining
-    path = Path[Path[@store.path].parent, "policy"].to_s
-    policy_allows_jobs(path, Time.utc.to_unix)
+  private def policy_path : String
+    Path[@dir, "policy"].to_s
+  end
+
+  private def stopped_by_donor? : Bool
+    @draining || policy_paused(policy_path)
+  end
+
+  # Hours set on this computer count at once, before the coordinator has them.
+  # An old "run S E" policy still counts until it has moved into the schedule.
+  private def in_hours?(now : Int64) : Bool
+    return false unless policy_allows_jobs(policy_path, now)
+    hours = read_hours_request(@dir) || @hours
+    hours.nil? || hours_allow(hours, now)
   end
 
   # Reap orphaned sandboxes left on disk/hypervisor from an abrupt kill, and
@@ -286,7 +359,97 @@ pub class RunnerAgent
     if recovered.is_a?(StateError)
       return AgentError.new(AgentErrorKind::StateFailure, recovered.message)
     end
+    close_lost_jobs
     StartupRecovery.new(reaped, recovered.size)
+  end
+
+  # Ends the job entries a crash left open. A job ended at the latest when the
+  # agent was last seen running, not now: the machine may have been off since.
+  private def close_lost_jobs : Nil
+    held = @active.keys
+    @store.state.active_leases.each { |lease| held << lease.id }
+    jobs = read_jobs(@dir)
+    return nil unless jobs.any? { |job| job.ended.nil? && !held.includes?(job.id) }
+    now = Time.utc.to_unix
+    last = read_sync_status(@dir)
+    seen = last ? last.at : 0_i64
+    seen = now if seen > now
+    jobs = jobs.map do |job|
+      next job unless job.ended.nil? && !held.includes?(job.id)
+      job.finished(seen > job.started ? seen : job.started, end_reason_wire(EndReason::MachineLost))
+    end
+    _ = write_jobs(@dir, jobs, now)
+    nil
+  end
+
+  private def log_started(lease : Lease) : Nil
+    now = Time.utc.to_unix
+    jobs = read_jobs(@dir).reject { |job| job.id == lease.id }
+    jobs << Job.new(lease.id, lease.repo, lease.os, lease.isolation == ISOLATION_HOST, now)
+    _ = write_jobs(@dir, jobs, now)
+    nil
+  end
+
+  private def log_ended(lease_id : String, reason : EndReason) : Nil
+    now = Time.utc.to_unix
+    jobs = read_jobs(@dir).map do |job|
+      job.id == lease_id && job.ended.nil? ? job.finished(now, end_reason_wire(reason)) : job
+    end
+    _ = write_jobs(@dir, jobs, now)
+    nil
+  end
+
+  # The jobs to ask about, after dropping any too old to keep their names.
+  private def jobs_to_describe : Array(String)
+    now = Time.utc.to_unix
+    jobs = read_jobs(@dir)
+    if jobs.any? { |job| now - (job.ended || job.started) > JOB_KEEP_SECONDS }
+      _ = write_jobs(@dir, jobs, now)
+    end
+    unnamed_jobs(jobs, now)
+  end
+
+  # The file is written only when an answer says something new. Names stay out
+  # of the agent's log.
+  private def record_names(answers : Array(JobInfo)?) : Nil
+    return nil if answers.nil? || answers.empty?
+    changed = false
+    jobs = read_jobs(@dir).map do |job|
+      found = answers.find { |info| info.id == job.id }
+      next job if found.nil?
+      named = job.described(found.name, found.run_id, found.conclusion)
+      changed = true if named.name != job.name || named.run_id != job.run_id || named.result != job.result
+      named
+    end
+    _ = write_jobs(@dir, jobs, Time.utc.to_unix) if changed
+    nil
+  end
+
+  # Takes what the coordinator holds about this machine. *sent* is the hours
+  # request this sync carried, which the reply has now seen.
+  private def apply_machine(machine : MachineInfo, sent : String?) : Nil
+    @cpus = machine.cpus
+    @memory_mb = machine.memory_mb
+    @hold = machine.hold
+    @host_accepted = machine.host_accepted
+    hours = machine.hours
+    @hours = hours if hours
+    clear_hours_request(@dir, sent) if sent
+    move_old_hours(hours) if hours
+  end
+
+  # Moves the hours of an old "run S E" policy into the schedule, keeping only
+  # what both allow. A change still waiting to be sent goes first.
+  private def move_old_hours(schedule : ZoneHours) : Nil
+    return nil if hours_request_text(@dir)
+    narrowed = old_policy_hours(@dir, schedule)
+    return nil if narrowed.nil?
+    if narrowed.mask != schedule.mask
+      # Keep the old policy until its restriction is safely on disk elsewhere.
+      return nil if write_hours_request(@dir, narrowed).is_a?(Error)
+      signal_wake
+    end
+    retire_old_policy(@dir)
   end
 
   # For the menu bar app: when the agent last checked in, and how many jobs run.
@@ -294,7 +457,15 @@ pub class RunnerAgent
     error = step.is_a?(AgentError) ? step.message : ""
     driver_error = @recovery_failures.map { |name, reason| "#{name}: #{reason}" }.join("; ")
     update_error = @updates.error.empty? ? @startup_error : @updates.error
-    write_sync_status(Path[@store.path].parent.to_s, SyncStatus.new(Time.utc.to_unix, @active.size, error, driver_error, update_error))
+    now = Time.utc.to_unix
+    if error.empty? && driver_error.empty?
+      @trouble_since = nil
+    else
+      @trouble_since ||= now
+    end
+    write_sync_status(@dir, SyncStatus.new(now, @active.size, error, driver_error, update_error,
+      @trouble_since, @offers, @said_slots, @cpus, @memory_mb, @hold, @host_accepted,
+      read_hours_request(@dir) || @hours, @updates.waiting_version))
   end
 
   # The first sync this process completes proves the installed version works.
@@ -306,6 +477,8 @@ pub class RunnerAgent
   end
 
   def sync_once(g : IyiGroup) : SyncStepResult | AgentError
+    # The donor can change this choice while the agent runs.
+    @drivers.set_bare_metal(@cfg.allow_bare_metal || bare_metal_allowed?(@store.path))
     unless @recovery_failures.empty?
       recovered = startup_recover
       return recovered if recovered.is_a?(AgentError)
@@ -334,9 +507,9 @@ pub class RunnerAgent
       end
     end
 
-    offers = accepting_jobs? ? @drivers.probe_offers(@recovery_failures.keys) : ([] of Offer)
+    probed = @drivers.probe_offers(@recovery_failures.keys)
     if image = local_macos_image
-      offers = offers.map do |offer|
+      probed = probed.map do |offer|
         if offer.os == "macos" && offer.arch == "arm64" && offer.isolation == "vm"
           Offer.new(offer.os, offer.arch, offer.isolation, offer.driver, image)
         else
@@ -344,13 +517,21 @@ pub class RunnerAgent
         end
       end
     end
+    @offers = probed
+    # A paused machine offers nothing. Outside its hours it has no free slot,
+    # but keeps its offers so the website knows what it can run.
+    paused = stopped_by_donor?
+    requested = hours_request_text(@dir)
+    asked = jobs_to_describe
     req = SyncRequest.new(
       AGENT_VERSION,
-      offers,
+      paused ? ([] of Offer) : probed,
       slots_free,
-      !accepting_jobs?,
+      paused,
       leases_payload,
-      driver_error: @recovery_failures.map { |name, reason| "#{name}: #{reason}" }.join("; ")
+      driver_error: @recovery_failures.map { |name, reason| "#{name}: #{reason}" }.join("; "),
+      hours: wire_hours(requested),
+      describe: asked.empty? ? nil : asked
     )
 
     resp = CoordinatorClient.sync(@store, req, @cfg.sync_timeout_ms)!
@@ -368,7 +549,15 @@ pub class RunnerAgent
     end
     @updates.offer(resp.update, Time.utc.to_unix)
     if slots = resp.slots
-      @max_slots = slots if slots > 0
+      if slots > 0
+        @max_slots = slots
+        @said_slots = slots
+      end
+    end
+    record_names(resp.jobs)
+    if machine = resp.machine
+      apply_machine(machine, requested)
+      @said_slots = @max_slots
     end
 
     stopped_count = 0
@@ -484,6 +673,7 @@ pub class RunnerAgent
     end
     @active.delete(lease_id)
     _ = @store.remove_active_lease(lease_id)
+    log_ended(lease_id, final_reason)
     report = end_reason_wire(final_reason)
     if final_reason == EndReason::DriverError
       if cause = al.cleanup_detail
@@ -563,8 +753,11 @@ pub class RunnerAgent
   private def start_lease(g : IyiGroup, lease : Lease) : Bool
     return false if @active.has_key?(lease.id)
 
-    if !accepting_jobs? || @active.size >= @max_slots
+    if stopped_by_donor? || @active.size >= @max_slots
       return refuse_lease(lease.id, "the agent is paused, draining, or has no free slot")
+    end
+    unless in_hours?(Time.utc.to_unix)
+      return refuse_lease(lease.id, "the agent is outside its hours")
     end
 
     if lease.ready_by > 0_i64 && Time.utc.to_unix > lease.ready_by
@@ -601,6 +794,7 @@ pub class RunnerAgent
     lease_stop_ch = Channel(Bool).new(1)
     al = ActiveLease.new(lease, drv.name, sb, LeaseState::Started, nil, lease_stop_ch)
     @active[lease.id] = al
+    log_started(lease)
     _ = @store.upsert_active_lease(
       PersistedLease.new(lease.id, drv.name, lease.os, lease.arch, lease.isolation, LeaseState::Started, lease.ready_by)
     )

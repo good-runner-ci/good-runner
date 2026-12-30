@@ -1,0 +1,692 @@
+# The status window: today on this computer, and the view of it the menu shares.
+# It reads the files the agent keeps and writes only the donor's own choices.
+module cmd/good_runner_app/window
+
+import std/env::{ENV}
+import std/file::{File, IOError}
+import std/float
+import std/path::{Path}
+import std/process::{ChildProcess, Process, ProcessResult, Redirect}
+import std/time::{Location, Time}
+import kilim
+import kilim/kilim/box::{Axis, Box}
+import kilim/kilim/button::{Button}
+import kilim/kilim/canvas::{Canvas, Font}
+import kilim/kilim/event::{Event, KeyDown}
+import kilim/kilim/geom::{Rect, Size}
+import kilim/kilim/label::{Label}
+import kilim/kilim/widget::{Context, Sizing, Widget}
+import kilim/kilim/wrap::{shorten}
+import agent/day::{Block, DAY_MINUTES, LIST_ROWS, Stretch, clock, hours_words, job_url, length_words, listed, minute_of_day, offset_minutes, plain, state_word, stretches, todays_jobs}
+import agent/hours::{ALL_DAY_MASK, read_hours_request, write_hours_request}
+import agent/joblog::{Job, read_jobs}
+import agent/setup::{bare_metal_allowed?, isolation_summary, open_in_browser, write_bare_metal}
+import agent/state::{StateError, StateStore}
+import agent/status::{ConnectInfo, Standing, Summary, SyncStatus, paused?, read_connect_info, read_sync_status, set_paused, summarise}
+import agent/sysinfo::{AGENT_VERSION}
+import cmd/good_runner_app/day_strip::{DayStrip, STRIP_H}
+import cmd/good_runner_app/look::{BODY, BODY_BOLD, DETAIL, Link, Press, SANS, Switch, TITLE, TYPED, TYPED_BODY, Tones, WHITE, baseline, draw_ring, palette, sheet, text}
+import cmd/good_runner_app/zone::{ZoneName}
+import wire/sync::{ZoneHours}
+
+DEFAULT_WEBSITE = "https://goodrunner.dev"
+WIDTH           = 848
+HEIGHT          = 578
+# kilim keeps this much of a scrolling area for its bar.
+SCROLLBAR = 6_f32
+REFRESH   =  2000
+# How long a repair may take to show before its button comes back.
+REPAIR_SECONDS = 45_i64
+NIGHTS         = Stretch.new(19 * 60, 7 * 60)
+ALL_DAY        = Stretch.new(0, DAY_MINUTES)
+
+CELL      = Font.new(14_f32, face: SANS)
+MARK      = Font.new(13_f32, true, face: SANS)
+CODE      = Font.new(27_f32, true, spacing: 1.62_f32, leading: 33.75_f32, face: TYPED)
+PRINT     = Font.new(15_f32, leading: 21_f32, face: TYPED)
+ASK_TITLE = Font.new(17_f32, true, leading: 24.65_f32, face: SANS)
+
+pub struct View
+  getter connected : Bool
+  getter paused : Bool
+  getter summary : Summary
+  getter website : String
+  getter sync : SyncStatus?
+
+  def initialize(@connected : Bool, @paused : Bool, @summary : Summary, @website : String, @sync : SyncStatus?)
+  end
+end
+
+private def state_path : String
+  ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+end
+
+private def state_dir : String
+  Path[state_path].parent.to_s
+end
+
+pub def read_view(now : Int64 = Time.utc.to_unix) : View
+  store = StateStore.load(state_path)
+  connected = false
+  website = DEFAULT_WEBSITE
+  if store.is_a?(StateStore)
+    connected = store.enrolled?
+    website = store.coordinator_url unless store.coordinator_url.empty?
+  end
+  paused = paused?(state_dir)
+  sync = read_sync_status(state_dir)
+  View.new(connected, paused, summarise(connected, paused, sync, now), website, sync)
+end
+
+# The agent the installers put in the donor's own folder.
+private def agent_binary : String
+  {% if flag?(:win32) %}
+    base = ENV["LOCALAPPDATA"]? || "."
+    Path[[base, "good-runner", "bin", "good-runner.exe"]].to_s
+  {% else %}
+    home = ENV["HOME"]? || "."
+    Path[[home, ".local", "share", "good-runner", "bin", "good-runner"]].to_s
+  {% end %}
+end
+
+private def start(program : String, args : Array(String)) : ChildProcess?
+  started = Process.spawn(program, args: args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+  return started if started.is_a?(ChildProcess)
+  STDERR.puts "could not start #{program}: #{started.message}"
+  nil
+end
+
+pub def toggle_pause : Nil
+  result = set_paused(state_dir, !paused?(state_dir))
+  STDERR.puts "could not change the pause setting: #{result.message}" unless result.nil?
+end
+
+pub def open_website(page : String = "/machines") : Nil
+  _ = open_in_browser("#{read_view.website}#{page}")
+end
+
+private def start_container : ChildProcess?
+  # A menu bar app is started without a shell's PATH.
+  found = ["/usr/local/bin/container", "/opt/homebrew/bin/container"].find { |path| File.exists?(path) }
+  start(found || "container", ["system", "start"])
+end
+
+private def restart_agent : ChildProcess?
+  {% if flag?(:darwin) %}
+    id = Process.run("id", ["-u"])
+    return nil unless id.is_a?(ProcessResult)
+    start("launchctl", ["kickstart", "-k", "gui/#{id.stdout.strip}/dev.goodrunner.agent"])
+  {% elsif flag?(:win32) %}
+    # Refused when this account may not start the task; the window then says what
+    # else to do.
+    start("schtasks.exe", ["/Run", "/TN", "good-runner"])
+  {% else %}
+    start("pkexec", ["systemctl", "restart", "good-runner.service"])
+  {% end %}
+end
+
+private def this_computer : String
+  {% if flag?(:darwin) %} "This Mac" {% else %} "This computer" {% end %}
+end
+
+private def isolation_words : String
+  {% if flag?(:darwin) %}
+    "Jobs run in Apple containers: a fresh one for each job, with none of your files shared with it."
+  {% else %}
+    isolation_summary
+  {% end %}
+end
+
+private def sandbox_words : String
+  {% if flag?(:win32) %} "Off. Each job runs in its own sandbox." {% else %} "Off. Each job runs in its own VM." {% end %}
+end
+
+def os_name(os : String) : String
+  case os
+  when "linux"   then "Linux"
+  when "macos"   then "macOS"
+  when "windows" then "Windows"
+  else                os
+  end
+end
+
+def takes_words(sync : SyncStatus?) : String
+  return "What it can run shows here after it next reaches Good Runner." if sync.nil?
+  kinds = sync.offers.map { |offer| os_name(offer.os) }.uniq
+  return "It has nothing to run jobs in yet." if kinds.empty?
+  words = "Takes #{kinds.join(" and ")} jobs"
+  words += ", #{sync.slots} at a time" if sync.slots > 0
+  if sync.cpus > 0 && sync.memory_mb > 0
+    each = sync.slots > 1 ? " each" : ""
+    words += ", up to #{sync.cpus} #{sync.cpus == 1 ? "CPU" : "CPUs"} and #{(sync.memory_mb / 1024.0).round.to_i32} GB of memory#{each}"
+  end
+  "#{words}."
+end
+
+def version_words(sync : SyncStatus?) : String
+  waiting = sync.nil? ? "" : sync.waiting_version
+  return "Version #{AGENT_VERSION}" if sync.nil? || waiting.empty?
+  sync.jobs > 0 ? "#{waiting} installs after this job" : "Installing #{waiting}"
+end
+
+# One job in the list. A button, so Tab and a screen reader find it, drawn as cells
+# on one baseline.
+class JobRow < Button
+  @block : Block? = nil
+  @now : Int64 = 0_i64
+  @ended : String = ""
+  @chosen : Bool = false
+
+  def show(block : Block, @now : Int64, @chosen : Bool) : Nil
+    @block = block
+    running = block.state.running?
+    @ended = running ? "Now" : clock(block.to.to_i32)
+    job = block.job
+    self.text = "#{@ended}, #{plain(job.repo)}, #{plain(job.name || "")}, #{length_words(job, @now)}, #{state_word(block.state)}"
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(400_f32, 35_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    block = @block
+    return if block.nil?
+    b = bounds
+    tones = Tones.of(c.palette)
+    if @chosen
+      c.fill_rect(b, tones.ground)
+    elsif hovered
+      c.fill_rect(b, tones.tint)
+    end
+    left = b.x + 8
+    right = b.x + b.w - 8
+    c.fill_rect(Rect.new(left, b.y, right - left, 1_f32), c.palette.border)
+    top = b.y + 7 + (20 - c.line_height(CELL)) / 2
+    typed = top + baseline(c, CELL) - baseline(c, TYPED_BODY)
+    job = block.job
+    ink = c.palette.fg
+    soft = c.palette.muted
+    c.text(left, top, @ended, ink, CELL)
+    c.text(left + 50, typed, shorten(c, plain(job.repo), 222_f32, TYPED_BODY), ink, TYPED_BODY)
+    c.text(left + 280, top, shorten(c, plain(job.name || ""), right - 126 - left - 280, CELL), soft, CELL)
+    c.text(right - 118, top, length_words(job, @now), soft, CELL)
+    word = state_word(block.state)
+    if block.state.running?
+      c.fill_rect(Rect.new(right - 66, b.y + 8, c.measure(word, MARK).w + 12, 18_f32), tones.live_label)
+      c.text(right - 60, b.y + 8 + (18 - c.line_height(MARK)) / 2, word, WHITE, MARK)
+    else
+      c.text(right - 66, top, word, ink, CELL)
+    end
+    draw_ring(c, self, b.inset(4_f32))
+  end
+end
+
+# The question before jobs may leave the sandbox. Cancel comes first, so it has the
+# focus, and Enter alone never allows it.
+class Ask < Box
+  def initialize(accepted : Bool, @done : Bool -> Nil)
+    done = @done
+    words = [text("Run jobs without a sandbox?", ASK_TITLE), space(6_f32), text("Jobs can read your files and reach your home network.", wrap: true)] of Widget
+    unless accepted
+      words << space(6_f32)
+      words << text("The website has to allow it for this computer too.", wrap: true)
+    end
+    cancel = Press.new("Cancel", -> { done.call(false) })
+    allow = Press.new("Allow", -> { done.call(true) })
+    allow.add_class("stop")
+    words << space(16_f32)
+    words << Kilim.row([filler, cancel, allow] of Widget, spacing: 10_f32)
+    super(Axis::Column, words)
+  end
+
+  pub def style_type : String
+    "dialog"
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(320_f32, super.h)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless e.is_a?(KeyDown) && e.key.escape?
+    @done.call(false)
+    true
+  end
+
+  @done : Bool -> Nil
+end
+
+def space(size : Float32) : Widget
+  Kilim.column(sizing: Sizing.fixed(size))
+end
+
+def filler : Widget
+  Kilim.row(sizing: Sizing.fill)
+end
+
+def padded(child : Widget, insets : String) : Widget
+  Kilim.row([child] of Widget, style: "padding #{insets}")
+end
+
+def filling(w : Widget) : Widget
+  w.sizing = Sizing.fill
+  w
+end
+
+pub class StatusScreen
+  getter window : Kilim::Window::Window
+  getter strip : DayStrip
+  getter headline : Label
+  getter detail : Label
+  getter action : Button
+  getter switch : Switch
+
+  # *clock* says what time it is; the day is drawn around it.
+  def initialize(show : Bool = true, @clock : -> Int64 = -> { Time.utc.to_unix })
+    Kilim.face = SANS
+    @zone = ZoneName.new
+    @headline = text("", TITLE)
+    @detail = text("", DETAIL, wrap: true, muted: true)
+    @detail.sizing = Sizing.fixed(440_f32)
+    @action = Press.new("", nil, primary: true)
+    @cancel = Press.new("Cancel")
+    @strip = DayStrip.new
+    @hours = text("")
+    @all_day = Link.new("All day")
+    @nights = Link.new("Nights only")
+    @elsewhere = Link.new("Set hours on the website")
+    @rows = (0...LIST_ROWS).map { JobRow.new("") }.to_a
+    @no_jobs = padded(text("No jobs yet. They show up here and on the strip above.", muted: true), "11 0 10 0")
+    @no_jobs.add_class("rule")
+    @no_jobs.sizing = Sizing.fill
+    @jobs_link = Link.new("")
+    @takes = text("", wrap: true)
+    @limits = Link.new("Change limits on the website")
+    @host_words = text("", wrap: true)
+    @switch = Switch.new("")
+    @switch.spoken_name = "Jobs without a sandbox"
+    @version = text("", muted: true)
+    @code = text("", CODE)
+    @print = text("", PRINT, wrap: true)
+    @day = day_area
+    @steps = steps_area
+    @code_area = code_area
+    lower = Kilim.column([@day, @steps, @code_area] of Widget)
+    root = Kilim.column([head_area, @strip, hours_area, Kilim.scroll(lower)] of Widget, spacing: 0_f32)
+    @window = Kilim.window("Good Runner", WIDTH, HEIGHT, root, show: show, app_id: "dev.goodrunner.app")
+    @window.stylesheet = sheet
+    self.dark = @window.system_dark?
+    wire
+    update
+  end
+
+  pub def dark=(on : Bool) : Nil
+    @window.palette = palette(on)
+  end
+
+  private def head_area : Widget
+    words = Kilim.column([@headline, Kilim.row([@detail] of Widget)] of Widget, spacing: 5_f32, sizing: Sizing.fill)
+    buttons = Kilim.column([filler, Kilim.row([@cancel, @action] of Widget, spacing: 12_f32), filler] of Widget)
+    Kilim.row([words, buttons] of Widget, spacing: 12_f32, style: "padding 20 24 18 24")
+  end
+
+  private def hours_area : Widget
+    words = filling(padded(@hours, "3 0"))
+    Kilim.row([words, @all_day, @nights, @elsewhere] of Widget, spacing: 18_f32, classes: "rule-under", style: "padding 8 24 9 24")
+  end
+
+  private def day_area : Widget
+    jobs = [padded(text("Today", BODY_BOLD), "0 8 6 8")] of Widget
+    @rows.each { |row| jobs << row }
+    jobs << padded(@no_jobs, "0 8")
+    jobs << padded(@jobs_link, "6 8 0 8")
+    setting = Kilim.column([text("Jobs without a sandbox", BODY_BOLD, wrap: true), @host_words] of Widget, spacing: 6_f32, sizing: Sizing.fill)
+    switch = Kilim.column([@switch] of Widget)
+    mac = Kilim.column([
+      text(this_computer, BODY_BOLD),
+      space(6_f32),
+      @takes,
+      space(2_f32),
+      Kilim.row([@limits] of Widget),
+      space(12_f32),
+      Kilim.row([setting, switch] of Widget, spacing: 16_f32, classes: "rule", style: "padding 13 0 0 0"),
+      space(12_f32),
+      Kilim.row([@version] of Widget, classes: "rule", style: "padding 11 0 0 0"),
+    ] of Widget, spacing: 0_f32, sizing: Sizing.fixed(204_f32))
+    Kilim.row([Kilim.column(jobs, spacing: 0_f32, sizing: Sizing.fill), mac] of Widget, spacing: 16_f32, style: "padding 16 #{24 - SCROLLBAR} 14 16")
+  end
+
+  private def halves(left : Array(Widget)) : Widget
+    promise = [text(this_computer, BODY_BOLD), text(isolation_words, wrap: true), text("You can set its hours before you connect.", wrap: true)] of Widget
+    Kilim.row([
+      Kilim.column(left, spacing: 0_f32, sizing: Sizing.fill),
+      Kilim.column(promise, spacing: 6_f32, sizing: Sizing.fill),
+    ] of Widget, spacing: 48_f32, style: "padding 20 #{24 - SCROLLBAR} 20 24")
+  end
+
+  private def steps_area : Widget
+    steps = [text("Connecting", BODY_BOLD), space(6_f32)] of Widget
+    ["Press Connect this computer. Your browser opens.", "Sign in with GitHub.", "Only continue if the code and fingerprint on the website match the ones shown here."].each_with_index do |words, i|
+      number = text("#{i + 1}.")
+      number.sizing = Sizing.fixed(15_f32)
+      number.style = "text-align right"
+      steps << Kilim.row([number, filling(text(words, wrap: true))] of Widget, spacing: 7_f32, style: "padding 0 0 6 0")
+    end
+    halves(steps)
+  end
+
+  private def code_area : Widget
+    halves([text("Code", muted: true), @code, space(6_f32), text("Fingerprint", muted: true), @print] of Widget)
+  end
+
+  private def wire : Nil
+    @action.on_click = -> { act; nil }
+    @cancel.on_click = -> { cancel_connect; nil }
+    @strip.on_hours = ->(stretch : Stretch) { save_hours(stretch); nil }
+    @strip.on_pick = ->(id : String) { pick(id); nil }
+    @all_day.on_click = -> { save_hours(ALL_DAY); nil }
+    @nights.on_click = -> { save_hours(NIGHTS); nil }
+    @elsewhere.on_click = -> { open_website; nil }
+    @limits.on_click = -> { open_website; nil }
+    @jobs_link.on_click = -> { open_jobs; nil }
+    @switch.on_change = ->(on : Bool) { ask_host(on); nil }
+    @rows.each_with_index { |row, i| row.on_click = -> { pick_row(i); nil } }
+    @window.on_system_dark { |on| self.dark = on }
+  end
+
+  # A step of the sign-in already under way, wherever it was started.
+  private def connecting(view : View, now : Int64) : ConnectInfo?
+    return nil if view.connected
+    info = read_connect_info(state_dir)
+    info.nil? || info.expires_at <= now ? nil : info
+  end
+
+  # Setup opens the sign-in page in the browser and waits there; no terminal needed.
+  pub def connect : Nil
+    program = agent_binary
+    if File.exists?(program)
+      @setup = start(program, ["setup", "--browser"])
+      @note = nil
+    else
+      @note = "Good Runner isn't installed here. Run the installer again."
+    end
+    update
+  end
+
+  def cancel_connect : Nil
+    if setup = @setup
+      {% if flag?(:win32) %}
+        # terminate would end the browser it opened as well.
+        _ = Process.run("taskkill.exe", ["/F", "/PID", setup.pid.to_s])
+      {% else %}
+        setup.terminate
+      {% end %}
+      _ = setup.wait
+      @setup = nil
+    end
+    path = Path[state_dir, "connect.json"].to_s
+    File.delete(path) if File.exists?(path)
+    update
+  end
+
+  def act : Nil
+    now = @clock.call
+    view = read_view(now)
+    if info = connecting(view, now)
+      _ = open_in_browser(info.url) if info.url.starts_with?("https://") || info.url.starts_with?("http://")
+      return
+    end
+    case view.summary.standing
+    when Standing::NotConnected then return connect
+    when Standing::Held         then return open_website
+    when Standing::NotRunning   then repair(restart_agent)
+    when Standing::NoSandbox
+      container_down?(view) ? repair(start_container) : toggle_pause
+    else
+      toggle_pause
+    end
+    update
+  end
+
+  private def repair(started : ChildProcess?) : Nil
+    @repair = started
+    @repair_until = started.nil? ? 0_i64 : @clock.call + REPAIR_SECONDS
+    @note = started.nil? ? "That didn't work. Restart your computer, or run the installer again." : nil
+  end
+
+  private def container_down?(view : View) : Bool
+    sync = view.sync
+    !sync.nil? && sync.driver_error.starts_with?("applecontainer:")
+  end
+
+  # Reads how the two programs this window may have started are doing.
+  private def watch(standing : Standing, now : Int64) : Nil
+    @note = nil if standing != @standing
+    @repair_until = 0_i64 if standing != @standing || now > @repair_until
+    @standing = standing
+    if (work = @repair) && work.ended?
+      status = work.status
+      if status.nil? || !status.success?
+        @note = "That didn't work. Restart your computer, or run the installer again."
+        @repair_until = 0_i64
+      end
+      @repair = nil
+    end
+    if (setup = @setup) && setup.ended?
+      status = setup.status
+      @note = "That didn't work. Check your internet connection and try again." if standing.not_connected? && (status.nil? || !status.success?)
+      @setup = nil
+    end
+  end
+
+  private def action_words(view : View, connecting : Bool) : String
+    return "Open the page again" if connecting
+    case view.summary.standing
+    when Standing::NotConnected then @setup.nil? ? "Connect this computer" : "Connecting…"
+    when Standing::NotRunning   then @repair_until > 0 ? "Restarting…" : "Restart Good Runner"
+    when Standing::Paused       then "Resume"
+    when Standing::Held         then "Resume on the website"
+    when Standing::NoSandbox
+      return "Pause new jobs" unless container_down?(view)
+      @repair_until > 0 ? "Starting…" : "Start Apple container"
+    else "Pause new jobs"
+    end
+  end
+
+  pub def update : Nil
+    now = @clock.call
+    view = read_view(now)
+    standing = view.summary.standing
+    watch(standing, now)
+    info = connecting(view, now)
+    @headline.text = info.nil? ? view.summary.headline : "Finish in your browser"
+    @detail.text = info.nil? ? (@note || view.summary.detail) : "Sign in with GitHub. Only continue if the website shows the same code and fingerprint."
+    words = action_words(view, !info.nil?)
+    @action.text = words unless @action.text == words
+    @action.disabled = words.ends_with?("…")
+    @cancel.visible = !info.nil?
+    @day.visible = view.connected
+    @steps.visible = !view.connected && info.nil?
+    @code_area.visible = !info.nil?
+    unless info.nil?
+      @code.text = info.code
+      @print.text = info.fingerprint
+    end
+    show_hours(view, now)
+    show_day(view, now)
+    show_computer(view)
+  end
+
+  private def show_hours(view : View, now : Int64) : Nil
+    # Until anyone sets hours a computer takes jobs all day, as on the website.
+    sync = view.sync
+    known = read_hours_request(state_dir) || (sync.nil? ? nil : sync.hours) || ZoneHours.new(ALL_DAY_MASK, "UTC", 0)
+    named = @zone.known?
+    unless @strip.held?
+      allowed = stretches(known, offset_minutes(Location.local, now))
+      @strip.show_hours(allowed, named) if allowed != @strip.allowed || (named && allowed.size == 1) != @strip.editable
+    end
+    @hours.text = hours_words(@strip.allowed)
+    @all_day.visible = named
+    @nights.visible = named
+    @elsewhere.visible = !named
+  end
+
+  private def save_hours(stretch : Stretch) : Nil
+    now = @clock.call
+    zone = @zone.name
+    unless zone.nil?
+      wrote = write_hours_request(state_dir, ZoneHours.new(stretch.mask, zone, offset_minutes(Location.local, now)))
+      @note = "Couldn't save the hours: #{wrote.message}" if wrote.is_a?(IOError)
+    end
+    update
+  end
+
+  private def show_day(view : View, now : Int64) : Nil
+    standing = view.summary.standing
+    zone = Location.local
+    jobs = view.connected ? read_jobs(state_dir) : [] of Job
+    if standing.not_running? && (sync = view.sync)
+      # Nobody has been counting since the last sync.
+      jobs = jobs.map { |job| job.ended.nil? ? Job.new(job.id, job.repo, job.os, job.host, job.started, sync.at, "completed", job.name, job.run_id) : job }
+    end
+    @blocks = todays_jobs(jobs, now, zone)
+    @selected = nil unless @blocks.any? { |block| block.job.id == @selected }
+    stopped = standing.paused? || standing.held? || standing.unreachable? || standing.no_sandbox? || standing.not_running?
+    trouble = nil.as(Float64?)
+    if (standing.unreachable? || standing.no_sandbox?) && (sync = view.sync) && (since = sync.trouble_since)
+      trouble = minute_of_day(since, now, zone)
+    end
+    minute = minute_of_day(now, now, zone).floor
+    # An idle window redraws nothing until one of these changes.
+    seen = String.build do |line|
+      line << minute << '|' << stopped << '|' << trouble << '|' << @selected
+      @blocks.each { |block| line << '|' << block.job.id << ' ' << block.job.name << ' ' << state_word(block.state) << ' ' << block.job.run_id }
+    end
+    return if seen == @seen
+    @seen = seen
+    @strip.show(@blocks, minute, stopped, trouble, @selected)
+    @listed = listed(@blocks, @selected)
+    @rows.each_with_index do |row, i|
+      row.visible = i < @listed.size
+      row.show(@listed[i], now, @listed[i].job.id == @selected) if i < @listed.size
+    end
+    @no_jobs.visible = @listed.empty?
+    @jobs_link.text = if !chosen_url.nil?
+                        "Open this job on GitHub"
+                      elsif @listed.empty?
+                        "Choose which projects to help"
+                      else
+                        "All jobs on the website"
+                      end
+  end
+
+  private def show_computer(view : View) : Nil
+    sync = view.sync
+    @takes.text = takes_words(sync)
+    @version.text = version_words(sync)
+    on = bare_metal_allowed?(state_path)
+    accepted = !sync.nil? && sync.host_accepted
+    @switch.checked = on
+    @host_words.text = if !on
+                         sandbox_words
+                       elsif accepted
+                         "Jobs can read your files and reach your home network."
+                       else
+                         "On here. It starts once you allow it on the website too."
+                       end
+    if on && accepted
+      @host_words.remove_class("muted")
+      @host_words.add_class("danger")
+    else
+      @host_words.remove_class("danger")
+      @host_words.add_class("muted")
+    end
+  end
+
+  private def ask_host(on : Bool) : Nil
+    return save_host(false) unless on
+    # Nothing is on until the donor says so in the dialog.
+    @switch.checked = false
+    sync = read_view.sync
+    ui = @window.ui
+    ui.show_modal(Ask.new(!sync.nil? && sync.host_accepted, ->(allowed : Bool) {
+      ui.close_modal
+      save_host(true) if allowed
+      nil
+    }))
+  end
+
+  private def save_host(on : Bool) : Nil
+    failed = write_bare_metal(state_path, on)
+    @note = "Couldn't save that choice: #{failed.message}" if failed.is_a?(IOError)
+    update
+  end
+
+  private def chosen_url : String?
+    chosen = @blocks.find { |block| block.job.id == @selected }
+    chosen.nil? ? nil : job_url(chosen.job.repo, chosen.job.run_id)
+  end
+
+  private def open_jobs : Nil
+    if url = chosen_url
+      _ = open_in_browser(url)
+    else
+      open_website(@listed.empty? ? "/machines" : "/activity")
+    end
+  end
+
+  private def pick_row(index : Int32) : Nil
+    pick(@listed[index].job.id) if index < @listed.size
+  end
+
+  # Chosen again, a job is let go.
+  pub def pick(id : String) : Nil
+    @selected = @selected == id ? nil : id
+    update
+  end
+
+  def keep_current : Nil
+    _ = @window.after(REFRESH) do
+      update
+      keep_current
+    end
+  end
+
+  def run : Nil
+    keep_current
+    @window.run
+  end
+
+  @clock : -> Int64
+  @zone : ZoneName
+  @cancel : Button
+  @hours : Label
+  @all_day : Button
+  @nights : Button
+  @elsewhere : Button
+  @rows : Array(JobRow)
+  @no_jobs : Widget
+  @jobs_link : Button
+  @takes : Label
+  @limits : Button
+  @host_words : Label
+  @version : Label
+  @code : Label
+  @print : Label
+  # The three things the lower half can be.
+  @day : Widget
+  @steps : Widget
+  @code_area : Widget
+  @blocks : Array(Block) = [] of Block
+  @listed : Array(Block) = [] of Block
+  @selected : String? = nil
+  @seen : String = ""
+  @standing : Standing = Standing::Ready
+  # Why the last button did not work, until the state changes.
+  @note : String? = nil
+  @setup : ChildProcess? = nil
+  @repair : ChildProcess? = nil
+  @repair_until : Int64 = 0_i64
+end

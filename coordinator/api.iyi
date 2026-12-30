@@ -15,7 +15,7 @@ import web/iyi_web/validation::{BodyError, decode_json}
 import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResponse}
 import wire/lease::{Lease}
 import wire/sign::{AuthHeader, SignError, parse_header}
-import wire/sync::{PROTO_VERSION, SyncRequest, SyncResponse}
+import wire/sync::{JobInfo, MachineInfo, PROTO_VERSION, SyncRequest, SyncResponse}
 import coordinator/releases::{ReleaseFeed, release_for_platform}
 import coordinator/schedule::{Scheduler}
 import coordinator/store::{Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
@@ -345,9 +345,31 @@ pub def api_routes(
                   in Array(String) then allowed_result
                   end
     start_leases = start_leases.select { |lease| allowed_ids.includes?(lease.id) }
+    # Read after the long poll, so a change made on the website while it waited
+    # is in this reply.
+    # Neither read may cost the machine its start and stop lists, which are
+    # already committed, so a failure only leaves that part out of the reply.
+    info_result = store.machine_info(ctx.machine_id, clock.utc_now)
+    machine = case info_result
+              in DBError
+                log_line "sync: reading machine #{ctx.machine_id}: #{info_result.message}"
+                nil
+              in MachineInfo, Nil then info_result
+              end
+    jobs = nil.as(Array(JobInfo)?)
+    if machine && (asked = req.describe)
+      named = store.describe_leases(ctx.machine_id, asked)
+      jobs = case named
+             in DBError
+               log_line "sync: describing leases for #{ctx.machine_id}: #{named.message}"
+               nil
+             in Array(JobInfo) then named
+             end
+    end
     feed = config.releases
     update = feed ? release_for_platform(feed.current(clock.utc_now), ctx.host_os, ctx.host_arch) : nil
-    env.json(SyncResponse.new(config.sync_retry_ms, observed_ip, start_leases, stop_ids, update: update, slots: ctx.slots))
+    env.json(SyncResponse.new(config.sync_retry_ms, observed_ip, start_leases, stop_ids, update: update, slots: ctx.slots,
+      machine: machine, jobs: jobs))
   end
 
   router.post "/webhooks/github" do |env|
@@ -414,6 +436,10 @@ pub def api_routes(
   end
 
   router
+end
+
+private def log_line(line : String) : Nil
+  STDERR.puts line
 end
 
 private def parse_json_body(raw : String, type : T.class) : T | BodyError forall T

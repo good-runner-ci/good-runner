@@ -1,0 +1,116 @@
+module agent/day_test
+
+import std/time::{Location}
+import agent/day::{DAY_MINUTES, JobState, Stretch, clock, hours_words, job_state, job_url, length_words, listed, minute_of_day, opens_at, plain, stretches, ticks, todays_jobs, zone_in, zone_name?}
+import agent/hours::{ALL_DAY_MASK, NIGHTS_MASK}
+import agent/joblog::{Job}
+import wire/sync::{ZoneHours}
+
+# 2027-01-15 21:32 in a zone seven hours behind UTC.
+NOW  = 1800073920_i64
+ZONE = Location.fixed(-25200)
+
+private def job(id : String, from : Int64, to : Int64?, result : String? = nil, end_reason : String? = "completed") : Job
+  Job.new(id, "a/b", "linux", false, NOW + from * 60_i64, to.nil? ? nil : NOW + to * 60_i64, to.nil? ? nil : end_reason, nil, nil, result)
+end
+
+test "a schedule kept in another zone is drawn in this computer's time" do
+  same = stretches(ZoneHours.new(NIGHTS_MASK, "America/Denver", -420), -420)
+  assert same == [Stretch.new(19 * 60, 7 * 60)]
+  assert stretches(ZoneHours.new(NIGHTS_MASK, "Europe/Paris", 60), -420) == [Stretch.new(11 * 60, 23 * 60)]
+  assert stretches(ZoneHours.new(NIGHTS_MASK, "Asia/Kolkata", 330), 0) == [Stretch.new(13 * 60 + 30, 90)]
+  assert stretches(ZoneHours.new(ALL_DAY_MASK, "Asia/Kolkata", 330), 0) == [Stretch.new(0, DAY_MINUTES)]
+  assert stretches(ZoneHours.new(0, "UTC", 0), 0).empty?
+  split = stretches(ZoneHours.new((1 << 9) | (1 << 10) | (1 << 23), "UTC", 0), 0)
+  assert split == [Stretch.new(540, 660), Stretch.new(1380, 1440)]
+  assert hours_words(split) == "Takes jobs 09:00 to 11:00 and 23:00 to 24:00, every day."
+end
+
+test "every single stretch survives the trip through its mask" do
+  24.times do |from|
+    (1..23).each do |length|
+      kept = Stretch.new(from * 60, (from * 60 + length * 60 - 1) % DAY_MINUTES + 1)
+      assert stretches(ZoneHours.new(kept.mask, "UTC", 0), 0) == [kept]
+    end
+  end
+  assert Stretch.new(0, DAY_MINUTES).mask == ALL_DAY_MASK
+  assert Stretch.new(19 * 60, 7 * 60).mask == NIGHTS_MASK
+end
+
+test "a dragged end stops an hour from the other and never turns the day inside out" do
+  night = Stretch.new(18 * 60, 9 * 60)
+  assert night.moved(true, 16) == Stretch.new(16 * 60, 9 * 60)
+  assert night.moved(true, 2) == Stretch.new(10 * 60, 9 * 60)
+  assert night.moved(false, 23) == Stretch.new(18 * 60, 17 * 60)
+  assert night.moved(false, 0) == Stretch.new(18 * 60, 60)
+  day = Stretch.new(9 * 60, 17 * 60)
+  assert day.moved(true, 24) == Stretch.new(16 * 60, 17 * 60)
+  assert day.moved(false, 24) == Stretch.new(9 * 60, 24 * 60)
+  # Half hours from another zone become whole ones without adding time.
+  assert Stretch.new(13 * 60 + 30, 90).whole == Stretch.new(14 * 60, 60)
+  assert Stretch.new(810, 870).whole == Stretch.new(14 * 60, 15 * 60)
+end
+
+test "the next opening is told in local time" do
+  # 21:32 local; nights in Paris are 11:00 to 23:00 here.
+  assert opens_at(ZoneHours.new((1 << 18), "America/Denver", -420), NOW, -420) == 18 * 60
+  assert opens_at(ZoneHours.new((1 << 21), "America/Denver", -420), NOW, -420) == 21 * 60
+  assert opens_at(ZoneHours.new((1 << 6), "Europe/Paris", 60), NOW, -420) == 22 * 60
+  assert opens_at(ZoneHours.new(0, "UTC", 0), NOW, -420).nil?
+end
+
+test "today holds the jobs that touched it, newest first, and side by side jobs share the height" do
+  assert clock(minute_of_day(NOW, NOW, ZONE).to_i32) == "21:32"
+  today = todays_jobs([
+    job("yesterday", -1400_i64, -1300_i64, "success"),
+    job("midnight", -1300_i64, -1200_i64, "success"),
+    job("early", -300_i64, -200_i64, "failure"),
+    job("beside", -250_i64, -150_i64, "success"),
+    job("empty", -100_i64, -90_i64, nil, "no_job"),
+    job("live", -10_i64, nil),
+  ], NOW, ZONE)
+  assert today.map { |block| block.job.id } == ["live", "beside", "early", "midnight"]
+  assert today.map { |block| block.lanes } == [1, 2, 2, 1]
+  assert today[1].lane != today[2].lane
+  assert today[3].from == 0.0
+  assert today[0].state == JobState::Running
+end
+
+test "the selected job is always listed" do
+  many = todays_jobs((1..8).map { |i| job("j#{i}", -100_i64 * i, -100_i64 * i + 20, "success") }.to_a, NOW, ZONE)
+  assert listed(many, nil).map { |block| block.job.id } == ["j1", "j2", "j3", "j4", "j5"]
+  assert listed(many, "j7").map { |block| block.job.id } == ["j1", "j2", "j3", "j4", "j7"]
+  assert listed(many, "j2").map { |block| block.job.id } == ["j1", "j2", "j3", "j4", "j5"]
+end
+
+test "a result is only claimed once GitHub gave one" do
+  assert job_state(job("a", -9_i64, -1_i64, "success")) == JobState::Passed
+  assert job_state(job("a", -9_i64, -1_i64, "timed_out")) == JobState::Failed
+  assert job_state(job("a", -9_i64, -1_i64, "cancelled")) == JobState::Stopped
+  assert job_state(job("a", -9_i64, -1_i64)) == JobState::Ended
+  assert job_state(job("a", -9_i64, -1_i64, nil, "machine_lost")) == JobState::Stopped
+  assert length_words(job("a", -9_i64, -1_i64), NOW) == "8 min"
+  assert length_words(job("a", -360_i64, -1_i64), NOW) == "5h 59m"
+end
+
+test "a job links only to its own run on github.com" do
+  assert job_url("iyilang/iyi", 42_i64) == "https://github.com/iyilang/iyi/actions/runs/42"
+  assert job_url("a-b/c.d_e", 42_i64) == "https://github.com/a-b/c.d_e/actions/runs/42"
+  ["iyilang", "a/b/c", "a/..", "../b", "a@evil.example/b", "a/b?x", "a/b#c", "a /b", "/b", "a/"].each do |repo|
+    assert job_url(repo, 42_i64).nil?
+  end
+  assert job_url("iyilang/iyi", nil).nil?
+  assert job_url("iyilang/iyi", 0_i64).nil?
+  assert plain("a\nb\u202Ec\u0007") == "a bc "
+end
+
+test "a zone is named from the database it links into, or not at all" do
+  assert zone_in("/usr/share/zoneinfo/America/Denver") == "America/Denver"
+  assert zone_in("/private/var/db/timezone/tz/2026b.1.0/zoneinfo/Asia/Kolkata") == "Asia/Kolkata"
+  assert zone_in("/usr/share/zoneinfo/posix/Europe/Paris") == "Europe/Paris"
+  assert zone_in("/etc/localtime").nil?
+  assert !zone_name?("MST7MDT,M3.2.0")
+  assert !zone_name?("../etc/passwd")
+  assert zone_name?("UTC")
+  assert ticks(21.0 * 60.0 + 32.0) == [0, 3, 6, 9, 12, 15, 18, 24]
+end

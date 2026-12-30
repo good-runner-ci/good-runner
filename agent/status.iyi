@@ -3,8 +3,12 @@
 module agent/status
 
 import std/file::{File, IOError}
-import std/json::{JSON}
+import std/json::{Any, JSON}
 import std/path::{Path}
+import std/time::{Location}
+import agent/day::{clock, offset_minutes, opens_at}
+import agent/hours::{hours_allow, parse_zone_hours, read_json_file, write_private}
+import wire/sync::{Offer, ZoneHours}
 
 # The agent retries at least every 30 s, so five quiet minutes means stopped.
 pub STALE_AFTER_SECONDS = 300_i64
@@ -16,16 +20,71 @@ pub struct SyncStatus
   getter driver_error : String
   # Why this machine is not on the newest release; empty when healthy.
   getter update_error : String
+  # When the current trouble began; nil while there is none.
+  getter trouble_since : Int64?
+  getter offers : Array(Offer)
+  # Jobs at once, and what each gets; 0 until the coordinator has said.
+  getter slots : Int32
+  getter cpus : Int32
+  getter memory_mb : Int32
+  # The website's hold: "", "paused", "no_shows" or "draining".
+  getter hold : String
+  getter host_accepted : Bool
+  getter hours : ZoneHours?
+  # A release waiting to be installed; empty when there is none.
+  getter waiting_version : String
 
-  def initialize(@at : Int64, @jobs : Int32, @error : String = "", @driver_error : String = "", @update_error : String = "")
+  def initialize(
+    @at : Int64,
+    @jobs : Int32,
+    @error : String = "",
+    @driver_error : String = "",
+    @update_error : String = "",
+    @trouble_since : Int64? = nil,
+    @offers : Array(Offer) = [] of Offer,
+    @slots : Int32 = 0,
+    @cpus : Int32 = 0,
+    @memory_mb : Int32 = 0,
+    @hold : String = "",
+    @host_accepted : Bool = false,
+    @hours : ZoneHours? = nil,
+    @waiting_version : String = "",
+  )
   end
+end
+
+# What setup shows while it waits for the donor to sign in; the file is deleted
+# when setup ends.
+pub struct ConnectInfo
+  getter code : String
+  getter fingerprint : String
+  getter url : String
+  getter expires_at : Int64
+
+  def initialize(@code : String, @fingerprint : String, @url : String, @expires_at : Int64)
+  end
+end
+
+# What the headline is about, so the window offers the button that goes with it.
+pub enum Standing
+  NotConnected
+  NotRunning
+  Paused
+  # Paused on the website, which is where it is resumed.
+  Held
+  Unreachable
+  NoSandbox
+  Running
+  OutsideHours
+  Ready
 end
 
 pub struct Summary
   getter headline : String
   getter detail : String
+  getter standing : Standing
 
-  def initialize(@headline : String, @detail : String)
+  def initialize(@headline : String, @detail : String, @standing : Standing)
   end
 end
 
@@ -42,45 +101,127 @@ pub def write_sync_status(dir : String, status : SyncStatus) : Nil
       json.field("error", status.error)
       json.field("driver_error", status.driver_error)
       json.field("update_error", status.update_error)
+      if since = status.trouble_since
+        json.field("trouble_since", since)
+      end
+      json.field("offers") do
+        json.array { status.offers.each { |offer| offer.to_json(json) } }
+      end
+      json.field("slots", status.slots)
+      json.field("cpus", status.cpus)
+      json.field("memory_mb", status.memory_mb)
+      json.field("hold", status.hold)
+      json.field("host_accepted", status.host_accepted)
+      if hours = status.hours
+        json.field("hours") { hours.to_json(json) }
+      end
+      json.field("waiting_version", status.waiting_version)
     end
   end
   path = status_path(dir)
   tmp = "#{path}.tmp"
   return if File.write?(tmp, text).is_a?(IOError)
+  File.chmod(tmp, 0o600)
   File.rename(tmp, path)
 end
 
+private def text_field(obj : Hash(String, Any), key : String) : String
+  value = obj[key]?
+  return "" if value.nil?
+  value.as_s? || ""
+end
+
+private def number_field(obj : Hash(String, Any), key : String) : Int64?
+  value = obj[key]?
+  return nil if value.nil?
+  value.as_i64?
+end
+
+private def count_field(obj : Hash(String, Any), key : String) : Int32
+  value = number_field(obj, key)
+  value.nil? ? 0 : value.to_i32
+end
+
+private def parse_offers(value : Any?) : Array(Offer)
+  offers = [] of Offer
+  return offers if value.nil?
+  items = value.as_a?
+  return offers if items.nil?
+  items.each do |item|
+    obj = item.as_h?
+    next if obj.nil?
+    image = text_field(obj, "image")
+    offers << Offer.new(text_field(obj, "os"), text_field(obj, "arch"), text_field(obj, "isolation"), text_field(obj, "driver"), image.empty? ? nil : image)
+  end
+  offers
+end
+
 pub def read_sync_status(dir : String) : SyncStatus?
-  path = status_path(dir)
-  return nil unless File.exists?(path)
-  raw = File.read?(path)
-  return nil unless raw.is_a?(String)
-  parsed = JSON.parse?(raw)
+  parsed = read_json_file(status_path(dir))
   return nil if parsed.nil?
   obj = parsed.as_h?
   return nil if obj.nil?
-  at = nil.as(Int64?)
-  if value = obj["at"]?
-    at = value.as_i64?
-  end
-  jobs = nil.as(Int64?)
-  if value = obj["jobs"]?
-    jobs = value.as_i64?
-  end
-  error = ""
-  if value = obj["error"]?
-    error = value.as_s? || ""
-  end
-  driver_error = ""
-  if value = obj["driver_error"]?
-    driver_error = value.as_s? || ""
-  end
-  update_error = ""
-  if value = obj["update_error"]?
-    update_error = value.as_s? || ""
-  end
+  at = number_field(obj, "at")
+  jobs = number_field(obj, "jobs")
   return nil if at.nil? || jobs.nil?
-  SyncStatus.new(at, jobs.to_i32, error, driver_error, update_error)
+  host_accepted = false
+  if value = obj["host_accepted"]?
+    host_accepted = value.as_bool? || false
+  end
+  hours = nil.as(ZoneHours?)
+  if value = obj["hours"]?
+    hours = parse_zone_hours(value)
+  end
+  SyncStatus.new(
+    at,
+    jobs.to_i32,
+    text_field(obj, "error"),
+    text_field(obj, "driver_error"),
+    text_field(obj, "update_error"),
+    number_field(obj, "trouble_since"),
+    parse_offers(obj["offers"]?),
+    count_field(obj, "slots"),
+    count_field(obj, "cpus"),
+    count_field(obj, "memory_mb"),
+    text_field(obj, "hold"),
+    host_accepted,
+    hours,
+    text_field(obj, "waiting_version")
+  )
+end
+
+private def connect_path(dir : String) : String
+  Path[dir, "connect.json"].to_s
+end
+
+pub def write_connect_info(dir : String, info : ConnectInfo) : Nil | IOError
+  text = JSON.build do |json|
+    json.object do
+      json.field("code", info.code)
+      json.field("fingerprint", info.fingerprint)
+      json.field("url", info.url)
+      json.field("expires_at", info.expires_at)
+    end
+  end
+  write_private(connect_path(dir), text)
+end
+
+pub def remove_connect_info(dir : String) : Nil
+  path = connect_path(dir)
+  File.delete(path) if File.exists?(path)
+end
+
+pub def read_connect_info(dir : String) : ConnectInfo?
+  parsed = read_json_file(connect_path(dir))
+  return nil if parsed.nil?
+  obj = parsed.as_h?
+  return nil if obj.nil?
+  code = text_field(obj, "code")
+  fingerprint = text_field(obj, "fingerprint")
+  url = text_field(obj, "url")
+  expires_at = number_field(obj, "expires_at")
+  return nil if code.empty? || fingerprint.empty? || url.empty? || expires_at.nil?
+  ConnectInfo.new(code, fingerprint, url, expires_at)
 end
 
 private def policy_text(path : String) : String
@@ -119,12 +260,24 @@ pub def set_paused(dir : String, paused : Bool) : Nil | IOError
   nil
 end
 
+private def held_detail(hold : String) : String
+  return "It was offered three jobs and started none. Check it on the website." if hold == "no_shows"
+  "No new jobs until you resume it there."
+end
+
+private def sandbox_detail(reason : String) : String
+  # The driver's own words end in the output of Apple's command.
+  return "Apple container isn't running. Retrying." if reason.includes?("apple container not running")
+  reason
+end
+
+# The first of these that is true is what a person most needs to know.
 pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int64) : Summary
   unless connected
-    return Summary.new("Not connected yet", "Connect this computer to start helping.")
+    return Summary.new("Not connected yet", "Connect this computer to start helping.", Standing::NotConnected)
   end
   if sync.nil? || now - sync.at > STALE_AFTER_SECONDS
-    return Summary.new("Not running", "Restart your computer, or run the installer again.")
+    return Summary.new("Not running", "Restart your computer, or run the installer again.", Standing::NotRunning)
   end
   running = sync.jobs == 1 ? "Running 1 job" : "Running #{sync.jobs} jobs"
   # An update that failed, or a part the donor has to finish, takes the place of
@@ -132,14 +285,24 @@ pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int
   left = sync.update_error
   if paused
     detail = sync.jobs > 0 ? "#{running}, then stopping." : "No new jobs until you resume."
-    return Summary.new("Paused", left.empty? ? detail : left)
+    return Summary.new("Paused", left.empty? ? detail : left, Standing::Paused)
+  end
+  unless sync.hold.empty?
+    detail = sync.jobs > 0 ? "#{running}, then stopping." : held_detail(sync.hold)
+    return Summary.new("Paused on the website", left.empty? ? detail : left, Standing::Held)
   end
   unless sync.error.empty?
-    return Summary.new("Can't reach Good Runner", "Retrying. Check your internet connection.")
+    return Summary.new("Can't reach Good Runner", "Retrying. Check your internet connection.", Standing::Unreachable)
   end
   unless sync.driver_error.empty?
-    return Summary.new("Sandbox unavailable", sync.driver_error)
+    return Summary.new("Sandbox unavailable", sandbox_detail(sync.driver_error), Standing::NoSandbox)
   end
-  return Summary.new(running, left.empty? ? "Thank you for helping." : left) if sync.jobs > 0
-  Summary.new("Ready for jobs", left.empty? ? "Waiting for a project to need help." : left)
+  return Summary.new(running, left.empty? ? "Thank you for helping." : left, Standing::Running) if sync.jobs > 0
+  hours = sync.hours
+  if hours && !hours_allow(hours, now)
+    opens = opens_at(hours, now, offset_minutes(Location.local, now))
+    detail = opens.nil? ? "No hours are set, so it takes no jobs." : "Takes jobs again at #{clock(opens)}."
+    return Summary.new("Outside your hours", left.empty? ? detail : left, Standing::OutsideHours)
+  end
+  Summary.new("Ready for jobs", left.empty? ? "Waiting for a project to need help." : left, Standing::Ready)
 end

@@ -16,11 +16,14 @@ import miyrate/miyrate/errors::{MiyrateError}
 import wire/enrol::{EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
 import wire/lease::{EndReason, ISOLATION_HOST, ISOLATION_VM, LeaseState}
 import wire/sign::{AuthHeader, SignError, SignFailureKind, decode_public_key, encode_public_key, key_fingerprint, verify_request}
-import wire/sync::{LeaseReport, Offer, SyncRequest}
+import wire/sync::{DESCRIBE_MAX, Hours, JobInfo, LeaseReport, MachineInfo, Offer, SyncRequest, ZoneHours}
 import coordinator/notice::{APPLE_NOTICE_VERSION}
 
 # The macOS recipe provisions an 80 GiB root disk.
 MACOS_LEASE_DISK_MB = 81920
+
+# The most characters of a job name a machine is sent.
+JOB_NAME_MAX = 200
 
 pub enum StoreErrorKind
   InvalidInput
@@ -568,6 +571,9 @@ pub class Store
         "UPDATE machines SET last_seq = $1, last_seen_at = $2, observed_ip = $3, agent_version = $4, offers = $5::jsonb, updated_at = $2, driver_error = left($7, 1000) WHERE id = $6",
         header.seq, now, observed_ip, req.agent_version, offers_json, mach_id, req.driver_error || ""
       )!
+      if hours = req.hours
+        save_synced_hours(conn, mach_id, hours, now)!
+      end
 
       outcome = SyncMachineContext.new(
         mach_id,
@@ -592,6 +598,62 @@ pub class Store
     res = outcome
     return SyncAuthFailure.new(SyncAuthKind::Unauthorized, "sync verification failed") if res.nil?
     res
+  end
+
+  # Hours the donor set on the computer itself. They are dropped if Postgres
+  # doesn't know the zone, or the mask has bits past hour 23.
+  private def save_synced_hours(conn : Connection, machine_id : String, hours : Hours, now : Time) : Nil | DBError
+    return nil if hours.mask < 0 || hours.mask > 16777215
+    changed = conn.query_one?(
+      "UPDATE machines SET hours_mask = $1, time_zone = $2, updated_at = $3 " \
+      "WHERE id = $4 AND (hours_mask <> $1 OR time_zone <> $2) " \
+      "AND EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $2) RETURNING id",
+      hours.mask, hours.zone, now, machine_id, as: String
+    )!
+    if changed
+      record_audit(machine_id, "machine.hours", "machine:#{machine_id}", %({"mask":#{hours.mask},"zone":#{JSON.to_json(hours.zone)}}), now, conn)!
+    end
+    nil
+  end
+
+  # What a sync reply tells a machine about itself. It is read after the long
+  # poll, so it is nil once the machine may no longer sync.
+  pub def machine_info(machine_id : String, now : Time = Time.utc) : MachineInfo? | DBError
+    row = @db.query_one?(
+      "SELECT GREATEST(1, m.use_cpus / m.slots), GREATEST(1, m.use_memory_mb / m.slots), " \
+      "CASE WHEN m.paused AND m.consecutive_no_shows >= 3 THEN 'no_shows' WHEN m.paused THEN 'paused' " \
+      "WHEN m.state = 'draining' THEN 'draining' ELSE '' END, " \
+      "m.bare_metal_accepted_at IS NOT NULL, m.hours_mask, m.time_zone, " \
+      "(extract(epoch FROM ($2::timestamptz AT TIME ZONE m.time_zone) - ($2::timestamptz AT TIME ZONE 'UTC')) / 60)::int " \
+      "FROM machines m JOIN accounts a ON a.id = m.account_id " \
+      "WHERE m.id = $1 AND m.state IN ('active', 'draining') AND a.status = 'active'",
+      machine_id, now,
+      as: Tuple(Int32, Int32, String, Bool, Int32, String, Int32)
+    )!
+    return nil if row.nil?
+    cpus, memory_mb, hold, host_accepted, mask, zone, offset_minutes = row
+    MachineInfo.new(cpus, memory_mb, hold, host_accepted, ZoneHours.new(mask, zone, offset_minutes))
+  end
+
+  # Names the caller's own leases, out of the first DESCRIBE_MAX asked about.
+  # A lease has no name until GitHub says which job its runner took, because
+  # the job it was offered for can be a different one. The conclusion is shown
+  # on the same terms as on the donor's activity page. A machine that may no
+  # longer sync is told nothing.
+  pub def describe_leases(machine_id : String, lease_ids : Array(String)) : Array(JobInfo) | DBError
+    asked = lease_ids.size > DESCRIBE_MAX ? lease_ids[0, DESCRIBE_MAX] : lease_ids
+    asked = asked.select { |id| lease_id?(id) }
+    return [] of JobInfo if asked.empty?
+    rows = @db.query_all(
+      "SELECT l.id, j.name, j.run_id, CASE WHEN l.end_reason = 'completed' THEN j.conclusion END " \
+      "FROM leases l JOIN jobs j ON j.github_job_id = l.actual_job_id " \
+      "JOIN machines m ON m.id = l.machine_id JOIN accounts a ON a.id = m.account_id " \
+      "WHERE l.machine_id = $1 AND l.id IN (SELECT jsonb_array_elements_text($2::jsonb)) " \
+      "AND m.state IN ('active', 'draining') AND a.status = 'active'",
+      machine_id, JSON.to_json(asked),
+      as: Tuple(String, String, Int64, String?)
+    )!
+    rows.map { |row| JobInfo.new(row[0], plain_name(row[1]), row[2], row[3]) }
   end
 
   # ---- Installations, Repos, Commitments, Approvals ----
@@ -814,7 +876,7 @@ pub class Store
       "ORDER BY m.id FOR UPDATE OF m",
       repo_id, lease_id, github_job_id, as: String
     )!
-    return nil if machines.empty?
+    return attribute_ended_lease(conn, lease_id, github_job_id, run_id, repo_id, now) if machines.empty?
     row = conn.query_one?(
       "SELECT l.id, l.machine_id, hj.run_id " \
       "FROM leases l JOIN jobs hj ON hj.github_job_id = l.hinted_job_id " \
@@ -822,7 +884,7 @@ pub class Store
       lease_id, repo_id,
       as: Tuple(String, String, Int64)
     )!
-    return nil if row.nil?
+    return attribute_ended_lease(conn, lease_id, github_job_id, run_id, repo_id, now) if row.nil?
     _, machine_id, hinted_run_id = row
     return nil if hinted_run_id != run_id
 
@@ -865,11 +927,32 @@ pub class Store
     lease_id = runner_name[3, runner_name.bytesize - 3]
     _ = executor_for(connection).exec(
       "UPDATE leases l SET state = 'ended', end_reason = 'completed', ended_at = $1, " \
-      "updated_at = $1, detail = $2 FROM jobs j " \
+      "updated_at = $1, detail = $2, actual_job_id = $6 FROM jobs j " \
       "WHERE l.id = $3 AND l.repo_id = $4 AND l.state <> 'ended' " \
       "AND j.github_job_id = l.hinted_job_id AND j.run_id = $5 " \
       "AND (l.actual_job_id IS NULL OR l.actual_job_id = $6)",
       now, conclusion, lease_id, repo_id, run_id, github_job_id
+    )!
+    # After the update above, so a machine reporting the end in between is
+    # still caught.
+    attribute_ended_lease(executor_for(connection), lease_id, github_job_id, run_id, repo_id, now)
+  end
+
+  # A lease can end before GitHub says which job its runner took. It learns the
+  # job then, stays ended, and keeps a job it already has.
+  private def attribute_ended_lease(
+    executor : Database | Connection,
+    lease_id : String,
+    github_job_id : Int64,
+    run_id : Int64,
+    repo_id : Int64,
+    now : Time,
+  ) : Nil | DBError
+    _ = executor.exec(
+      "UPDATE leases l SET actual_job_id = $1, updated_at = $2 FROM jobs hj " \
+      "WHERE l.id = $3 AND l.repo_id = $4 AND l.state = 'ended' AND l.actual_job_id IS NULL " \
+      "AND hj.github_job_id = l.hinted_job_id AND hj.run_id = $5",
+      github_job_id, now, lease_id, repo_id, run_id
     )!
     nil
   end
@@ -1035,11 +1118,15 @@ pub class Store
     accepted = [] of String
     tx_err = @db.transaction do |tx|
       conn = tx.connection
+      # The hours are asked again: they can change, or the hour can turn, while
+      # GitHub is preparing the runner.
       machine = conn.query_one?(
         "SELECT m.id FROM machines m JOIN accounts a ON a.id = m.account_id " \
         "WHERE m.id = $1 AND m.account_id = $2 AND m.state = 'active' AND NOT m.paused " \
-        "AND m.last_seq = $3 AND a.status = 'active' FOR UPDATE OF m",
-        ctx.machine_id, ctx.account_id, ctx.seq, as: String
+        "AND m.last_seq = $3 AND a.status = 'active' " \
+        "AND (m.hours_mask >> extract(hour FROM ($4::timestamptz AT TIME ZONE m.time_zone))::int) & 1 = 1 " \
+        "FOR UPDATE OF m",
+        ctx.machine_id, ctx.account_id, ctx.seq, now, as: String
       )!
       ids.each do |id|
         allowed = nil.as(String?)
@@ -1367,6 +1454,31 @@ private def pick_isolation(offers_json : String, os : String, arch : String, bar
     end
   end
   nil
+end
+
+# The coordinator's lease ids are letters, digits and underscores. Anything
+# else is not one, and Postgres refuses some of it, so it never gets there.
+private def lease_id?(id : String) : Bool
+  return false if id.empty? || id.bytesize > 64
+  id.chars.all? do |c|
+    o = c.ord
+    o == 95 || (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122)
+  end
+end
+
+# A job name is whatever its workflow says, so it leaves without control or
+# text-direction characters, and short.
+private def plain_name(name : String) : String
+  kept = 0
+  String.build do |s|
+    name.each_char do |c|
+      o = c.ord
+      next if o < 32 || (o >= 0x7F && o < 0xA0) || o == 0x061C || o == 0x200E || o == 0x200F ||
+              (o >= 0x2028 && o <= 0x202E) || (o >= 0x2066 && o <= 0x2069)
+      s << c if kept < JOB_NAME_MAX
+      kept = kept + 1
+    end
+  end
 end
 
 # A report's detail is the end reason, optionally followed by ": " and the

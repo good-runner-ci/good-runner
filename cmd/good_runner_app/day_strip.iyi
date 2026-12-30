@@ -1,0 +1,381 @@
+# The strip: midnight to midnight, the hours this computer takes jobs, the jobs
+# it ran, and the two handles that change the hours.
+module cmd/good_runner_app/day_strip
+
+import std/float
+import std/math::{Math}
+import kilim/kilim/canvas::{Canvas, Color, Font}
+import kilim/kilim/css::{FOCUS_VISIBLE}
+import kilim/kilim/event::{Event, KeyDown, MouseDown, MouseMove, MouseUp}
+import kilim/kilim/geom::{Rect, Size}
+import kilim/kilim/path::{LineCap, Path}
+import kilim/kilim/slider::{Slider}
+import kilim/kilim/style::{Cursor}
+import kilim/kilim/widget::{Context, Widget}
+import kilim/kilim/wrap::{shorten}
+import agent/day::{Block, DAY_MINUTES, JobState, Stretch, clock, plain, ticks}
+import cmd/good_runner_app/look::{AMBER, TYPED, Tones, WHITE, outline}
+
+pub STRIP_H = 156_f32
+# The rule along the top and the bottom.
+EDGE   =  2_f32
+AXIS_H = 24_f32
+# A job shorter than this many units is still drawn this wide.
+JOB_MIN_W = 6_f32
+HATCH_GAP = 7_f32 * 1.41421356_f32
+
+AXIS_FONT = Font.new(14_f32, face: TYPED)
+MARK_FONT = Font.new(14_f32, true, face: TYPED)
+TAG_FONT  = Font.new(16_f32, true, face: TYPED)
+TAG_H     = 23.6_f32
+
+# One end of the hours. A slider, so the keyboard and a screen reader know what to
+# do with it, drawn as a line with its time on top.
+pub class Handle < Slider
+  # Whether it is the hour jobs start, rather than the hour they stop.
+  getter start : Bool
+
+  def initialize(@start : Bool, @strip : DayStrip)
+    super(0_f32, 24_f32, 0_f32, 1_f32)
+    self.spoken_name = @start ? "Start taking jobs" : "Stop taking jobs"
+  end
+
+  pub def pointer_shape : Cursor
+    Cursor::EwResize
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      self.pressed = true
+      @strip.grab
+      true
+    when MouseMove
+      @strip.drag(self, e.x) if pressed
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      @strip.release
+      true
+    when KeyDown
+      @strip.grab
+      took = super
+      @strip.release
+      took
+    else
+      false
+    end
+  end
+
+  # The arrow keys come through here; the strip keeps the two ends apart.
+  pub def change(v : Float32) : Nil
+    @strip.move(self, v.round.to_i32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    @strip.draw_handle(c, self)
+  end
+
+  @strip : DayStrip
+end
+
+pub class DayStrip < Widget
+  # The hours a person set, once they let go.
+  property on_hours : (Stretch -> Nil)?
+  property on_pick : (String -> Nil)?
+  getter blocks : Array(Block) = [] of Block
+  getter allowed : Array(Stretch) = [] of Stretch
+  # No handles: the hours are in pieces, or this computer's zone is unknown.
+  getter editable : Bool = false
+  getter now : Float64 = 0.0
+  # The strip is only open up to now while something stops new jobs.
+  getter stopped : Bool = false
+  # Minutes after midnight when the trouble began.
+  getter trouble : Float64? = nil
+  getter selected : String? = nil
+
+  def initialize
+    @start = nil.as(Handle?)
+    @stop = nil.as(Handle?)
+    @hatch = nil.as(Path?)
+    first = Handle.new(true, self)
+    last = Handle.new(false, self)
+    first.parent = self
+    last.parent = self
+    @start = first
+    @stop = last
+  end
+
+  # In tab order: when it starts, then when it stops.
+  pub def children : Array(Widget)
+    found = [] of Widget
+    return found unless @editable
+    if first = @start
+      found << first
+    end
+    if last = @stop
+      found << last
+    end
+    found
+  end
+
+  pub def show(@blocks : Array(Block), @now : Float64, @stopped : Bool, @trouble : Float64?, @selected : String?) : Nil
+    invalidate
+  end
+
+  # Ignored while a handle is held: the hours belong to the hand on them.
+  pub def show_hours(allowed : Array(Stretch), editable : Bool) : Nil
+    return if @held
+    @allowed = allowed
+    @editable = editable && allowed.size == 1
+    place_ends
+    invalidate
+  end
+
+  pub def held? : Bool
+    !@held.nil?
+  end
+
+  def grab : Nil
+    @held = @allowed.first?
+  end
+
+  def release : Nil
+    before = @held
+    @held = nil
+    after = @allowed.first?
+    return if before.nil? || after.nil? || before == after
+    if told = @on_hours
+      told.call(after)
+    end
+  end
+
+  def drag(handle : Handle, x : Float32) : Nil
+    move(handle, ((x - bounds.x) / bounds.w * 24).round.clamp(0_f32, 24_f32).to_i32)
+  end
+
+  def move(handle : Handle, hour : Int32) : Nil
+    current = @allowed.first?
+    return if current.nil?
+    moved = current.moved(handle.start, hour)
+    return if moved == current
+    @allowed = [moved]
+    place_ends
+    invalidate
+  end
+
+  def place_ends : Nil
+    ends = @allowed.first?
+    return if ends.nil?
+    if first = @start
+      first.value = ends.from.to_f32 / 60
+    end
+    if last = @stop
+      last.value = ends.to.to_f32 / 60
+    end
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(480_f32, STRIP_H)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @hatch = nil if r.w != bounds.w
+    @bounds = r
+    ends = @allowed.first?
+    return if ends.nil?
+    if first = @start
+      first.place(Rect.new(across(ends.from) - 11, r.y + EDGE, 22_f32, r.h - 2 * EDGE - 26), c)
+    end
+    if last = @stop
+      last.place(Rect.new(across(ends.to) - 11, r.y + EDGE, 22_f32, r.h - 2 * EDGE - 26), c)
+    end
+  end
+
+  pub def hit(x : Float32, y : Float32) : Widget?
+    return nil unless bounds.contains?(x, y)
+    children.each do |handle|
+      if found = handle.hit(x, y)
+        return found
+      end
+    end
+    self
+  end
+
+  def across(minutes : Float64 | Int32) : Float32
+    bounds.x + bounds.w * (minutes.to_f64 / DAY_MINUTES).to_f32
+  end
+
+  def track_h : Float32
+    bounds.h - 2 * EDGE - AXIS_H
+  end
+
+  # Where *block* is drawn; screen coordinates.
+  pub def place_of(block : Block) : Rect
+    x = across(block.from)
+    w = Math.max(across(block.to) - x, JOB_MIN_W)
+    h = track_h / block.lanes.to_f32
+    Rect.new(Math.min(x, bounds.x + bounds.w - w), bounds.y + EDGE + h * block.lane.to_f32, w, h)
+  end
+
+  def block_at(x : Float32, y : Float32) : Block?
+    @blocks.find { |block| place_of(block).contains?(x, y) }
+  end
+
+  pub def pointer_move(x : Float32, y : Float32) : Bool
+    block = block_at(x, y)
+    over = block.nil? ? nil : block.job.id
+    return false if over == @over
+    @over = over
+    true
+  end
+
+  pub def pointer_shape : Cursor
+    @over.nil? ? Cursor::Default : Cursor::Pointer
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless e.is_a?(MouseDown) && e.button.left?
+    block = block_at(e.x, e.y)
+    return false if block.nil?
+    if told = @on_pick
+      told.call(block.job.id)
+    end
+    true
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    tones = Tones.of(c.palette)
+    c.push_clip(b)
+    c.fill_rect(b, c.palette.bg)
+    draw_hatch(c, tones.hatch)
+    @allowed.each do |stretch|
+      stretch.pieces.each do |piece|
+        to = @stopped ? Math.min(piece.to.to_f64, @now) : piece.to.to_f64
+        next if to <= piece.from.to_f64
+        left = across(piece.from)
+        c.fill_rect(Rect.new(left, b.y + EDGE, across(to) - left, b.h - 2 * EDGE), tones.ground)
+      end
+    end
+    if began = @trouble
+      left = across(Math.max(began, 0.0))
+      c.fill_rect(Rect.new(left, b.y + EDGE, Math.max(across(@now) - left, 2_f32), track_h), AMBER)
+    end
+    # Oldest first, so a new job is never under an old one.
+    @blocks.reverse_each { |block| draw_block(c, block, tones) }
+    c.fill_rect(Rect.new(across(@now) - 1, b.y + EDGE, 2_f32, track_h), c.palette.fg)
+    draw_axis(c)
+    c.fill_rect(Rect.new(b.x, b.y, b.w, EDGE), c.palette.fg)
+    c.fill_rect(Rect.new(b.x, b.y + b.h - EDGE, b.w, EDGE), c.palette.fg)
+    children.reverse_each { |handle| handle.paint(c) }
+    @blocks.each { |block| draw_tag(c, block, tones) if block.state.running? }
+    c.pop_clip
+  end
+
+  def draw_hatch(c : Canvas, color : Color) : Nil
+    h = bounds.h - 2 * EDGE
+    path = @hatch
+    if path.nil?
+      path = Path.new
+      x = 0.7071_f32
+      while x < bounds.w + h
+        path.move_to(x, 0_f32).line_to(x - h, h)
+        x += HATCH_GAP
+      end
+      @hatch = path
+    end
+    c.stroke_path(path, 1_f32, color, bounds.x, bounds.y + EDGE, cap: LineCap::Butt)
+  end
+
+  def draw_block(c : Canvas, block : Block, tones : Tones) : Nil
+    r = place_of(block)
+    case block.state
+    in JobState::Running then c.fill_rect(r, tones.live)
+    in JobState::Failed
+      c.fill_rect(r, c.palette.bg)
+      outline(c, r, 2_f32, c.palette.fg)
+    in JobState::Passed, JobState::Stopped, JobState::Ended then c.fill_rect(r, tones.finished)
+    end
+    # Lanes touch, so a line of ground keeps them apart.
+    c.fill_rect(Rect.new(r.x, r.y, r.w, 1_f32), tones.ground) if block.lane > 0
+    id = block.job.id
+    outline(c, r, 2_f32, c.palette.fg) if id == @selected || (hovered && id == @over)
+  end
+
+  # The running project's name, against the line that marks now: on its left, or on
+  # its right early in the day when the left has no room.
+  def draw_tag(c : Canvas, block : Block, tones : Tones) : Nil
+    r = place_of(block)
+    return if r.h < TAG_H
+    line = across(@now)
+    before = line - bounds.x
+    after = bounds.x + bounds.w - line
+    name = plain(block.job.repo)
+    w = c.measure(name, TAG_FONT).w + 12
+    left = w <= before || before >= after
+    room = left ? before : after
+    if w > room
+      name = shorten(c, name, room - 12, TAG_FONT)
+      w = c.measure(name, TAG_FONT).w + 12
+    end
+    x = left ? line + 1 - w : line - 1
+    y = block.lanes == 1 ? r.y + 28 : r.y + (r.h - TAG_H) / 2
+    c.fill_rect(Rect.new(x, y, w, TAG_H), tones.live_label)
+    c.text(x + 6, y + (TAG_H - c.line_height(TAG_FONT)) / 2, name, WHITE, TAG_FONT)
+  end
+
+  def draw_axis(c : Canvas) : Nil
+    b = bounds
+    top = b.y + b.h - EDGE - AXIS_H
+    c.fill_rect(Rect.new(b.x, top, b.w, AXIS_H), c.palette.bg)
+    c.fill_rect(Rect.new(b.x, top, b.w, 1_f32), c.palette.border)
+    y = top + 1 + (25 - c.line_height(AXIS_FONT)) / 2
+    ticks(@now).each { |hour| axis_label(c, hour * 60, y, c.palette.muted, AXIS_FONT) }
+    axis_label(c, @now.to_i32, y, c.palette.fg, MARK_FONT)
+  end
+
+  def axis_label(c : Canvas, minutes : Int32, y : Float32, color : Color, font : Font) : Nil
+    words = clock(minutes)
+    w = c.measure(words, font).w
+    x = (across(minutes) - w / 2).clamp(bounds.x + 6, Math.max(bounds.x + bounds.w - w - 6, bounds.x + 6))
+    c.text(x, y, words, color, font)
+  end
+
+  def draw_handle(c : Canvas, handle : Handle) : Nil
+    ends = @allowed.first?
+    return if ends.nil?
+    minutes = handle.start ? ends.from : ends.to
+    other = handle.start ? ends.to : ends.from
+    x = across(minutes)
+    r = handle.bounds
+    c.fill_rect(Rect.new(x - 1, r.y, 2_f32, r.h), c.palette.fg)
+    words = clock(minutes)
+    w = c.measure(words, MARK_FONT).w + 12
+    left = x - w / 2
+    # At either end of the day, and beside the other handle, it hangs off its line.
+    gap = across(other) - x
+    if gap.abs < w
+      left = gap > 0 ? x + 1 - w : x - 1
+    end
+    left = x if left < bounds.x
+    left = x - w if left + w > bounds.x + bounds.w
+    label = Rect.new(left, r.y, w, 22_f32)
+    c.fill_rect(label, c.palette.fg)
+    c.text(left + 6, r.y + 2 + (20 - c.line_height(MARK_FONT)) / 2, words, c.palette.bg, MARK_FONT)
+    if handle.focus_bits & FOCUS_VISIBLE != 0
+      # Inside the label, where the strip's edge cannot cut it off.
+      outline(c, label.inset(2_f32), 1_f32, c.palette.bg)
+    end
+  end
+
+  @start : Handle?
+  @stop : Handle?
+  @hatch : Path?
+  # The hours when a handle was taken hold of.
+  @held : Stretch? = nil
+  # The job under the pointer.
+  @over : String? = nil
+end

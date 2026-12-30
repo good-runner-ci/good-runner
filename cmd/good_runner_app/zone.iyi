@@ -1,0 +1,49 @@
+# The name of this computer's time zone, which hours are saved with.
+module cmd/good_runner_app/zone
+
+import std/process::{ChildProcess, Process, ProcessResult, Redirect}
+import agent/day::{unix_zone_name, zone_name?}
+
+pub class ZoneName
+  def initialize
+    {% if flag?(:win32) %}
+      # Windows names its zones its own way; this part of it knows the common name.
+      # It takes about a second, so the window does not wait for it.
+      script = "[void][Windows.Globalization.Calendar,Windows.Globalization,ContentType=WindowsRuntime];" \
+               "[Console]::Out.Write((New-Object Windows.Globalization.Calendar).GetTimeZone())"
+      asked = Process.spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+        input: Redirect::Null, output: Redirect::Pipe, error: Redirect::Null)
+      @asked = asked if asked.is_a?(ChildProcess)
+    {% else %}
+      @found = unix_zone_name
+    {% end %}
+  end
+
+  # True while the answer is still to come.
+  pub def known? : Bool
+    collect(false)
+    !@asked.nil? || !@found.nil?
+  end
+
+  # Waits for the answer if it has to; nil when nothing says.
+  pub def name : String?
+    collect(true)
+    @found
+  end
+
+  private def collect(wait : Bool) : Nil
+    asked = @asked
+    return if asked.nil? || (!wait && !asked.ended?)
+    said = asked.stdout.read_all
+    _ = asked.wait
+    @asked = nil
+    if said.is_a?(String)
+      name = said.strip
+      # A computer kept on UTC is called Etc/UTC there.
+      @found = name if zone_name?(name)
+    end
+  end
+
+  @asked : ChildProcess? = nil
+  @found : String? = nil
+end

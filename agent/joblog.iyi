@@ -1,0 +1,125 @@
+# The jobs this computer has run lately, kept in jobs.json for the window. It
+# holds project and job names, so it is private to the donor and never logged.
+module agent/joblog
+
+import std/file::{File, IOError}
+import std/json::{Any, JSON, serializable}
+import std/path::{Path}
+import agent/hours::{read_json_file, write_private}
+
+pub JOB_KEEP_SECONDS = 172800_i64
+pub JOB_KEEP_MAX     =        200
+
+# One lease. ended and end_reason are set when it stops; name, run_id and result
+# come from the coordinator.
+pub struct Job
+  getter id : String
+  getter repo : String
+  getter os : String
+  # Ran without a sandbox.
+  getter host : Bool
+  getter started : Int64
+  @[JSON::Field(emit_null: false)]
+  getter ended : Int64? = nil
+  @[JSON::Field(key: "end", emit_null: false)]
+  getter end_reason : String? = nil
+  @[JSON::Field(emit_null: false)]
+  getter name : String? = nil
+  @[JSON::Field(emit_null: false)]
+  getter run_id : Int64? = nil
+  @[JSON::Field(emit_null: false)]
+  getter result : String? = nil
+
+  def initialize(
+    @id : String,
+    @repo : String,
+    @os : String,
+    @host : Bool,
+    @started : Int64,
+    @ended : Int64? = nil,
+    @end_reason : String? = nil,
+    @name : String? = nil,
+    @run_id : Int64? = nil,
+    @result : String? = nil,
+  )
+  end
+
+  # The same job, ended.
+  def finished(at : Int64, reason : String) : Job
+    Job.new(@id, @repo, @os, @host, @started, at, reason, @name, @run_id, @result)
+  end
+
+  # The same job with what the coordinator said of it. A result already known
+  # stays when the answer has none.
+  def described(name : String, run_id : Int64, result : String?) : Job
+    Job.new(@id, @repo, @os, @host, @started, @ended, @end_reason, name, run_id, result || @result)
+  end
+
+  derive serializable
+end
+
+private def jobs_path(dir : String) : String
+  Path[dir, "jobs.json"].to_s
+end
+
+# Writes *jobs*, oldest first, dropping those over 48 hours old and keeping the
+# newest 200.
+pub def write_jobs(dir : String, jobs : Array(Job), now : Int64) : Nil | IOError
+  kept = jobs.select { |job| now - (job.ended || job.started) <= JOB_KEEP_SECONDS }
+  kept = kept[(kept.size - JOB_KEEP_MAX)..] if kept.size > JOB_KEEP_MAX
+  text = JSON.build do |json|
+    json.object do
+      json.field("version", 1)
+      json.field("jobs") do
+        json.array { kept.each { |job| job.to_json(json) } }
+      end
+    end
+  end
+  write_private(jobs_path(dir), text)
+end
+
+private def text_field(obj : Hash(String, Any), key : String) : String?
+  value = obj[key]?
+  return nil if value.nil?
+  value.as_s?
+end
+
+private def number_field(obj : Hash(String, Any), key : String) : Int64?
+  value = obj[key]?
+  return nil if value.nil?
+  value.as_i64?
+end
+
+private def parse_job(value : Any) : Job?
+  obj = value.as_h?
+  return nil if obj.nil?
+  id = text_field(obj, "id")
+  repo = text_field(obj, "repo")
+  os = text_field(obj, "os")
+  started = number_field(obj, "started")
+  host = false
+  if found = obj["host"]?
+    host = found.as_bool? || false
+  end
+  return nil if id.nil? || repo.nil? || os.nil? || started.nil?
+  Job.new(id, repo, os, host, started, number_field(obj, "ended"), text_field(obj, "end"), text_field(obj, "name"), number_field(obj, "run_id"), text_field(obj, "result"))
+end
+
+# Empty when there is no file or it cannot be read.
+pub def read_jobs(dir : String) : Array(Job)
+  jobs = [] of Job
+  value = read_json_file(jobs_path(dir))
+  return jobs if value.nil?
+  obj = value.as_h?
+  return jobs if obj.nil?
+  list = obj["jobs"]?
+  return jobs if list.nil?
+  items = list.as_a?
+  return jobs if items.nil?
+  items.each do |item|
+    if job = parse_job(item)
+      jobs << job
+    end
+  end
+  jobs
+end

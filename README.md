@@ -25,9 +25,9 @@ You don't need to be a developer. You need a GitHub account and one of the compu
 | Ubuntu or Debian, Intel or AMD | [good-runner-linux-x64.deb](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-linux-x64.deb) | Open it to install, then open **Good Runner** from your applications |
 | Ubuntu or Debian, ARM | [good-runner-linux-arm64.deb](https://github.com/good-runner-ci/good-runner/releases/latest/download/good-runner-linux-arm64.deb) | Open it to install, then open **Good Runner** from your applications. Firecracker jobs require KVM |
 
-A page opens with a code. Press **Connect**, sign in with GitHub and check that the fingerprint matches. That's it: Good Runner starts with your computer, and you pause it, set its hours and choose repos on [goodrunner.dev](https://goodrunner.dev).
+A page opens with a code. Press **Connect**, sign in with GitHub and check that the fingerprint matches. That's it: Good Runner starts with your computer, and you choose its repos on [goodrunner.dev](https://goodrunner.dev).
 
-A small Good Runner icon sits in your menu bar (the notification area on Windows, the top bar on Ubuntu). It shows what your computer is doing, and its menu pauses new jobs, opens a status window or takes you to the website. On a Linux desktop that shows no status icons, open **Good Runner status** from your applications instead.
+A small Good Runner icon sits in your menu bar (the notification area on Windows, the top bar on Ubuntu). It shows what your computer is doing, and its menu pauses new jobs, opens a status window or takes you to the website. The window shows today: the hours your computer takes jobs, which you can drag, and each job it ran with its project, name and result. On a Linux desktop that shows no status icons, open **Good Runner status** from your applications instead.
 
 **It keeps itself up to date.** Once a release is promoted, your computer finishes the jobs it has and moves to it: the agent, the icon and the tools the installer brought. Updates must be signed with the project's release key, and a new version that keeps failing to start is rolled back. Docker Engine on Windows and Apple's `container` on a Mac are not updated. If you installed 0.0.23 or earlier on Windows or Linux, run a newer installer once. [How updates work](docs/installers.md#updates).
 
@@ -80,7 +80,7 @@ good-runner/<os>-<arch>/<run_id>[/<name>]
 
 ## Whose machine, whose repo
 
-**If you donate a machine,** you choose the repos it works for and put them in order. It takes a job from the first repo that has one waiting, then moves down the list. You can pause it, or set the hours it works.
+**If you donate a machine,** you choose the repos it works for and put them in order. It takes a job from the first repo that has one waiting, then moves down the list. You can pause it, or set the hours it works, on the website or in the app. There is one schedule, and the last change wins.
 
 **If you maintain a public repo,** nobody's machine gets your jobs until you say so. You can approve machines one at a time, or turn on public help, which lets any donor who picks your repo run its jobs. Turning it on means accepting the risks below first.
 

@@ -17,7 +17,7 @@ import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResp
 import wire/guest::{GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LINE_BYTES, TcpReply}
 import wire/lease::{Lease, LeaseState}
 import wire/sign::{SignError, SignFailureKind, decode_public_key, parse_header, verify_request}
-import wire/sync::{LeaseReport, Offer, SyncRequest, SyncResponse, UpdateInfo}
+import wire/sync::{JobInfo, LeaseReport, MachineInfo, Offer, SyncRequest, SyncResponse, UpdateInfo}
 
 pub def make_temp_dir(label : String) : String
   base = {% if flag?(:win32) %} (ENV["TEMP"]? || ".") {% else %} "/tmp" {% end %}
@@ -353,6 +353,11 @@ pub class CoordinatorStub
   property observed_ip : String
   property next_update : UpdateInfo?
   property slots : Int32? = nil
+  property machine : MachineInfo? = nil
+  # What describe answers, for the leases that are asked about.
+  property names : Array(JobInfo) = [] of JobInfo
+  # Runs when a sync arrives, before it is answered.
+  property on_sync : (SyncRequest -> Nil)? = nil
 
   @queued_starts : Array(Lease)
   @queued_stops : Array(String)
@@ -498,6 +503,10 @@ pub class CoordinatorStub
         @lease_reports << lr
       end
 
+      if hook = @on_sync
+        hook.call(sync_req)
+      end
+
       starts = [] of Lease
       if sync_req.slots_free > 0 && !sync_req.draining && !@queued_starts.empty?
         take = sync_req.slots_free < @queued_starts.size ? sync_req.slots_free : @queued_starts.size
@@ -515,7 +524,9 @@ pub class CoordinatorStub
 
       upd = @next_update
       @next_update = nil
-      sync_resp = SyncResponse.new(@retry_ms, @observed_ip, starts, stops, upd, @slots)
+      asked = sync_req.describe || [] of String
+      answers = @names.select { |info| asked.includes?(info.id) }
+      sync_resp = SyncResponse.new(@retry_ms, @observed_ip, starts, stops, upd, @slots, @machine, answers.empty? ? nil : answers)
       return Response.new(200, sync_resp.to_json, {"Content-Type" => "application/json"})
     end
 

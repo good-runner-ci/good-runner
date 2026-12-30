@@ -101,13 +101,16 @@ Import rules:
 |---|---|---|
 | `POST /v1/enrolments` | `{public_key, name, os, arch, cpus, memory_mb, agent_version}` | `{user_code, verify_url, poll_secret, expires_at}` |
 | `POST /v1/enrolments/poll` | `{poll_secret}` | `{state: pending\|approved\|denied, machine_id?}` |
-| `POST /v1/machine/sync` (signed) | `{proto:1, agent_version, offers:[{os,arch,isolation,driver}], slots_free, draining, leases:[{id,state,detail}]}` | `{retry_ms, observed_ip, start:[Lease], stop:[lease_id], update?:{version,url,sha256,signature}}` |
+| `POST /v1/machine/sync` (signed) | `{proto:1, agent_version, offers:[{os,arch,isolation,driver}], slots_free, draining, leases:[{id,state,detail}], hours?:{mask,zone}, describe?:[lease_id]}` | `{retry_ms, observed_ip, start:[Lease], stop:[lease_id], update?:{version,url,sha256,signature}, slots?, machine?:{cpus,memory_mb,hold,host_accepted,hours:{mask,zone,offset_minutes}}, jobs?:[{id,name,run_id,conclusion?}]}` |
 | `GET /v1/release` | none | the `releases.json` being served, or 503 `release_unavailable` |
 | `POST /webhooks/github` | HMAC-verified, deduplicated by delivery GUID | 202 |
 | `POST /internal/tick` | OIDC from Cloud Scheduler | 204 |
 
 - The server may hold a sync up to 20 s when `slots_free > 0`.
 - If a sync omits a lease still in `offered`, its JIT config was lost. The server deletes that runner and requeues the job.
+- A machine's hours are one schedule, set on its page or by a sync; the last change wins. `mask` bit h means hour h in `zone`. A sync's `hours` are saved after its signature check and before jobs are assigned, and audited as `machine.hours` with mask and zone. A zone Postgres doesn't know is ignored. Hours are checked when a job is claimed and again before the offer is sent.
+- `machine` is read after the long poll. `cpus` and `memory_mb` are per job. `hold` is `""`, `paused`, `no_shows` or `draining`. `offset_minutes` is the zone's offset now.
+- `describe` asks for at most 20 leases and is answered from the caller's own only, while it may still sync. A lease is named once GitHub says which job it took, even if the lease has ended by then. Names lose control and text-direction characters and are cut to 200. `conclusion` is sent when the lease ended `completed`. A failed read leaves `machine` or `jobs` out of the reply; `start` and `stop` are still sent.
 
 ```crystal
 pub struct Limits   # cpus, memory_mb, disk_mb, wall_seconds : Int32

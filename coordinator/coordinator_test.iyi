@@ -17,7 +17,7 @@ import web/iyi_web/router::{RouteHandler}
 import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
 import wire/lease::{Lease, LeaseState}
 import wire/sign::{encode_public_key, parse_header, sign_header}
-import wire/sync::{LeaseReport, Offer, SyncRequest, SyncResponse}
+import wire/sync::{Hours, LeaseReport, Offer, SyncRequest, SyncResponse}
 import coordinator/api::{Clock, CoordinatorConfig, TickAuthenticator, api_routes}
 import coordinator/github::{GitHubApiClient, RemoteWorkflowJob}
 import coordinator/schedule::{Scheduler, SchedulerConfig, select_macos_recipe, valid_macos_recipe}
@@ -1132,7 +1132,267 @@ test "macOS recipe follows the machine while the coordinator switch is enabled" 
   assert !valid_macos_recipe("goodrunner.dev/macos-arm64@sha256:gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg")
 end
 
+def must(value : T?) : T forall T
+  value || raise("expected a value")
+end
+
+# What a machine's window is built from: the hours it shares with the website,
+# the reason it is held, and the names of its own jobs.
+def run_test_hours_and_job_names(store : Store) : Nil
+  reset_db(store)
+
+  clock = MutableClock.new
+  now = clock.utc_now
+  seed = "0123456789abcdef0123456789abcdef"
+  pub_b64 = encode_public_key(Ed25519.public_key(seed)).or_panic
+  offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
+  account = store.upsert_account(701_i64, "donor", now).or_panic
+  store.ensure_installation(3701_i64, "donor", "User", now).or_panic
+  store.upsert_repo(2701_i64, 3701_i64, "donor/tool", "", false, "active", now).or_panic
+  store.accept_public_help(2701_i64, "donor", 1, now).or_panic
+  store.set_commitment(account.id, 2701_i64, 1).or_panic
+  ["mine", "other"].each do |name|
+    store.db.exec(
+      "INSERT INTO machines (id, account_id, name, public_key, key_fingerprint, os, arch, cpus, memory_mb, use_cpus, use_memory_mb, slots, offers) " \
+      "VALUES ($1, $2, $1, $3, $1, 'linux', 'arm64', 8, 16384, 8, 16384, 2, $4::jsonb)",
+      "m_" + name, account.id, name == "mine" ? pub_b64 : "another-key", JSON.to_json(offers)
+    ).or_panic
+  end
+
+  # Nothing here may reach GitHub: no sync below is offered a job.
+  github = GitHubApiClient.new("1001", LocalRsaSigner.generate.or_panic, "http://127.0.0.1:1")
+  scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "linux-arm", "linux-x64"))
+  config = CoordinatorConfig.new("https://goodrunner.dev", "whsec", long_poll_ms: 0)
+  handler = RouteHandler.new(api_routes(store, scheduler, config, TestTickAuth.new, clock))
+
+  seq = 0_i64
+  sync = ->(hours : Hours?, describe : Array(String)?, slots_free : Int32) do
+    seq = seq + 1_i64
+    req = SyncRequest.new("0.2.0", offers, slots_free, false, [] of LeaseReport, hours: hours, describe: describe)
+    res = dispatch(handler, signed_sync_request("m_mine", seed, clock.utc_now.to_unix, seq, req)).response
+    assert res.status_code == 200
+    SyncResponse.from_json(res.body)
+  end
+  hours_row = "SELECT hours_mask, time_zone FROM machines WHERE id = 'm_mine'"
+  audits = "SELECT count(*) FROM audit WHERE action = 'machine.hours' AND subject = 'machine:m_mine'"
+
+  # An old agent sends neither field and is still told about itself.
+  first = sync.call(nil, nil, 0)
+  info = must(first.machine)
+  assert info.cpus == 4 && info.memory_mb == 8192
+  assert info.hold == "" && !info.host_accepted
+  assert must(info.hours).mask == 16777215 && must(info.hours).zone == "UTC" && must(info.hours).offset_minutes == 0
+  assert first.jobs.nil?
+
+  # The clock says 12:00 UTC, which is 07:00 in New York. Nights only ends
+  # there, so the queued job stays queued: the hours are saved first.
+  store.upsert_job(8701_i64, 2701_i64, 9701_i64, "push", "queued-job", "good-runner/linux-arm64/9701", "linux", "arm64", "queued", nil, nil, now).or_panic
+  nights = 16253055
+  told = must(must(sync.call(Hours.new(nights, "America/New_York"), nil, 1).machine).hours)
+  assert told.mask == nights && told.zone == "America/New_York" && told.offset_minutes == -300
+  assert store.db.scalar("SELECT count(*) FROM leases").or_panic.to_s == "0"
+  assert store.db.query_one(hours_row, as: Tuple(Int32, String)).or_panic == {nights, "America/New_York"}
+  assert store.db.query_one("SELECT hours_mask FROM machines WHERE id = 'm_other'", as: Int32).or_panic == 16777215
+  assert store.db.scalar(audits).or_panic.to_s == "1"
+  store.db.exec("DELETE FROM jobs WHERE github_job_id = 8701").or_panic
+
+  # An unknown zone, or bits past hour 23, change nothing.
+  [Hours.new(1, "Mars/Olympus_Mons"), Hours.new(16777216, "UTC"), Hours.new(-1, "UTC")].each do |bad|
+    assert must(must(sync.call(bad, nil, 0).machine).hours).mask == nights
+  end
+  assert store.db.scalar(audits).or_panic.to_s == "1"
+
+  # A request whose signature doesn't match saves nothing.
+  forged = SyncRequest.new("0.2.0", offers, 0, false, [] of LeaseReport, hours: Hours.new(1, "UTC"))
+  wrong_seed = "ffffffffffffffffffffffffffffffff"
+  refused = dispatch(handler, signed_sync_request("m_mine", wrong_seed, clock.utc_now.to_unix, seq + 1_i64, forged)).response
+  assert refused.status_code == 401
+  assert store.db.query_one(hours_row, as: Tuple(Int32, String)).or_panic == {nights, "America/New_York"}
+
+  # A change of zone alone is a change, and the audit says which.
+  sync.call(Hours.new(nights, "Europe/London"), nil, 0)
+  assert store.db.query_one("SELECT detail->>'zone' FROM audit WHERE action = 'machine.hours' ORDER BY id DESC LIMIT 1", as: String).or_panic == "Europe/London"
+  assert store.db.scalar(audits).or_panic.to_s == "2"
+
+  # Why it is held, in the order the website says it.
+  hold = ->(set : String) do
+    store.db.exec("UPDATE machines SET #{set} WHERE id = 'm_mine'").or_panic
+    must(sync.call(nil, nil, 0).machine)
+  end
+  assert hold.call("state = 'draining'").hold == "draining"
+  assert hold.call("paused = TRUE").hold == "paused"
+  assert hold.call("consecutive_no_shows = 3").hold == "no_shows"
+  freed = hold.call("state = 'active', paused = FALSE, consecutive_no_shows = 0, bare_metal_accepted_at = now()")
+  assert freed.hold == "" && freed.host_accepted
+
+  # A lease has no name until GitHub says which job its runner took.
+  hostile = "test\n\u{1}\u{9f}\u{202e} " + "é" * 300
+  store.upsert_job(8702_i64, 2701_i64, 9702_i64, "push", "hinted", "l", "linux", "arm64", "queued", nil, nil, now).or_panic
+  [{"l_mine", "m_mine", 8702_i64}, {"l_other", "m_other", 8704_i64}].each do |lease|
+    lease_id, machine_id, hinted = lease
+    store.upsert_job(hinted, 2701_i64, 9702_i64, "push", "hinted", "l", "linux", "arm64", "queued", nil, nil, now).or_panic
+    store.db.exec(
+      "INSERT INTO leases (id, machine_id, repo_id, hinted_job_id, os, arch, isolation, state, ready_by) " \
+      "VALUES ($1, $2, 2701, $3, 'linux', 'arm64', 'vm', 'started', $4)",
+      lease_id, machine_id, hinted, now
+    ).or_panic
+  end
+  assert must(sync.call(nil, ["l_mine"], 0).jobs).empty?
+
+  store.upsert_job(8703_i64, 2701_i64, 9702_i64, "push", hostile, "l", "linux", "arm64", "in_progress", "gr-l_mine", nil, now).or_panic
+  store.rebind_lease_on_job_start("gr-l_mine", 8703_i64, 9702_i64, 2701_i64, now).or_panic
+  store.upsert_job(8705_i64, 2701_i64, 9702_i64, "push", "not yours", "l", "linux", "arm64", "in_progress", "gr-l_other", nil, now).or_panic
+  store.rebind_lease_on_job_start("gr-l_other", 8705_i64, 9702_i64, 2701_i64, now).or_panic
+
+  # Another machine's lease is not answered, even one of the same donor's.
+  named = must(sync.call(nil, ["l_other", "l_mine", "l_nothing"], 0).jobs)
+  assert named.size == 1
+  assert named[0].id == "l_mine" && named[0].run_id == 9702_i64 && named[0].conclusion.nil?
+  assert named[0].name == "test " + "é" * 195
+  assert must(sync.call(nil, ["l_other"], 0).jobs).empty?
+
+  # An id that couldn't be a lease's is dropped, not sent to Postgres.
+  odd = sync.call(nil, ["l_\u{0}", "", "l" * 200, "l_mine"], 0)
+  assert must(odd.jobs).size == 1
+
+  # A description that fails leaves the rest of the reply standing.
+  store.db.exec("ALTER TABLE jobs RENAME COLUMN name TO name_away").or_panic
+  broken = sync.call(nil, ["l_mine"], 0)
+  store.db.exec("ALTER TABLE jobs RENAME COLUMN name_away TO name").or_panic
+  assert broken.jobs.nil? && !broken.machine.nil?
+
+  # A key revoked, or an account suspended, while a sync waits reads no names.
+  assert store.describe_leases("m_mine", ["l_mine"]).or_panic.size == 1
+  ["revoked", "frozen"].each do |state|
+    store.db.exec("UPDATE machines SET state = $1 WHERE id = 'm_mine'", state).or_panic
+    assert store.describe_leases("m_mine", ["l_mine"]).or_panic.empty?
+  end
+  store.db.exec("UPDATE machines SET state = 'active' WHERE id = 'm_mine'").or_panic
+  store.db.exec("UPDATE accounts SET status = 'suspended' WHERE id = $1", account.id).or_panic
+  assert store.describe_leases("m_mine", ["l_mine"]).or_panic.empty?
+  store.db.exec("UPDATE accounts SET status = 'active' WHERE id = $1", account.id).or_panic
+
+  # Only the first twenty asked about are answered.
+  asked = [] of String
+  20.times { |i| asked << "l_none_#{i}" }
+  asked << "l_mine"
+  assert must(sync.call(nil, asked, 0).jobs).empty?
+
+  # The result comes with the lease ending as completed, as on /activity.
+  store.upsert_job(8703_i64, 2701_i64, 9702_i64, "push", "", "l", "linux", "arm64", "completed", "gr-l_mine", "failure", now).or_panic
+  assert must(sync.call(nil, ["l_mine"], 0).jobs)[0].conclusion.nil?
+  store.complete_lease_from_github("gr-l_mine", 8703_i64, 9702_i64, 2701_i64, "failure", now).or_panic
+  assert must(sync.call(nil, ["l_mine"], 0).jobs)[0].conclusion == "failure"
+
+  puts "  ok - a sync sets and returns hours, says why it is held, and names only its own jobs"
+end
+
+# GitHub can name a runner's job after the lease has ended, whether its own
+# completion ended it or the machine's report did.
+def run_test_late_job_names(store : Store) : Nil
+  reset_db(store)
+
+  now = MutableClock.new.utc_now
+  account = store.upsert_account(801_i64, "donor", now).or_panic
+  store.ensure_installation(3801_i64, "donor", "User", now).or_panic
+  store.upsert_repo(2801_i64, 3801_i64, "donor/tool", "", false, "active", now).or_panic
+  store.db.exec(
+    "INSERT INTO machines (id, account_id, name, public_key, key_fingerprint, os, arch, cpus, memory_mb, use_cpus, use_memory_mb) " \
+    "VALUES ('m_late', $1, 'late', 'key', 'fp', 'linux', 'arm64', 8, 16384, 8, 16384)", account.id
+  ).or_panic
+  # Each lease was offered for one job and its runner took another.
+  offered = ->(lease_id : String, hinted : Int64, actual : Int64, state : String) do
+    store.upsert_job(hinted, 2801_i64, 9801_i64, "push", "hinted", "l", "linux", "arm64", "queued", nil, nil, now).or_panic
+    store.upsert_job(actual, 2801_i64, 9801_i64, "push", "job #{actual}", "l", "linux", "arm64", "completed", "gr-" + lease_id, "success", now).or_panic
+    store.db.exec(
+      "INSERT INTO leases (id, machine_id, repo_id, hinted_job_id, os, arch, isolation, state, ready_by) " \
+      "VALUES ($1, 'm_late', 2801, $2, 'linux', 'arm64', 'vm', $3, $4)", lease_id, hinted, state, now
+    ).or_panic
+  end
+  row = ->(lease_id : String) do
+    store.db.query_one("SELECT state, end_reason, actual_job_id FROM leases WHERE id = $1", lease_id, as: Tuple(String, String?, Int64?)).or_panic
+  end
+  report = ->(lease_id : String) do
+    store.process_sync_leases("m_late", [LeaseReport.new(lease_id, LeaseState::Ended, "completed")], now).or_panic
+  end
+
+  # The completion is the first GitHub says of it.
+  offered.call("l_first", 8801_i64, 8802_i64, "started")
+  store.complete_lease_from_github("gr-l_first", 8802_i64, 9801_i64, 2801_i64, "success", now).or_panic
+  assert row.call("l_first") == {"ended", "completed", 8802_i64}
+  named = store.describe_leases("m_late", ["l_first"]).or_panic
+  assert named.size == 1 && named[0].name == "job 8802" && named[0].conclusion == "success"
+
+  # The machine ends the lease first, then the start or the completion arrives.
+  offered.call("l_started", 8803_i64, 8804_i64, "started")
+  report.call("l_started")
+  store.rebind_lease_on_job_start("gr-l_started", 8804_i64, 9801_i64, 2801_i64, now).or_panic
+  assert row.call("l_started") == {"ended", "completed", 8804_i64}
+
+  offered.call("l_done", 8805_i64, 8806_i64, "started")
+  report.call("l_done")
+  # Another run's job, or another repo's, is not believed.
+  store.complete_lease_from_github("gr-l_done", 8806_i64, 9899_i64, 2801_i64, "success", now).or_panic
+  store.rebind_lease_on_job_start("gr-l_done", 8806_i64, 9801_i64, 2899_i64, now).or_panic
+  assert row.call("l_done")[2].nil?
+  store.complete_lease_from_github("gr-l_done", 8806_i64, 9801_i64, 2801_i64, "success", now).or_panic
+  assert row.call("l_done") == {"ended", "completed", 8806_i64}
+
+  # A job already recorded stays.
+  store.rebind_lease_on_job_start("gr-l_done", 8804_i64, 9801_i64, 2801_i64, now).or_panic
+  assert row.call("l_done")[2] == 8806_i64
+
+  puts "  ok - a lease that ended before GitHub named its job still gets the name"
+end
+
+# The hours are asked again when the offer leaves, after GitHub has prepared
+# the runner.
+def run_test_offer_after_hours_close(store : Store) : Nil
+  reset_db(store)
+
+  now = MutableClock.new.utc_now
+  account = store.upsert_account(901_i64, "donor", now).or_panic
+  store.ensure_installation(3901_i64, "donor", "User", now).or_panic
+  store.upsert_repo(2901_i64, 3901_i64, "donor/tool", "", false, "active", now).or_panic
+  store.accept_public_help(2901_i64, "donor", 1, now).or_panic
+  store.set_commitment(account.id, 2901_i64, 1).or_panic
+  store.db.exec(
+    "INSERT INTO machines (id, account_id, name, public_key, key_fingerprint, os, arch, cpus, memory_mb, use_cpus, use_memory_mb, slots) " \
+    "VALUES ('m_shut', $1, 'shut', 'key', 'fp', 'linux', 'arm64', 8, 16384, 8, 16384, 3)", account.id
+  ).or_panic
+  offers = JSON.to_json([Offer.new("linux", "arm64", "vm", "applecontainer")])
+  ctx = SyncMachineContext.new("m_shut", account.id, "donor", false, 4, 8192, 0, false, 0, offers, 0_i64)
+  claim = ->(job_id : Int64) do
+    store.upsert_job(job_id, 2901_i64, 9901_i64, "push", "j", "l", "linux", "arm64", "queued", nil, nil, now).or_panic
+    must(store.claim_next_lease(ctx, now).or_panic).lease_id
+  end
+  ended = ->(lease_id : String) do
+    store.db.query_one("SELECT state, detail FROM leases WHERE id = $1", lease_id, as: Tuple(String, String?)).or_panic
+  end
+
+  # 12:00 UTC, with that hour open.
+  open = claim.call(8901_i64)
+  store.db.exec("UPDATE machines SET hours_mask = 4096 WHERE id = 'm_shut'").or_panic
+  assert store.authorized_offer_ids(ctx, [open], now).or_panic == [open]
+
+  # The hour turns before the offer leaves.
+  assert store.authorized_offer_ids(ctx, [open], now + Span.seconds(3600)).or_panic.empty?
+  assert ended.call(open) == {"ended", "authorization_changed"}
+
+  # The website closes the hour before the offer leaves.
+  store.db.exec("UPDATE machines SET hours_mask = 16777215 WHERE id = 'm_shut'").or_panic
+  shut = claim.call(8902_i64)
+  store.db.exec("UPDATE machines SET hours_mask = 0 WHERE id = 'm_shut'").or_panic
+  assert store.authorized_offer_ids(ctx, [shut], now).or_panic.empty?
+  assert ended.call(shut) == {"ended", "authorization_changed"}
+
+  puts "  ok - an offer is withdrawn when its hour closes before it leaves"
+end
+
 if store = setup_pg_store
+  run_test_hours_and_job_names(store)
+  run_test_late_job_names(store)
+  run_test_offer_after_hours_close(store)
   run_test_macos_notice_and_capacity(store)
   run_test_webhook_to_lease(store)
   run_test_private_repo_and_gates(store)

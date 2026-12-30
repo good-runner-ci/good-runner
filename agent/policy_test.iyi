@@ -3,7 +3,9 @@ module agent/policy_test
 import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
-import agent/policy::{policy_allows_jobs}
+import wire/sync::{ZoneHours}
+import agent/hours::{ALL_DAY_MASK}
+import agent/policy::{old_policy_hours, policy_allows_jobs, policy_paused, retire_old_policy}
 import agent/stub::{make_temp_dir}
 
 test "policy reloads pause, drain and UTC schedules without stopping work" do
@@ -24,4 +26,46 @@ test "policy reloads pause, drain and UTC schedules without stopping work" do
   assert !policy_allows_jobs(path, 43200_i64)
   _ = File.write?(path, "run 9 broken\n")
   assert !policy_allows_jobs(path, 36000_i64)
+  assert policy_paused(path)
+end
+
+# The bits of the hours from *first* up to but not including *last*.
+private def hours_mask(first : Int32, last : Int32) : Int32
+  mask = 0
+  hour = first
+  while hour < last
+    mask = mask | (1 << hour)
+    hour = hour + 1
+  end
+  mask
+end
+
+test "an old daily range only ever narrows the schedule" do
+  tmp = make_temp_dir("policy_old")
+  defer FileUtils.rm_rf(tmp)
+  path = Path[tmp, "policy"].to_s
+  _ = File.write?(path, "run 9 17\n")
+  # 09:00 to 17:00 UTC is 02:00 to 10:00 seven hours behind.
+  narrowed = old_policy_hours(tmp, ZoneHours.new(ALL_DAY_MASK, "America/Denver", -420))
+  assert !narrowed.nil?
+  if narrowed
+    assert narrowed.mask == hours_mask(2, 10)
+    assert narrowed.zone == "America/Denver"
+  end
+  # A schedule already narrower stays as it is.
+  inside = old_policy_hours(tmp, ZoneHours.new(hours_mask(4, 6), "America/Denver", -420))
+  assert !inside.nil? && inside.mask == hours_mask(4, 6)
+  # Half an hour off: only local hours wholly inside the old range remain,
+  # 14:30 to 22:30 local, so 15:00 to 22:00.
+  half = old_policy_hours(tmp, ZoneHours.new(ALL_DAY_MASK, "Asia/Kolkata", 330))
+  assert !half.nil? && half.mask == hours_mask(15, 22)
+
+  # Paused: the range is remembered beside the pause, and the pause stays.
+  _ = File.write?(path, "pause\n")
+  _ = File.write?(Path[tmp, "policy.resume"].to_s, "run 9 17\n")
+  held = old_policy_hours(tmp, ZoneHours.new(ALL_DAY_MASK, "UTC", 0))
+  assert !held.nil? && held.mask == hours_mask(9, 17)
+  retire_old_policy(tmp)
+  assert policy_paused(path)
+  assert old_policy_hours(tmp, ZoneHours.new(ALL_DAY_MASK, "UTC", 0)).nil?
 end

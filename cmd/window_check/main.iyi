@@ -1,0 +1,359 @@
+# Draws the status window off screen in every state it has, from invented files and
+# a fixed clock, and checks what no unit test can: the pixels, and that dragging
+# the hours saves them. It is not shipped. packaging/test-window.sh runs it.
+#
+#   window-check FOLDER   pictures go into FOLDER, one .bmp for each state
+module cmd/window_check/main
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/float
+import std/io
+import std/path::{Path}
+import std/time::{Location}
+import kilim
+import kilim/kilim/canvas::{Color}
+import kilim/kilim/event::{Key, KeyDown, Mods, MouseButton, MouseDown, MouseMove, MouseUp}
+import kilim/kilim/geom::{Rect}
+import agent/day::{Block, DAY_MINUTES}
+import agent/hours::{read_hours_request, write_hours_request}
+import agent/joblog::{Job, write_jobs}
+import agent/setup::{bare_metal_allowed?, write_bare_metal}
+import agent/state::{StateError, StateStore}
+import agent/status::{ConnectInfo, SyncStatus, set_paused, write_connect_info, write_sync_status}
+import cmd/good_runner_app/look::{AMBER, STOP, Tones, palette}
+import cmd/good_runner_app/window::{StatusScreen}
+import wire/sync::{Offer, ZoneHours}
+
+# 21:32 on a January Friday, seven hours behind UTC.
+NOW    = 1800073920_i64
+OFFSET =           -420
+# 18:00 to 09:00.
+EVENINGS = 0b111111000000000111111111
+
+class Check
+  getter failed : Int32 = 0
+
+  def that(ok : Bool, what : String) : Nil
+    return if ok
+    @failed += 1
+    STDERR.puts "FAILED: #{what}"
+  end
+end
+
+# One picture and how to look at it, in the window's own units.
+class Shot
+  def initialize(@pixels : Array(UInt32), @density : Float32, @width : Int32)
+  end
+
+  def at(x : Float32, y : Float32) : UInt32
+    @pixels[(y * @density).to_i32 * @width + (x * @density).to_i32]
+  end
+
+  def count(r : Rect, color : Color) : Int32
+    want = pixel(color)
+    found = 0
+    y = (r.y * @density).to_i32
+    while y < ((r.y + r.h) * @density).to_i32
+      x = (r.x * @density).to_i32
+      while x < ((r.x + r.w) * @density).to_i32
+        found += 1 if @pixels[y * @width + x] == want
+        x += 1
+      end
+      y += 1
+    end
+    found
+  end
+
+  @pixels : Array(UInt32)
+  @density : Float32
+  @width : Int32
+end
+
+def pixel(c : Color) : UInt32
+  0xFF000000_u32 | (c.r.to_u32 << 16) | (c.g.to_u32 << 8) | c.b.to_u32
+end
+
+def job(id : String, repo : String, name : String, from : Float64, to : Float64?, result : String? = "success") : Job
+  midnight = NOW - (21 * 60 + 32) * 60
+  ended = to.nil? ? nil : midnight + (to * 60.0).round.to_i64
+  Job.new(id, repo, "linux", false, midnight + (from * 60.0).round.to_i64, ended, ended.nil? ? nil : "completed", name, 42_i64, ended.nil? ? nil : result)
+end
+
+FINISHED = [
+  job("a", "iyilang/iyi", "ci / test (linux-arm64)", -1.8, 37.2),
+  job("b", "good-runner-ci/good-runner", "path / engine", 352.2, 400.2),
+  job("c", "kerbline/routes", "ci / lint", 511.2, 532.2),
+  job("d", "brightwater/flood-gauge", "build / unit", 1120.2, 1138.2, "failure"),
+  job("e", "iyilang/iyi", "ci / format", 1254.0, 1266.0),
+]
+LIVE = job("live", "iyilang/iyi", "ci / std (linux-arm64)", 1281.0, nil)
+
+def status(jobs : Int32 = 0, error : String = "", driver_error : String = "", trouble : Int64? = nil, hold : String = "", mask : Int32 = EVENINGS, accepted : Bool = false) : SyncStatus
+  SyncStatus.new(NOW - 5, jobs, error, driver_error, trouble_since: trouble, offers: [Offer.new("linux", "arm64", "vm", "applecontainer")],
+    slots: 1, cpus: 4, memory_mb: 8192, hold: hold, host_accepted: accepted, hours: ZoneHours.new(mask, "America/Denver", OFFSET))
+end
+
+# A folder as the agent would leave it.
+def folder(work : String, name : String, connected : Bool = true) : String
+  dir = Path[work, name].to_s
+  FileUtils.rm_rf(dir)
+  Dir.mkdir_p(dir)
+  state = Path[dir, "state.json"].to_s
+  ENV["GOOD_RUNNER_STATE_PATH"] = state
+  if connected
+    store = StateStore.load_or_init(state, "https://goodrunner.example", "Test computer")
+    if store.is_a?(StateError)
+      STDERR.puts "no state for #{name}: #{store.message}"
+      exit 1
+    end
+    _ = store.set_enrolled("machine-1", "https://goodrunner.example", "Test computer")
+  end
+  dir
+end
+
+def open(dark : Bool = false, now : Int64 = NOW) : StatusScreen
+  screen = StatusScreen.new(show: false, clock: -> { now })
+  screen.dark = dark
+  # Windows draws no frame for a hidden window, so step alone would leave every
+  # widget without a place to click. Wrapped lines settle on the second pass.
+  3.times do
+    screen.window.step
+    _ = screen.window.ui.prepare
+  end
+  if screen.strip.bounds.w == 0
+    STDERR.puts "the window was never laid out, so nothing in it can be clicked"
+    exit 1
+  end
+  screen
+end
+
+def shoot(screen : StatusScreen, out_dir : String, name : String) : Shot
+  screen.window.step
+  pixels = screen.window.screenshot(Path[out_dir, "#{name}.bmp"].to_s)
+  density = screen.window.density
+  Shot.new(pixels, density, (screen.window.size[0] * density).round.to_i32)
+end
+
+# The part of the strip between two times, below the handles' labels and above the axis.
+def band(screen : StatusScreen, from : Int32, to : Int32) : Rect
+  b = screen.strip.bounds
+  left = b.x + b.w * from.to_f32 / DAY_MINUTES.to_f32
+  right = b.x + b.w * to.to_f32 / DAY_MINUTES.to_f32
+  Rect.new(left + 2, b.y + 60, right - left - 4, 60_f32)
+end
+
+def click(screen : StatusScreen, x : Float32, y : Float32) : Nil
+  screen.window.inject MouseDown.new(x, y, MouseButton::Left)
+  screen.window.inject MouseUp.new(x, y, MouseButton::Left)
+  2.times { screen.window.step }
+end
+
+def press(screen : StatusScreen, key : Key) : Nil
+  screen.window.inject KeyDown.new(key, Mods.new)
+  2.times { screen.window.step }
+end
+
+def check_states(check : Check, work : String, out_dir : String) : Nil
+  trouble = NOW - 23 * 60
+  light = Tones.of(palette(false))
+  ["ready", "running", "running-dark", "paused", "held", "outside", "sandbox", "offline", "overlap", "split", "empty"].each do |name|
+    dir = folder(work, name)
+    jobs = name == "empty" ? [] of Job : FINISHED.dup
+    sync = status
+    case name
+    when "running", "running-dark"
+      jobs << LIVE
+      sync = status(jobs: 1)
+    when "paused"  then _ = set_paused(dir, true)
+    when "held"    then sync = status(hold: "paused")
+    when "outside" then sync = status(mask: 0b11111111000000000)
+    when "sandbox" then sync = status(driver_error: "applecontainer: apple container not running: stopped", trouble: trouble)
+    when "offline" then sync = status(error: "timeout", trouble: trouble)
+    when "split"   then sync = status(mask: 0b111000001111000000000111)
+    when "overlap"
+      jobs << job("wide", "brightwater/flood-gauge", "build / integration", 620.0, 800.0)
+      jobs << job("beside", "kerbline/routes", "nightly / elevation", 700.0, 760.0, "failure")
+      jobs << LIVE
+      jobs << job("live2", "a-project-with/a-rather-long-repository-name", "test /\neverything on every platform", 1150.0, nil)
+      sync = status(jobs: 2)
+    end
+    _ = write_jobs(dir, jobs, NOW)
+    write_sync_status(dir, sync)
+    dark = name == "running-dark"
+    tones = Tones.of(palette(dark))
+    screen = open(dark)
+    shot = shoot(screen, out_dir, name)
+    strip = screen.strip.bounds
+
+    closed = name == "split" ? band(screen, 4 * 60, 8 * 60) : name == "outside" ? band(screen, 18 * 60, 18 * 60 + 30) : band(screen, 14 * 60, 17 * 60)
+    opened = name == "outside" ? band(screen, 13 * 60, 16 * 60) : band(screen, 60, 2 * 60)
+    check.that(shot.count(closed, tones.ground) == 0, "#{name}: closed hours are green")
+    check.that(shot.count(opened, tones.ground) > 100, "#{name}: open hours are not green")
+    if name == "paused" || name == "held" || name == "sandbox" || name == "offline"
+      check.that(shot.count(band(screen, 22 * 60, 24 * 60), tones.ground) == 0, "#{name}: the strip is green after now")
+    end
+
+    screen.strip.blocks.each do |block|
+      next unless block.state.failed? && block.lanes == 1
+      r = screen.strip.place_of(block)
+      check.that(shot.at(r.x + r.w / 2, r.y + 120) == pixel(palette(dark).bg), "#{name}: the failed job is not hollow")
+      check.that(shot.at(r.x + 1, r.y + 120) == pixel(palette(dark).fg), "#{name}: the failed job has no edge")
+    end
+
+    whole = Rect.new(0_f32, 0_f32, screen.window.size[0].to_f32, screen.window.size[1].to_f32)
+    amber = shot.count(whole, AMBER)
+    if name == "sandbox" || name == "offline"
+      span = Rect.new(strip.x + strip.w * (21 * 60 + 9).to_f32 / 1440 - 1, strip.y, strip.w * 23_f32 / 1440 + 2, strip.h)
+      check.that(amber > 100 && shot.count(span, AMBER) == amber, "#{name}: amber is missing or outside the trouble")
+    else
+      check.that(amber == 0, "#{name}: amber without trouble")
+    end
+
+    if name == "overlap"
+      wide = screen.strip.blocks.find { |block| block.job.id == "wide" }
+      beside = screen.strip.blocks.find { |block| block.job.id == "beside" }
+      if wide.nil? || beside.nil?
+        check.that(false, "overlap: a job is missing")
+      else
+        a = screen.strip.place_of(wide)
+        b = screen.strip.place_of(beside)
+        check.that(a.y + a.h <= b.y + 0.01_f32 || b.y + b.h <= a.y + 0.01_f32, "overlap: jobs are drawn over each other")
+      end
+    end
+    check.that(screen.strip.editable == (name != "split"), "#{name}: handles for hours in pieces, or none for one range")
+    screen.window.close
+  end
+end
+
+# Just after midnight there is no room for the project's name before the line.
+def check_early(check : Check, work : String, out_dir : String) : Nil
+  dir = folder(work, "early")
+  now = NOW - 21_i64 * 3600
+  _ = write_jobs(dir, [Job.new("live", "iyilang/iyi", "linux", false, now - 20 * 60, name: "ci / std")], now)
+  write_sync_status(dir, SyncStatus.new(now, 1, hours: ZoneHours.new(EVENINGS, "America/Denver", OFFSET)))
+  screen = open(now: now)
+  shot = shoot(screen, out_dir, "early")
+  b = screen.strip.bounds
+  line = b.x + b.w * 32 / 1440
+  label = Tones.of(palette(false)).live_label
+  check.that(shot.count(Rect.new(line + 2, b.y + 32, 100_f32, 18_f32), label) > 500, "early: the project's name is not beside the line")
+  screen.window.close
+end
+
+def check_connecting(check : Check, work : String, out_dir : String) : Nil
+  dir = folder(work, "not-connected", connected: false)
+  _ = write_hours_request(dir, ZoneHours.new(EVENINGS, "America/Denver", OFFSET))
+  screen = open
+  _ = shoot(screen, out_dir, "not-connected")
+  check.that(screen.action.text == "Connect this computer", "not connected: the button says #{screen.action.text}")
+  screen.window.close
+
+  dir = folder(work, "connecting", connected: false)
+  _ = write_connect_info(dir, ConnectInfo.new("HTPC3N8V", "a30d 71ce 5f82 0b94 e6c1 38fa d247 9e05 1cb8 64f3 802a d75e 49b0 c61f 0e93 b52d", "https://goodrunner.example/connect", NOW + 600))
+  _ = write_hours_request(dir, ZoneHours.new(EVENINGS, "America/Denver", OFFSET))
+  screen = open
+  _ = shoot(screen, out_dir, "connecting")
+  check.that(screen.headline.text == "Finish in your browser", "connecting: the headline says #{screen.headline.text}")
+  screen.window.close
+
+  _ = write_connect_info(dir, ConnectInfo.new("HTPC3N8V", "a30d", "https://goodrunner.example/connect", NOW - 1))
+  screen = open
+  check.that(screen.headline.text == "Not connected yet", "an expired code is still shown")
+  screen.window.close
+end
+
+def check_hours(check : Check, work : String, out_dir : String) : Nil
+  dir = folder(work, "drag")
+  _ = write_jobs(dir, FINISHED, NOW)
+  write_sync_status(dir, status)
+  screen = open
+  b = screen.strip.bounds
+  y = b.y + 60
+  from = b.x + b.w * 18 / 24
+  to = b.x + b.w * 16 / 24
+  click(screen, from, y)
+  check.that(read_hours_request(dir).nil?, "a click on a handle saved hours")
+  screen.window.inject MouseDown.new(from, y, MouseButton::Left)
+  screen.window.inject MouseMove.new(to + 6, y)
+  screen.window.step
+  screen.update
+  check.that(read_hours_request(dir).nil?, "hours were saved before the handle was let go")
+  screen.window.inject MouseUp.new(to + 6, y, MouseButton::Left)
+  asked = read_hours_request(dir)
+  if asked.nil?
+    check.that(false, "dragging saved no hours")
+  else
+    check.that(asked.mask == (EVENINGS | (1 << 16) | (1 << 17)), "dragging to 16:00 saved #{asked.mask}")
+    check.that(asked.offset_minutes == OFFSET, "the hours were saved #{asked.offset_minutes} minutes from UTC")
+    check.that(!asked.zone.empty?, "the hours were saved without a zone")
+    {% unless flag?(:win32) %}
+      check.that(asked.zone == "America/Denver", "the hours were saved in #{asked.zone}")
+    {% end %}
+  end
+  # The handle keeps the focus, so the keyboard carries on from there.
+  screen.window.ui.focus(screen.strip.children[0])
+  press(screen, Key::Left)
+  asked = read_hours_request(dir)
+  check.that(!asked.nil? && asked.mask & (1 << 15) != 0, "the arrow key did not move the hours")
+  _ = shoot(screen, out_dir, "dragged")
+  screen.window.close
+end
+
+def check_choices(check : Check, work : String, out_dir : String) : Nil
+  dir = folder(work, "choices")
+  state = Path[dir, "state.json"].to_s
+  _ = write_jobs(dir, FINISHED + [LIVE], NOW)
+  write_sync_status(dir, status(jobs: 1))
+  screen = open
+  at = screen.switch.bounds
+  click(screen, at.x + 20, at.y + 12)
+  _ = shoot(screen, out_dir, "ask")
+  check.that(!screen.window.ui.modal.nil?, "the switch did not ask first")
+  press(screen, Key::Enter)
+  check.that(screen.window.ui.modal.nil? && !bare_metal_allowed?(state), "Enter alone let jobs out of the sandbox")
+  click(screen, at.x + 20, at.y + 12)
+  press(screen, Key::Tab)
+  press(screen, Key::Enter)
+  check.that(bare_metal_allowed?(state), "Allow did not turn it on")
+  screen.pick("d")
+  _ = shoot(screen, out_dir, "selected-waiting")
+  write_sync_status(dir, status(jobs: 1, accepted: true))
+  screen.update
+  shot = shoot(screen, out_dir, "selected-host")
+  at = screen.switch.bounds
+  check.that(shot.at(at.x + 10, at.y + 12) == pixel(STOP), "the switch is on and does not show it")
+  screen.window.close
+end
+
+def main : Int32
+  Kilim.telemetry = false
+  out_dir = Program.args.first?
+  if out_dir.nil?
+    STDERR.puts "usage: window-check FOLDER"
+    return 2
+  end
+  # Before anything asks for the local zone. Windows has no database to look a name
+  # up in, so there the rule itself is given.
+  ENV["TZ"] = {% if flag?(:win32) %} "MST7MDT,M3.2.0,M11.1.0" {% else %} "America/Denver" {% end %}
+  if Location.local.lookup(NOW).offset != OFFSET * 60
+    STDERR.puts "this computer has no rule for the test's time zone"
+    return 1
+  end
+  Dir.mkdir_p(out_dir)
+  work = Path[out_dir, "state"].to_s
+  check = Check.new
+  check_states(check, work, out_dir)
+  check_early(check, work, out_dir)
+  check_connecting(check, work, out_dir)
+  check_hours(check, work, out_dir)
+  check_choices(check, work, out_dir)
+  FileUtils.rm_rf(work)
+  return 1 if check.failed > 0
+  puts "The window draws every state, and the hours it saves are the hours it shows."
+  0
+end
+
+exit main
