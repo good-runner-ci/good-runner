@@ -6,6 +6,8 @@ module agent/hours
 import std/file::{File, IOError}
 import std/json::{Any, JSON}
 import std/path::{Path}
+import std/process::{Process}
+import agent/update::{guarded}
 import wire/sync::{ZoneHours}
 
 pub ALL_DAY_MASK = 16777215
@@ -19,14 +21,20 @@ pub def hours_allow(hours : ZoneHours, now : Int64) : Bool
   hours.mask & (1 << hour) != 0
 end
 
-# Writes a whole file that only its owner can read, never a half of one.
+# Writes a whole file that only its owner can read, never a half of one. The
+# app, the command line and the agent may write at once, so each process has its
+# own temporary file, and a refusal is answered rather than ending the program.
 pub def write_private(path : String, text : String) : Nil | IOError
-  tmp = "#{path}.tmp"
+  tmp = "#{path}.tmp.#{Process.pid}"
   wrote = File.write?(tmp, text)
   return wrote if wrote.is_a?(IOError)
-  File.chmod(tmp, 0o600)
-  File.rename(tmp, path)
-  nil
+  moved = guarded do
+    File.chmod(tmp, 0o600)
+    File.rename(tmp, path)
+  end
+  return nil if moved
+  _ = guarded { File.delete(tmp) }
+  IOError.new("write", path, 0)
 end
 
 # The parsed file, or nil when it is missing or is not JSON.
@@ -87,16 +95,17 @@ end
 pub def clear_hours_request(dir : String, sent : String) : Nil
   return nil unless hours_request_text(dir) == sent
   path = request_path(dir)
-  taken = "#{path}.sent"
-  File.rename(path, taken)
+  taken = "#{path}.sent.#{Process.pid}"
+  # Gone already: there is nothing left to clear.
+  return nil unless guarded { File.rename(path, taken) }
   current = File.read?(taken)
   unless current.is_a?(String) && current == sent
     # Put it back, unless a newer one has arrived already.
     unless File.exists?(path)
-      File.rename(taken, path)
+      _ = guarded { File.rename(taken, path) }
       return nil
     end
   end
-  File.delete(taken)
+  _ = guarded { File.delete(taken) }
   nil
 end

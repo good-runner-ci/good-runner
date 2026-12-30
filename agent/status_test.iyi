@@ -1,5 +1,6 @@
 module agent/status_test
 
+import std/dir::{Dir}
 import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
@@ -7,6 +8,15 @@ import agent/policy::{policy_allows_jobs}
 import agent/status::{ConnectInfo, SyncStatus, paused?, read_connect_info, read_sync_status, set_paused, summarise, write_connect_info, write_sync_status}
 import wire/sync::{Offer, ZoneHours}
 import agent/stub::{make_temp_dir}
+
+test "a status that cannot be put in place does not end the agent" do
+  dir = make_temp_dir("status_blocked")
+  defer FileUtils.rm_rf(dir)
+  Dir.mkdir_p("#{dir}/status.json/in-the-way")
+  write_sync_status(dir, SyncStatus.new(1_i64, 0))
+  assert Dir.exists?("#{dir}/status.json/in-the-way")
+  assert Dir.children(dir) == ["status.json"]
+end
 
 test "the status a person reads follows connection, pause, staleness and jobs" do
   now = 1000000_i64

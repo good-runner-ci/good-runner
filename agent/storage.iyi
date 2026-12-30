@@ -18,6 +18,7 @@ import std/time::{Time}
 import agent/bounded::{run_bounded, run_within}
 import agent/hours::{read_json_file, write_private}
 import agent/status::{StorageStatus}
+import agent/update::{guarded}
 
 # The folder made inside the one the donor picks.
 pub STORAGE_FOLDER = "good-runner"
@@ -457,16 +458,16 @@ end
 pub def clear_storage_request(dir : String, sent : String) : Nil
   return nil unless storage_request_text(dir) == sent
   path = request_path(dir)
-  taken = "#{path}.sent"
-  File.rename(path, taken)
+  taken = "#{path}.sent.#{Process.pid}"
+  return nil unless guarded { File.rename(path, taken) }
   current = File.read?(taken)
   unless current.is_a?(String) && current == sent
     unless File.exists?(path)
-      File.rename(taken, path)
+      _ = guarded { File.rename(taken, path) }
       return nil
     end
   end
-  File.delete(taken)
+  _ = guarded { File.delete(taken) }
   nil
 end
 
@@ -527,7 +528,7 @@ pub def make_storage_dir(path : String) : String?
   return "#{path} is not a folder" if File.info?(path, follow_symlinks: false)
   {% if flag?(:win32) %}
     return "cannot create #{path}" unless Dir.exists?(Path[path].parent.to_s)
-    Dir.mkdir(path)
+    return "cannot create #{path}" unless guarded { Dir.mkdir(path) }
   {% else %}
     result = Process.run("mkdir", [path])
     unless result.is_a?(ProcessResult) && result.success?
@@ -913,7 +914,11 @@ pub class Storage
     done = Channel(Bool).new(1)
     group do |g|
       g.spawn(unit: :same) do
-        move(request, sent, bare_metal)
+        # A drive pulled out mid-move panics a file operation; the move fails,
+        # not the agent.
+        unless guarded { move(request, sent, bare_metal) }
+          refuse(sent, request.folder, "The move failed. Check that the drive is connected and choose again.")
+        end
         done.send(true)
         0
       end
@@ -1079,7 +1084,7 @@ pub class Storage
       placed = "#{new_root}/vz/base/#{name}"
       # A leftover of an earlier try; the source in use is elsewhere.
       remove_entry(placed)
-      File.rename("#{incoming}/#{name}", placed)
+      return "the copy could not be put in place" unless guarded { File.rename("#{incoming}/#{name}", placed) }
     end
     remove_entry(incoming)
     true

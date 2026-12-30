@@ -16,6 +16,7 @@ import agent/appdir::{app_root, current_app}
 import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, reload_launch_agent, supervise}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, ask_standing, disconnect_machine, enrol}
+import agent/hours::{write_private}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, StartupRecovery}
 import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
 import agent/policy::{valid_policy}
@@ -594,14 +595,11 @@ private def cmd_policy(args : Array(String)) : Int32
   dir = Path[state_path].parent
   Dir.mkdir_p(dir.to_s)
   path = Path[dir, "policy"].to_s
-  tmp = "#{path}.tmp.#{Process.pid}"
-  result = File.write?(tmp, "#{policy}\n")
+  result = write_private(path, "#{policy}\n")
   if result.is_a?(IOError)
     print_err("cannot write policy: #{result.message}")
     return 1
   end
-  File.chmod(tmp, 0o600)
-  File.rename(tmp, path)
   puts "Policy set: #{policy}"
   0
 end

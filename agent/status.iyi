@@ -169,11 +169,7 @@ pub def write_sync_status(dir : String, status : SyncStatus) : Nil
       end
     end
   end
-  path = status_path(dir)
-  tmp = "#{path}.tmp"
-  return if File.write?(tmp, text).is_a?(IOError)
-  File.chmod(tmp, 0o600)
-  File.rename(tmp, path)
+  _ = write_private(status_path(dir), text)
 end
 
 private def text_field(obj : Hash(String, Any), key : String) : String
@@ -331,11 +327,7 @@ pub def set_paused(dir : String, paused : Bool) : Nil | IOError
     saved = policy_text(remembered)
     next_policy = saved unless saved.empty?
   end
-  tmp = "#{policy}.tmp"
-  wrote = File.write?(tmp, "#{next_policy}\n")
-  return wrote if wrote.is_a?(IOError)
-  File.rename(tmp, policy)
-  nil
+  write_private(policy, "#{next_policy}\n")
 end
 
 private def held_detail(hold : String) : String
