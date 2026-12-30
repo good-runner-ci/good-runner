@@ -1,0 +1,40 @@
+<body class="donor">
+<header class="band"><div class="in">
+  <a class="mark" href="/repos"><svg viewBox="0 0 100 17" role="img" aria-label="good-runner">
+<path transform="translate(3 1) skewX(-10)" d="M7 11H3.5a3.5 3.5 0 0 1 0-7H6a1 1 0 0 1 1 1v7a3 3 0 0 1-3 3H0.7M14 4a3.5 3.5 0 0 1 0 7a3.5 3.5 0 0 1 0-7zM23.9 4a3.5 3.5 0 0 1 0 7a3.5 3.5 0 0 1 0-7zM37.6 4H34.1a3.5 3.5 0 0 0 0 7H36.6a1 1 0 0 0 1-1V0M40.9 7.5h2.6M46.9 11V6.5A2.5 2.5 0 0 1 49.4 4h.7M53.6 4v4.5A2.5 2.5 0 0 0 56.1 11h1A2.5 2.5 0 0 0 59.6 8.5V4M63.4 11V6.5A2.5 2.5 0 0 1 65.9 4h1A2.5 2.5 0 0 1 69.4 6.5V11M73.2 11V6.5A2.5 2.5 0 0 1 75.7 4h1A2.5 2.5 0 0 1 79.2 6.5V11M82.7 7.5h7a3.5 3.5 0 1 0-1.4 2.8M93.4 11V6.5A2.5 2.5 0 0 1 95.9 4h.7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+</a>
+  <nav class="switch" aria-label="Side"><a href="/repos" aria-current="true">Donor</a><a href="/setup">Maintainer</a></nav>
+  <nav class="nav" aria-label="Pages">
+    <a href="/repos" aria-current="page">My repos</a>
+    <a href="/find">Find repos</a>
+    <a href="/machines">Machines</a>
+    <a href="/activity">Activity</a>
+  </nav>
+  <div class="who"><span class="typed">petra-lund</span><form method="post" action="/signout"><button class="link">Sign out</button></form></div>
+</div></header>
+<main class="in"><div class="give"><div>
+<h1>Donate idle time to <span class="typed">northpier/<wbr>tide-tables</span></h1>
+<p class="lede">Berth times from tide predictions. Private repo.</p>
+<p>good-runner turns a machine you aren’t using into a GitHub Actions runner for the repos you pick.</p>
+<form class="sign" method="post" action="/donate/northpier/tide-tables" data-away=""><input type="hidden" name="offer" value="donate"><input type="hidden" name="notice" value="1-private">
+<p class="note">With this button you accept donor notice version 1 for your machines. Jobs run code you haven’t read, they use your internet connection, and there are no guarantees. The repo is private, and good-runner’s TLS has not been independently audited. <a href="#notice">Read the whole notice</a></p>
+<button class="btn">Accept and donate idle time</button>
+<p class="soft">The repo goes at the end of your list, and you can take it off at any time.</p></form></div>
+<figure class="ph"><img src="img:mini" alt="A small desktop computer on a workbench"></figure></div>
+<div class="sec" id="notice"><h2>Donor notice, version 1</h2>
+<ul class="terms">
+  <li><h2>Jobs run code you haven’t read</h2><p>good-runner puts each job in a VM with no network card and destroys the VM afterwards.</p></li>
+  <li><h2>There are no guarantees</h2><p>good-runner sandboxes jobs as well as it can. There are no guarantees, for you or for the project.</p></li>
+  <li><h2>Jobs use your connection</h2><p>They can reach public addresses on ports 80 and 443, and they can see your public IP address. good-runner refuses connections to your home network. You see a link to every run and can block a repo at any time.</p></li>
+  <li><h2>You can see what the job sees</h2><p>As the machine’s owner you can read the code and secrets of the jobs it runs. The maintainer was told this before letting any donor help.</p></li>
+  <li><h2>This repo is private</h2><p>Its maintainer lets any donor run its jobs. good-runner’s connection to GitHub uses iyi’s own TLS, which has not been independently audited.</p></li>
+</ul>
+</div>
+</main>
+<footer class="foot"><div class="in"><span>Signed in as <span class="typed">petra-lund</span></span><form method="post" action="/signout"><button class="link">Sign out</button></form><button type="button" class="link" command="show-modal" commandfor="write">Report abuse</button><a href="https://github.com/good-runner-ci/good-runner">Source on GitHub</a></div></footer>
+<dialog id="write" aria-labelledby="write-t"><form method="post" action="/write"><h2 id="write-t">Write to the maintainer of good-runner</h2><p>Abuse reports and suspensions are read by a person.</p><label class="field">Message<input type="text" name="message" autocomplete="off" maxlength="2000" required=""></label><div class="row"><button class="btn">Send</button><button type="button" class="link" command="close" commandfor="write">Cancel</button></div></form></dialog>
+<div id="toast" role="status" class=""></div>
+
+
+</body>
