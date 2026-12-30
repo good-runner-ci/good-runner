@@ -7,7 +7,8 @@
 #
 #   good-runner-app          the icon and its menu, restarted on a new version
 #   good-runner-app tray     the icon alone, run by the command above
-#   good-runner-app window   the status window; "window connect" also starts the sign-in
+#   good-runner-app window   the status window; "window connect" also starts the
+#                            sign-in, "window disconnect" asks to disconnect
 #   good-runner-app status   the same words, printed
 #   good-runner-app snapshot FILE.bmp   the window drawn off screen, for CI
 #   good-runner-app licences the licences of the typefaces it carries
@@ -30,13 +31,14 @@ TOGGLE_PAUSE = 2
 CONNECT      = 3
 OPEN_WEBSITE = 4
 QUIT         = 5
+DISCONNECT   = 6
 # The version already handed to, so a copy that says it is older cannot loop.
 HANDOVER      = "GOOD_RUNNER_APP_HANDOVER"
 CHECK_SECONDS = 5
 
-private def open_window(connect : Bool = false) : Nil
+private def open_window(then_do : String = "") : Nil
   program = Process.executable || return
-  _ = Process.spawn(program, args: connect ? ["window", "connect"] : ["window"], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+  _ = Process.spawn(program, args: then_do.empty? ? ["window"] : ["window", then_do], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
 end
 
 private def icon_path : String
@@ -60,8 +62,9 @@ private def menu : Array(TrayItem)
   items << TrayItem.new("Open status window", OPEN_STATUS)
   if view.connected
     items << TrayItem.new(view.paused ? "Resume taking jobs" : "Pause new jobs", TOGGLE_PAUSE)
+    items << TrayItem.new("Disconnect this computer…", DISCONNECT)
   else
-    items << TrayItem.new("Connect this computer…", CONNECT)
+    items << TrayItem.new(view.removed.empty? ? "Connect this computer…" : "Connect again…", CONNECT)
   end
   items << TrayItem.new("Open Good Runner website", OPEN_WEBSITE)
   items << TrayItem.separator
@@ -73,7 +76,8 @@ private def pick(id : Int32) : Nil
   case id
   when OPEN_STATUS  then open_window
   when TOGGLE_PAUSE then toggle_pause
-  when CONNECT      then open_window(connect: true)
+  when CONNECT      then open_window("connect")
+  when DISCONNECT   then open_window("disconnect")
   when OPEN_WEBSITE then open_website
   when QUIT         then exit 0
   end
@@ -171,6 +175,7 @@ def main : Int32
   when "window"
     screen = StatusScreen.new
     screen.connect if Program.args[1]? == "connect" && !read_view.connected
+    screen.ask_disconnect if Program.args[1]? == "disconnect"
     screen.run
   when "snapshot"
     path = Program.args[1]? || "good-runner.bmp"

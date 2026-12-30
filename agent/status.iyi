@@ -8,6 +8,7 @@ import std/path::{Path}
 import std/time::{Location}
 import agent/day::{clock, offset_minutes, opens_at}
 import agent/hours::{hours_allow, parse_zone_hours, read_json_file, write_private}
+import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE}
 import wire/sync::{Offer, ZoneHours}
 
 # The agent retries at least every 30 s, so five quiet minutes means stopped.
@@ -272,8 +273,14 @@ private def sandbox_detail(reason : String) : String
 end
 
 # The first of these that is true is what a person most needs to know.
-pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int64) : Summary
+pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int64, removed : String = "") : Summary
   unless connected
+    if removed == REMOVED_BY_ACCOUNT
+      return Summary.new("Not connected", "This computer was removed from your account.", Standing::NotConnected)
+    end
+    if removed == REMOVED_HERE
+      return Summary.new("Not connected", "You disconnected this computer.", Standing::NotConnected)
+    end
     return Summary.new("Not connected yet", "Connect this computer to start helping.", Standing::NotConnected)
   end
   if sync.nil? || now - sync.at > STALE_AFTER_SECONDS

@@ -321,6 +321,11 @@ def signed_sync_request(machine_id : String, seed : String, ts : Int64, seq : In
   json_request("POST", "/v1/machine/sync", body, {"Authorization" => auth, "X-Forwarded-For" => "198.51.100.42"})
 end
 
+def machine_ask(handler : RouteHandler, machine_id : String, seed : String, route : String, ts : Int64)
+  auth = sign_header(machine_id, seed, "POST", route, ts, 1_i64, "{}").or_panic
+  dispatch(handler, json_request("POST", route, "{}", {"Authorization" => auth})).response
+end
+
 def must_machine(store : Store, id : String)
   m = store.get_machine(id).or_panic
   if m.nil?
@@ -658,6 +663,26 @@ def run_test_replay_freeze(store : Store) : Nil
     after_resp = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, 10_i64, sync_req)).response
     assert after_resp.status_code == 403
     assert after_resp.body.includes?("machine_frozen")
+
+    # A frozen machine giving up its key stays on record as frozen.
+    ts = clock.utc_now.to_unix
+    assert machine_ask(handler, mach.id, seed, "/v1/machine/disconnect", ts).body.includes?("\"frozen\"")
+    assert must_machine(store, mach.id).state == "frozen"
+
+    other_seed = "55555555555555555555555555555555"
+    other_key = encode_public_key(Ed25519.public_key(other_seed)).or_panic
+    other_enr = store.create_enrolment(EnrolRequest.new(other_key, "other", "macos", "arm64", 8, 16384, "0.1.0"), "https://goodrunner.dev", clock.utc_now).or_panic
+    other = store.approve_enrolment(other_enr.user_code, donor.id, offers, clock.utc_now).or_panic
+
+    # Only the machine's own key may disconnect it; asking changes nothing.
+    assert machine_ask(handler, other.id, seed, "/v1/machine/disconnect", ts).status_code == 401
+    assert machine_ask(handler, other.id, other_seed, "/v1/machine/standing", ts).body.includes?("\"active\"")
+    assert must_machine(store, other.id).state == "active"
+
+    assert machine_ask(handler, other.id, other_seed, "/v1/machine/disconnect", ts).body.includes?("\"revoked\"")
+    assert must_machine(store, other.id).state == "revoked"
+    assert machine_ask(handler, other.id, other_seed, "/v1/machine/standing", ts).body.includes?("\"revoked\"")
+    assert must_machine(store, mach.id).state == "frozen"
 
     gh_listener.close
   end

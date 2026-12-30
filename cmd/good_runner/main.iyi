@@ -1,4 +1,4 @@
-# good-runner agent CLI entrypoint: enrol, run, reap, status, version.
+# good-runner agent CLI entrypoint: enrol, disconnect, run, reap, status, version.
 module cmd/good_runner/main
 
 import std/digest::{SHA256}
@@ -14,12 +14,12 @@ import std/tls::{TlsConfig, TlsVersion}
 import agent/appdir::{app_root, current_app}
 import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, reload_launch_agent, supervise}
 import agent/drivers::{DriverRegistry}
-import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, enrol}
+import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, ask_standing, disconnect_machine, enrol}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, StartupRecovery}
 import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
 import agent/policy::{valid_policy}
 import agent/setup::{bare_metal_allowed?, connect_page, open_in_browser, write_bare_metal}
-import agent/state::{StateError, StateStore}
+import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateError, StateStore}
 import agent/status::{ConnectInfo, remove_connect_info, write_connect_info}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import agent/update::{RELEASE_BASE, ReleaseError, fetch_release_artifact, fetch_release_metadata, note_agent_start, release_public_key, stage_macos_bundle, verify_macos_bundle}
@@ -63,6 +63,8 @@ def main : Int32
     cmd_enrol(args)
   when "setup"
     cmd_enrol(args, guided: true)
+  when "disconnect"
+    cmd_disconnect(args)
   when "bare-metal"
     cmd_bare_metal(args)
   when "run"
@@ -136,17 +138,20 @@ end
 
 private def cmd_enrol(args : Array(String), guided : Bool = false) : Int32
   coordinator_url = ENV["GOOD_RUNNER_COORDINATOR_URL"]? || DEFAULT_COORDINATOR_URL
+  chose_coordinator = !ENV["GOOD_RUNNER_COORDINATOR_URL"]?.nil?
   state_path = ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
   machine_name = ""
   poll_ms = 2000
   # The app shows the code itself, so only the sign-in page opens.
   to_browser = false
+  relink = false
 
   i = 1
   while i < args.size
     arg = args[i]
     if arg == "--coordinator" && i + 1 < args.size
       coordinator_url = args[i + 1]
+      chose_coordinator = true
       i = i + 2
     elsif arg == "--state" && i + 1 < args.size
       state_path = args[i + 1]
@@ -165,9 +170,43 @@ private def cmd_enrol(args : Array(String), guided : Bool = false) : Int32
     elsif guided && arg == "--browser"
       to_browser = true
       i = i + 1
+    elsif guided && arg == "--relink"
+      relink = true
+      i = i + 1
     else
       print_err("unknown or incomplete flag #{arg.inspect}")
       return 2
+    end
+  end
+
+  # A computer that is already connected is left alone, unless asked to relink or
+  # its account has removed it.
+  if guided && File.exists?(state_path)
+    current = StateStore.load(state_path)
+    if current.is_a?(StateStore) && current.enrolled?
+      coordinator_url = current.coordinator_url unless chose_coordinator
+      machine_name = current.machine_name if machine_name.empty?
+      if relink
+        left = disconnect_machine(current)
+        if left.is_a?(StateError)
+          print_err("cannot disconnect: #{left.message}")
+          return 1
+        end
+        warn_unheard(current.coordinator_url) if left == false
+      elsif ask_standing(current) == REMOVED_BY_ACCOUNT
+        forgot = current.forget(REMOVED_BY_ACCOUNT)
+        if forgot.is_a?(StateError)
+          print_err("cannot reconnect: #{forgot.message}")
+          return 1
+        end
+        puts "This computer was removed from your account. Connecting it again."
+      else
+        machines = "#{current.coordinator_url}/machines"
+        puts "This computer is already connected: #{machines}"
+        puts "To connect it again with a new key: good-runner setup --relink"
+        _ = open_in_browser(machines)
+        return 0
+      end
     end
   end
 
@@ -176,13 +215,6 @@ private def cmd_enrol(args : Array(String), guided : Bool = false) : Int32
   if store.is_a?(StateError)
     print_err("state error: #{store.message}")
     return 1
-  end
-
-  if guided && store.enrolled?
-    machines = "#{store.coordinator_url}/machines"
-    puts "This computer is already connected: #{machines}"
-    _ = open_in_browser(machines)
-    return 0
   end
 
   fp = store.fingerprint
@@ -221,6 +253,47 @@ private def cmd_enrol(args : Array(String), guided : Bool = false) : Int32
     puts "Enrolled machine #{res.machine_id} (fingerprint=#{res.fingerprint})"
     0
   end
+end
+
+private def warn_unheard(coordinator_url : String) : Nil
+  puts "Good Runner could not be told. Remove the old computer at #{coordinator_url}/machines."
+end
+
+private def cmd_disconnect(args : Array(String)) : Int32
+  state_path = ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+  i = 1
+  while i < args.size
+    if args[i] == "--state" && i + 1 < args.size
+      state_path = args[i + 1]
+      i = i + 2
+    else
+      print_err("unknown or incomplete flag #{args[i].inspect}")
+      return 2
+    end
+  end
+
+  unless File.exists?(state_path)
+    puts "This computer is not connected"
+    return 0
+  end
+  store = StateStore.load(state_path)
+  if store.is_a?(StateError)
+    print_err("state error: #{store.message}")
+    return 1
+  end
+  unless store.enrolled?
+    puts "This computer is not connected"
+    return 0
+  end
+  url = store.coordinator_url
+  heard = disconnect_machine(store)
+  if heard.is_a?(StateError)
+    print_err("cannot disconnect: #{heard.message}")
+    return 1
+  end
+  puts "This computer is disconnected. To connect it again: good-runner setup"
+  warn_unheard(url) if heard == false
+  0
 end
 
 private def cmd_run(args : Array(String)) : Int32
@@ -592,6 +665,8 @@ private def cmd_status(args : Array(String)) : Int32
   offers = drivers.probe_offers
 
   puts "machine_id: #{store.machine_id.empty? ? "(not enrolled)" : store.machine_id}"
+  puts "not connected: this computer was removed from your account" if store.state.removed == REMOVED_BY_ACCOUNT
+  puts "not connected: you disconnected this computer" if store.state.removed == REMOVED_HERE
   puts "name: #{store.machine_name}"
   puts "coordinator: #{store.coordinator_url}"
   puts "fingerprint: #{fp_str}"
@@ -953,8 +1028,9 @@ private def parse_positive_int(text : String) : Int32?
 end
 
 private def print_usage : Nil
-  puts "usage: good-runner <setup|enrol|run|reap|status|policy|bare-metal|app|macos|linux-image|hyperv-image|windows-image|version> [options]"
-  puts "setup: connect this computer from your browser"
+  puts "usage: good-runner <setup|enrol|disconnect|run|reap|status|policy|bare-metal|app|macos|linux-image|hyperv-image|windows-image|version> [options]"
+  puts "setup: connect this computer from your browser; --relink to connect it again with a new key"
+  puts "disconnect: remove this computer from your account"
   puts "bare-metal: on or off, whether jobs may run without a sandbox"
   puts "macos: setup or verify"
   puts "linux-image: pull the guest for Firecracker jobs (Linux x64 or arm64)"

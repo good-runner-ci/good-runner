@@ -21,7 +21,9 @@ try {
     [IO.File]::WriteAllText((Join-Path $env:LOCALAPPDATA 'good-runner\state.json'), $state)
     & (Join-Path $package 'install.ps1')
     $task = Get-ScheduledTask -TaskName 'good-runner'
-    if (-not $task.Triggers.Enabled -or $task.Triggers.CimClass.CimClassName -ne 'MSFT_TaskBootTrigger') { throw 'Startup trigger was not registered.' }
+    $kinds = @($task.Triggers | Where-Object Enabled | ForEach-Object { $_.CimClass.CimClassName })
+    if ($kinds -notcontains 'MSFT_TaskBootTrigger' -or $kinds -notcontains 'MSFT_TaskLogonTrigger') { throw 'Startup and sign-in triggers were not registered.' }
+    if ($task.Settings.DisallowStartIfOnBatteries -or $task.Settings.StopIfGoingOnBatteries) { throw 'The agent would not run on battery.' }
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     do {
         $task = Get-ScheduledTask -TaskName 'good-runner'

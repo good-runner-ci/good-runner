@@ -484,7 +484,9 @@ end
 
 private def machines(site : Site, env : Context) : String | DBError | Nil
   site.page(env, "donor", "machines", "Machines", refresh: 15) do |frame, me|
-    site.pages.machines(frame, site.web.donor(me, site.now)!)
+    gone = env.params.query["revoked"]?
+    removed = gone ? site.web.revoked_name(me, gone)! : nil
+    site.pages.machines(frame, site.web.donor(me, site.now)!, removed)
   end
 end
 
@@ -688,7 +690,7 @@ end
 private def revoke_machine(site : Site, env : Context) : String | DBError | Nil
   site.change(env) do |me|
     revoked = site.web.revoke(me, machine_param(env), site.now)!
-    revoked ? site.go(env, "/machines", "That machine’s key is revoked") : site.missing(env)
+    revoked ? site.go(env, "/machines?revoked=" + URI.encode_www_form(machine_param(env)), "That machine’s key is revoked") : site.missing(env)
   end
 end
 

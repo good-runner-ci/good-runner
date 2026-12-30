@@ -23,13 +23,15 @@ import agent/joblog::{JOB_KEEP_SECONDS, Job, read_jobs, write_jobs}
 import agent/policy::{old_policy_hours, policy_allows_jobs, policy_paused, retire_old_policy}
 import agent/setup::{bare_metal_allowed?}
 import agent/update::{ReleaseError, UpdateGate, apply_update, confirm_update, prune_release_leftovers, release_public_key}
-import agent/state::{PersistedLease, StateError, StateStore, end_reason_wire}
+import agent/state::{PersistedLease, REMOVED_BY_ACCOUNT, StateError, StateStore, end_reason_wire}
 import agent/status::{STALE_AFTER_SECONDS, SyncStatus, read_sync_status, write_sync_status}
 import agent/sysinfo::{AGENT_VERSION}
 
 pub enum AgentErrorKind
   NotEnrolled
   Frozen
+  # The account removed this computer: its key never works again.
+  Revoked
   Unauthorized
   HttpFailure
   ProtocolError
@@ -151,6 +153,9 @@ pub class CoordinatorClient
       return AgentError.new(AgentErrorKind::HttpFailure, "sync request HTTP error: #{resp.message}")
     in Response
       if resp.status == 403
+        if resp.body.includes?("machine is revoked")
+          return AgentError.new(AgentErrorKind::Revoked, "this computer was removed from your account")
+        end
         return AgentError.new(AgentErrorKind::Frozen, "machine is frozen or revoked: #{resp.body}")
       elsif resp.status == 401
         return AgentError.new(AgentErrorKind::Unauthorized, "machine signature rejected: #{resp.body}")
@@ -207,6 +212,8 @@ pub struct AgentConfig
   # Jobs without a sandbox allowed on the command line, whatever the donor's
   # recorded choice.
   getter allow_bare_metal : Bool
+  # How often an unconnected agent looks for a new connection.
+  getter link_poll_ms : Int32
 
   def initialize(
     @max_slots : Int32 = 1,
@@ -220,6 +227,7 @@ pub struct AgentConfig
     @image_public_key : String? = nil,
     @install_dir : String? = nil,
     @allow_bare_metal : Bool = false,
+    @link_poll_ms : Int32 = 5000,
   )
   end
 end
@@ -594,7 +602,26 @@ pub class RunnerAgent
           break
         end
 
+        # Disconnected or connected anew since the last sync.
+        if @store.replaced?
+          shutdown_active_leases
+          break unless wait_for_link(stop_ch)
+          next
+        end
+
         step = sync_once(g)
+        next if @store.replaced?
+        if step.is_a?(AgentError) && step.kind == AgentErrorKind::Revoked
+          # A removed machine was recognised, so this version works.
+          keep_installed_version
+          shutdown_active_leases
+          forgot = @store.forget(REMOVED_BY_ACCOUNT)
+          return AgentError.new(AgentErrorKind::StateFailure, forgot.message) if forgot.is_a?(StateError)
+          STDERR.puts "this computer was removed from your account; run 'good-runner setup' to connect it again"
+          break unless wait_for_link(stop_ch)
+          backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
+          next
+        end
         record_status(step)
         wait_ms = @cfg.default_retry_ms
         case step
@@ -647,6 +674,40 @@ pub class RunnerAgent
     end
 
     nil
+  end
+
+  # Stays up, doing nothing, until this computer is connected again. False when
+  # asked to stop first.
+  private def wait_for_link(stop_ch : Channel(Bool)) : Bool
+    loop do
+      if File.exists?(@store.path)
+        fresh = StateStore.load(@store.path)
+        if fresh.is_a?(StateStore) && fresh.enrolled?
+          link(fresh)
+          return true
+        end
+      end
+      select
+      when stop_ch.receive
+        return false
+      when timeout(@cfg.link_poll_ms)
+        nil
+      end
+    end
+  end
+
+  # Takes a new identity, dropping what the coordinator said about the old one.
+  private def link(fresh : StateStore) : Nil
+    @store = fresh
+    @hours = nil
+    @offers = [] of Offer
+    @max_slots = @cfg.max_slots
+    @said_slots = 0
+    @cpus = 0
+    @memory_mb = 0
+    @hold = ""
+    @host_accepted = false
+    @trouble_since = nil
   end
 
   def stop_lease(lease_id : String, reason : EndReason, detail : String? = nil) : Bool

@@ -10,11 +10,16 @@ import std/json::{Any, JSON}
 import std/path::{Path}
 import std/process::{Process}
 import std/random::{Random}
+import std/time::{Time}
 import wire/lease::{EndReason, LeaseState}
 import wire/sign::{SignError, encode_public_key, key_fingerprint}
 import wire/sync::{LeaseReport}
 
 pub STATE_VERSION = 1
+
+# Why a connected machine is no longer connected.
+pub REMOVED_BY_ACCOUNT = "revoked"
+pub REMOVED_HERE       = "disconnected"
 
 pub struct StateError
   getter message : String
@@ -75,6 +80,8 @@ pub class AgentState
   property seq : Int64
   property active_leases : Array(PersistedLease)
   property pending_reports : Array(LeaseReport)
+  # Empty, or why the last enrolment was dropped, until the next one.
+  property removed : String
 
   def initialize(
     @version : Int32 = STATE_VERSION,
@@ -85,6 +92,7 @@ pub class AgentState
     @seq : Int64 = 0_i64,
     @active_leases : Array(PersistedLease) = [] of PersistedLease,
     @pending_reports : Array(LeaseReport) = [] of LeaseReport,
+    @removed : String = "",
   )
   end
 
@@ -97,6 +105,7 @@ pub class AgentState
         b.field("machine_name", @machine_name)
         b.field("seed_b64", @seed_b64)
         b.field("seq", @seq)
+        b.field("removed", @removed) unless @removed.empty?
         b.field("active_leases") do
           b.array do
             @active_leases.each do |l|
@@ -178,15 +187,18 @@ pub class AgentState
       end
     end
 
-    AgentState.new(version, coordinator_url, machine_id, machine_name, seed_b64, seq, active_leases, pending_reports)
+    AgentState.new(version, coordinator_url, machine_id, machine_name, seed_b64, seq, active_leases, pending_reports, str_field(obj, "removed", ""))
   end
 end
 
 pub class StateStore
   getter path : String
   getter state : AgentState
+  # The key this store last read from or wrote to disk.
+  @disk_seed : String
 
   def initialize(@path : String, @state : AgentState)
+    @disk_seed = @state.seed_b64
   end
 
   pub def self.default_path : String
@@ -305,11 +317,68 @@ pub class StateStore
     key_fingerprint(pub_key)
   end
 
+  # True once the app or setup has dropped or replaced this identity on disk.
+  def replaced? : Bool
+    return true unless File.exists?(@path)
+    raw = File.read?(@path)
+    return false if raw.is_a?(IOError)
+    parsed = AgentState.from_json_text(raw)
+    parsed.is_a?(AgentState) && parsed.seed_b64 != @disk_seed
+  end
+
+  # A process holding an old identity must never write it back over a new one.
   def save : Nil | StateError
     dir = File.dirname(@path)
     if !dir.empty? && dir != "."
       Dir.mkdir_p(dir)
     end
+    lock = File.open?("#{@path}.lock", "a+", perm: 0o600)
+    return StateError.new("cannot open state lock: #{lock.message}") if lock.is_a?(Error)
+    defer lock.close
+    waited = lock.flock_exclusive
+    return StateError.new("interrupted waiting for the state lock") if waited.is_a?(Cancelled)
+    if File.exists?(@path) && replaced?
+      return StateError.new("this computer's connection was changed by another process")
+    end
+    write_state
+  end
+
+  # Drops this enrolment. The old key is kept aside and never used again: the
+  # next connection gets a new one.
+  def forget(why : String) : Nil | StateError
+    lock = File.open?("#{@path}.lock", "a+", perm: 0o600)
+    return StateError.new("cannot open state lock: #{lock.message}") if lock.is_a?(Error)
+    defer lock.close
+    waited = lock.flock_exclusive
+    return StateError.new("interrupted waiting for the state lock") if waited.is_a?(Cancelled)
+    # Someone else already did it.
+    return nil if replaced? || !enrolled?
+
+    dir = File.dirname(@path)
+    aside = Path[dir, "state.removed-#{Time.utc.to_unix}-#{Process.pid}.json"].to_s
+    kept = File.write?(aside, @state.to_json_text)
+    return StateError.new("failed to keep the old key in #{aside}: #{kept.message}") if kept.is_a?(IOError)
+    File.chmod(aside, 0o600)
+
+    previous = @state
+    @state = AgentState.new(
+      coordinator_url: previous.coordinator_url,
+      machine_name: previous.machine_name,
+      seed_b64: generate_ed25519_seed_b64,
+      removed: why
+    )
+    written = write_state
+    if written.is_a?(StateError)
+      @state = previous
+      return written
+    end
+    # What the old machine last reported says nothing about the next one.
+    status = Path[dir, "status.json"].to_s
+    File.delete(status) if File.exists?(status)
+    nil
+  end
+
+  private def write_state : Nil | StateError
     tmp = "#{@path}.tmp.#{Process.pid}"
     payload = @state.to_json_text
     wrote = File.write?(tmp, payload)
@@ -318,6 +387,7 @@ pub class StateStore
     end
     File.chmod(tmp, 0o600)
     File.rename(tmp, @path)
+    @disk_seed = @state.seed_b64
     nil
   end
 
@@ -332,6 +402,7 @@ pub class StateStore
     @state.machine_id = machine_id
     @state.coordinator_url = coordinator_url unless coordinator_url.empty?
     @state.machine_name = machine_name unless machine_name.empty?
+    @state.removed = ""
     save!
   end
 
