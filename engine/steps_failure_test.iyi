@@ -1,0 +1,94 @@
+module engine/steps_failure_test
+
+import std/file_utils::{FileUtils}
+import std/http::{Server, Response}
+import std/json::{JSON}
+import std/path::{Path}
+import std/socket::{IyiSocket}
+import engine/message::{AgentJobRequestMessage}
+import engine/steps::{run_job}
+
+# A maintainer reading a red job needs the official runner's own words and the
+# annotation that goes with them, whichever kind of step failed.
+test "run_job reports why a step failed in the log and as an annotation" do
+  tmp = Path["/tmp", "gr_steps_fail_1"].to_s
+  FileUtils.rm_rf(tmp)
+
+  l = IyiSocket.listen("127.0.0.1", 0)
+  base_url = "http://127.0.0.1:#{l.local_port}"
+  uploaded_job_log = ""
+  completed = ""
+
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(l, workers: 1) do |req|
+        if req.path == "/renewjob"
+          Response.new(200, %({"lockedUntil":"2099-01-01T00:00:00Z"}))
+        elsif req.path.ends_with?("/GetJobLogsSignedBlobURL")
+          Response.new(200, %({"logs_url":"#{base_url}/blob/job?sig=1","blob_storage_type":"BLOB_STORAGE_TYPE_AZURE"}))
+        elsif req.path.ends_with?("/GetStepLogsSignedBlobURL")
+          Response.new(200, %({"logs_url":"#{base_url}/blob/step?sig=1","blob_storage_type":"BLOB_STORAGE_TYPE_AZURE"}))
+        elsif req.path == "/blob/job" && req.method == "PUT"
+          uploaded_job_log = req.body unless req.body.empty?
+          Response.new(201, "")
+        elsif req.path == "/blob/step"
+          Response.new(201, "")
+        else
+          completed = req.body if req.path == "/completejob"
+          Response.new(200, "{}")
+        end
+      end
+      0
+    end
+
+    g.spawn(unit: :same) do
+      # The first step writes a composite action, a Node action that fails in
+      # silence and one that already says why it failed.
+      setup = "mkdir -p comp silent loud; " \
+              "printf 'runs:\\n  using: composite\\n  steps:\\n    - run: exit 4\\n      shell: sh\\n' > comp/action.yml; " \
+              "printf 'runs:\\n  using: node20\\n  main: i.js\\n' | tee silent/action.yml > loud/action.yml; " \
+              "echo 'process.exit(5)' > silent/i.js; " \
+              "echo 'console.log(\"::error::boom\"); process.exit(6)' > loud/i.js"
+      job_json = %({
+        "messageType":"RunnerJobRequest",
+        "plan":{"planId":"plan-1"},
+        "timeline":{"id":"tl-1"},
+        "jobId":"job-1",
+        "jobDisplayName":"Fails",
+        "jobName":"fails",
+        "requestId":1,
+        "billingOwnerId":"owner-1",
+        "resources":{"endpoints":[{"name":"SystemVssConnection","url":"#{base_url}","authorization":{"parameters":{"AccessToken":"job_tok_123"}},"data":{"ResultsServiceUrl":"#{base_url}"}}]},
+        "variables":{},
+        "contextData":{"github":{"t":2,"d":[{"k":"repository","v":{"t":0,"s":"good-runner-ci/good-runner"}}]}},
+        "steps":[
+          {"id":"11111111-1111-1111-1111-111111111111","name":"s1","contextName":"s1","displayName":"Setup","condition":"success()","reference":{"type":"script"},"inputs":{"type":2,"map":[{"Key":"script","Value":"#{setup.gsub("\\", "\\\\").gsub("\"", "\\\"")}"}]}},
+          {"id":"22222222-2222-2222-2222-222222222222","name":"s2","contextName":"s2","displayName":"Run","condition":"success()","reference":{"type":"script"},"inputs":{"type":2,"map":[{"Key":"script","Value":"exit 3"}]}},
+          {"id":"33333333-3333-3333-3333-333333333333","name":"s3","contextName":"s3","displayName":"Composite","condition":"always()","reference":{"type":"repository","repositoryType":"self","path":"./comp"}},
+          {"id":"44444444-4444-4444-4444-444444444444","name":"s4","contextName":"s4","displayName":"Silent","condition":"always()","reference":{"type":"repository","repositoryType":"self","path":"./silent"}},
+          {"id":"55555555-5555-5555-5555-555555555555","name":"s5","contextName":"s5","displayName":"Loud","condition":"always()","reference":{"type":"repository","repositoryType":"self","path":"./loud"}},
+          {"id":"66666666-6666-6666-6666-666666666666","name":"s6","contextName":"s6","displayName":"Slow","condition":"always()","timeoutInMinutes":{"type":6,"num":0.005},"reference":{"type":"script"},"inputs":{"type":2,"map":[{"Key":"script","Value":"exec sleep 30"}]}}
+        ]
+      })
+      msg = AgentJobRequestMessage.from_json_text(job_json).as(AgentJobRequestMessage)
+      cancel_ch = Channel(Bool).new(1)
+      res = run_job(msg, Path[tmp, "work"].to_s, Path[tmp, "tools"].to_s, "gr-test-1", cancel_ch)
+      _ = l.close
+      assert res == "failed"
+      0
+    end
+  end
+
+  assert uploaded_job_log.includes?("##[error]Process completed with exit code 3.")
+  assert uploaded_job_log.includes?("##[error]Process completed with exit code 4.")
+  assert uploaded_job_log.includes?("##[error]Process completed with exit code 5.")
+  assert uploaded_job_log.includes?("##[error]The action 'Slow' has timed out after 0 minutes.")
+  # An action that raised its own error gets no exit code on top of it.
+  assert !uploaded_job_log.includes?("exit code 6")
+  assert completed.includes?("Process completed with exit code 3.")
+  assert completed.includes?("Process completed with exit code 4.")
+  assert completed.includes?("Process completed with exit code 5.")
+  assert completed.includes?("has timed out")
+
+  FileUtils.rm_rf(tmp)
+end
