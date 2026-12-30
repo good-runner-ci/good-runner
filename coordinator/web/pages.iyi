@@ -322,7 +322,8 @@ pub class Pages
     render "../views/layout.eiy"
   end
 
-  pub def landing : String
+  # `shelf` is the graph's finished markup, empty when there is none to show.
+  pub def landing(shelf : String) : String
     assets = @assets
     site = @base_url
     share = Share.donors("/")

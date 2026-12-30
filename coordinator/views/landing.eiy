@@ -10,6 +10,7 @@
   <div class="in"><h1>Dedicate your idle hardware to the repos you choose</h1>
     <p>good-runner turns a machine you aren’t using into a GitHub Actions runner. Each job runs in a throwaway VM that is destroyed when the job ends.</p>
     <a class="btn" href="/auth/github">Sign in with GitHub</a></div></div>
+<%= raw(shelf) -%>
 <section class="in demo"><h2>You put the repos in order</h2><p class="lede">Try it with these three examples.</p><div class="g" id="demo">
   <div><ol class="rank">
 <% [{"brightwater/flood-gauge", "River level alerts for towns downstream of a dam", "gauge", "A river gauge post standing in high water across from a small town"}, {"kerbline/routes", "Wheelchair routing from surveyed kerb heights", "kerb", "A person in a wheelchair rolling up a dropped kerb"}, {"seedbank/catalogue", "Catalogue software for community seed libraries", "seeds", "Hands lifting a jar of beans from a seed library shelf"}].each_with_index do |example, i| -%>

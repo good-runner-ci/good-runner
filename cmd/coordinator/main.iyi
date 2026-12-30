@@ -145,7 +145,14 @@ def main : Nil
 
   mount api_routes(store, scheduler, coord_cfg, tick_auth)
   mount web_routes(site)
-  run
+  group do |g|
+    g.spawn(unit: :same) do
+      site.shelf.keep(store)
+      0
+    end
+    run
+    g.cancel_children
+  end
 end
 
 main

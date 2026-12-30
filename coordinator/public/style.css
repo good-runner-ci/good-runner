@@ -337,6 +337,24 @@ details[open] summary::after { margin-top: 4px; transform: rotate(225deg); }
 .hero p { margin: 16px 0 20px; font-size: 19px; max-width: 58ch; }
 .hero .btn { min-height: 54px; padding: 0 28px; font-size: 18px; }
 .out section h2 { font-size: clamp(25px, 2.7vw, 36px); line-height: 1.12; font-weight: 800; font-stretch: 116%; letter-spacing: -0.02em; }
+.shelf { background: var(--forest); color: var(--white); }
+.shelf .in { padding-top: 52px; padding-bottom: 44px; }
+.shelf h2 { max-width: 24em; text-wrap: balance; }
+.shelf .lede { margin-bottom: 26px; }
+.shelf .read { margin-top: 14px; font-size: 18px; min-height: 1.5em; font-variant-numeric: tabular-nums; }
+.shelf svg { width: calc(100% - 56px); margin-left: 56px; stroke: none; overflow: visible; touch-action: pan-y; }
+.shelf svg.narrow { display: none; width: calc(100% - 40px); margin-left: 40px; }
+.shelf svg:focus-visible { outline-color: currentColor; outline-offset: 6px; }
+.shelf text { font: 430 15px "Encode Sans", sans-serif; fill: currentColor; }
+.shelf .scale { transform: translateX(-56px); }
+.shelf .narrow .scale { transform: translateX(-40px); }
+.shelf .grid { stroke: currentColor; stroke-opacity: 0.28; stroke-width: 1; }
+.shelf .spine, .shelf .plank { fill: var(--pale); }
+.shelf .spine.on { fill: var(--white); }
+.shelf .plank { width: calc(100% + 6px); transform: translateX(-6px); }
+.shelf .dots, .shelf .title { fill: var(--forest); }
+.shelf .open { stroke: var(--pale); stroke-width: 2; stroke-dasharray: 4 3; }
+.shelf .hit { fill: transparent; }
 .demo { padding-top: 72px; }
 .demo .g { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 32px 56px; margin-top: 22px; align-items: start; }
 .demo .rank { margin-top: 0; }
@@ -398,8 +416,14 @@ dialog form > * + * { margin-top: 14px; }
   body:not(.out) .nav { order: 5; width: 100%; min-height: 46px; }
   .switch + .nav + .who { order: 1; }
 }
+@media (max-width: 1120px) { .shelf .roomy { display: none; } }
+@media (max-width: 660px) {
+  .shelf svg.wide { display: none; }
+  .shelf svg.narrow { display: block; }
+}
 @media (max-width: 820px) {
   body { font-size: 16px; }
+  .shelf .in { padding-top: 38px; padding-bottom: 34px; }
   main { padding-top: 24px; }
   .band .who .typed, .switch + .nav + .who { display: none; }
   .out .band .nav { display: none; }

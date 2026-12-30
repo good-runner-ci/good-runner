@@ -140,6 +140,22 @@ function demo(button) {
   (button.disabled ? $("button:not([disabled])", li) : button).focus({ preventScroll: true });
 }
 
+/* The landing page's shelf: one spine is read out at a time ---------------- */
+const shelf = $("#shelf");
+if (shelf) {
+  const read = $(".read", shelf), says = $$(".wide [data-hit]", shelf).map((hit) => hit.dataset.say);
+  let at = 0;
+  const pick = (i) => {
+    at = Math.max(0, Math.min(says.length - 1, i));
+    $$("[data-i]", shelf).forEach((spine) => spine.classList.toggle("on", +spine.dataset.i === at));
+    if (read.textContent !== says[at]) read.textContent = says[at];
+  };
+  const over = (e) => { const hit = e.target.closest("[data-hit]"); if (hit) pick(+hit.dataset.hit); };
+  shelf.addEventListener("pointerover", over); shelf.addEventListener("pointerdown", over);
+  shelf.addEventListener("keydown", (e) => { const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (by) { e.preventDefault(); pick(at + by); } });
+  pick(+read.dataset.first);
+}
+
 /* Dragging a repo up or down the list ------------------------------------ */
 function reorder(list, moved) {
   const form = $("form", moved);
