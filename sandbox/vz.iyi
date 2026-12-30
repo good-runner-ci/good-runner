@@ -7,6 +7,7 @@ import std/digest::{SHA256}
 import std/file::{File}
 import std/json::{JSON}
 import std/path::{Path}
+import agent/storage::{make_storage_dir}
 import agent/update::{release_file_sha256, release_public_key, validate_macos_artifact_hashes, ReleaseError}
 import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import std/random::{Random}
@@ -57,7 +58,7 @@ pub class VzSandbox
   getter sock_dir : String
   @destroyed : Bool
 
-  def initialize(@helper : String, @recipe : String, @run_dir : String, @sock_dir : String, @control : IyiSocket, @child : ChildProcess)
+  def initialize(@helper : String, @recipe : String, @run_dir : String, @sock_dir : String, @lock : String, @control : IyiSocket, @child : ChildProcess)
     @destroyed = false
   end
 end
@@ -97,7 +98,7 @@ impl Sandbox for VzSandbox
       _ = sleep(50)
       attempts = attempts + 1
     end
-    result = Process.run(@helper, ["cleanup", "--run", @run_dir, "--sock", @sock_dir])
+    result = Process.run(@helper, ["cleanup", "--run", @run_dir, "--sock", @sock_dir, "--lock", @lock])
     if result.is_a?(ProcessResult) && result.success?
       _ = @child.wait
       @destroyed = true
@@ -161,7 +162,7 @@ pub struct VzDriver
     _ = child.wait
     if Dir.exists?(run_dir)
       return SandboxError.new("#{message}; untrusted macOS VM helper") unless vz_trusted_helper?(@helper, @recipe)
-      result = Process.run(@helper, ["cleanup", "--run", run_dir, "--sock", sock_dir])
+      result = Process.run(@helper, ["cleanup", "--run", run_dir, "--sock", sock_dir, "--lock", @lock])
       unless result.is_a?(ProcessResult) && result.success?
         return SandboxError.new("#{message}; unable to clean failed VM")
       end
@@ -224,8 +225,11 @@ impl Driver for VzDriver
       id = "gr-#{Random::Secure.hex(16)}"
       run_dir = "#{@state}/run/#{id}"
       sock_dir = "/tmp/gr-vz-#{id}"
-      Dir.mkdir_p("#{@state}/run")
-      args = ["run", "--recipe", @recipe, "--image", spec.image, "--base", base, "--tools", @tools, "--run", run_dir, "--sock", sock_dir,
+      # One level: a drive that is gone is not made again on this disk.
+      if failed = make_storage_dir("#{@state}/run")
+        return SandboxError.new(failed)
+      end
+      args = ["run", "--recipe", @recipe, "--image", spec.image, "--base", base, "--tools", @tools, "--run", run_dir, "--sock", sock_dir, "--lock", @lock,
               "--cpus", spec.limits.cpus.to_s, "--memory-mb", spec.limits.memory_mb.to_s,
               "--disk-mb", spec.limits.disk_mb.to_s, "--growth-mb", @growth_mb.to_s, "--lease-id", spec.lease_id]
       return SandboxError.new("untrusted macOS VM helper") unless vz_trusted_helper?(@helper, @recipe)
@@ -277,7 +281,7 @@ impl Driver for VzDriver
         return abort_start(child, run_dir, sock_dir, "macOS VM failed to start: #{line.to_s}")
       end
       control.read_timeout_ms = nil
-      VzSandbox.new(@helper, @recipe, run_dir, sock_dir, control, child)
+      VzSandbox.new(@helper, @recipe, run_dir, sock_dir, @lock, control, child)
     {% end %}
   end
 
@@ -295,7 +299,7 @@ impl Driver for VzDriver
         record = File.read?("#{parent}/#{id}/lease.json")
         if !record.is_a?(String)
           return SandboxError.new("untrusted macOS VM helper") unless vz_trusted_helper?(@helper, @recipe)
-          result = Process.run(@helper, ["cleanup", "--run", "#{parent}/#{id}", "--sock", "/tmp/gr-vz-#{id}"])
+          result = Process.run(@helper, ["cleanup", "--run", "#{parent}/#{id}", "--sock", "/tmp/gr-vz-#{id}", "--lock", @lock])
           return SandboxError.new("cannot clean incomplete macOS VM #{id}") unless result.is_a?(ProcessResult) && result.success?
           count = count + 1
           next
@@ -307,7 +311,7 @@ impl Driver for VzDriver
         return SandboxError.new("invalid macOS VM lease record for #{id}") if lease.nil?
         next if live.includes?(lease)
         return SandboxError.new("untrusted macOS VM helper") unless vz_trusted_helper?(@helper, @recipe)
-        result = Process.run(@helper, ["cleanup", "--run", "#{parent}/#{id}", "--sock", "/tmp/gr-vz-#{id}"])
+        result = Process.run(@helper, ["cleanup", "--run", "#{parent}/#{id}", "--sock", "/tmp/gr-vz-#{id}", "--lock", @lock])
         unless result.is_a?(ProcessResult) && result.success?
           if result.is_a?(ProcessResult)
             return SandboxError.new("cannot reap macOS VM #{id}: #{result.stderr.strip}")

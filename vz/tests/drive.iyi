@@ -1,0 +1,119 @@
+# Drives the real storage code and drivers against real volumes, for
+# packaging/test-storage-macos.sh. Nothing is faked: STATE is a scratch folder
+# and BUNDLE holds the gr-vz, recipe and tools disk built for the test.
+#
+#   drive STATE BUNDLE open | builtin | set FOLDER
+#   drive STATE BUNDLE lose COMMAND ARGS...
+#   drive STATE BUNDLE host ENGINE RESPONSIBLE_TOOL
+module vz/tests/drive
+
+import std/digest::{SHA256}
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process, ProcessResult}
+import agent/storage::{Storage, StorageRequest, StorageTools, command_probe, storage_drivers, storage_vm_targets, vz_data_dir, write_storage_request}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import sandbox/host::{HostDriver}
+import sandbox/vz::{VzDriver}
+import wire/lease::{Limits}
+
+# What the agent checks a moved image with, on the helper built for this test.
+private def verify_moved(bundle : String, root : String) : String?
+  recipe = File.read?("#{bundle}/macos-recipe.json")
+  return "cannot read the recipe" unless recipe.is_a?(String)
+  image = "goodrunner.dev/macos-arm64@sha256:#{SHA256.hexdigest(recipe)}"
+  result = Process.run("#{bundle}/gr-vz", ["verify", "--recipe", "#{bundle}/macos-recipe.json", "--tools", "#{bundle}/macos-tools.img", "--base", "#{root}/vz/base/k1", "--image", image])
+  return "gr-vz did not run" unless result.is_a?(ProcessResult)
+  result.success? ? nil : result.stderr.strip
+end
+
+private def open_storage(state : String, bundle : String) : Storage
+  tools = StorageTools.new(command_probe("#{bundle}/gr-vz", ["volume"]),
+    verify: ->(root : String, old : String) : String? { verify_moved(bundle, root) })
+  storage = Storage.new(state, "macos", storage_drivers("macos"), storage_vm_targets("macos", "arm64"), tools)
+  storage.start
+  storage.finish_move
+  storage
+end
+
+private def report(storage : Storage) : Nil
+  status = storage.status
+  puts "state=#{status.state} waiting=#{status.waiting.join(",")} restart=#{storage.restart_due?(true)}"
+  puts "detail=#{status.detail}"
+end
+
+# Takes up the request, as the agent's check-in does, until the move ends.
+private def settle(storage : Storage) : Nil
+  group do |g|
+    storage.tick(g, true, false)
+    while storage.moving?
+      _ = sleep(100)
+    end
+  end
+end
+
+private def host(state : String, engine : String, tool : String) : Int32
+  records = "#{state}/host-records"
+  driver = HostDriver.new(engine, records, "#{state}/host-work")
+  spec = Spec.new("l1", "macos", "arm64", "host", "", Limits.new(1, 1024, 1024, 600))
+  sandbox = driver.start(spec)
+  if sandbox.is_a?(SandboxError)
+    puts "start failed: #{sandbox.message}"
+    return 1
+  end
+  dir = "#{records}/#{Dir.children(records)[0]}"
+  waited = 0
+  until File.info?("#{dir}/guest.sock") || waited >= 200
+    _ = sleep(50)
+    waited = waited + 1
+  end
+  record = File.read?("#{dir}/process")
+  return 1 unless record.is_a?(String)
+  pid = record.lines[1].strip
+  asked = Process.run(tool, [pid])
+  return 1 unless asked.is_a?(ProcessResult)
+  puts "listening=#{!File.info?("#{dir}/guest.sock").nil?}"
+  puts "engine=#{pid} responsible=#{asked.stdout.strip}"
+  # The driver knows its orphan by pid and start time, which must both have
+  # survived the engine replacing itself.
+  reaped = driver.reap([] of String)
+  puts reaped.is_a?(SandboxError) ? "reap failed: #{reaped.message}" : "reaped=#{reaped}"
+  _ = sandbox.destroy
+  0
+end
+
+def main : Int32
+  args = Program.args
+  if args.size < 3
+    STDERR.puts "usage: drive STATE BUNDLE open|builtin|set FOLDER|lose COMMAND...|host ENGINE TOOL"
+    return 2
+  end
+  state = args[0]
+  bundle = args[1]
+  step = args[2]
+  return host(state, args[3], args[4]) if step == "host"
+  storage = open_storage(state, bundle)
+  if step == "set" || step == "builtin"
+    _ = write_storage_request(state, StorageRequest.new(step, step == "set" ? args[3] : ""))
+    settle(storage)
+  elsif step == "lose"
+    report(storage)
+    result = Process.run(args[3], args[4, args.size - 4])
+    unless result.is_a?(ProcessResult) && result.success?
+      said = result.is_a?(ProcessResult) ? result.stderr.strip : "it did not run"
+      puts "the command failed: #{said}"
+      return 1
+    end
+    settle(storage)
+    # What the drivers do with the drive gone.
+    driver = VzDriver.new("#{bundle}/gr-vz", "#{bundle}/macos-recipe.json", "#{bundle}/macos-tools.img", vz_data_dir(state, state), "#{state}/vz-admission.lock")
+    offers = driver.probe
+    puts offers.is_a?(SandboxError) ? "probe: #{offers.message}" : "offers=#{offers.size}"
+    reaped = driver.reap([] of String)
+    puts reaped.is_a?(SandboxError) ? "reap: #{reaped.message}" : "reaped=#{reaped}"
+  end
+  report(storage)
+  0
+end
+
+exit main

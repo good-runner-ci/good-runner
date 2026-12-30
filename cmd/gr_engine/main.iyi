@@ -1,4 +1,5 @@
 # gr-engine binary entrypoint: run (--work DIR --tools DIR, JIT config on stdin) and guest (S3).
+@[Unsafe("replaces the bare-metal host engine with itself, disclaimed, using macOS posix_spawn")]
 module cmd/gr_engine/main
 
 import std/dir::{Dir}
@@ -25,6 +26,64 @@ EXIT_VERSION_REFUSED = 4
 
 DEFAULT_RUNNER_VERSION = "2.339.0"
 
+{% if flag?(:darwin) %}
+  lib LibResponsibility
+    # The posix_spawn family is std/process's, declared here with its signatures.
+    fun posix_spawn(pid : Int32*, path : UInt8*, actions : Void*, attributes : Void*, argv : UInt8**, envp : UInt8**) : Int32
+    fun posix_spawnattr_init(attributes : Void*) : Int32
+    fun posix_spawnattr_destroy(attributes : Void*) : Int32
+    fun posix_spawnattr_setflags(attributes : Void*, flags : Int32) : Int32
+    fun posix_spawnattr_setsigmask(attributes : Void*, mask : Void*) : Int32
+    fun responsibility_spawnattrs_setdisclaim(attributes : Void*, disclaim : Int32) : Int32
+    fun responsibility_get_pid_responsible_for_pid(pid : Int32) : Int32
+  end
+{% end %}
+
+# macOS grants removable drives to the responsible process, and a child
+# inherits its parent's: without this, a job with no sandbox could read every
+# drive the agent was allowed. The process replaces itself, disclaimed, keeping
+# its pid and start time. False when it is still not responsible for itself.
+private def disclaimed?(args : Array(String)) : Bool
+  {% if flag?(:darwin) %}
+    own = Process.pid.to_i32
+    if LibResponsibility.responsibility_get_pid_responsible_for_pid(own) == own
+      ENV.delete("GR_DISCLAIMED")
+      return true
+    end
+    # Set by the image this one replaced: disclaiming did not take.
+    return false if ENV["GR_DISCLAIMED"]? == own.to_s
+    exe = Process.executable
+    return false if exe.nil?
+    ENV["GR_DISCLAIMED"] = own.to_s
+    argv = Pointer(Pointer(UInt8)).malloc((args.size + 2).to_u64)
+    argv[0] = c_string(exe)
+    args.each_with_index { |arg, index| argv[index + 1] = c_string(arg) }
+    argv[args.size + 1] = Pointer(UInt8).new(0_u64)
+    attributes = Pointer(UInt64).malloc(1_u64)
+    mask = Pointer(UInt64).malloc(1_u64)
+    mask[0] = 0_u64
+    return false unless LibResponsibility.posix_spawnattr_init(attributes.as(Void*)) == 0
+    # POSIX_SPAWN_SETEXEC, so this is an exec, and SETSIGMASK with no signal.
+    if LibResponsibility.posix_spawnattr_setflags(attributes.as(Void*), 0x48) == 0 &&
+       LibResponsibility.posix_spawnattr_setsigmask(attributes.as(Void*), mask.as(Void*)) == 0 &&
+       LibResponsibility.responsibility_spawnattrs_setdisclaim(attributes.as(Void*), 1) == 0
+      pid = 0
+      _ = LibResponsibility.posix_spawn(pointerof(pid), c_string(exe), Pointer(Void).new(0_u64), attributes.as(Void*), argv, __iyi_environ)
+    end
+    LibResponsibility.posix_spawnattr_destroy(attributes.as(Void*))
+    false
+  {% else %}
+    true
+  {% end %}
+end
+
+private def c_string(text : String) : Pointer(UInt8)
+  copy = Pointer(UInt8).malloc((text.bytesize + 1).to_u64)
+  copy.copy_from(text.to_unsafe, text.bytesize)
+  copy[text.bytesize] = 0_u8
+  copy
+end
+
 def main : Int32
   args = Program.args
   if args.empty?
@@ -45,6 +104,12 @@ def main : Int32
   elsif sub == "host"
     if args.size != 7 || args[1] != "--listen" || args[3] != "--work" || args[5] != "--tools"
       print_err("usage: gr-engine host --listen SOCKET --work DIR --tools DIR")
+      return EXIT_PROTOCOL_ERROR
+    end
+    # Before it listens: nothing is accepted by a process that could pass on
+    # the agent's drive access.
+    unless disclaimed?(args)
+      print_err("gr-engine: cannot give up the agent's access to other drives; refusing to run jobs")
       return EXIT_PROTOCOL_ERROR
     end
     return run_host_control(args[2], args[4], args[6])
