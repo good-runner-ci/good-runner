@@ -162,6 +162,12 @@ private def install_again : String
   {% if flag?(:darwin) %} "Open it from the disk image again." {% else %} "Run the installer again." {% end %}
 end
 
+# A Mac has no installer to run again, and opening a current install again does
+# not restart a stopped agent.
+private def repair_failed : String
+  {% if flag?(:darwin) %} "That didn't work. Restart your computer." {% else %} "That didn't work. Restart your computer, or run the installer again." {% end %}
+end
+
 private def isolation_words : String
   {% if flag?(:darwin) %}
     "Jobs run in Apple containers: a fresh one for each job, with none of your files shared with it."
@@ -554,7 +560,7 @@ pub class StatusScreen
   private def repair(started : ChildProcess?) : Nil
     @repair = started
     @repair_until = started.nil? ? 0_i64 : @clock.call + REPAIR_SECONDS
-    @note = started.nil? ? "That didn't work. Restart your computer, or run the installer again." : nil
+    @note = started.nil? ? repair_failed : nil
   end
 
   private def container_down?(view : View) : Bool
@@ -570,7 +576,7 @@ pub class StatusScreen
     if (work = @repair) && work.ended?
       status = work.status
       if status.nil? || !status.success?
-        @note = "That didn't work. Restart your computer, or run the installer again."
+        @note = repair_failed
         @repair_until = 0_i64
       end
       @repair = nil

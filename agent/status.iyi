@@ -298,7 +298,8 @@ pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int
     return Summary.new("Not connected yet", "Connect this computer to start helping.", Standing::NotConnected)
   end
   if sync.nil? || now - sync.at > STALE_AFTER_SECONDS
-    return Summary.new("Not running", "Restart your computer, or run the installer again.", Standing::NotRunning)
+    again = {% if flag?(:darwin) %} "Restart your computer." {% else %} "Restart your computer, or run the installer again." {% end %}
+    return Summary.new("Not running", again, Standing::NotRunning)
   end
   running = sync.jobs == 1 ? "Running 1 job" : "Running #{sync.jobs} jobs"
   # An update that failed, or a part the donor has to finish, takes the place of
