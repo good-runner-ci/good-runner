@@ -22,6 +22,7 @@ import engine/results::{CONCLUSION_CANCELLED, CONCLUSION_FAILURE, CONCLUSION_SKI
 import engine/runservice::{RunServiceClient, StepResultPayload}
 import engine/shell::{ShellError, ShellResult, run_script}
 import engine/template::{TemplateToken, interpolate_string}
+import wire/regular::{write_regular?}
 
 pub ENGINE_REVISION = "good-runner-e1/0.1.0"
 
@@ -1146,7 +1147,7 @@ private def write_event_json(temp_dir : String, msg : AgentJobRequestMessage) : 
       content = ev.to_json_pretty(0)
     end
   end
-  _ = File.write?(ev_path, content)
+  _ = write_regular?(ev_path, content)
   ev_path
 end
 

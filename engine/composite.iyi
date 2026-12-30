@@ -4,6 +4,7 @@ module engine/composite
 import std/file::{File, IOError}
 import std/path::{Path}
 import std/yaml::{YAML}
+import wire/regular::{path_exists?, read_regular?}
 
 pub struct CompositeError
   getter message : String
@@ -51,8 +52,8 @@ pub struct CompositeManifest
   pub def self.load_from_dir(dir : String) : CompositeManifest | CompositeError | IOError
     yml = Path[dir, "action.yml"].to_s
     yaml = Path[dir, "action.yaml"].to_s
-    path = File.exists?(yml) ? yml : yaml
-    text = File.read?(path)!
+    path = path_exists?(yml) ? yml : yaml
+    text = read_regular?(path)!
     document = YAML.parse?(text)
     return CompositeError.new("invalid composite action metadata in #{path}") if document.nil?
     root = document.as_h?

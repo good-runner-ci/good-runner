@@ -24,6 +24,7 @@ import agent/status::{StorageStatus}
 import agent/update::{guarded}
 import wire/lease::{ISOLATION_HOST, ISOLATION_VM}
 import wire/sync::{Offer}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 # The folder made inside the one the donor picks.
 pub STORAGE_FOLDER = "good-runner"
@@ -422,7 +423,7 @@ pub def write_storage_config(dir : String, config : StorageConfig) : Nil | IOErr
   path = config_path(dir)
   previous = config.previous
   if !config.external? && previous.nil? && !config.rebuild_macos && !config.macos_base
-    File.delete(path) if File.exists?(path)
+    File.delete(path) if path_exists?(path)
     return nil
   end
   text = JSON.build do |json|
@@ -473,8 +474,8 @@ end
 # The request as written, so that the one acted on can be told from a later one.
 pub def storage_request_text(dir : String) : String?
   path = request_path(dir)
-  return nil unless File.exists?(path)
-  raw = File.read?(path)
+  return nil unless path_exists?(path)
+  raw = read_regular?(path)
   return nil unless raw.is_a?(String) && parse_storage_request(raw)
   raw
 end
@@ -486,9 +487,9 @@ pub def clear_storage_request(dir : String, sent : String) : Nil
   path = request_path(dir)
   taken = "#{path}.sent.#{Process.pid}"
   return nil unless guarded { File.rename(path, taken) }
-  current = File.read?(taken)
+  current = read_regular?(taken)
   unless current.is_a?(String) && current == sent
-    unless File.exists?(path)
+    unless path_exists?(path)
       _ = guarded { File.rename(taken, path) }
       return nil
     end
@@ -810,7 +811,7 @@ pub def erase_storage(dir : String, os : String) : Array(String) | String
   wrote = write_storage_config(dir, StorageConfig.new)
   return "cannot forget the folder: #{wrote.message}" if wrote.is_a?(IOError)
   request = request_path(dir)
-  File.delete(request) if File.exists?(request)
+  File.delete(request) if path_exists?(request)
   lines
 end
 
@@ -900,7 +901,7 @@ end
 private def inside?(path : String, within : String) : Bool
   current = path
   loop do
-    return true if current == within || (File.exists?(current) && File.exists?(within) && File.same?(current, within))
+    return true if current == within || (path_exists?(current) && path_exists?(within) && File.same?(current, within))
     parent = Path[current].parent.to_s
     return false if parent == current || parent.empty?
     current = parent
@@ -1304,7 +1305,7 @@ pub class Storage
       if link = linked_path(marker_path(target))
         return refuse(sent, folder, "“#{link}” is a link.")
       end
-      wrote = File.write?(marker_path(target), marker)
+      wrote = write_regular?(marker_path(target), marker)
       return refuse(sent, folder, "cannot write to the folder: #{wrote.message}") if wrote.is_a?(IOError)
       ["vz", "hyperv", "host"].each do |name|
         if failed = make_storage_dir("#{target}/#{name}")
@@ -1397,7 +1398,7 @@ pub class Storage
     end
     remove_entry(incoming) if real_directory?("#{new_root}/vz")
     return false unless real_directory?(bases)
-    names = Dir.children(bases).select { |name| real_directory?("#{bases}/#{name}") && File.exists?("#{bases}/#{name}/base.json") }
+    names = Dir.children(bases).select { |name| real_directory?("#{bases}/#{name}") && path_exists?("#{bases}/#{name}/base.json") }
     return false if names.empty?
     ["#{new_root}/vz", "#{new_root}/vz/base", incoming].each do |path|
       if failed = make_storage_dir(path)

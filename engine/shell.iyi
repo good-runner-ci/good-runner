@@ -8,6 +8,7 @@ import std/env::{ENV}
 import std/process::{Process, ProcessError, ProcessStatus, Redirect}
 import std/text
 import engine/commands::{CommandProcessor}
+import wire/regular::{path_exists?, write_regular?}
 
 pub struct ShellError
   getter message : String
@@ -59,7 +60,7 @@ pub def run_script(
   elsif kind == "cmd"
     normalized = "@echo off\r\n#{normalized}\r\n"
   end
-  File.write?(script_path, normalized)!
+  write_regular?(script_path, normalized)!
 
   argv = resolved_args.map { |arg| arg.gsub("{0}", script_path) }
 
@@ -160,11 +161,11 @@ pub def run_script(
              status.exit_code
            end
 
-    File.delete(script_path) if File.exists?(script_path)
+    File.delete(script_path) if path_exists?(script_path)
     return ShellResult.new(code, timed_out, was_cancelled, lines)
   end
 
-  File.delete(script_path) if File.exists?(script_path)
+  File.delete(script_path) if path_exists?(script_path)
   ShellResult.new(1, timed_out, was_cancelled, lines)
 end
 
@@ -268,12 +269,12 @@ private def find_on_path(bin : String, search_path : String) : String?
   {% if flag?(:win32) %}
     bin = "#{bin}.exe" unless bin.downcase.ends_with?(".exe")
   {% end %}
-  return File.exists?(bin) ? bin : nil if Path[bin].absolute?
+  return path_exists?(bin) ? bin : nil if Path[bin].absolute?
   separator = {% if flag?(:win32) %} ';' {% else %} ':' {% end %}
   search_path.split(separator).each do |dir|
     next if dir.empty?
     cand = Path[dir, bin].to_s
-    return cand if File.exists?(cand)
+    return cand if path_exists?(cand)
   end
   nil
 end

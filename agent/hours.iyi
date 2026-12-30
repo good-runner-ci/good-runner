@@ -9,6 +9,7 @@ import std/path::{Path}
 import std/process::{Process}
 import agent/update::{guarded}
 import wire/sync::{ZoneHours}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 pub ALL_DAY_MASK = 16777215
 # 19:00 to 07:00, the website's preset.
@@ -26,7 +27,7 @@ end
 # own temporary file, and a refusal is answered rather than ending the program.
 pub def write_private(path : String, text : String) : Nil | IOError
   tmp = "#{path}.tmp.#{Process.pid}"
-  wrote = File.write?(tmp, text)
+  wrote = write_regular?(tmp, text)
   return wrote if wrote.is_a?(IOError)
   moved = guarded do
     File.chmod(tmp, 0o600)
@@ -39,8 +40,8 @@ end
 
 # The parsed file, or nil when it is missing or is not JSON.
 pub def read_json_file(path : String) : Any?
-  return nil unless File.exists?(path)
-  raw = File.read?(path)
+  return nil unless path_exists?(path)
+  raw = read_regular?(path)
   return nil unless raw.is_a?(String)
   JSON.parse?(raw)
 end
@@ -82,8 +83,8 @@ end
 # later one; nil when there is none or it cannot be understood.
 pub def hours_request_text(dir : String) : String?
   path = request_path(dir)
-  return nil unless File.exists?(path)
-  raw = File.read?(path)
+  return nil unless path_exists?(path)
+  raw = read_regular?(path)
   return nil unless raw.is_a?(String)
   value = JSON.parse?(raw)
   return nil if value.nil? || parse_zone_hours(value).nil?
@@ -98,10 +99,10 @@ pub def clear_hours_request(dir : String, sent : String) : Nil
   taken = "#{path}.sent.#{Process.pid}"
   # Gone already: there is nothing left to clear.
   return nil unless guarded { File.rename(path, taken) }
-  current = File.read?(taken)
+  current = read_regular?(taken)
   unless current.is_a?(String) && current == sent
     # Put it back, unless a newer one has arrived already.
-    unless File.exists?(path)
+    unless path_exists?(path)
       _ = guarded { File.rename(taken, path) }
       return nil
     end

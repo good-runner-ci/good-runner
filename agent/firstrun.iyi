@@ -13,6 +13,7 @@ import std/text
 import agent/appdir::{version_newer}
 import agent/bounded::{run_bounded}
 import agent/update::{guarded}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 private NAME = "Good Runner.app"
 # The app is opened from Finder with a bare PATH, and install.sh records the one
@@ -53,7 +54,7 @@ pub def seed_of(executable : String) : String
   bundle = bundle_of(executable)
   return "" if bundle.empty?
   seed = under(bundle, ["Contents", "Resources", "agent"])
-  File.exists?(under(seed, ["good-runner"])) && File.exists?(under(seed, ["install.sh"])) ? seed : ""
+  path_exists?(under(seed, ["good-runner"])) && path_exists?(under(seed, ["install.sh"])) ? seed : ""
 end
 
 pub def resources : String
@@ -94,7 +95,7 @@ end
 
 # The version a good-runner program prints, "" when it prints none.
 private def version_of(program : String) : String
-  return "" unless File.exists?(program)
+  return "" unless path_exists?(program)
   ran = run_bounded(program, ["version"], 30)
   return "" if ran.nil? || !ran.success?
   words = ran.stdout.split('\n')[0].split(' ')
@@ -106,7 +107,7 @@ pub def needs_install?(seed : String, home : String) : Bool
   return false if seed.empty? || home.empty?
   carried = version_of(under(seed, ["good-runner"]))
   return false if carried.empty?
-  return true unless File.exists?(under(home, ["Library", "LaunchAgents", "dev.goodrunner.agent.plist"]))
+  return true unless path_exists?(under(home, ["Library", "LaunchAgents", "dev.goodrunner.agent.plist"]))
   installed = version_of(donor_agent(home))
   installed.empty? || version_newer(carried, installed)
 end
@@ -118,7 +119,7 @@ end
 # The recorded choice about macOS jobs, or, for a Mac set up before there was
 # one, the VM it already built.
 pub def macos_chosen?(home : String) : Bool
-  recorded = File.read?(state_file(home, "macos-jobs"))
+  recorded = read_regular?(state_file(home, "macos-jobs"))
   return recorded.strip == "on" if recorded.is_a?(String)
   Dir.exists?(under(home, [".local", "state", "good-runner", "vz", "base"]))
 end
@@ -129,7 +130,7 @@ end
 
 # The download started by an earlier choice, while it still runs.
 private def download_group(home : String) : String
-  recorded = File.read?(state_file(home, "macos-setup.pid"))
+  recorded = read_regular?(state_file(home, "macos-setup.pid"))
   return "" unless recorded.is_a?(String)
   pid = recorded.strip
   return "" if pid.to_i?.nil?
@@ -148,7 +149,7 @@ private def start_download(home : String) : Bool
 end
 
 private def record_macos_jobs(home : String, wanted : Bool) : Bool
-  recorded = File.write?(state_file(home, "macos-jobs"), wanted ? "on\n" : "off\n")
+  recorded = write_regular?(state_file(home, "macos-jobs"), wanted ? "on\n" : "off\n")
   return false if recorded.is_a?(IOError)
   running = download_group(home)
   unless wanted
@@ -163,13 +164,13 @@ end
 pub def pause_macos_download : Nil
   running = download_group(home)
   return if running.empty?
-  _ = File.write?(state_file(home, "macos-setup.paused"), "")
+  _ = write_regular?(state_file(home, "macos-setup.paused"), "")
   stop_download(running)
 end
 
 pub def resume_macos_download : Nil
   paused = state_file(home, "macos-setup.paused")
-  return unless File.exists?(paused)
+  return unless path_exists?(paused)
   _ = guarded { File.delete(paused) }
   _ = start_download(home) if macos_jobs? && download_group(home).empty?
 end
@@ -185,7 +186,7 @@ pub def install_from(seed : String, home : String, bare_metal : Bool, macos_jobs
   env = {"HOME" => home, "PATH" => PATHS, "GOOD_RUNNER_PACKAGE" => "1", "GOOD_RUNNER_BARE_METAL" => bare_metal ? "1" : "0"}
   ran = run_bounded("/bin/sh", [under(seed, ["install.sh"])], INSTALL_SECONDS, env)
   said = ran.nil? ? "install.sh did not finish\n" : "#{ran.stdout}#{ran.stderr}"
-  _ = File.write?(log, said)
+  _ = write_regular?(log, said)
   failed = "Good Runner could not finish setting up. Details are in ~/.local/state/good-runner/install.log."
   return failed if ran.nil? || !ran.success?
   unless bare_metal
@@ -212,7 +213,7 @@ private def copy_app(bundle : String, folder : String) : String
     _ = run_bounded("/bin/rm", ["-rf", stage], 120)
     return "Good Runner could not be copied to Applications."
   end
-  if File.exists?(target)
+  if path_exists?(target)
     removed = run_bounded("/bin/rm", ["-rf", target], 120)
     if removed.nil? || !removed.success?
       _ = run_bounded("/bin/rm", ["-rf", stage], 120)

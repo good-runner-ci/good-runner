@@ -30,6 +30,7 @@ import agent/storage::{Storage}
 import agent/status::{STALE_AFTER_SECONDS, StorageStatus, SyncStatus, read_sync_status, write_sync_status}
 import agent/system_update::{SystemUpdate}
 import agent/sysinfo::{AGENT_VERSION}
+import wire/regular::{path_exists?, read_regular?}
 
 pub enum AgentErrorKind
   NotEnrolled
@@ -861,7 +862,7 @@ pub class RunnerAgent
   # asked to stop first.
   private def wait_for_link(stop_ch : Channel(Bool)) : Bool
     loop do
-      if File.exists?(@store.path)
+      if path_exists?(@store.path)
         fresh = StateStore.load(@store.path)
         if fresh.is_a?(StateStore) && fresh.enrolled?
           link(fresh)
@@ -950,8 +951,8 @@ pub class RunnerAgent
       executable = Process.executable
       return nil if executable.nil?
       directory = Path[executable].parent
-      manifest = File.read?(Path[directory, "images.manifest"].to_s)
-      signature = File.read?(Path[directory, "images.manifest.sig"].to_s)
+      manifest = read_regular?(Path[directory, "images.manifest"].to_s)
+      signature = read_regular?(Path[directory, "images.manifest.sig"].to_s)
       key = release_public_key
       return nil unless manifest.is_a?(String) && signature.is_a?(String) && key.is_a?(String)
     end
@@ -977,8 +978,8 @@ pub class RunnerAgent
     executable = Process.executable
     return "the agent's own path is unknown" if executable.nil?
     directory = Path[executable].parent
-    manifest = File.read?(Path[directory, "images.manifest"].to_s)
-    signature = File.read?(Path[directory, "images.manifest.sig"].to_s)
+    manifest = read_regular?(Path[directory, "images.manifest"].to_s)
+    signature = read_regular?(Path[directory, "images.manifest.sig"].to_s)
     unless manifest.is_a?(String) && signature.is_a?(String)
       return "images.manifest or images.manifest.sig is missing beside the agent"
     end

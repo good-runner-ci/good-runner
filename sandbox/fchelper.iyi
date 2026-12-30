@@ -24,6 +24,7 @@ import sandbox/firecracker::{FirecrackerDriver, FirecrackerSandbox}
 import sandbox/splice::{splice_sockets}
 import wire/lease::{Limits}
 import wire/sync::{UpdateInfo}
+import wire/regular::{read_regular?, write_regular?}
 
 pub FC_HELPER_SOCKET = "/run/good-runner/firecracker.sock"
 pub FC_GUEST_DIR     = "/var/lib/good-runner/guest"
@@ -97,8 +98,8 @@ end
 # Copies the guest files from *source* into *dir* once the manifest there is
 # release-signed and each root-owned copy has the digest the manifest names.
 pub def install_guest(source : String, dir : String, public_key : String) : Nil | SandboxError
-  manifest = File.read?("#{source}/images.manifest")
-  signature = File.read?("#{source}/images.manifest.sig")
+  manifest = read_regular?("#{source}/images.manifest")
+  signature = read_regular?("#{source}/images.manifest.sig")
   unless manifest.is_a?(String) && signature.is_a?(String)
     return SandboxError.new("no signed manifest in the source directory")
   end
@@ -113,7 +114,10 @@ pub def install_guest(source : String, dir : String, public_key : String) : Nil 
     staged = "#{dir}/#{name}.new"
     File.delete(staged) if File.exists?(staged)
     # --no-dereference: a symlink planted in the source must not be followed,
-    # and the copy must itself be a plain file, not a copied link.
+    # and the copy must itself be a plain file, not a copied link. A FIFO
+    # would hold `cp` open for good.
+    found = File.info?("#{source}/#{name}", follow_symlinks: false)
+    return SandboxError.new("cannot copy #{name}") if found && !found.file? && !found.symlink?
     copied = Process.run("cp", ["--no-dereference", "--sparse=always", "--", "#{source}/#{name}", staged])
     return SandboxError.new("cannot copy #{name}") unless copied.is_a?(ProcessResult) && copied.success?
     plain = Process.run("test", ["!", "-L", staged])
@@ -518,8 +522,8 @@ end
 # Downloads the guest this release names into *staging* and has the helper
 # verify and install it. Does nothing when it is already installed.
 pub def pull_linux_guest(socket_path : String, manifest_dir : String, version : String, staging : String) : Nil | SandboxError
-  manifest = File.read?("#{manifest_dir}/images.manifest")
-  signature = File.read?("#{manifest_dir}/images.manifest.sig")
+  manifest = read_regular?("#{manifest_dir}/images.manifest")
+  signature = read_regular?("#{manifest_dir}/images.manifest.sig")
   unless manifest.is_a?(String) && signature.is_a?(String)
     return SandboxError.new("no signed image manifest beside the agent")
   end
@@ -546,8 +550,8 @@ pub def pull_linux_guest(socket_path : String, manifest_dir : String, version : 
   failed = run_step("bash", ["-c", unpack, "bash", packed, "#{staging}/rootfs.ext4"], "unpack the root filesystem")
   return failed if failed
   File.delete(packed)
-  return SandboxError.new("cannot stage the manifest") if File.write?("#{staging}/images.manifest", manifest).is_a?(Error)
-  return SandboxError.new("cannot stage the signature") if File.write?("#{staging}/images.manifest.sig", signature).is_a?(Error)
+  return SandboxError.new("cannot stage the manifest") if write_regular?("#{staging}/images.manifest", manifest).is_a?(Error)
+  return SandboxError.new("cannot stage the signature") if write_regular?("#{staging}/images.manifest.sig", signature).is_a?(Error)
   result = helper_install(socket_path, staging)
   ["vmlinux", "rootfs.ext4", "images.manifest", "images.manifest.sig"].each do |name|
     File.delete("#{staging}/#{name}") if File.exists?("#{staging}/#{name}")

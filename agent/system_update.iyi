@@ -15,6 +15,7 @@ import agent/bounded::{run_bounded}
 import agent/updater::{UpdaterStatus, answer_updater, read_updater_status, updater_layout}
 import sandbox/applecontainer::{AppleContainerDriver, LEASE_LABEL}
 import sandbox/wincontainer::{WIN_LEASE_LABEL}
+import wire/regular::{path_exists?}
 
 # How long jobs are held back for an update that has not begun.
 pub SYSTEM_WAIT_SECONDS = 2700_i64
@@ -325,7 +326,7 @@ pub def container_software(run : CommandRunner, managed : String, others : Array
   SystemSoftware.new(
     -> : Bool { start_any(run, starter, others, managed) },
     -> : Bool { stop_managed(run, starter, managed) },
-    -> : Bool { File.exists?(managed) && starter.start(managed) && !output_of(run, managed, ["ls", "--all", "--format", "json"]).nil? },
+    -> : Bool { path_exists?(managed) && starter.start(managed) && !output_of(run, managed, ["ls", "--all", "--format", "json"]).nil? },
     -> : Bool { managed_busy(run, managed) }
   )
 end
@@ -333,7 +334,7 @@ end
 # The first installed 1.x CLI, looked for where the job driver looks.
 private def start_any(run : CommandRunner, starter : ContainerStart, others : Array(String), managed : String) : Bool
   (others + [managed]).each do |path|
-    next unless File.exists?(path)
+    next unless path_exists?(path)
     version = output_of(run, path, ["--version"])
     return starter.start(path) if version && AppleContainerDriver.supported_version?(version)
   end
@@ -342,7 +343,7 @@ end
 
 private def stop_managed(run : CommandRunner, starter : ContainerStart, managed : String) : Bool
   starter.cancel
-  return true unless File.exists?(managed)
+  return true unless path_exists?(managed)
   return true if container_service(run, managed) == ServiceState::Stopped
   result = run.call(managed, ["system", "stop"], STOP_SECONDS)
   !result.nil? && result.success
@@ -350,7 +351,7 @@ end
 
 # What cannot be told is taken as busy.
 private def managed_busy(run : CommandRunner, managed : String) : Bool
-  return false unless File.exists?(managed)
+  return false unless path_exists?(managed)
   case container_service(run, managed)
   in ServiceState::Stopped then false
   in ServiceState::Unknown then true

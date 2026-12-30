@@ -18,6 +18,7 @@ import wire/guest::{GuestEvent, GuestEventKind, GuestRequest, HelloReply, MAX_LI
 import wire/lease::{Lease, LeaseState}
 import wire/sign::{SignError, SignFailureKind, decode_public_key, parse_header, verify_request}
 import wire/sync::{JobInfo, LeaseReport, MachineInfo, Offer, SyncRequest, SyncResponse, UpdateInfo}
+import wire/regular::{path_exists?, write_regular?}
 
 pub def make_temp_dir(label : String) : String
   base = {% if flag?(:win32) %} (ENV["TEMP"]? || ".") {% else %} "/tmp" {% end %}
@@ -203,7 +204,7 @@ impl Sandbox for FakeSandbox
     @accepted.each do |s|
       s.close unless s.closed?
     end
-    if File.exists?(@marker_path)
+    if path_exists?(@marker_path)
       File.delete(@marker_path)
     end
     @destroy_in_progress = false
@@ -243,7 +244,7 @@ pub class FakeDriver
   end
 
   def marker_exists?(lease_id : String) : Bool
-    File.exists?(Path[@state_dir, "#{lease_id}.sandbox"].to_s)
+    path_exists?(Path[@state_dir, "#{lease_id}.sandbox"].to_s)
   end
 end
 
@@ -265,7 +266,7 @@ impl Driver for FakeDriver
     end
     Dir.mkdir_p(@state_dir)
     marker = Path[@state_dir, "#{spec.lease_id}.sandbox"].to_s
-    wrote = File.write?(marker, "#{@driver_name}:#{spec.lease_id}\n")
+    wrote = write_regular?(marker, "#{@driver_name}:#{spec.lease_id}\n")
     if wrote.is_a?(IOError)
       return SandboxError.new("failed to write fake sandbox marker: #{wrote.message}")
     end
@@ -287,7 +288,7 @@ impl Driver for FakeDriver
       lid = entry[0, entry.bytesize - 8]
       next if live_set.has_key?(lid)
       p = Path[@state_dir, entry].to_s
-      if File.exists?(p)
+      if path_exists?(p)
         File.delete(p)
         @reaped_ids << lid
         reaped = reaped + 1

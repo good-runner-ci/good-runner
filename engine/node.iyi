@@ -6,6 +6,7 @@ import std/path::{Path}
 import std/env::{ENV}
 import std/process::{Process, ProcessError, ProcessStatus, Redirect}
 import engine/commands::{CommandProcessor}
+import wire/regular::{path_exists?}
 
 pub struct NodeError
   getter message : String
@@ -58,7 +59,7 @@ pub def run_node_script(
 ) : NodeResult | NodeError | ProcessError
   node_bin = find_node_binary!
   target = Path[action_dir, entry_rel].to_s
-  unless File.exists?(target)
+  unless path_exists?(target)
     return NodeError.new("action entrypoint not found: #{target}")
   end
 
@@ -167,20 +168,20 @@ end
 
 private def find_node_binary : String | NodeError
   if explicit = ENV["GOOD_RUNNER_NODE"]?
-    return explicit if !explicit.empty? && File.exists?(explicit)
+    return explicit if !explicit.empty? && path_exists?(explicit)
   end
   node_name = {% if flag?(:win32) %} "node.exe" {% else %} "node" {% end %}
   # Installers put a copy of Node beside the engine, so a donor needs none.
   if executable = Process.executable
     bundled = Path[Path[executable].parent, "node", node_name].to_s
-    return bundled if File.exists?(bundled)
+    return bundled if path_exists?(bundled)
   end
   path_env = ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   separator = {% if flag?(:win32) %} ';' {% else %} ':' {% end %}
   path_env.split(separator).each do |dir|
     next if dir.empty?
     cand = Path[dir, node_name].to_s
-    return cand if File.exists?(cand)
+    return cand if path_exists?(cand)
   end
   NodeError.new("node binary not found on PATH (set GOOD_RUNNER_NODE or install node 24)")
 end

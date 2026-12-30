@@ -10,6 +10,7 @@ import agent/day::{clock, offset_minutes, opens_at}
 import agent/hours::{hours_allow, parse_zone_hours, read_json_file, write_private}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE}
 import wire/sync::{Offer, ZoneHours}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 # The agent retries at least every 30 s, so five quiet minutes means stopped.
 pub STALE_AFTER_SECONDS = 300_i64
@@ -284,7 +285,7 @@ end
 
 pub def remove_connect_info(dir : String) : Nil
   path = connect_path(dir)
-  File.delete(path) if File.exists?(path)
+  File.delete(path) if path_exists?(path)
 end
 
 pub def read_connect_info(dir : String) : ConnectInfo?
@@ -301,8 +302,8 @@ pub def read_connect_info(dir : String) : ConnectInfo?
 end
 
 private def policy_text(path : String) : String
-  return "" unless File.exists?(path)
-  raw = File.read?(path)
+  return "" unless path_exists?(path)
+  raw = read_regular?(path)
   raw.is_a?(String) ? raw.strip : ""
 end
 
@@ -319,9 +320,9 @@ pub def set_paused(dir : String, paused : Bool) : Nil | IOError
   if paused
     current = policy_text(policy)
     if current.starts_with?("run ")
-      wrote = File.write?(remembered, "#{current}\n")
+      wrote = write_regular?(remembered, "#{current}\n")
       return wrote if wrote.is_a?(IOError)
-    elsif current != "pause" && current != "drain" && File.exists?(remembered)
+    elsif current != "pause" && current != "drain" && path_exists?(remembered)
       File.delete(remembered)
     end
     next_policy = "pause"

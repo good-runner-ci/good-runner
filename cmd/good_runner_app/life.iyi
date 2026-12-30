@@ -13,6 +13,7 @@ import agent/components::{reload_launch_agent}
 import agent/lock::{acquire_agent_lock}
 import agent/quit::{OPEN_PATH_UNIT, QUIT_UNITS, Quit, ask_open, read_quit, write_quit}
 import agent/state::{StateStore}
+import wire/regular::{path_exists?}
 
 AGENT_JOB = "dev.goodrunner.agent"
 ICON_JOB  = "dev.goodrunner.app"
@@ -59,7 +60,7 @@ end
 # Whether launchd keeps the icon here, as it does once Good Runner is installed.
 pub def icon_installed? : Bool
   {% if flag?(:darwin) %}
-    File.exists?(plist(ICON_JOB))
+    path_exists?(plist(ICON_JOB))
   {% else %}
     true
   {% end %}

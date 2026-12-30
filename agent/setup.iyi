@@ -8,6 +8,7 @@ import std/path::{Path}
 import std/process::{ChildProcess, Process, ProcessStatus, Redirect}
 # String#gsub lives here; importing the module alone doesn't bring it.
 import std/text
+import wire/regular::{read_regular?, write_regular?}
 
 # Every installer ends on the connect page, so it says how jobs are isolated here.
 pub def isolation_summary : String
@@ -83,12 +84,12 @@ private def consent_path(state_path : String) : String
 end
 
 pub def bare_metal_allowed?(state_path : String) : Bool
-  text = File.read?(consent_path(state_path))
+  text = read_regular?(consent_path(state_path))
   text.is_a?(String) && text.strip == "on"
 end
 
 pub def write_bare_metal(state_path : String, allowed : Bool) : Nil | IOError
   Dir.mkdir_p(Path[state_path].parent.to_s)
-  result = File.write?(consent_path(state_path), allowed ? "on\n" : "off\n")
+  result = write_regular?(consent_path(state_path), allowed ? "on\n" : "off\n")
   result.is_a?(IOError) ? result : nil
 end

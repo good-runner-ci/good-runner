@@ -1,0 +1,85 @@
+# A job without a sandbox can put a FIFO wherever the donor can write. Nothing
+# here may wait on one: before the fix, each of these tests hangs.
+module agent/fifo_test
+
+import std/dir::{Dir}
+import std/file::{File, IOError}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{Process}
+import std/random::{Random}
+import agent/appdir::{current_app}
+import agent/firstrun::{macos_chosen?}
+import agent/hours::{hours_request_text, read_json_file, write_private}
+import agent/policy::{policy_allows_jobs}
+import agent/quit::{Quit, read_quit}
+import agent/setup::{bare_metal_allowed?, write_bare_metal}
+import agent/state::{StateError, StateStore}
+import agent/status::{paused?}
+import agent/storage::{read_storage_config, storage_request_text}
+import agent/update::{ReleaseError, note_agent_start, release_file_sha256}
+
+{% unless flag?(:win32) %}
+  private def scratch : String
+    path = "/tmp/gr-fifo-agent-#{Random::Secure.hex(8)}"
+    Dir.mkdir_p(path)
+    path
+  end
+
+  private def plant(dir : String, name : String) : String
+    path = Path[dir, name].to_s
+    Dir.mkdir_p(Path[path].parent.to_s)
+    Process.run("mkfifo", [path]).or_panic
+    path
+  end
+
+  test "a FIFO in place of a state file stops no read" do
+    dir = scratch
+    assert read_json_file(plant(dir, "any.json")).nil?
+
+    plant(dir, "hours.request.json")
+    assert hours_request_text(dir).nil?
+
+    plant(dir, "storage.request.json")
+    assert storage_request_text(dir).nil?
+
+    plant(dir, "storage.json")
+    assert read_storage_config(dir).is_a?(String)
+
+    plant(dir, "quit")
+    assert read_quit(dir) == Quit::No
+
+    assert !policy_allows_jobs(plant(dir, "policy"), 0_i64)
+    assert !paused?(dir)
+
+    plant(dir, "bare-metal")
+    assert !bare_metal_allowed?(Path[dir, "state.json"].to_s)
+
+    plant(dir, "current")
+    assert current_app(dir).nil?
+
+    plant(dir, ".local/state/good-runner/macos-jobs")
+    assert !macos_chosen?(dir)
+
+    plant(dir, "update.pending")
+    assert note_agent_start(dir, "1.0.0").nil?
+
+    assert release_file_sha256(plant(dir, "artifact")).is_a?(ReleaseError)
+
+    state = plant(dir, "state.json")
+    assert StateStore.load(state).is_a?(StateError)
+    assert StateStore.load_or_init(state).is_a?(StateError)
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a FIFO where a file is about to be written stops no write" do
+    dir = scratch
+    path = Path[dir, "policy"].to_s
+    plant(dir, "policy.tmp.#{Process.pid}")
+    assert write_private(path, "run\n").is_a?(IOError)
+
+    plant(dir, "bare-metal")
+    assert write_bare_metal(Path[dir, "state.json"].to_s, true).is_a?(IOError)
+    FileUtils.rm_rf(dir)
+  end
+{% end %}
