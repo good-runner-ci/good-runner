@@ -137,18 +137,41 @@ private def download_group(home : String) : String
   ran && ran.stdout.includes?("good-runner macos setup") ? pid : ""
 end
 
+private def stop_download(group : String) : Nil
+  _ = run_bounded("/bin/kill", ["-TERM", "--", "-#{group}"], 30)
+end
+
 # Downloading macOS takes hours, so it is started and left to run.
+private def start_download(home : String) : Bool
+  started = run_bounded("/bin/sh", ["-c", DOWNLOAD, "sh", donor_agent(home), state_file(home, "macos-setup.log"), state_file(home, "macos-setup.pid")], 30)
+  !started.nil? && started.success?
+end
+
 private def record_macos_jobs(home : String, wanted : Bool) : Bool
   recorded = File.write?(state_file(home, "macos-jobs"), wanted ? "on\n" : "off\n")
   return false if recorded.is_a?(IOError)
   running = download_group(home)
   unless wanted
-    _ = run_bounded("/bin/kill", ["-TERM", "--", "-#{running}"], 30) unless running.empty?
+    stop_download(running) unless running.empty?
     return true
   end
-  return true unless running.empty?
-  started = run_bounded("/bin/sh", ["-c", DOWNLOAD, "sh", donor_agent(home), state_file(home, "macos-setup.log"), state_file(home, "macos-setup.pid")], 30)
-  !started.nil? && started.success?
+  running.empty? ? start_download(home) : true
+end
+
+# The download is a program of its own, so quitting Good Runner ends it too, and
+# the next start takes it up again.
+pub def pause_macos_download : Nil
+  running = download_group(home)
+  return if running.empty?
+  _ = File.write?(state_file(home, "macos-setup.paused"), "")
+  stop_download(running)
+end
+
+pub def resume_macos_download : Nil
+  paused = state_file(home, "macos-setup.paused")
+  return unless File.exists?(paused)
+  _ = guarded { File.delete(paused) }
+  _ = start_download(home) if macos_jobs? && download_group(home).empty?
 end
 
 # Runs *seed*'s install.sh for the donor under *home*, then records the two

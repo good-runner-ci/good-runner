@@ -112,6 +112,8 @@ pub enum Standing
   Running
   OutsideHours
   Ready
+  # The donor is quitting Good Runner.
+  Quitting
 end
 
 pub struct Summary
@@ -328,6 +330,16 @@ pub def set_paused(dir : String, paused : Bool) : Nil | IOError
     next_policy = saved unless saved.empty?
   end
   write_private(policy, "#{next_policy}\n")
+end
+
+# Whether Good Runner shows in the menu bar or the taskbar. It does until the
+# donor turns that off.
+pub def icon_shown?(dir : String) : Bool
+  policy_text(Path[dir, "icon"].to_s) != "off"
+end
+
+pub def show_icon(dir : String, on : Bool) : Nil | IOError
+  write_private(Path[dir, "icon"].to_s, on ? "on\n" : "off\n")
 end
 
 private def held_detail(hold : String) : String

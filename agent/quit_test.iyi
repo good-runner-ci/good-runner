@@ -1,0 +1,71 @@
+module agent/quit_test
+
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import agent/quit::{QUIT_EXIT, QUIT_UNITS, Quit, QuitStep, answer_quit, ask_open, read_quit, take_start, write_quit}
+import agent/status::{icon_shown?, show_icon}
+import agent/stub::{make_temp_dir}
+
+test "a request to quit is answered once, and can be taken back or hurried" do
+  dir = make_temp_dir("quit")
+  defer FileUtils.rm_rf(dir)
+  assert answer_quit(dir, QuitStep::Nothing).nothing?
+  _ = write_quit(dir, Quit::AfterJobs)
+  assert answer_quit(dir, QuitStep::Nothing).finish?
+  assert read_quit(dir).finishing?
+  assert answer_quit(dir, QuitStep::Finish).nothing?, "the same request was answered twice"
+  _ = write_quit(dir, Quit::No)
+  assert answer_quit(dir, QuitStep::Finish).stay?
+  _ = write_quit(dir, Quit::AfterJobs)
+  assert answer_quit(dir, QuitStep::Nothing).finish?
+  _ = write_quit(dir, Quit::Now)
+  assert answer_quit(dir, QuitStep::Finish).stop?
+  assert read_quit(dir).stopping?
+end
+
+test "a quit that ended is over at the next start, and one nobody saw is not" do
+  dir = make_temp_dir("quit_start")
+  defer FileUtils.rm_rf(dir)
+  assert take_start(dir)
+  [Quit::Done, Quit::Finishing, Quit::Stopping].each do |over|
+    _ = write_quit(dir, over)
+    assert take_start(dir), "#{over} kept Good Runner from starting"
+    assert read_quit(dir).no?
+  end
+  [Quit::AfterJobs, Quit::Now].each do |unseen|
+    _ = write_quit(dir, unseen)
+    assert !take_start(dir), "#{unseen} was lost between two versions"
+    assert read_quit(dir) == unseen
+  end
+end
+
+test "the file that asks systemd for the agent never outlives a start or a quit" do
+  dir = make_temp_dir("quit_open")
+  defer FileUtils.rm_rf(dir)
+  path = Path[dir, "open"].to_s
+  _ = ask_open(dir)
+  assert File.exists?(path)
+  assert take_start(dir)
+  assert !File.exists?(path)
+  _ = ask_open(dir)
+  _ = write_quit(dir, Quit::Now)
+  assert answer_quit(dir, QuitStep::Nothing).stop?
+  assert !File.exists?(path), "systemd would start the agent again after it quit"
+end
+
+test "systemd is told of the exit code the agent quits with" do
+  assert QUIT_UNITS.includes?("RestartPreventExitStatus=#{QUIT_EXIT}\n")
+  assert QUIT_UNITS.includes?("SuccessExitStatus=#{QUIT_EXIT}\n")
+  assert QUIT_UNITS.includes?("/.local/state/good-runner/open\n")
+end
+
+test "the icon shows until the donor turns it off, and the choice is kept" do
+  dir = make_temp_dir("icon")
+  defer FileUtils.rm_rf(dir)
+  assert icon_shown?(dir)
+  assert show_icon(dir, false).nil?
+  assert !icon_shown?(dir)
+  assert show_icon(dir, true).nil?
+  assert icon_shown?(dir)
+end

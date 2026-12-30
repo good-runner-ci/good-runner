@@ -11,10 +11,12 @@ import agent/guest::{GuestEgress, GuestSessionOutcomeKind, run_guest_session}
 import sandbox/driver::{Spec}
 import std/time::{Time}
 import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease, LeaseState, Limits}
+import wire/sync::{SyncRequest}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolResult, enrol}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, ipv4_hosts}
 import agent/lock::{AgentLockError, acquire_agent_lock}
+import agent/quit::{QuitStep}
 import agent/state::{StateStore}
 import agent/stub::{CoordinatorStub, FakeDriver, FakeGuestBehavior, FakeSandbox, make_temp_dir}
 
@@ -237,6 +239,106 @@ test "enrol, run lease end to end with gr-guest/1, and stop a lease on coordinat
   end
 
   FileUtils.rm_rf(tmp)
+end
+
+private def wait_for(&ok : -> Bool) : Bool
+  250.times do
+    return true if ok.call
+    _ = sleep(20)
+  end
+  false
+end
+
+private def quit_lease(id : String) : Lease
+  Lease.new(id, "o/r", "linux", "arm64", ISOLATION_VM, "img@sha256:x", "jit", "2.339.0", Time.utc.to_unix + 60_i64, Limits.new(2, 2048, 8192, 60))
+end
+
+test "quitting an idle agent does not wait for the coordinator to hand out a job" do
+  tmp = make_temp_dir("loop_quit_idle")
+  defer FileUtils.rm_rf(tmp)
+  stub = CoordinatorStub.new(auto_approve: true)
+  # As the coordinator does while it has no job to give.
+  stub.on_sync = ->(req : SyncRequest) { _ = sleep(20_000) unless req.draining; nil }
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "quit-idle").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "quit-idle", poll_interval_ms: 10))
+    agent = RunnerAgent.new(store, DriverRegistry.new, signed_test_config)
+    asked = 0_i64
+    g.spawn(unit: :same) do
+      assert wait_for { stub.syncs.size == 1 }
+      asked = Time.utc.to_unix
+      agent.quit(QuitStep::Finish)
+      0
+    end
+    ended = agent.run(Channel(Bool).new(1))
+    assert ended.is_a?(AgentError) && ended.kind == AgentErrorKind::Quit
+    assert Time.utc.to_unix - asked < 5_i64, "quitting waited for the check-in"
+    assert stub.syncs[stub.syncs.size - 1].req.draining, "the coordinator was not told"
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "quitting after the job lets it finish, starts no other and then ends" do
+  tmp = make_temp_dir("loop_quit_after")
+  defer FileUtils.rm_rf(tmp)
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 20)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "quit-after").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "quit-after", poll_interval_ms: 10))
+    drv = FakeDriver.new(Path[tmp, "sandboxes"].to_s, "fake", ["linux-arm64"], behavior: FakeGuestBehavior::TcpProbeThenComplete, job_delay_ms: 400, group: g)
+    reg = DriverRegistry.new
+    reg.register(drv)
+    agent = RunnerAgent.new(store, reg, signed_test_config(default_retry_ms: 15, dial_retry_ms: 5))
+    stub.queue_start(quit_lease("last_job"))
+    g.spawn(unit: :same) do
+      assert wait_for { agent.active_lease_ids.includes?("last_job") }
+      agent.quit(QuitStep::Finish)
+      assert agent.slots_free == 0
+      stub.queue_start(quit_lease("one_too_many"))
+      0
+    end
+    ended = agent.run(Channel(Bool).new(1))
+    assert ended.is_a?(AgentError) && ended.kind == AgentErrorKind::Quit
+    assert stub.has_report?("last_job", LeaseState::Ended, "completed"), "the job did not finish, or nobody heard"
+    assert drv.sandboxes.size == 1, "another job started"
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "quitting now ends the running job, and staying takes a quit back" do
+  tmp = make_temp_dir("loop_quit_now")
+  defer FileUtils.rm_rf(tmp)
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 20)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[tmp, "state.json"].to_s, stub.base_url, "quit-now").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "quit-now", poll_interval_ms: 10))
+    drv = FakeDriver.new(Path[tmp, "sandboxes"].to_s, "fake", ["linux-arm64"], behavior: FakeGuestBehavior::StayRunningUntilStopped, group: g)
+    reg = DriverRegistry.new
+    reg.register(drv)
+    agent = RunnerAgent.new(store, reg, signed_test_config(max_slots: 2, default_retry_ms: 15, dial_retry_ms: 5))
+    stub.queue_start(quit_lease("cut_short"))
+    g.spawn(unit: :same) do
+      assert wait_for { drv.marker_exists?("cut_short") }
+      agent.quit(QuitStep::Finish)
+      assert agent.slots_free == 0
+      agent.quit(QuitStep::Stay)
+      assert agent.slots_free == 1
+      agent.quit(QuitStep::Stop)
+      0
+    end
+    ended = agent.run(Channel(Bool).new(1))
+    assert ended.is_a?(AgentError) && ended.kind == AgentErrorKind::Quit
+    assert stub.has_report?("cut_short", LeaseState::Ended, "stopped"), "the coordinator was not told that the job ended"
+    assert drv.sandboxes[0].destroyed
+    assert !drv.marker_exists?("cut_short")
+    stub.close
+    g.cancel_children
+  end
 end
 
 test "macOS VM hello gets the started lease window while Linux keeps the offer deadline" do

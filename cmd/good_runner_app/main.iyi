@@ -1,6 +1,6 @@
 # The menu bar app (notification area on Windows): what this computer is doing,
-# Pause and Resume, and a small status window. It only reads and writes the files
-# the agent keeps; closing it leaves the agent running. On a Mac it is also the
+# Pause and Resume, Quit, and a small status window. It only reads and writes the
+# files the agent keeps; the agent runs without it. On a Mac it is also the
 # installer: the disk image's copy carries the agent (agent/firstrun), and
 # without the updater it offers "Finish setup", the one step that asks for a
 # password.
@@ -8,17 +8,22 @@
 # The agent keeps newer copies of this app (agent/appdir). Every command hands
 # over to a newer one first, and the icon moves to it when one is published.
 #
-#   good-runner-app          the icon and its menu, restarted on a new version
+#   good-runner-app          the icon and its menu, restarted on a new version;
+#                            it stays without an icon where the donor hides it
 #   good-runner-app tray     the icon alone, run by the command above
 #   good-runner-app window   the status window; "window connect" also starts the
-#                            sign-in, "window disconnect" asks to disconnect
+#                            sign-in, "window disconnect" asks to disconnect and
+#                            "window quit" asks about the jobs that run
+#   good-runner-app quit [--now]   ends Good Runner, after the jobs that run or
+#                            at once
+#   good-runner-app start    starts the agent again after that
 #   good-runner-app status   the same words, printed
 #   good-runner-app finish-setup   the password prompt, run by the menu
 #   good-runner-app snapshot FILE.bmp [first-run]   drawn off screen, for CI
 #
 # On a Mac, from the dragged-in copy:
 #   good-runner-app            the first-run window while there is something to
-#                              set up; the status window if the icon is already up
+#                              set up, then the status window
 #   good-runner-app window first-run   that screen
 #   good-runner-app install [--bare-metal] [--macos-jobs] [--no-admin]
 #                              the same without a window
@@ -36,8 +41,10 @@ import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import kilim
 import kilim/kilim/tray::{TrayItem, serve_tray}
 import agent/appdir::{CurrentApp, current_app, version_newer}
-import agent/bounded::{run_bounded}
 import agent/firstrun::{install, move, needed?, place, resources}
+import agent/quit::{Quit, read_quit, write_quit}
+import agent/status::{icon_shown?}
+import cmd/good_runner_app/life::{hold_icon, icon_installed?, launch, opened, quit, quit_needs_password?, start_again, state_dir}
 import cmd/good_runner_app/look::{LICENCES}
 import cmd/good_runner_app/window::{StatusScreen, open_website, read_view, toggle_pause}
 import agent/sysinfo::{AGENT_VERSION}
@@ -51,19 +58,23 @@ QUIT         = 5
 DISCONNECT   = 6
 FINISH_SETUP = 7
 REMOVE       = 8
+STAY         = 9
 # The version already handed to, so a copy that says it is older cannot loop.
 HANDOVER      = "GOOD_RUNNER_APP_HANDOVER"
 CHECK_SECONDS = 5
 
+# Its own process, as every step the menu starts: the menu must not wait.
 private def open_window(then_do : String = "") : Nil
-  program = Process.executable || return
-  _ = Process.spawn(program, args: then_do.empty? ? ["window"] : ["window", then_do], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+  _ = launch(then_do.empty? ? ["window"] : ["window", then_do])
 end
 
-# Its own process: the menu must not wait while the donor is asked.
-private def start_step(step : String) : Nil
-  program = Process.executable || return
-  _ = Process.spawn(program, args: [step], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+# A running job is asked about first, and so is what only an administrator allows.
+private def quit_from_menu : Nil
+  if read_view.jobs > 0 || quit_needs_password?
+    open_window("quit")
+  else
+    _ = launch(["quit"])
+  end
 end
 
 private def finish_setup : Int32
@@ -127,15 +138,11 @@ private def first_launch? : Bool
   !resources.empty? && (place != "installed" || needed?)
 end
 
-# Whether a person opened the app (not launchd) while the icon is already up, so
-# starting another icon would show two.
-private def opened_again? : Bool
+# Whether a person opened the app, and not launchd, which keeps the icon: they
+# get the window.
+private def opened_by_hand? : Bool
   {% if flag?(:darwin) %}
-    return false unless (ENV["XPC_SERVICE_NAME"]? || "").starts_with?("application.")
-    id = run_bounded("/usr/bin/id", ["-u"], 30)
-    return false if id.nil?
-    job = run_bounded("/bin/launchctl", ["print", "gui/#{id.stdout.strip}/dev.goodrunner.app"], 30)
-    !job.nil? && job.success? && job.stdout.includes?("state = running")
+    (ENV["XPC_SERVICE_NAME"]? || "").starts_with?("application.") && icon_installed?
   {% else %}
     false
   {% end %}
@@ -161,7 +168,9 @@ private def menu : Array(TrayItem)
   items = [TrayItem.new(view.summary.headline), TrayItem.new(view.summary.detail), TrayItem.separator]
   items << TrayItem.new("Finish setup…", FINISH_SETUP) if admin_step_available
   items << TrayItem.new("Open status window", OPEN_STATUS)
-  if view.connected
+  if view.summary.standing.quitting?
+    items << TrayItem.new("Keep running", STAY) if view.quit.finishing?
+  elsif view.connected
     items << TrayItem.new(view.paused ? "Resume taking jobs" : "Pause new jobs", TOGGLE_PAUSE)
     items << TrayItem.new("Disconnect this computer…", DISCONNECT)
   else
@@ -172,7 +181,7 @@ private def menu : Array(TrayItem)
     items << TrayItem.new("Remove Good Runner…", REMOVE)
   {% end %}
   items << TrayItem.separator
-  items << TrayItem.new("Close this menu (jobs keep running)", QUIT)
+  items << TrayItem.new(view.jobs > 0 ? "Quit Good Runner…" : "Quit Good Runner", QUIT)
   items
 end
 
@@ -182,10 +191,11 @@ private def pick(id : Int32) : Nil
   when TOGGLE_PAUSE then toggle_pause
   when CONNECT      then open_window("connect")
   when DISCONNECT   then open_window("disconnect")
-  when FINISH_SETUP then start_step("finish-setup")
-  when REMOVE       then start_step("uninstall")
+  when FINISH_SETUP then _ = launch(["finish-setup"])
+  when REMOVE       then _ = launch(["uninstall"])
   when OPEN_WEBSITE then open_website
-  when QUIT         then exit 0
+  when QUIT         then quit_from_menu
+  when STAY         then _ = write_quit(state_dir, Quit::No)
   end
 end
 
@@ -239,35 +249,55 @@ private def serve_icon : Nil
   serve_tray(icon_path, "Good Runner", -> { menu }, ->(id : Int32) { pick(id); nil })
 end
 
-# The icon runs as a child so a newly published version can replace it. *seen*
-# is the published version at start. Quit, or the icon ending, ends this too.
+# The icon runs as a child so that the donor can hide it and a newly published
+# version can replace it. *seen* is the published version at start. Quitting Good
+# Runner, or the icon ending by itself, ends this too.
 private def supervise(seen : String?) : Int32
-  program = Process.executable
-  child = program.nil? ? nil : start_tray(program)
-  if program.nil? || child.nil?
-    serve_icon
-    return 0
-  end
+  program = Process.executable || return 1
+  dir = state_dir
+  lock = hold_icon || return 0
+  # Signing in without a restart: on Linux nothing else starts the agent then.
+  over = read_quit(dir).done?
+  _ = launch(["start"]) if over
+  child = nil.as(ChildProcess?)
   seconds = 0
-  until child.ended?
-    _ = sleep(1000)
+  loop do
+    if icon_shown?(dir)
+      child ||= start_tray(program)
+      return 1 if child.nil?
+    elsif icon = child
+      stop_tray(icon)
+      child = nil
+    end
+    break if sleep(1000).is_a?(Cancelled)
+    if (icon = child) && icon.ended?
+      status = icon.status
+      return status.nil? ? 0 : status.exit_code
+    end
+    if read_quit(dir).done?
+      break unless over
+    else
+      over = false
+    end
     seconds += 1
     next unless seconds % CHECK_SECONDS == 0
     app = current_app
     next if app.nil? || app.version == seen
     seen = app.version
     next if app.version == AGENT_VERSION
-    stop_tray(child)
+    if icon = child
+      stop_tray(icon)
+      child = nil
+    end
+    lock.close
     run_instead(app, false)
     # It could not start: keep this icon until another version is published.
-    child = start_tray(program)
-    if child.nil?
-      serve_icon
-      return 0
-    end
+    lock = hold_icon || return 0
   end
-  status = child.status
-  status.nil? ? 0 : status.exit_code
+  if icon = child
+    stop_tray(icon)
+  end
+  0
 end
 
 def main : Int32
@@ -276,13 +306,14 @@ def main : Int32
   command = Program.args.first?
   setup = command.nil? && first_launch?
   # Setting up is about this copy and what it carries, so it never hands over.
-  own = setup || command == "install" || command == "move" || command == "place" ||
+  own = setup || command == "install" || command == "move" || command == "place" || command == "quit" || command == "start" ||
         (command == "window" && Program.args[1]? == "first-run") ||
         (command == "snapshot" && Program.args[2]? == "first-run")
   # The icon child is the version its parent chose.
   published = command == "tray" || own ? nil : current_app
   hand_over(command, published) unless published.nil?
-  if setup || (command.nil? && opened_again?)
+  if setup || (command.nil? && opened_by_hand?)
+    opened unless setup
     screen = StatusScreen.new
     screen.first_run if setup
     screen.run
@@ -290,10 +321,12 @@ def main : Int32
   end
   case command
   when "window"
+    opened unless own
     screen = StatusScreen.new
     screen.first_run if Program.args[1]? == "first-run"
     screen.connect if Program.args[1]? == "connect" && !read_view.connected
     screen.ask_disconnect if Program.args[1]? == "disconnect"
+    screen.ask_quit if Program.args[1]? == "quit"
     screen.run
   when "snapshot"
     path = Program.args[1]? || "good-runner.bmp"
@@ -307,6 +340,10 @@ def main : Int32
     puts "#{view.summary.headline}: #{view.summary.detail}"
   when "licences"
     puts LICENCES
+  when "quit"
+    return quit(Program.args[1]? == "--now")
+  when "start"
+    return start_again
   when "finish-setup"
     return finish_setup
   when "install"

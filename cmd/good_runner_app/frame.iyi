@@ -1,0 +1,421 @@
+# The window without the system's title bar: Good Runner's own header runs to the
+# top, and the system goes on moving, snapping, resizing and shading the window.
+#
+#   macOS    AppKit's title bar stays, see-through and without a title, so the
+#            three lights are the real ones and the bar is still one to drag.
+#   Windows  the window keeps its caption style, for the border, the shadow, the
+#            round corners and snapping; WM_NCCALCSIZE gives its height to us.
+#   Linux    the window manager is asked for no decorations and does the moving
+#            and resizing (_NET_WM_MOVERESIZE). Without one that can, as without
+#            a window manager at all, the window keeps the frame it is given.
+@[Unsafe("asks AppKit, Win32 and Xlib for what kilim's window has no call for")]
+module cmd/good_runner_app/frame
+
+import std/float
+import kilim
+import kilim/kilim/box::{Axis, Box}
+import kilim/kilim/button::{Button}
+import kilim/kilim/canvas::{Canvas, Font}
+import kilim/kilim/event::{Event, MouseDown}
+import kilim/kilim/geom::{Rect, Size}
+import kilim/kilim/widget::{Context, Sizing, Widget}
+import cmd/good_runner_app/look::{NAME, WHITE, filler, padded, text}
+{% if flag?(:win32) %}
+  import kilim/kilim/win32::*
+{% elsif flag?(:darwin) %}
+  import kilim/kilim/cocoa::*
+{% else %}
+  import kilim/kilim/x11::*
+{% end %}
+
+# How far in from an edge the pointer sizes the window, where we have to see to it.
+EDGE   =  5_f32
+CORNER = 16_f32
+# Our own row of buttons, as high as the title bars it stands in for.
+CAPTION_H = 32_f32
+
+{% if flag?(:win32) %}
+  @[Link("user32")]
+  lib ::LibGrFrame
+    fun GetSystemMetricsForDpi(index : Int32, dpi : UInt32) : Int32
+  end
+
+  WM_NCCALCSIZE      = 0x0083_u32
+  WM_NCLBUTTONDOWN   = 0x00A1_u32
+  WM_NCLBUTTONDBLCLK = 0x00A3_u32
+  HTCAPTION          = 2_u64
+  SW_MINIMIZE        = 6
+{% elsif flag?(:linux) %}
+  @[Link("X11")]
+  lib ::LibGrFrame
+    fun XIconifyWindow(dpy : Void*, win : UInt64, screen : Int32) : Int32
+    fun XUngrabPointer(dpy : Void*, time : UInt64) : Int32
+    fun XQueryPointer(dpy : Void*, win : UInt64, root : UInt64*, child : UInt64*, root_x : Int32*, root_y : Int32*, x : Int32*, y : Int32*, mask : UInt32*) : Int32
+  end
+{% end %}
+
+# Where the pointer took hold of the window: 0 to 7 clockwise from the top left
+# corner, as _NET_WM_MOVERESIZE counts them, and 8 for the header.
+pub MOVE = 8
+
+pub class Frame
+  # The top is ours: no system title bar is above it.
+  getter own : Bool = false
+  # How high the row at the top is, and how much of its left the lights take.
+  getter height : Float32 = 0_f32
+  getter lead : Float32 = 24_f32
+
+  # *drawn* is for pictures of a window nobody manages.
+  def initialize(@window : Kilim::Window::Window, drawn : Bool = false)
+    {% if flag?(:darwin) %}
+      # NSWindowStyleMaskFullSizeContentView.
+      mask = send_i64(@window.handle, "styleMask") | (1_i64 << 15)
+      msg(Proc(Void*, Void*, Int64, Nil)).call(@window.handle, sel("setStyleMask:"), mask)
+      send_bool(@window.handle, "setTitlebarAppearsTransparent:", true)
+      # NSWindowTitleHidden.
+      msg(Proc(Void*, Void*, Int64, Nil)).call(@window.handle, sel("setTitleVisibility:"), 1_i64)
+      # An empty toolbar has AppKit set the lights in from the corner, and keep
+      # them there. NSTitlebarSeparatorStyleNone, NSWindowToolbarStyleUnifiedCompact.
+      bar = send(send(cls("NSToolbar"), "alloc"), "initWithIdentifier:", nsstring("header"))
+      send(@window.handle, "setToolbar:", bar)
+      send(bar, "release")
+      msg(Proc(Void*, Void*, Int64, Nil)).call(@window.handle, sel("setTitlebarSeparatorStyle:"), 1_i64)
+      msg(Proc(Void*, Void*, Int64, Nil)).call(@window.handle, sel("setToolbarStyle:"), 4_i64)
+      @height = (get_rect(@window.handle, "frame").size.h - get_rect(@window.handle, "contentLayoutRect").size.h).to_f32
+      # NSWindowZoomButton, the last of the three.
+      last = msg(Proc(Void*, Void*, Int64, Void*)).call(@window.handle, sel("standardWindowButton:"), 2_i64)
+      if last.address != 0
+        at = get_rect(last, "frame")
+        @lead = (at.origin.x + at.size.w).to_f32 + 12
+      end
+      @own = @height > 0
+    {% elsif flag?(:win32) %}
+      @own = true
+      @height = CAPTION_H
+      window = @window
+      window.hook = ->(message : UInt32, wp : UInt64, lp : Int64) { message == WM_NCCALCSIZE && wp != 0 && take_caption(window.handle, wp, lp) }
+      LibWin.SetWindowPos(window.handle, null, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    {% else %}
+      return unless drawn || moved_by_manager?
+      @own = true
+      @height = CAPTION_H
+      # MWM_HINTS_DECORATIONS, and none of them.
+      hints = StaticArray(Int64, 5).new(0_i64)
+      hints[0] = 2_i64
+      name = LibX11.XInternAtom(@window.handle, "_MOTIF_WM_HINTS", 0)
+      LibX11.XChangeProperty(@window.handle, @window.window, name, name, 32, 0, pointerof(hints).as(UInt8*), 5)
+    {% end %}
+  end
+
+  # The size of what is inside, whatever the frame around it is now.
+  def resize(width : Int32, height : Int32) : Nil
+    {% if flag?(:win32) %}
+      d = LibWin.GetDpiForWindow(@window.handle)
+      r = LibWin::RectI.new
+      r.right = (width * d / 96_f32).round.to_i
+      r.bottom = (height * d / 96_f32).round.to_i
+      style = LibWin.GetWindowLongPtrW(@window.handle, GWL_STYLE).unsafe_to_u32
+      LibWin.AdjustWindowRectExForDpi(pointerof(r), style, 0, 0_u32, d)
+      # What it adds at the top is the caption, which is ours.
+      LibWin.SetWindowPos(@window.handle, null, 0, 0, r.right - r.left, r.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+    {% else %}
+      @window.resize(width, height)
+    {% end %}
+  end
+
+  # The system moves (`MOVE`) or sizes the window with the pointer from here on.
+  def take(part : Int32) : Nil
+    {% if flag?(:darwin) %}
+      return unless part == MOVE
+      app = send(cls("NSApplication"), "sharedApplication")
+      pressed = send(app, "currentEvent")
+      send(@window.handle, "performWindowDragWithEvent:", pressed) if pressed.address != 0
+    {% elsif flag?(:win32) %}
+      # HTTOPLEFT 13, HTTOP 12, HTTOPRIGHT 14: Windows itself sees to the others.
+      post(WM_NCLBUTTONDOWN, part == 0 ? 13_u64 : part == 1 ? 12_u64 : part == 2 ? 14_u64 : HTCAPTION)
+    {% else %}
+      x, y = pointer
+      LibGrFrame.XUngrabPointer(@window.handle, 0_u64)
+      ask_manager("_NET_WM_MOVERESIZE", [x.to_i64, y.to_i64, part.to_i64, 1_i64, 1_i64])
+    {% end %}
+  end
+
+  # A double click on the header, as on the system's own title bar.
+  def double_click : Nil
+    {% if flag?(:darwin) %}
+      defaults = send(cls("NSUserDefaults"), "standardUserDefaults")
+      wanted = from_nsstring(send(defaults, "stringForKey:", nsstring("AppleActionOnDoubleClick")))
+      return if wanted == "None"
+      send(@window.handle, wanted == "Minimize" ? "performMiniaturize:" : "performZoom:", null)
+    {% elsif flag?(:win32) %}
+      post(WM_NCLBUTTONDBLCLK, HTCAPTION)
+    {% else %}
+      atoms = ["_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"].map { |name| LibX11.XInternAtom(@window.handle, name, 0).to_i64 }
+      ask_manager("_NET_WM_STATE", [@window.maximized? ? 0_i64 : 1_i64, atoms[0], atoms[1], 1_i64, 0_i64])
+    {% end %}
+  end
+
+  def minimise : Nil
+    {% if flag?(:win32) %}
+      LibWin.ShowWindow(@window.handle, SW_MINIMIZE)
+    {% elsif flag?(:linux) %}
+      LibGrFrame.XIconifyWindow(@window.handle, @window.window, LibX11.XDefaultScreen(@window.handle))
+      LibX11.XFlush(@window.handle)
+    {% end %}
+  end
+
+  def close : Nil
+    @window.close
+  end
+
+  # Whether the buttons in the corner are ours to draw.
+  def buttons? : Bool
+    @own && {{ !flag?(:darwin) }}
+  end
+
+  # What the window is made of, around *parts*: with a frame of ours on Linux, the
+  # edges that size it.
+  def around(root : Box, parts : Array(Widget)) : Nil
+    {% if flag?(:linux) %}
+      if @own
+        inner = Kilim.column(parts, spacing: 0_f32, sizing: Sizing.fill)
+        root.add(Edge.new(self, 1))
+        root.add(Kilim.row([Edge.new(self, 7), inner, Edge.new(self, 3)] of Widget, spacing: 0_f32, sizing: Sizing.fill))
+        root.add(Edge.new(self, 5))
+        return
+      end
+    {% end %}
+    parts.each { |part| root.add(part) }
+  end
+
+  # The question *dialog* over the whole window, with the row at the top on it:
+  # the window can still be moved, put away and closed.
+  def over(dialog : Widget) : Widget
+    buttons? ? Cover.new(self, dialog) : dialog
+  end
+
+  {% if flag?(:win32) %}
+    # The caption belongs to the client area; the other three borders stay.
+    private def take_caption(hwnd : Void*, wp : UInt64, lp : Int64) : Bool
+      r = Pointer(LibWin::RectI).new(lp.unsafe_to_u64)
+      top = r.value.top
+      LibWin.DefWindowProcW(hwnd, WM_NCCALCSIZE, wp, lp)
+      if LibWin.IsZoomed(hwnd) != 0
+        # A maximized window hangs over the screen by its border.
+        dpi = LibWin.GetDpiForWindow(hwnd)
+        top += LibGrFrame.GetSystemMetricsForDpi(33, dpi) + LibGrFrame.GetSystemMetricsForDpi(92, dpi)
+      end
+      rect = r.value
+      rect.top = top
+      r.value = rect
+      true
+    end
+
+    # Posted, so that kilim is done with the press before Windows runs its loop.
+    private def post(message : UInt32, part : UInt64) : Nil
+      LibWin.ReleaseCapture
+      LibWin.PostMessageW(@window.handle, message, part, 0_i64)
+    end
+  {% elsif flag?(:linux) %}
+    private def root : UInt64
+      LibX11.XRootWindow(@window.handle, LibX11.XDefaultScreen(@window.handle))
+    end
+
+    private def moved_by_manager? : Bool
+      type = 0_u64
+      format = 0
+      count = 0_u64
+      left = 0_u64
+      data = Pointer(UInt8).new(0_u64)
+      supported = LibX11.XInternAtom(@window.handle, "_NET_SUPPORTED", 0)
+      LibX11.XGetWindowProperty(@window.handle, root, supported, 0_i64, 1024_i64, 0, 0_u64, pointerof(type), pointerof(format), pointerof(count), pointerof(left), pointerof(data))
+      return false if data.address == 0
+      wanted = LibX11.XInternAtom(@window.handle, "_NET_WM_MOVERESIZE", 0)
+      found = false
+      count.to_i.times { |i| found ||= data.as(UInt64*)[i] == wanted } if format == 32
+      LibX11.XFree(data.as(Void*))
+      found
+    end
+
+    private def pointer : Tuple(Int32, Int32)
+      other = 0_u64
+      x = 0
+      y = 0
+      within = 0
+      mask = 0_u32
+      LibGrFrame.XQueryPointer(@window.handle, @window.window, pointerof(other), pointerof(other), pointerof(x), pointerof(y), pointerof(within), pointerof(within), pointerof(mask))
+      {x, y}
+    end
+
+    # A client message about this window to the root, where the manager listens.
+    private def ask_manager(name : String, values : Array(Int64)) : Nil
+      ev = uninitialized LibX11::XEvent
+      words = pointerof(ev).as(Int64*)
+      24.times { |i| words[i] = 0_i64 }
+      # ClientMessage: type, then window, message type, format and five longs.
+      words[0] = 33_i64
+      words[4] = @window.window.unsafe_to_i64
+      words[5] = LibX11.XInternAtom(@window.handle, name, 0).unsafe_to_i64
+      words[6] = 32_i64
+      values.each_with_index { |value, i| words[7 + i] = value }
+      # SubstructureNotifyMask | SubstructureRedirectMask.
+      LibX11.XSendEvent(@window.handle, root, 0, 0x180000_i64, pointerof(ev))
+      LibX11.XFlush(@window.handle)
+    end
+  {% end %}
+end
+
+# A part of the window that moves it, wherever nothing in it wants the press.
+pub class Grip < Box
+  def initialize(@frame : Frame, axis : Axis, children : Array(Widget), spacing : Float32? = nil)
+    super(axis, children, spacing: spacing)
+  end
+
+  # Not kept: the system has the pointer now, and the release never comes here.
+  pub def handle(e : Event, ui : Context) : Bool
+    if e.is_a?(MouseDown) && e.button.left? && @frame.own
+      e.clicks == 2 ? @frame.double_click : @frame.take(MOVE)
+    end
+    false
+  end
+
+  @frame : Frame
+end
+
+# A thin strip along one side that sizes the window. *side* counts as `take` does.
+class Edge < Widget
+  def initialize(@frame : Frame, @side : Int32)
+    self.style = @side == 1 || @side == 5 ? "cursor ns-resize" : "cursor ew-resize"
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(EDGE, EDGE)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    @frame.take(part(e.x, e.y)) if e.is_a?(MouseDown) && e.button.left?
+    false
+  end
+
+  # Near its ends the corner is meant.
+  private def part(x : Float32, y : Float32) : Int32
+    b = bounds
+    # Its right end is beside the buttons on Windows, not at the corner.
+    far = {{ flag?(:win32) }} ? b.x + b.w : b.x + b.w - CORNER
+    case @side
+    when 1 then x < b.x + CORNER ? 0 : x > far ? 2 : 1
+    when 5 then x < b.x + CORNER ? 6 : x > b.x + b.w - CORNER ? 4 : 5
+    when 3 then y < b.y + CORNER ? 2 : y > b.y + b.h - CORNER ? 4 : 3
+    else        y < b.y + CORNER ? 0 : y > b.y + b.h - CORNER ? 6 : 7
+    end
+  end
+
+  # A line of our own around the window on Linux: nothing says that the manager
+  # draws one.
+  pub def draw(c : Canvas) : Nil
+    return if {{ flag?(:win32) }}
+    b = bounds
+    line = c.palette.border
+    case @side
+    when 1
+      c.fill_rect(Rect.new(b.x, b.y, b.w, 1_f32), line)
+      ends(c, b)
+    when 5
+      c.fill_rect(Rect.new(b.x, b.y + b.h - 1, b.w, 1_f32), line)
+      ends(c, b)
+    when 3 then c.fill_rect(Rect.new(b.x + b.w - 1, b.y, 1_f32, b.h), line)
+    else        c.fill_rect(Rect.new(b.x, b.y, 1_f32, b.h), line)
+    end
+  end
+
+  private def ends(c : Canvas, b : Rect) : Nil
+    c.fill_rect(Rect.new(b.x, b.y, 1_f32, b.h), c.palette.border)
+    c.fill_rect(Rect.new(b.x + b.w - 1, b.y, 1_f32, b.h), c.palette.border)
+  end
+
+  @frame : Frame
+  @side : Int32
+end
+
+# Minimise or close, drawn as thin as the systems draw theirs. The keyboard has
+# its own ways to both, so Tab passes them by, as in any title bar.
+pub class CaptionButton < Button
+  def initialize(name : String, @closes : Bool, on_click : -> Nil)
+    super(name, on_click)
+  end
+
+  pub def focusable? : Bool
+    false
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(46_f32, CAPTION_H)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    ink = c.palette.fg
+    if hovered
+      c.fill_rect(b, @closes ? Kilim.hex("#c42b1c") : c.palette.border)
+      ink = WHITE if @closes
+    end
+    x = (b.x + b.w / 2).round
+    y = (b.y + b.h / 2).round
+    if @closes
+      c.line(x - 5, y - 5, x + 5, y + 5, ink)
+      c.line(x - 5, y + 5, x + 5, y - 5, ink)
+    else
+      c.fill_rect(Rect.new(x - 5, y, 10_f32, 1_f32), ink)
+    end
+  end
+
+  @closes : Bool
+end
+
+# The row at the top: the window's name, and our buttons where the system has none.
+pub def caption(frame : Frame, named : Bool = true) : Widget
+  above = (frame.height - NAME.leading) / 2
+  name = text(named ? "Good Runner" : "", NAME, muted: true)
+  parts = [] of Widget
+  {% if flag?(:win32) %}
+    # The top border is under our header, so it is sized from here.
+    parts << Kilim.column([Edge.new(frame, 1), padded(name, "#{above - EDGE} 0 0 #{frame.lead}"), filler] of Widget, spacing: 0_f32, sizing: Sizing.fill)
+  {% else %}
+    parts << padded(name, "#{above} 0 0 #{frame.lead}")
+    parts << filler
+  {% end %}
+  if frame.buttons?
+    parts << CaptionButton.new("Minimise", false, -> { frame.minimise; nil })
+    parts << CaptionButton.new("Close", true, -> { frame.close; nil })
+  end
+  row = Grip.new(frame, Axis::Row, parts, spacing: 0_f32)
+  row.sizing = Sizing.fixed(frame.height)
+  row
+end
+
+# See Frame#over.
+class Cover < Box
+  def initialize(frame : Frame, @dialog : Widget)
+    super(Axis::Column, [caption(frame, named: false), @dialog] of Widget)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(100_000_f32, 100_000_f32)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @bounds = r
+    @kids[0].place(Rect.new(r.x, r.y, r.w, CAPTION_H), c)
+    s = @dialog.cached_preferred(c)
+    w = s.w < r.w ? s.w : r.w
+    h = s.h < r.h ? s.h : r.h
+    @dialog.place(Rect.new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h), c)
+  end
+
+  # Escape is the question's.
+  pub def handle(e : Event, ui : Context) : Bool
+    @dialog.handle(e, ui)
+  end
+
+  @dialog : Widget
+end

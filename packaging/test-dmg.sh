@@ -72,6 +72,8 @@ same 'consent after choosing it' on "$(cat "$consent")"
 same 'consent after leaving it off' off "$(cat "$consent")"
 await 60 'the agent after installing again' running dev.goodrunner.agent
 
+packaging/test-quit.sh "$program"
+
 # Skipping the password step leaves nothing that belongs to root.
 same 'files of root in the account' '' "$(find "$HOME/.local/share/good-runner" "$HOME/.local/state/good-runner" "$HOME/Library/LaunchAgents/dev.goodrunner.agent.plist" "$HOME/Library/LaunchAgents/dev.goodrunner.app.plist" "$app" -user root)"
 absent /Library/PrivilegedHelperTools/dev.goodrunner.updater

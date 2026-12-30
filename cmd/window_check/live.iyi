@@ -1,0 +1,169 @@
+# The real window on a hosted runner's screen, used with the mouse: dragged by its
+# header, sized by a corner, made large by a double click and closed by its own
+# button. What it looks like there is saved too.
+module cmd/window_check/live
+
+import std/env::{ENV}
+import std/float
+import std/path::{Path}
+import std/process::{Process}
+import cmd/good_runner_app/window::{StatusScreen}
+import cmd/window_check/hand::{Hand}
+
+class Live
+  getter failed : Int32 = 0
+  getter closed : Bool = false
+
+  def initialize(@screen : StatusScreen, @hand : Hand, @out_dir : String)
+    @at = {0, 0}
+    @size = {0, 0}
+  end
+
+  private def that(ok : Bool, what : String) : Nil
+    return if ok
+    @failed += 1
+    STDERR.puts "FAILED: #{what}"
+  end
+
+  # A place in the window, in its own units, as one on the screen.
+  private def on_screen(x : Float32, y : Float32) : Tuple(Int32, Int32)
+    left, top = @screen.window.position
+    d = {% if flag?(:darwin) %} 1_f32 {% else %} @screen.window.density {% end %}
+    # Windows counts the border it does not draw as part of the window.
+    border = {{ flag?(:win32) ? 8 : 0 }}
+    {left + ((x + border) * d).round.to_i, top + (y * d).round.to_i}
+  end
+
+  private def drag(x : Int32, y : Int32, dx : Int32, dy : Int32, start : Int32) : Int32
+    window = @screen.window
+    hand = @hand
+    _ = window.after(start) { hand.move(x, y); nil }
+    _ = window.after(start + 150) { hand.press; nil }
+    10.times do |i|
+      _ = window.after(start + 400 + i * 40) { hand.move(x + dx * (i + 1) // 10, y + dy * (i + 1) // 10); nil }
+    end
+    _ = window.after(start + 1000) { hand.release; nil }
+    1500
+  end
+
+  private def double_click(x : Int32, y : Int32) : Nil
+    window = @screen.window
+    hand = @hand
+    _ = window.after(0) { hand.move(x, y); nil }
+    [1, 2].each do |clicks|
+      _ = window.after(clicks * 100) { hand.press(clicks); nil }
+      _ = window.after(clicks * 100 + 40) { hand.release; nil }
+    end
+  end
+
+  # The bare part of the header, beside the headline.
+  private def header : Tuple(Int32, Int32)
+    on_screen(420_f32, @screen.headline.bounds.y + 10)
+  end
+
+  def go : Nil
+    window = @screen.window
+    hand = @hand
+    _ = window.every(20) { hand.manage; nil }
+    _ = window.after(2000) { move_it; nil }
+    _ = window.after(5000) { size_it; nil }
+    _ = window.after(8000) { enlarge_it; nil }
+    _ = window.after(15_000) { close_it; nil }
+    _ = window.after(20_000) do
+      that(false, "the window is still open after its close button was pressed")
+      window.close
+      nil
+    end
+    @screen.run
+    puts "The window moves, sizes and closes as it should." if @failed == 0
+  end
+
+  private def picture(name : String) : Nil
+    path = Path[@out_dir, name].to_s
+    {% if flag?(:darwin) %}
+      _ = Process.run("/usr/sbin/screencapture", ["-x", "-t", "bmp", path])
+    {% elsif flag?(:win32) %}
+      script = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $s=[Windows.Forms.SystemInformation]::VirtualScreen; $b=New-Object Drawing.Bitmap $s.Width,$s.Height; $g=[Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($s.Location,[Drawing.Point]::Empty,$s.Size); $b.Save('#{path}',[Drawing.Imaging.ImageFormat]::Bmp)"
+      _ = Process.run("powershell.exe", ["-NoProfile", "-Command", script])
+    {% else %}
+      _ = @screen.window.screenshot(path)
+    {% end %}
+  end
+
+  private def move_it : Nil
+    picture("live-open.bmp")
+    @at = @screen.window.position
+    @size = @screen.window.size
+    x, y = header
+    done = drag(x, y, 60, 40, 0)
+    _ = @screen.window.after(done) do
+      at = @screen.window.position
+      puts "dragged from #{@at} to #{at}"
+      that((at[0] - @at[0] - 60).abs <= 12 && (at[1] - @at[1] - 40).abs <= 12, "dragging the header by 60, 40 moved the window from #{@at} to #{at}")
+      that(@screen.window.size == @size, "dragging the header changed the size to #{@screen.window.size}")
+      {% if flag?(:linux) %}
+        that(@hand.asked == 8, "the header asked the window manager for #{@hand.asked}")
+        @hand.forget
+      {% end %}
+      nil
+    end
+  end
+
+  private def size_it : Nil
+    @size = @screen.window.size
+    # On the edge itself. Windows has its border outside.
+    out = {{ flag?(:win32) ? 3 : -2 }}
+    x, y = on_screen(@size[0].to_f32 + out, @size[1].to_f32 + out)
+    done = drag(x, y, 50, -60, 0)
+    _ = @screen.window.after(done) do
+      now = @screen.window.size
+      puts "sized from #{@size} to #{now}"
+      that((now[0] - @size[0] - 50).abs <= 14 && (now[1] - @size[1] + 60).abs <= 14, "pulling the corner by 50, -60 changed the size from #{@size} to #{now}")
+      {% if flag?(:linux) %}
+        that(@hand.asked == 4, "the corner asked the window manager for #{@hand.asked}")
+        @hand.forget
+      {% end %}
+      nil
+    end
+  end
+
+  private def enlarge_it : Nil
+    @size = @screen.window.size
+    x, y = header
+    double_click(x, y)
+    _ = @screen.window.after(2500) do
+      now = @screen.window.size
+      puts "a double click changed the size from #{@size} to #{now}"
+      that(now[0] > @size[0] + 20, "a double click on the header left the window at #{now}")
+      picture("live-large.bmp")
+      hx, hy = header
+      double_click(hx, hy)
+      nil
+    end
+    _ = @screen.window.after(6000) do
+      now = @screen.window.size
+      that((now[0] - @size[0]).abs <= 4, "a second double click left the window at #{now}, not #{@size}")
+      nil
+    end
+  end
+
+  private def close_it : Nil
+    x, y = {% if flag?(:darwin) %} on_screen(19_f32, 20_f32) {% else %} on_screen(@screen.window.size[0].to_f32 - 24, 16_f32) {% end %}
+    hand = @hand
+    hand.move(x, y)
+    _ = @screen.window.after(200) { hand.press; nil }
+    _ = @screen.window.after(300) { hand.release; nil }
+  end
+end
+
+# *open* makes the window, once what manages windows here is ready for it.
+pub def check_live(out_dir : String, &open : -> StatusScreen) : Int32
+  unless ENV["GITHUB_ACTIONS"]? == "true"
+    STDERR.puts "This takes the mouse; it runs only on a hosted runner."
+    return 2
+  end
+  hand = Hand.new
+  live = Live.new(open.call, hand, out_dir)
+  live.go
+  live.failed == 0 ? 0 : 1
+end

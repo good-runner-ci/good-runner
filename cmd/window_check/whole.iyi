@@ -1,0 +1,28 @@
+# A picture of the whole window on a Mac, the three lights included, which kilim's
+# own picture of its view does not have. AppKit draws it into memory, so the
+# window stays hidden.
+@[Unsafe("has AppKit draw a hidden window into a bitmap")]
+module cmd/window_check/whole
+
+import kilim
+{% if flag?(:darwin) %}
+  import kilim/kilim/cocoa::*
+{% end %}
+
+pub def shoot_whole(window : Kilim::Window::Window, path : String) : Bool
+  {% if flag?(:darwin) %}
+    frame = send(send(window.handle, "contentView"), "superview")
+    r = get_rect(frame, "bounds")
+    picture = msg(Proc(Void*, Void*, Float64, Float64, Float64, Float64, Void*)).call(frame, sel("bitmapImageRepForCachingDisplayInRect:"), r.origin.x, r.origin.y, r.size.w, r.size.h)
+    return false if picture.address == 0
+    msg(Proc(Void*, Void*, Float64, Float64, Float64, Float64, Void*, Nil)).call(frame, sel("cacheDisplayInRect:toBitmapImageRep:"), r.origin.x, r.origin.y, r.size.w, r.size.h, picture)
+    # NSBitmapImageFileTypeBMP.
+    data = msg(Proc(Void*, Void*, UInt64, Void*, Void*)).call(picture, sel("representationUsingType:properties:"), 1_u64, send(cls("NSDictionary"), "dictionary"))
+    return false if data.address == 0
+    msg(Proc(Void*, Void*, Void*, Bool, Bool)).call(data, sel("writeToFile:atomically:"), nsstring(path), true)
+  {% else %}
+    _ = window
+    _ = path
+    true
+  {% end %}
+end

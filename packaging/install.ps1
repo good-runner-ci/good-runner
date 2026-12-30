@@ -229,6 +229,12 @@ $taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType S4
 # once unplugged.
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
 Register-ScheduledTask -TaskName 'good-runner' -Action $action -Trigger $triggers -Principal $taskPrincipal -Settings $settings -Force | Out-Null
+# The donor may start their own task, so that opening Good Runner after quitting
+# it needs no administrator.
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$task = $scheduler.GetFolder('\').GetTask('good-runner')
+$task.SetSecurityDescriptor("$($task.GetSecurityDescriptor(4))(A;;GRGX;;;$($identity.User.Value))", 0)
 Start-ScheduledTask -TaskName 'good-runner'
 if ($Package) { Stop-Transcript | Out-Null }
 if ($restartNeeded) { exit 3010 }

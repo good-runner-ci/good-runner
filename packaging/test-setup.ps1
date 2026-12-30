@@ -67,6 +67,75 @@ do {
 } while ([DateTime]::UtcNow -lt $deadline)
 if ($task.State -ne 'Running') { Get-Content $log -Tail 60; throw 'The agent is not running.' }
 
+# Quitting as the menu does, then opening the Start menu shortcut. All of it runs
+# in one-off tasks without administrator rights: neither may need any.
+$data = Join-Path $env:LOCALAPPDATA 'good-runner'
+$menuApp = Join-Path $app 'good-runner-app.exe'
+function Get-Ours { @(Get-Process good-runner, good-runner-app, gr-engine -ErrorAction SilentlyContinue) }
+function Show-Ours {
+    Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'good-runner*' -or $_.Name -like 'gr-*' } | Format-Table ProcessId, ParentProcessId, CommandLine -Wrap | Out-String | Write-Host
+    if (Test-Path -LiteralPath "$data\quit") { Write-Host "quit: $(Get-Content -LiteralPath "$data\quit")" }
+}
+function Wait-For([int]$seconds, [string]$what, [scriptblock]$ready) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
+    while (-not (& $ready)) {
+        if ([DateTime]::UtcNow -gt $deadline) { Show-Ours; throw "Timed out: $what" }
+        Start-Sleep -Milliseconds 500
+    }
+}
+function Get-Icon { @(Get-CimInstance Win32_Process -Filter "Name='good-runner-app.exe'" | Where-Object { $_.CommandLine -match '\btray$' }) }
+function Test-Agent { (Get-ScheduledTask -TaskName 'good-runner').State -eq 'Running' }
+function Assert-Down([string]$after) {
+    foreach ($second in 1..20) {
+        if (Get-Ours) { Show-Ours; throw "Good Runner came back by itself after $after." }
+        Start-Sleep -Seconds 1
+    }
+}
+function Set-Icon([string]$to) { [IO.File]::WriteAllText("$data\icon", "$to`n") }
+# The updater runs for a moment as SYSTEM after setup, under the same name.
+Wait-For 300 'the first run of the updater to end' { (Get-ScheduledTask -TaskName 'good-runner-updater').State -ne 'Running' }
+
+$donorRights = (New-Object -ComObject Schedule.Service)
+$donorRights.Connect()
+$sddl = $donorRights.GetFolder('\').GetTask('good-runner').GetSecurityDescriptor(4)
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($sddl -notmatch "\(A;[^;]*;[^;]*;;;$me\)") { throw "The donor may not start their own task: $sddl" }
+
+Wait-For 30 'the icon' { Get-Icon }
+Set-Icon 'off'
+Wait-For 15 'the icon to go' { -not (Get-Icon) }
+if (-not (Test-Agent)) { throw 'Hiding the icon stopped the agent.' }
+Set-Icon 'on'
+Wait-For 15 'the icon to come back' { Get-Icon }
+
+. (Join-Path $PSScriptRoot 'donor.ps1')
+Invoke-Donor ('"{0}" quit' -f $menuApp)
+if ($LASTEXITCODE -ne 0) { Show-Ours; throw "quit exited $LASTEXITCODE." }
+Wait-For 40 'everything of Good Runner to end' { -not (Get-Ours) }
+Assert-Down 'quitting'
+if (Test-Agent) { throw 'The startup task still counts as running.' }
+
+Set-Icon 'off'
+Start-Process -FilePath (Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Good Runner\Good Runner.lnk')
+Wait-For 60 'the agent after opening the shortcut' { (Test-Agent) -and (Get-Process good-runner -ErrorAction SilentlyContinue) }
+Wait-For 30 'the quit to be over' { -not (Test-Path -LiteralPath "$data\quit") }
+Wait-For 20 'the window' { Get-Process good-runner-app -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } }
+Start-Sleep -Seconds 3
+if (Get-Icon) { Show-Ours; throw 'The icon shows although it is turned off.' }
+Set-Icon 'on'
+Wait-For 20 'the icon after turning it on' { Get-Icon }
+
+# With the window open, which goes too, and started again as a donor without
+# administrator rights would have it started.
+Invoke-Donor ('"{0}" quit --now' -f $menuApp)
+if ($LASTEXITCODE -ne 0) { Show-Ours; throw "quit --now exited $LASTEXITCODE." }
+Wait-For 40 'everything to end, the window too' { -not (Get-Ours) }
+Assert-Down 'quitting with the window open'
+Invoke-Donor ('"{0}" start' -f $menuApp)
+if ($LASTEXITCODE -ne 0) { Show-Ours; throw "start exited $LASTEXITCODE." }
+Wait-For 30 'the agent after starting it' { Test-Agent }
+Write-Host 'Good Runner quits, stays down and comes back when it is opened.'
+
 # Job data on another drive (the runner's D:), as the agent leaves it once moved
 # there: the folder is the donor's alone, by its permissions. A second folder, on
 # a drive that is now away, is what a move from it would leave behind.

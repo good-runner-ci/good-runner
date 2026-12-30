@@ -30,6 +30,8 @@ pub BODY      = Font.new(14_f32, leading: 20.3_f32, face: SANS)
 pub BODY_BOLD = Font.new(14_f32, true, leading: 20.3_f32, face: SANS)
 pub DETAIL    = Font.new(15_f32, leading: 21.75_f32, face: SANS)
 pub TITLE     = Font.new(25_f32, spacing: -0.5_f32, leading: 28.75_f32, face: HEADLINE)
+# The window's name in its top row.
+pub NAME = Font.new(13_f32, true, leading: 18_f32, face: SANS)
 pub CODE      = Font.new(27_f32, true, spacing: 1.62_f32, leading: 33.75_f32, face: TYPED)
 pub PRINT     = Font.new(15_f32, leading: 21_f32, face: TYPED)
 # No letter spacing: it is drawn a letter at a time, and Linux rounds each one up.

@@ -68,6 +68,17 @@ if [ -c /dev/kvm ]; then
   sudo touch "$drive/good-runner-vm/leftover"
 fi
 
+# Quitting and opening again, connected and with job data on the drive.
+sudo systemctl start good-runner.service
+xvfb-run -a dbus-run-session -- packaging/test-quit.sh /usr/lib/good-runner/good-runner-app
+# Set up before there was a way to quit: the app has root run this once. The same
+# units come out, and it can be run again.
+units=/etc/systemd/system
+cat "$units/good-runner-open.path" "$units/good-runner.service.d/quit.conf" >"$work/units"
+"$agent" quit-units | sudo sh -s "$HOME"
+cat "$units/good-runner-open.path" "$units/good-runner.service.d/quit.conf" | cmp - "$work/units"
+systemd-analyze verify good-runner.service good-runner-open.path
+
 sudo apt-get purge -y good-runner | tee "$work/purge"
 grep -F "Removed job data from $drive/jobs/good-runner" "$work/purge"
 test ! -e "$drive/jobs/good-runner"
@@ -75,9 +86,11 @@ sudo test ! -e "$drive/good-runner-vm"
 test "$(cat "$drive/jobs/neighbour.txt")" = 'the donor keeps this'
 sudo umount "$drive"
 sudo rmdir "$drive"
-for unit in good-runner.service good-runner-firecracker.service; do
+for unit in good-runner-open.path good-runner.service good-runner-firecracker.service; do
   if systemctl is-active "$unit" >/dev/null 2>&1; then echo "$unit is still running" >&2; exit 1; fi
 done
+test ! -e "$units/good-runner.service.d"
+test ! -e "$units/good-runner-open.path"
 test ! -e "$HOME/.local/share/good-runner"
 test ! -e /usr/lib/good-runner
 

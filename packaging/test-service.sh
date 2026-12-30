@@ -5,7 +5,11 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d)
 cleanup() {
   case "$(uname -s)" in
-    Linux) sudo systemctl disable --now good-runner.service >/dev/null 2>&1 || :; sudo rm -f /etc/systemd/system/good-runner.service; sudo systemctl daemon-reload ;;
+    Linux)
+      sudo systemctl disable --now good-runner-open.path good-runner.service >/dev/null 2>&1 || :
+      sudo rm -rf /etc/systemd/system/good-runner.service /etc/systemd/system/good-runner.service.d /etc/systemd/system/good-runner-open.path
+      sudo systemctl daemon-reload
+      ;;
     Darwin) launchctl bootout "gui/$(id -u)/dev.goodrunner.agent" >/dev/null 2>&1 || : ;;
   esac
   rm -rf "$work"

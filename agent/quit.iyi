@@ -1,0 +1,118 @@
+# Quitting Good Runner: the note the app and the agent pass each other, in the
+# file "quit" beside state.json. The app writes what the donor wants, the agent
+# answers in the same file, and "done" stays there until it starts again.
+#
+#   after-jobs, now      asked for, not yet seen by the agent
+#   finishing, stopping  seen, and under way
+#   done                 no Good Runner is left running
+#
+# The file "open" is how the donor starts it again on Linux, where the agent is a
+# system service: systemd watches for it (packaging/linux/quit-units).
+module agent/quit
+
+import std/file::{File, IOError}
+import std/path::{Path}
+import agent/hours::{write_private}
+import agent/update::{guarded}
+
+# The agent's exit code when the donor quit: systemd does not start it again.
+pub QUIT_EXIT = 86
+# Run by root with the donor's home folder.
+pub QUIT_UNITS     = {{ read_file("#{__DIR__}/../packaging/linux/quit-units") }}
+pub OPEN_PATH_UNIT = "/etc/systemd/system/good-runner-open.path"
+
+pub enum Quit
+  No
+  AfterJobs
+  Now
+  Finishing
+  Stopping
+  Done
+end
+
+# What the agent does about the file, which it looks at every second.
+pub enum QuitStep
+  Nothing
+  # Take no new jobs, and end once none runs.
+  Finish
+  # End now, whatever runs.
+  Stop
+  # The donor changed their mind.
+  Stay
+end
+
+private def quit_path(dir : String) : String
+  Path[dir, "quit"].to_s
+end
+
+private def open_path(dir : String) : String
+  Path[dir, "open"].to_s
+end
+
+private def remove(path : String) : Nil
+  _ = guarded { File.delete(path) } if File.exists?(path)
+end
+
+private def word(quit : Quit) : String
+  case quit
+  in Quit::No        then ""
+  in Quit::AfterJobs then "after-jobs"
+  in Quit::Now       then "now"
+  in Quit::Finishing then "finishing"
+  in Quit::Stopping  then "stopping"
+  in Quit::Done      then "done"
+  end
+end
+
+pub def read_quit(dir : String) : Quit
+  path = quit_path(dir)
+  return Quit::No unless File.exists?(path)
+  text = File.read?(path)
+  return Quit::No unless text.is_a?(String)
+  said = text.strip
+  [Quit::AfterJobs, Quit::Now, Quit::Finishing, Quit::Stopping, Quit::Done].find { |quit| word(quit) == said } || Quit::No
+end
+
+# `Quit::No` takes the request back.
+pub def write_quit(dir : String, quit : Quit) : Nil | IOError
+  return remove(quit_path(dir)) if quit.no?
+  write_private(quit_path(dir), "#{word(quit)}\n")
+end
+
+# Asks systemd for the agent.
+pub def ask_open(dir : String) : Nil | IOError
+  write_private(open_path(dir), "\n")
+end
+
+# The agent is starting; true when it is to run. A request nobody has seen still
+# holds: it was made while the agent was between two versions. Any other is over,
+# because the donor signed in, restarted the computer or opened Good Runner.
+pub def take_start(dir : String) : Bool
+  remove(open_path(dir))
+  asked = read_quit(dir)
+  return false if asked.after_jobs? || asked.now?
+  remove(quit_path(dir))
+  true
+end
+
+# Answers what is in the file and says what it means for an agent that is
+# already doing *under_way*.
+pub def answer_quit(dir : String, under_way : QuitStep) : QuitStep
+  # Made while the agent was up: left there, it would start it again after a quit.
+  remove(open_path(dir))
+  case read_quit(dir)
+  in Quit::AfterJobs
+    _ = write_quit(dir, Quit::Finishing)
+    QuitStep::Finish
+  in Quit::Now
+    _ = write_quit(dir, Quit::Stopping)
+    QuitStep::Stop
+  in Quit::Done
+    # The app stopped waiting for an answer.
+    under_way.stop? ? QuitStep::Nothing : QuitStep::Stop
+  in Quit::No
+    under_way.finish? ? QuitStep::Stay : QuitStep::Nothing
+  in Quit::Finishing, Quit::Stopping
+    QuitStep::Nothing
+  end
+end

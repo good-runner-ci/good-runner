@@ -83,7 +83,7 @@ jobs:
       - name: Fetch dependencies
         run: iyi mod tidy --check
       - name: Install the menu bar app's libraries
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libcairo2-dev libfreetype-dev libharfbuzz-dev libdbus-1-dev dbus
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libcairo2-dev libfreetype-dev libharfbuzz-dev libdbus-1-dev dbus xvfb
       - name: Install, check and remove the package
         # stoop: unwrapped -- installs system services with sudo
         run: packaging/test-deb.sh
