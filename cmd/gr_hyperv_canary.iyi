@@ -141,7 +141,7 @@ def crash_checks(driver : Driver, state : String, data : String) : Int32
   directory = "#{data}/vms/#{id}"
   Dir.mkdir_p(directory)
   return 1 if File.write?("#{directory}/lease", "canary-crash").is_a?(Error)
-  args = ["hyperv-bridge", state, data, id, "canary-crash", "2", "2048", "#{state}/crash.sock"]
+  args = ["hyperv-bridge", state, data, id, "canary-crash", "2", "2048", "#{state}/crash.sock", Path[state].parent.to_s]
   bridge = Process.spawn(Process.executable || "", args: args, input: Redirect::Pipe, output: Redirect::Pipe, error: Redirect::Inherit)
   unless bridge.is_a?(ChildProcess)
     progress("the bridge did not spawn")

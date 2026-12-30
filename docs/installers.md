@@ -62,6 +62,8 @@ A donor picks a folder on another drive, in the status window or with `good-runn
 
 The drive must be APFS on a Mac, NTFS on a drive letter on Windows (not a compressed or encrypted folder), or ext4, xfs or btrfs on Linux, and local. It needs room for the data, 20 GB of growth and a 10 GB reserve. An unencrypted drive, or one that ignores file ownership, is allowed with a notice. While it is away, jobs that need it wait and the window names the drive; jobs of the same kind are not run without a sandbox instead. `good-runner storage builtin` moves the data back, and `good-runner storage abandon --yes` gives up a lost drive.
 
+The folder you choose, and every folder above it, must be a real folder, not a link or a junction. Good Runner takes over an existing `good-runner` folder only if it is empty or this computer made it. On a Mac with job data on a drive, macOS jobs run without a sandbox only while the macOS VM can run them too. If a moved copy does not check out, the old copy is kept and moving back uses it as it is.
+
 On Linux, Firecracker's disks are the root helper's, so only an administrator names the drive, or takes it back:
 
 ```sh
