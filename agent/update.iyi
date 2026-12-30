@@ -417,7 +417,7 @@ private def stage_files(dir : String, files : Array(ReleaseFile)) : Nil | Releas
 end
 
 # A binary that cannot even say its version never replaces one that works.
-pub def check_staged_agent(path : String, version : String) : Nil | ReleaseError
+private def check_staged_agent(path : String, version : String) : Nil | ReleaseError
   result = Process.run(path, ["version"])
   unless result.is_a?(ProcessResult) && result.success? && result.stdout.starts_with?("good-runner #{version} (")
     return ReleaseError.new("the new agent does not run as version #{version}")

@@ -1,0 +1,21 @@
+module agent/bounded_test
+
+import std/file::{File}
+import std/time::{Time}
+import agent/bounded::{run_bounded}
+import agent/stub::{make_temp_dir}
+
+{% unless flag?(:win32) %}
+  test "a child is answered with what it said, and killed at its deadline" do
+    said = run_bounded("/bin/sh", ["-c", "echo hi; exit 3"], 30)
+    assert !said.nil? && said.exit_code == 3 && said.stdout == "hi\n"
+    assert run_bounded("/no/such/program", [] of String, 30).nil?
+    marker = "#{make_temp_dir("bounded")}/late"
+    # The child's own child keeps the pipe open; the caller must not wait for it.
+    started = Time.utc.to_unix
+    assert run_bounded("/bin/sh", ["-c", "sleep 8; touch '#{marker}'"], 1).nil?
+    assert Time.utc.to_unix - started < 6
+    _ = sleep(8000)
+    assert !File.exists?(marker)
+  end
+{% end %}

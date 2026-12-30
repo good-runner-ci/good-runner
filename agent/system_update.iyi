@@ -1,0 +1,398 @@
+# The agent's side of the admin-level updater. While a third-party update is due
+# it takes no new jobs; once they are done it stops what is being replaced,
+# answers `ready`, and afterwards says whether the new version works. It also
+# starts Apple's container, which only the donor's session can do.
+module agent/system_update
+
+import std/env::{ENV}
+import std/file::{File}
+import std/json::{JSON}
+import std/path::{Path}
+import std/process::{ChildProcess, Process, ProcessStatus, Redirect}
+import std/text
+import std/time::{Time}
+import agent/bounded::{run_bounded}
+import agent/updater::{UpdaterStatus, answer_updater, read_updater_status, updater_layout}
+import sandbox/applecontainer::{AppleContainerDriver, LEASE_LABEL}
+import sandbox/wincontainer::{WIN_LEASE_LABEL}
+
+# How long jobs are held back for an update that has not begun.
+pub SYSTEM_WAIT_SECONDS = 2700_i64
+# After this long installing, the agent takes jobs again and says so.
+pub SYSTEM_INSTALL_SECONDS = 7200_i64
+# How long a new version has to answer before it is reported as failed.
+pub SYSTEM_CHECK_SECONDS = 600_i64
+# After taking `ready` back, how long an updater that had already read it has to
+# say it is installing.
+pub SYSTEM_WITHDRAW_SECONDS = 60_i64
+# Deadlines for the commands the agent waits on, and for the one it does not.
+private QUERY_SECONDS          =       15
+private STOP_SECONDS           =       60
+private START_GRACE_MS         =    10000
+private START_DEADLINE_SECONDS = 1800_i64
+private DOCKER_PIPE            = "npipe:////./pipe/docker_engine"
+# The updater runs hourly; this long without a word means it no longer does.
+private STALE_UPDATER_SECONDS = 172800_i64
+private START_RETRY_SECONDS   =    300_i64
+
+# The copy the updater manages; Homebrew's is never touched by it.
+private MANAGED_CONTAINER = "/usr/local/bin/container"
+
+# What the agent does to the software the updater replaces.
+pub struct SystemSoftware
+  # Starts it if it is not running; false to be asked again later.
+  getter start : Proc(Bool)
+  # Stops it before it is replaced.
+  getter stop : Proc(Bool)
+  # Starts the new version and says whether it answers.
+  getter confirm : Proc(Bool)
+  # The donor's own containers are running.
+  getter busy : Proc(Bool)
+
+  def initialize(@start : Proc(Bool), @stop : Proc(Bool), @confirm : Proc(Bool), @busy : Proc(Bool))
+  end
+end
+
+private def title(component : String) : String
+  return "Docker" if component == "docker"
+  return "Apple's container" if component == "container"
+  component
+end
+
+pub class SystemUpdate
+  # No new jobs while true.
+  getter holding : Bool
+  # What the donor should know; empty when there is nothing.
+  getter note : String
+
+  @up : Bool
+  @retry_at : Int64
+  # The update being handled, and what has been done about it.
+  @id : String
+  @since : Int64
+  @answer : String
+  @answered_at : Int64
+  @withdrawn : Bool
+  @checking_since : Int64?
+
+  def initialize(@folder : String, @software : SystemSoftware)
+    @holding = false
+    @note = ""
+    @up = false
+    @retry_at = 0_i64
+    @id = ""
+    @since = 0_i64
+    @answer = ""
+    @answered_at = 0_i64
+    @withdrawn = false
+    @checking_since = nil
+  end
+
+  # Called before each sync with the number of jobs running.
+  def tick(jobs : Int32, now : Int64) : Nil
+    status = read_updater_status(@folder)
+    return idle(now, "") if status.nil?
+    if now - status.at > STALE_UPDATER_SECONDS
+      return idle(now, "Good Runner's updater has not run for two days. Check that it is allowed to run.")
+    end
+    if status.id != @id
+      @id = status.id
+      @since = now
+      # What an earlier run of the agent answered still stands.
+      @answer = answered(status.id)
+      @answered_at = now
+      @withdrawn = false
+      @checking_since = nil
+    end
+    case status.state
+    when "waiting"        then waiting(status, jobs, now)
+    when "installing"     then installing(status, now)
+    when "check"          then checking(status, jobs, now)
+    when "failed", "done" then idle(now, status.error)
+    else                       idle(now, "")
+    end
+  end
+
+  # A withdrawn `ready` counts as no answer: the wait starts over.
+  private def answered(id : String) : String
+    return "" if id.empty?
+    said = File.read?(Path[@folder, "ready"].to_s)
+    return "" unless said.is_a?(String)
+    ["ready", "ok", "failed"].find { |word| said.strip == "#{word} #{id}" } || ""
+  end
+
+  # Nothing to wait for: take jobs, with the software running.
+  private def idle(now : Int64, note : String) : Nil
+    @holding = false
+    @note = note
+    return if @up || now < @retry_at
+    @up = @software.start.call
+    @retry_at = now + START_RETRY_SECONDS unless @up
+  end
+
+  private def stop : Bool
+    @up = false
+    @retry_at = 0_i64
+    @software.stop.call
+  end
+
+  private def waiting(status : UpdaterStatus, jobs : Int32, now : Int64) : Nil
+    name = title(status.component)
+    later = "#{name} will be updated later."
+    return idle(now, later) if @withdrawn
+    if now - @since >= SYSTEM_WAIT_SECONDS
+      return withdraw(status, name, now) if @answer == "ready" || @answer == "withdrawn" && now - @answered_at < SYSTEM_WITHDRAW_SECONDS
+      @withdrawn = true
+      return idle(now, later)
+    end
+    if @answer.empty? && @software.busy.call
+      @since = now
+      return idle(now, "Good Runner is waiting to update #{name}. Stop your own containers if any are running.")
+    end
+    @holding = true
+    @note = jobs > 0 ? "#{name} is updated when the jobs here finish." : "Updating #{name}."
+    return unless @answer.empty? && jobs == 0
+    return unless stop
+    @answer = "ready" if answer_updater(@folder, "ready", status.id).nil?
+  end
+
+  # Takes `ready` back and goes on holding: the updater may have read it just
+  # before, and then says it is installing.
+  private def withdraw(status : UpdaterStatus, name : String, now : Int64) : Nil
+    @holding = true
+    @note = "#{name} will be updated later."
+    return unless @answer == "ready" && answer_updater(@folder, "withdrawn", status.id).nil?
+    @answer = "withdrawn"
+    @answered_at = now
+  end
+
+  private def installing(status : UpdaterStatus, now : Int64) : Nil
+    name = title(status.component)
+    if now - status.at >= SYSTEM_INSTALL_SECONDS
+      return idle(now, "Updating #{name} has not finished. Restart your computer.")
+    end
+    @holding = true
+    @note = "Updating #{name}."
+    # It is being replaced, so it has to be started again.
+    @up = false
+  end
+
+  private def checking(status : UpdaterStatus, jobs : Int32, now : Int64) : Nil
+    name = title(status.component)
+    return idle(now, "") if @answer == "ok"
+    if @answer == "failed"
+      # The updater is putting the previous version back.
+      return idle(now, "Updating #{name} has not finished. Restart your computer.") if now - @answered_at >= SYSTEM_INSTALL_SECONDS
+      @holding = true
+      @note = "#{name} did not work after its update."
+      return
+    end
+    @holding = true
+    @note = "Checking #{name}."
+    return if jobs > 0
+    since = @checking_since || now
+    @checking_since = since
+    if @software.confirm.call
+      @up = true
+      return unless answer_updater(@folder, "ok", status.id).nil?
+      @answer = "ok"
+      @holding = false
+      @note = ""
+    elsif now - since >= SYSTEM_CHECK_SECONDS
+      _ = stop
+      return unless answer_updater(@folder, "failed", status.id).nil?
+      @answer = "failed"
+      @answered_at = now
+    end
+  end
+end
+
+# How a command ended.
+pub struct CommandResult
+  getter success : Bool
+  getter stdout : String
+  getter stderr : String
+
+  def initialize(@success : Bool, @stdout : String, @stderr : String = "")
+  end
+end
+
+# Runs a program with a deadline in seconds; nil when it gave no answer.
+pub alias CommandRunner = Proc(String, Array(String), Int32, CommandResult?)
+
+private def host_run(program : String, args : Array(String), seconds : Int32) : CommandResult?
+  result = run_bounded(program, args, seconds)
+  result.nil? ? nil : CommandResult.new(result.success?, result.stdout, result.stderr)
+end
+
+private def output_of(run : CommandRunner, program : String, args : Array(String)) : String?
+  result = run.call(program, args, QUERY_SECONDS)
+  result && result.success ? result.stdout : nil
+end
+
+private enum ServiceState
+  Running
+  Stopped
+  Unknown
+end
+
+# What `container system status` said. Only its own words count as stopped.
+private def container_service(run : CommandRunner, cli : String) : ServiceState
+  result = run.call(cli, ["system", "status"], QUERY_SECONDS)
+  return ServiceState::Unknown if result.nil?
+  said = "#{result.stdout}\n#{result.stderr}".downcase
+  return ServiceState::Stopped if said.includes?("not running") || said.includes?("not registered") || said.includes?("unregistered") || said.includes?("stopped")
+  result.success && said.includes?("running") ? ServiceState::Running : ServiceState::Unknown
+end
+
+# `container system start` downloads a kernel the first time, so it runs beside
+# the agent instead of holding up its check-ins.
+private class ContainerStart
+  @child : ChildProcess?
+  @since : Int64
+
+  def initialize(@run : CommandRunner, @grace_ms : Int32)
+    @child = nil
+    @since = 0_i64
+  end
+
+  def start(cli : String) : Bool
+    if @child.nil?
+      return true if container_service(@run, cli) == ServiceState::Running
+      started = Process.spawn(cli, args: ["system", "start", "--enable-kernel-install"], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+      return false unless started.is_a?(ChildProcess)
+      @child = started
+      @since = Time.utc.to_unix
+      waited = 0
+      while !started.ended? && waited < @grace_ms
+        _ = sleep(100)
+        waited = waited + 100
+      end
+    end
+    child = @child || return false
+    if child.ended?
+      @child = nil
+      status = child.wait
+      return status.is_a?(ProcessStatus) && status.success?
+    end
+    cancel if Time.utc.to_unix - @since >= START_DEADLINE_SECONDS
+    false
+  end
+
+  # So that a start still under way cannot bring the service back after a stop.
+  def cancel : Nil
+    child = @child || return
+    child.kill
+    _ = child.wait
+    @child = nil
+  end
+end
+
+# A container in `container ls` output that no lease of ours started and that is
+# not known to be stopped. An unreadable listing counts, so nothing is stopped
+# on a guess.
+pub def donor_apple_containers?(ls_json : String) : Bool
+  parsed = JSON.parse?(ls_json)
+  items = parsed ? parsed.as_a? : nil
+  return true if items.nil?
+  items.any? do |item|
+    obj = item.as_h?
+    next true if obj.nil?
+    status_value = obj["status"]?
+    status = status_value ? status_value.as_h? : nil
+    state_value = status ? status["state"]? : nil
+    next false if state_value && state_value.as_s? == "stopped"
+    config_value = obj["configuration"]?
+    config = config_value ? config_value.as_h? : nil
+    labels_value = config ? config["labels"]? : nil
+    labels = labels_value ? labels_value.as_h? : nil
+    labels.nil? || !labels.has_key?(LEASE_LABEL)
+  end
+end
+
+# `docker ps` lines of "id lease"; one with no lease is the donor's.
+pub def donor_docker_containers?(listing : String) : Bool
+  listing.split('\n').any? do |line|
+    text = line.strip
+    !text.empty? && text.index(' ').nil?
+  end
+end
+
+# Stops and lists through the managed copy, the one being replaced. *others* are
+# the CLIs jobs may use, asked first when the service only needs starting.
+pub def container_software(run : CommandRunner, managed : String, others : Array(String), grace_ms : Int32 = START_GRACE_MS) : SystemSoftware
+  starter = ContainerStart.new(run, grace_ms)
+  SystemSoftware.new(
+    -> : Bool { start_any(run, starter, others, managed) },
+    -> : Bool { stop_managed(run, starter, managed) },
+    -> : Bool { File.exists?(managed) && starter.start(managed) && !output_of(run, managed, ["ls", "--all", "--format", "json"]).nil? },
+    -> : Bool { managed_busy(run, managed) }
+  )
+end
+
+# The first installed 1.x CLI, looked for where the job driver looks.
+private def start_any(run : CommandRunner, starter : ContainerStart, others : Array(String), managed : String) : Bool
+  (others + [managed]).each do |path|
+    next unless File.exists?(path)
+    version = output_of(run, path, ["--version"])
+    return starter.start(path) if version && AppleContainerDriver.supported_version?(version)
+  end
+  false
+end
+
+private def stop_managed(run : CommandRunner, starter : ContainerStart, managed : String) : Bool
+  starter.cancel
+  return true unless File.exists?(managed)
+  return true if container_service(run, managed) == ServiceState::Stopped
+  result = run.call(managed, ["system", "stop"], STOP_SECONDS)
+  !result.nil? && result.success
+end
+
+# What cannot be told is taken as busy.
+private def managed_busy(run : CommandRunner, managed : String) : Bool
+  return false unless File.exists?(managed)
+  case container_service(run, managed)
+  in ServiceState::Stopped then false
+  in ServiceState::Unknown then true
+  in ServiceState::Running
+    listing = output_of(run, managed, ["ls", "--all", "--format", "json"])
+    listing.nil? || donor_apple_containers?(listing)
+  end
+end
+
+# The updater, as administrator, stops and starts Docker's service itself. The
+# client always names the local engine, whatever context the donor has chosen.
+pub def docker_software(run : CommandRunner, program_files : String, system_root : String) : SystemSoftware
+  docker = Path[[program_files, "docker", "docker.exe"]].to_s
+  sc = Path[[system_root, "System32", "sc.exe"]].to_s
+  SystemSoftware.new(
+    -> : Bool { true },
+    -> : Bool { true },
+    -> : Bool { !output_of(run, docker, ["-H", DOCKER_PIPE, "version", "--format", "{{.Server.Version}}"]).nil? },
+    -> : Bool { docker_busy(run, docker, sc) }
+  )
+end
+
+private def docker_busy(run : CommandRunner, docker : String, sc : String) : Bool
+  listing = output_of(run, docker, ["-H", DOCKER_PIPE, "ps", "--format", "{{.ID}} {{.Label \"#{WIN_LEASE_LABEL}\"}}"])
+  return donor_docker_containers?(listing) unless listing.nil?
+  # Only a service known to be stopped runs nothing.
+  service = output_of(run, sc, ["query", "docker"])
+  service.nil? || !service.includes?("STOPPED")
+end
+
+private def host_software : SystemSoftware
+  run = ->(program : String, args : Array(String), seconds : Int32) { host_run(program, args, seconds) }
+  {% if flag?(:win32) %}
+    docker_software(run, ENV["ProgramFiles"]? || "C:\\Program Files", ENV["SystemRoot"]? || "C:\\Windows")
+  {% else %}
+    container_software(run, MANAGED_CONTAINER, ["/opt/homebrew/bin/container"])
+  {% end %}
+end
+
+# Nil on Linux, which has no updater.
+pub def host_system_update : SystemUpdate?
+  layout = updater_layout
+  return nil if layout.nil?
+  SystemUpdate.new(layout.folder, host_software)
+end

@@ -1,0 +1,308 @@
+# The Docker Engine Good Runner installed on Windows, kept at the version this
+# release pins. It is ours only while setup's marker is there and the `docker`
+# service still runs our dockerd; any other Docker is left alone.
+#
+# Only the files from the zip are swapped, so the service keeps its registered
+# path and group and anything an administrator added beside them stays. The
+# ones being replaced wait in `docker.previous` until a later release pins
+# another version. Nothing in the Docker folder is run or moved while anyone but
+# an administrator could have changed it.
+module agent/updater_windows
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File, IOError}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{ProcessResult}
+import std/text
+import agent/components::{tar_program}
+import agent/pins::{DOCKER_VERSION}
+import agent/update::{ReleaseError, guarded}
+import agent/bounded::{run_bounded}
+import agent/updater::{Component, UpdaterLayout, docker_pin, windows_untrusted}
+
+# What the pinned zip holds under `docker`. Anything else is not installed.
+private DOCKER_FILES = ["containerd-shim-runhcs-v1.exe", "docker.exe", "dockerd.exe"]
+
+private PIPE = "npipe:////./pipe/docker_engine"
+
+# How long a restarted service may take to answer.
+private ANSWER_TRIES = 24
+private ANSWER_PAUSE =  5
+
+# No command may keep the updater waiting longer than this, in seconds. Stopping
+# the service alone may take a few minutes.
+private QUICK  =  60
+private UNPACK = 600
+private STOP   = 300
+private START  = 180
+
+# Says `desktop` when Docker Desktop is there, then the `docker` service's state
+# and registered command.
+private INSPECT = "$ErrorActionPreference='Stop'; if(Get-Service com.docker.service -ErrorAction SilentlyContinue){'desktop'}; $s=Get-Service docker -ErrorAction SilentlyContinue; if($s){\"$($s.Status)\"; (Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\docker').ImagePath}"
+
+private START_SCRIPT = "$ErrorActionPreference='Stop'; Start-Service docker; (Get-Service docker).WaitForStatus('Running','00:02:00')"
+
+# Everything that touches Windows itself, handed in.
+pub struct DockerHost
+  getter program_files : String
+  # The updater's own folder.
+  getter folder : String
+  # Runs a program for at most the given seconds; its output, nil when it
+  # failed or took longer.
+  getter run : Proc(String, Array(String), Int32, String?)
+  # Runs a PowerShell script the same way.
+  getter shell : Proc(String, Int32, String?)
+  # Sleeps; false ends the wait.
+  getter pause : Proc(Int32, Bool)
+  # Why someone other than an administrator could change what is under these
+  # paths; nil when nobody can.
+  getter untrusted : Proc(Array(String), String?)
+
+  def initialize(@program_files : String, @folder : String, @run : Proc(String, Array(String), Int32, String?), @shell : Proc(String, Int32, String?), @pause : Proc(Int32, Bool), @untrusted : Proc(Array(String), String?))
+  end
+
+  def target : String
+    Path[@program_files, "docker"].to_s
+  end
+
+  def previous : String
+    Path[@folder, "docker.previous"].to_s
+  end
+
+  def staged(name : String) : String
+    Path[@folder, "stage", name].to_s
+  end
+end
+
+# The components this computer has for the updater to keep current.
+pub def windows_components(layout : UpdaterLayout) : Array(Component)
+  {% if flag?(:win32) %}
+    docker_components(DockerHost.new(
+      ENV["ProgramFiles"]? || "C:\\Program Files",
+      layout.folder,
+      ->(program : String, args : Array(String), seconds : Int32) { output_of(program, args, seconds, nil) },
+      ->(script : String, seconds : Int32) { powershell(script, seconds) },
+      ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) },
+      ->(paths : Array(String)) { windows_untrusted(paths, true) }
+    ))
+  {% else %}
+    [] of Component
+  {% end %}
+end
+
+# Docker, when it is the one setup installed.
+pub def docker_components(host : DockerHost) : Array(Component)
+  return [] of Component if our_service(host).nil?
+  [Component.new(
+    "docker",
+    DOCKER_VERSION,
+    docker_pin,
+    nil,
+    false,
+    false,
+    -> : (String | ReleaseError) { installed_docker(host) },
+    ->(zip : String) { install_docker(host, zip) },
+    ->(version : String) { verify_docker(host, version) },
+    ->(_path : String) { restore_docker(host) }
+  )]
+end
+
+private def output_of(program : String, args : Array(String), seconds : Int32, env : Hash(String, String)?) : String?
+  result = run_bounded(program, args, seconds, env)
+  result.is_a?(ProcessResult) && result.success? ? result.stdout : nil
+end
+
+private def powershell(script : String, seconds : Int32) : String?
+  system = "#{ENV["SystemRoot"]? || "C:\\Windows"}\\System32\\WindowsPowerShell\\v1.0"
+  output_of("#{system}\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], seconds, {"PSModulePath" => "#{system}\\Modules"})
+end
+
+private def windows_name(path : String) : String
+  path.gsub("/", "\\").downcase
+end
+
+# The program in a service's registered command: what is in quotes, or all up to
+# the first ".exe" where Windows allows the quotes to be left out.
+private def service_program(command : String) : String
+  text = windows_name(command)
+  if text.starts_with?("\"")
+    closing = text.index('"', 1)
+    return closing ? text[1, closing - 1] : ""
+  end
+  space = text.index(".exe ")
+  space ? text[0, space + 4] : text
+end
+
+# Whether the `docker` service runs, when it is ours; nil when it is not.
+private def our_service(host : DockerHost) : Bool?
+  return nil unless File.exists?(Path[host.program_files, "Good Runner", "docker-installed"].to_s)
+  said = host.shell.call(INSPECT, QUICK)
+  return nil if said.nil?
+  lines = [] of String
+  said.split('\n').each do |line|
+    text = line.strip
+    lines << text unless text.empty?
+  end
+  return nil if lines.size < 2 || lines.includes?("desktop")
+  return nil unless service_program(lines[1]) == windows_name(Path[host.target, "dockerd.exe"].to_s)
+  lines[0] == "Running"
+end
+
+# Before anything there is run or moved by an administrator.
+private def protected?(host : DockerHost) : Nil | ReleaseError
+  problem = host.untrusted.call([host.target, host.previous])
+  problem ? ReleaseError.new("refusing to touch Docker: #{problem}") : nil
+end
+
+# The kept copy of an earlier release's update, which worked: it must not be
+# mistaken for what this one replaces.
+private def drop_stale_backup(host : DockerHost) : Bool
+  proved = File.read?(Path[host.previous, "verified"].to_s)
+  return true unless proved.is_a?(String) && proved != DOCKER_VERSION
+  # Renamed first, so a half-removed copy can never be restored.
+  done = host.staged("docker-done")
+  remove_tree(done)
+  return false unless move(host.previous, done)
+  remove_tree(done)
+  true
+end
+
+# "Docker version 29.10.2, build d47b472" says 29.10.2.
+private def dockerd_version(host : DockerHost, program : String) : String?
+  said = host.run.call(program, ["--version"], QUICK)
+  return nil if said.nil? || !said.starts_with?("Docker version ")
+  comma = said.index(',')
+  comma ? said[15, comma - 15] : nil
+end
+
+private def installed_docker(host : DockerHost) : String | ReleaseError
+  running = our_service(host)
+  return ReleaseError.new("the Docker service is no longer the one Good Runner installed") if running.nil?
+  refused = protected?(host)
+  return refused if refused.is_a?(ReleaseError)
+  program = Path[host.target, "dockerd.exe"].to_s
+  # A swap that stopped halfway; installing again completes it.
+  return "" unless File.exists?(program)
+  found = dockerd_version(host, program)
+  return ReleaseError.new("dockerd does not say its version") if found.nil?
+  # Never started here, as before the restart setup asked for, is not updated.
+  return ReleaseError.new("the Docker service is not running, so it is not updated") unless running || found == DOCKER_VERSION
+  found
+end
+
+private def remove_tree(path : String) : Nil
+  _ = guarded { FileUtils.rm_rf(path) }
+end
+
+private def fresh_directory(path : String) : Bool
+  remove_tree(path)
+  guarded { Dir.mkdir_p(path, 0o700) } && Dir.exists?(path)
+end
+
+private def move(from : String, to : String) : Bool
+  guarded { File.rename(from, to) }
+end
+
+private def plain?(path : String, folder : Bool) : Bool
+  info = File.info?(path, follow_symlinks: false)
+  return false if info.nil?
+  folder ? info.directory? : info.file?
+end
+
+# Exactly `docker/` holding the expected files.
+private def expected_files?(unpacked : String) : Bool
+  inside = Path[unpacked, "docker"].to_s
+  return false unless Dir.children(unpacked) == ["docker"] && plain?(inside, true)
+  return false unless Dir.children(inside).size == DOCKER_FILES.size
+  DOCKER_FILES.all? { |name| plain?(Path[inside, name].to_s, false) }
+end
+
+# Stops the service and waits for the programs it started, which keep their
+# files open for a while.
+private def stop_docker(host : DockerHost) : Nil | ReleaseError
+  programs = DOCKER_FILES.map { |name| "'#{Path[host.target, name].to_s.gsub("'", "''")}'" }.join(",")
+  script = "$ErrorActionPreference='Stop'; Stop-Service docker -Force; (Get-Service docker).WaitForStatus('Stopped','00:01:00'); $p=@(Get-Process | Where-Object { $_.Path -in #{programs} }); if($p){ $p | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue; $p | Stop-Process -Force -ErrorAction SilentlyContinue; $p | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue }"
+  host.shell.call(script, STOP) ? nil : ReleaseError.new("the Docker service did not stop")
+end
+
+private def start_docker(host : DockerHost) : Nil | ReleaseError
+  host.shell.call(START_SCRIPT, START) ? nil : ReleaseError.new("the Docker service did not start")
+end
+
+private def install_docker(host : DockerHost, zip : String) : Nil | ReleaseError
+  # The service may have changed since the version was read.
+  return ReleaseError.new("the Docker service is no longer the one Good Runner installed") if our_service(host).nil?
+  refused = protected?(host)
+  return refused if refused.is_a?(ReleaseError)
+  return ReleaseError.new("cannot discard the earlier copy of Docker") unless drop_stale_backup(host)
+  unpacked = host.staged("docker-new")
+  replaced = host.staged("docker-old")
+  return ReleaseError.new("cannot prepare #{unpacked}") unless fresh_directory(unpacked) && fresh_directory(replaced)
+  return ReleaseError.new("cannot unpack Docker") unless host.run.call(tar_program, ["-xf", zip, "-C", unpacked], UNPACK)
+  return ReleaseError.new("the Docker archive does not hold exactly the expected files") unless expected_files?(unpacked)
+  source = Path[unpacked, "docker"].to_s
+  unless dockerd_version(host, Path[source, "dockerd.exe"].to_s) == DOCKER_VERSION
+    return ReleaseError.new("the new dockerd does not run as version #{DOCKER_VERSION}")
+  end
+  stopped = stop_docker(host)
+  return stopped if stopped.is_a?(ReleaseError)
+  unless guarded { Dir.mkdir_p(host.previous, 0o700); Dir.mkdir_p(host.target) }
+    return ReleaseError.new("cannot prepare #{host.previous}")
+  end
+  DOCKER_FILES.each do |name|
+    current = Path[host.target, name].to_s
+    kept = Path[host.previous, name].to_s
+    # One already kept is the last version that worked: what is there now is
+    # from an install that never finished.
+    if File.exists?(current) && !move(current, File.exists?(kept) ? Path[replaced, name].to_s : kept)
+      return ReleaseError.new("cannot move #{name} aside")
+    end
+    return ReleaseError.new("cannot put the new #{name} in place") unless move(Path[source, name].to_s, current)
+  end
+  start_docker(host)
+end
+
+private def verify_docker(host : DockerHost, version : String) : Nil | ReleaseError
+  refused = protected?(host)
+  return refused if refused.is_a?(ReleaseError)
+  docker = Path[host.target, "docker.exe"].to_s
+  args = ["-H", PIPE, "--config", host.staged("docker-config"), "version", "--format", "{{.Server.Version}}"]
+  tries = 0
+  loop do
+    said = host.run.call(docker, args, QUICK)
+    break if said && said.strip == version
+    tries = tries + 1
+    return ReleaseError.new("Docker does not answer as version #{version}") if tries == ANSWER_TRIES || !host.pause.call(ANSWER_PAUSE)
+  end
+  # The copy stays: the updater has not recorded this yet, and may run the
+  # install again. Marked, so a later release knows it is spent.
+  if Dir.exists?(host.previous) && File.write?(Path[host.previous, "verified"].to_s, version).is_a?(IOError)
+    return ReleaseError.new("cannot record that Docker #{version} works")
+  end
+  nil
+end
+
+private def restore_docker(host : DockerHost) : Nil | ReleaseError
+  return ReleaseError.new("the Docker service is no longer the one Good Runner installed") if our_service(host).nil?
+  refused = protected?(host)
+  return refused if refused.is_a?(ReleaseError)
+  return ReleaseError.new("cannot discard the earlier copy of Docker") unless drop_stale_backup(host)
+  kept = DOCKER_FILES.select { |name| File.exists?(Path[host.previous, name].to_s) }
+  unless kept.empty?
+    stopped = stop_docker(host)
+    return stopped if stopped.is_a?(ReleaseError)
+    failed = host.staged("docker-failed")
+    return ReleaseError.new("cannot prepare #{failed}") unless fresh_directory(failed)
+    kept.each do |name|
+      current = Path[host.target, name].to_s
+      if File.exists?(current) && !move(current, Path[failed, name].to_s)
+        return ReleaseError.new("cannot move the new #{name} aside")
+      end
+      return ReleaseError.new("cannot put the previous #{name} back") unless move(Path[host.previous, name].to_s, current)
+    end
+    remove_tree(host.previous)
+  end
+  start_docker(host)
+end

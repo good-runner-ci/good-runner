@@ -17,17 +17,18 @@ import std/file_utils::{FileUtils}
 import std/http::{HTTP, HTTPError, Response}
 import std/json::{Any, JSON}
 import std/path::{Path}
-import std/process::{ChildProcess, Process, ProcessResult, ProcessStatus, Redirect}
+import std/process::{ProcessError, ProcessResult}
 import std/random::{Random}
 import std/socket::{SocketError}
 import std/text
 import std/time::{Time}
+import agent/bounded::{run_bounded, run_within}
 import agent/components::{Pin}
 import agent/hours::{read_json_file}
 import agent/lock::{AgentLockError, acquire_agent_lock}
 import agent/pins::{APPLE_CONTAINER_PREVIOUS_SHA256, APPLE_CONTAINER_PREVIOUS_VERSION, APPLE_CONTAINER_SHA256, APPLE_CONTAINER_VERSION, DOCKER_SHA256, DOCKER_VERSION}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_os}
-import agent/update::{RELEASE_BASE, ReleaseError, check_staged_agent, guarded, newer_version?, release_file_sha256, release_public_key, swap_file, verify_component_metadata}
+import agent/update::{RELEASE_BASE, ReleaseError, guarded, newer_version?, release_file_sha256, release_public_key, swap_file, verify_component_metadata}
 import coordinator/releases::{RELEASE_FEED_URL, release_for_platform}
 
 # The launchd job and the installed binary on macOS share this name.
@@ -54,6 +55,14 @@ private READY_WAIT_SECONDS = 25200
 private ANSWER_WAIT_SECONDS = 7200
 
 private POLL_SECONDS = 5
+
+# No program the updater starts may hold a run for ever.
+private COMMAND_SECONDS = 60
+
+private LISTING_SECONDS = 120
+private PROBE_SECONDS   = 180
+# A started version may wait for an idle computer and then for the agent.
+private LAUNCH_SECONDS = 86400
 
 # Installs that may stop halfway before the previous version is put back.
 private INSTALL_ATTEMPTS = 2
@@ -189,13 +198,38 @@ pub def host_updater(layout : UpdaterLayout, pause : Proc(Int32, Bool), componen
 end
 
 private def launch_image(path : String, args : Array(String)) : Int32?
-  child = Process.spawn(path, args: args, input: Redirect::Null, output: Redirect::Inherit, error: Redirect::Inherit)
-  unless child.is_a?(ChildProcess)
+  ran = run_within(path, args, LAUNCH_SECONDS, capture: false)
+  case ran
+  in ProcessResult
+    ran.exit_code
+  in ProcessError
     STDERR.puts "cannot start #{path}"
-    return nil
+    nil
+  in Cancelled
+    STDERR.puts "#{path} did not finish and was stopped"
+    1
   end
-  status = child.wait
-  status.is_a?(ProcessStatus) ? status.exit_code : 1
+end
+
+# An access list grants what owner and mode bits do not show. Only reading
+# rights may be granted to anyone but root.
+private HARMLESS_ACL_RIGHTS = ["read", "execute", "list", "search", "readattr", "readextattr", "readsecurity", "file_inherit", "directory_inherit", "limit_inherit", "only_inherit"]
+
+private def acl_problem(path : String) : String?
+  listed = run_bounded("/bin/ls", ["-lde", path], COMMAND_SECONDS)
+  return "cannot read the access list of #{path}" unless listed && listed.success?
+  lines = listed.stdout.split('\n')
+  i = 1
+  while i < lines.size
+    words = lines[i].strip.split(' ')
+    i = i + 1
+    # "0: user:name [inherited] allow right,right"
+    next if words.size < 4 || words[words.size - 2] != "allow" || words[1] == "user:root"
+    words[words.size - 1].split(',').each do |right|
+      return "an access list lets #{words[1]} change #{path}" unless HARMLESS_ACL_RIGHTS.includes?(right)
+    end
+  end
+  nil
 end
 
 # Why *path*, or a folder above it up to *top*, could be changed by someone other
@@ -207,6 +241,10 @@ pub def unsafe_path(path : String, owner : String, top : String = "/") : String?
       return "#{current} is a link" if info.symlink?
       return "#{current} belongs to another account" unless info.owner_id == owner
       return "other accounts can write to #{current}" if info.permissions.group_write? || info.permissions.other_write?
+      {% if flag?(:darwin) %}
+        granted = acl_problem(current)
+        return granted if granted
+      {% end %}
     end
     break if current == top
     parent = Path[current].parent.to_s
@@ -265,8 +303,9 @@ private def inherit_only?(flags : String) : Bool
 end
 
 # Why the security descriptor in *sddl* lets an ordinary account use any right
-# in *mask* on the object it describes; nil when only administrators can.
-pub def sddl_problem(sddl : String, mask : Int64) : String?
+# in *mask* on the object it describes; nil when only administrators can. With
+# *children* it also counts what is only handed to things created inside.
+pub def sddl_problem(sddl : String, mask : Int64, children : Bool = false) : String?
   owner_at = sddl.index("O:")
   dacl_at = sddl.index("D:")
   return "its permissions cannot be read" if owner_at != 0 || dacl_at.nil?
@@ -289,7 +328,7 @@ pub def sddl_problem(sddl : String, mask : Int64) : String?
         fields = sddl[start, i - start].split(';')
         return "its permissions cannot be read" if fields.size < 6
         # Anything but a deny entry grants.
-        unless fields[0].ends_with?("D") || inherit_only?(fields[1]) || WINDOWS_TRUSTED.includes?(fields[5])
+        unless fields[0].ends_with?("D") || (!children && inherit_only?(fields[1])) || WINDOWS_TRUSTED.includes?(fields[5])
           rights = sddl_rights(fields[2])
           return "its permissions cannot be read" if rights.nil?
           return "#{fields[5]} can change it" unless (rights & mask) == 0
@@ -308,12 +347,13 @@ private def windows_name(path : String) : String
   path.gsub("/", "\\").downcase
 end
 
-# *listing* has one line for the first of *held* and each folder above it that
-# exists, "where|sddl", or "REPARSE where" for a link or junction. Nobody but an
-# administrator may change the *held* folders, or replace one above them.
-pub def unsafe_windows_listing(listing : String, held : Array(String)) : String?
-  path = held[0]
+# *listing* has a line for every object looked at, "where|sddl", or "REPARSE
+# where" for a link or junction. Nobody but an administrator may change the
+# *held* paths, nor with *recurse* anything inside them, nor replace a folder
+# above them. The contents of the *open* files are anyone's.
+pub def unsafe_windows_listing(listing : String, held : Array(String), recurse : Bool = false, open : Array(String) = [] of String) : String?
   strict = held.map { |each| windows_name(each) }
+  contents = open.map { |each| windows_name(each) }
   seen = 0
   lines = listing.split('\n')
   lines.each do |line|
@@ -321,42 +361,69 @@ pub def unsafe_windows_listing(listing : String, held : Array(String)) : String?
     next if text.empty?
     return "#{text[8, text.bytesize - 8]} is a link" if text.starts_with?("REPARSE ")
     split = text.index('|')
-    return "cannot read the permissions of #{path}" if split.nil?
+    return "cannot read the permissions of #{held[0]}" if split.nil?
     where = text[0, split]
-    problem = sddl_problem(text[split + 1, text.bytesize - split - 1], strict.includes?(windows_name(where)) ? WINDOWS_CHANGE : WINDOWS_REPLACE)
+    name = windows_name(where)
+    sddl = text[split + 1, text.bytesize - split - 1]
+    inside = recurse && strict.any? { |each| name.starts_with?("#{each}\\") }
+    problem = if contents.includes?(name)
+                sddl_problem(sddl, WINDOWS_REPLACE)
+              elsif inside || strict.includes?(name)
+                sddl_problem(sddl, WINDOWS_CHANGE, true)
+              else
+                sddl_problem(sddl, WINDOWS_REPLACE)
+              end
     return "#{where}: #{problem}" if problem
     seen = seen + 1
   end
-  seen == 0 ? "cannot read the permissions of #{path}" : nil
+  seen == 0 ? "cannot read the permissions of #{held[0]}" : nil
 end
 
-# Asks Windows itself, with a fixed PowerShell and module path.
-private def windows_listing(path : String) : String?
+# Why an ordinary account could change one of *paths*, something inside one with
+# *recurse*, or a folder above; nil when only administrators can. What does not
+# exist is passed over, and the contents of the *open* files are anyone's.
+# Windows itself is asked, with a fixed PowerShell and module path.
+pub def windows_untrusted(paths : Array(String), recurse : Bool = false, open : Array(String) = [] of String) : String?
   system = "#{ENV["SystemRoot"]? || "C:\\Windows"}\\System32\\WindowsPowerShell\\v1.0"
-  script = "$ErrorActionPreference='Stop'; $p='#{path.gsub("'", "''")}'; while($p){ if(Test-Path -LiteralPath $p){ $i=Get-Item -LiteralPath $p -Force; if($i.Attributes -band [IO.FileAttributes]::ReparsePoint){'REPARSE '+$p}else{$p+'|'+(Get-Acl -LiteralPath $p).Sddl} }; $p=Split-Path -Parent $p }"
-  result = Process.run("#{system}\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], env: {"PSModulePath" => "#{system}\\Modules"})
-  result.is_a?(ProcessResult) && result.success? ? result.stdout : nil
+  named = paths.map { |path| "'#{path.gsub("'", "''")}'" }.join(",")
+  inside = recurse ? "if(Test-Path -LiteralPath $p){ foreach($c in @(Get-ChildItem -LiteralPath $p -Recurse -Force)){ Show $c.FullName } }; " : ""
+  script = "$ErrorActionPreference='Stop'; $seen=@{}; function Show($p){ if($seen.ContainsKey($p)){return}; $seen[$p]=1; $i=Get-Item -LiteralPath $p -Force; if($i.Attributes -band [IO.FileAttributes]::ReparsePoint){'REPARSE '+$p}else{$p+'|'+(Get-Acl -LiteralPath $p).Sddl} }; foreach($p in @(#{named})){ #{inside}while($p){ if(Test-Path -LiteralPath $p){ Show $p }; $p=Split-Path -Parent $p } }"
+  listed = run_bounded("#{system}\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], LISTING_SECONDS, {"PSModulePath" => "#{system}\\Modules"})
+  return "cannot read the permissions of #{paths[0]}" unless listed && listed.success?
+  unsafe_windows_listing(listed.stdout, paths, recurse, open)
 end
 
-private def layout_problem(layout : UpdaterLayout) : String?
+# The first thing in the updater's folders that someone other than *owner* could
+# change. The donor writes the contents of `ready` and nothing else.
+pub def layout_problem(layout : UpdaterLayout, owner : String = "0", top : String = "/") : String?
   stage = Path[layout.folder, "stage"].to_s
+  ready = Path[layout.folder, "ready"].to_s
   {% if flag?(:win32) %}
-    listing = windows_listing(stage)
-    return "cannot read the permissions of #{stage}" if listing.nil?
-    problem = unsafe_windows_listing(listing, [stage, layout.folder])
-    return problem if problem
+    windows_untrusted([layout.folder, layout.program], true, [ready])
   {% else %}
     [stage, Path[layout.program].parent.to_s, layout.program, layout.plist].each do |path|
       next if path.empty?
-      problem = unsafe_path(path, "0")
+      problem = unsafe_path(path, owner, top)
       return problem if problem
     end
+    [layout.folder, stage].each do |folder|
+      next unless Dir.exists?(folder)
+      names = [] of String
+      return "cannot list #{folder}; run this as an administrator" unless guarded { names = Dir.children(folder) }
+      names.each do |name|
+        path = Path[folder, name].to_s
+        next if path == ready
+        # The folders above it are checked already.
+        problem = unsafe_path(path, owner, path)
+        return problem if problem
+      end
+    end
+    nil
   {% end %}
-  nil
 end
 
-# Every folder a privileged run writes into or starts from must be one only an
-# administrator can change.
+# Every folder a privileged run writes into or starts from, and every file in
+# them, must be one only an administrator can change.
 pub def admin_only(layout : UpdaterLayout) : Nil | ReleaseError
   problem = layout_problem(layout)
   problem ? ReleaseError.new("refusing to work there: #{problem}") : nil
@@ -409,10 +476,12 @@ end
 # It must run as the version it claims and reach the feed with its own code, or
 # it could never replace itself again.
 pub def try_updater(path : String, version : String) : Nil | ReleaseError
-  checked = check_staged_agent(path, version)
-  return checked if checked.is_a?(ReleaseError)
-  probed = Process.run(path, ["updater", "probe"])
-  return nil if probed.is_a?(ProcessResult) && probed.success?
+  answered = run_bounded(path, ["version"], COMMAND_SECONDS)
+  unless answered && answered.success? && answered.stdout.starts_with?("good-runner #{version} (")
+    return ReleaseError.new("the new agent does not run as version #{version}")
+  end
+  probed = run_bounded(path, ["updater", "probe"], PROBE_SECONDS)
+  return nil if probed && probed.success?
   ReleaseError.new("the new updater cannot read the release feed")
 end
 
@@ -1053,6 +1122,10 @@ pub def install_updater(layout : UpdaterLayout, source : String, donor : String,
   return ReleaseError.new("cannot create #{ready}") unless File.exists?(ready) || save_file(ready, "", 0o644)
   granted = grant.call(ready, donor)
   return granted if granted.is_a?(ReleaseError)
+  # Nothing is scheduled to start from what someone else could change.
+  if refused = guard.call
+    return refused
+  end
   register.call(layout)
 end
 
@@ -1086,14 +1159,21 @@ pub def uninstall_updater(layout : UpdaterLayout, guard : Proc(Nil | ReleaseErro
 end
 
 private def ran(program : String, args : Array(String)) : Bool
-  result = Process.run(program, args)
-  result.is_a?(ProcessResult) && result.success?
+  result = run_bounded(program, args, COMMAND_SECONDS)
+  !result.nil? && result.success?
 end
 
 # Lets *donor* write the contents of *path*; its folder stays closed to them.
+# On Windows everything there first gets one access list of the updater's own,
+# so that nothing inherited or left from before stays.
 pub def grant_donor_write(path : String, donor : String) : Nil | ReleaseError
   {% if flag?(:win32) %}
     icacls = "#{ENV["SystemRoot"]? || "C:\\Windows"}\\System32\\icacls.exe"
+    folder = Path[path].parent.to_s
+    sealed = ran(icacls, [folder, "/setowner", "*S-1-5-32-544", "/T", "/C", "/L", "/Q"]) &&
+             ran(icacls, [folder, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX", "/L", "/Q"]) &&
+             ran(icacls, ["#{folder}\\*", "/reset", "/T", "/C", "/L", "/Q"])
+    return ReleaseError.new("cannot protect #{folder}") unless sealed
     return nil if ran(icacls, [path, "/grant", "#{donor}:(R,W)"])
   {% else %}
     return nil if ran("/usr/sbin/chown", [donor, path])

@@ -32,6 +32,13 @@ Stop-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue
 $running = @(Get-Process good-runner, gr-engine -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$bin\*" })
 $running | Stop-Process -Force -ErrorAction SilentlyContinue
 $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+# So is the updater, whose files are replaced below; its downloaded versions are
+# named after theirs.
+$updater = Join-Path $env:ProgramFiles 'Good Runner\updater'
+Stop-ScheduledTask -TaskName 'good-runner-updater' -ErrorAction SilentlyContinue
+$running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$updater\*" })
+$running | Stop-Process -Force -ErrorAction SilentlyContinue
+$running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
 $exe = Join-Path $bin 'good-runner.exe'
 $packaged = Join-Path $PSScriptRoot 'good-runner.exe'
@@ -206,6 +213,37 @@ if ($hasImage -and -not $homeEdition -and -not (Get-Service docker, com.docker.s
         Write-Warning "Windows container jobs on this PC are off: $($_.Exception.Message)"
     }
 }
+$global:LASTEXITCODE = 0
+# The updater keeps itself and the Docker setup installed current. It runs as
+# SYSTEM, so it is only ever made from a program the setup program put under
+# Program Files: what was unpacked anywhere else is not checked by anything and
+# could be changed while this runs, so it is never run elevated.
+$fromSetup = [IO.Path]::GetFullPath($PSScriptRoot).StartsWith("$env:ProgramFiles\", [StringComparison]::OrdinalIgnoreCase)
+if (-not $fromSetup) {
+    Write-Host 'Docker is kept up to date only when Good Runner is installed with good-runner-setup.exe.'
+}
+if ($fromSetup) { try {
+    $staging = Join-Path $env:ProgramFiles "good-runner-updater-$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Path $staging | Out-Null
+    try {
+        $copy = Join-Path $staging 'good-runner.exe'
+        Copy-Item -LiteralPath $packaged -Destination $copy
+        $arguments = @('updater', 'install', '--donor', "*$($identity.User.Value)")
+        if (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Good Runner\docker-installed')) { $arguments += '--manage-docker' }
+        & $copy @arguments
+        if ($LASTEXITCODE -ne 0) { throw "good-runner updater install exited $LASTEXITCODE." }
+    } finally {
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $action = New-ScheduledTaskAction -Execute (Join-Path $updater 'good-runner.exe') -Argument 'updater run'
+    $triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Hours 1)))
+    $system = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+    # A run can wait hours for the computer to be idle; a second one is not started.
+    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName 'good-runner-updater' -Action $action -Trigger $triggers -Principal $system -Settings $settings -Force | Out-Null
+} catch {
+    Write-Warning "Automatic updates of Docker are off: $($_.Exception.Message)"
+} }
 $global:LASTEXITCODE = 0
 if (-not $Package -and -not (Test-Path -LiteralPath $state)) {
     Invoke-Donor $packaged ('enrol --state "{0}"' -f $state)
