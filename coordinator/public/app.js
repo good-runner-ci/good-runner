@@ -65,7 +65,7 @@ async function send(form, button) {
 document.addEventListener("submit", (e) => {
   const form = e.target;
   if (form.matches("[data-search]")) { e.preventDefault(); search(form); return; }
-  if (form.method !== "post" || form.action.endsWith("/signout")) return;
+  if (form.method !== "post" || form.action.endsWith("/signout") || form.matches("[data-away]")) return;
   e.preventDefault(); send(form, e.submitter);
 });
 addEventListener("popstate", () => location.reload());

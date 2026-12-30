@@ -7,7 +7,7 @@ import std/html::{HTML}
 import std/time::{Span, Time}
 import wire/lease::{ISOLATION_HOST, ISOLATION_VM}
 import wire/sync::{Offer}
-import coordinator/notice::{APPLE_NOTICE_VERSION}
+import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
 
 pub ALL_HOURS = 16777215
 # 19:00 to 07:00.
@@ -116,7 +116,31 @@ pub class RepoView
 
   # Any donor who picks the repo may run its jobs.
   pub def open? : Bool
-    public_help && !is_private
+    public_help
+  end
+
+  # The donor reads the notice before the first repo they take on, and again
+  # before every private one, whose code isn't theirs to pass on.
+  pub def needs_notice?(noticed : Bool) : Bool
+    !noticed || is_private || invited
+  end
+
+  # The donor notice as this repo shows it: a private one says more.
+  pub def notice : String
+    is_private ? "#{DONOR_NOTICE_VERSION}-private" : DONOR_NOTICE_VERSION.to_s
+  end
+
+  # Whether a maintainer hears about a donor before the repo joins their list.
+  pub def asks_first? : Bool
+    !open? && !invited && !is_private
+  end
+
+  # What a donor may do about it: donate, accept an invitation, ask, or nothing.
+  pub def offer : String
+    return "" if blocked || state != "active" || listed? || asked
+    return "donate" if open?
+    return "accept" if invited
+    asks_first? ? "ask" : "donate"
   end
 
   pub def listed? : Bool

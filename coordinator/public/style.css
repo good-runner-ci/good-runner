@@ -37,7 +37,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .btn:hover { background: #33473d; }
 .btn.plain { background: var(--white); color: var(--ink); }
 .btn.plain:hover { background: var(--tint); }
-.head + .btn { margin-top: 20px; }
+.head + .btn, .head + .row { margin-top: 20px; }
 .btn.stop { background: var(--white); color: var(--red); border-color: var(--red); }
 .btn.stop:hover, .btn.stop.solid { background: var(--red); color: var(--white); }
 .btn[disabled], .btn.stop.solid[disabled] { background: var(--tint); color: var(--soft); border-color: var(--line); cursor: not-allowed; }
@@ -306,7 +306,30 @@ main { padding-top: 34px; padding-bottom: 64px; min-height: calc(100vh - 194px);
 .setup .runs { margin-top: 14px; border-top: 1px solid var(--line); }
 .runs td > a { display: inline-flex; align-items: center; min-height: 44px; }
 
+/* The page a badge opens */
+.give { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 32px 56px; align-items: start; }
+.give > div > * + * { margin-top: 14px; }
+.give > div > .lede { margin-top: 8px; }
+.give .sign { margin-top: 22px; }
+.give .sign > * + * { margin-top: 16px; }
+.give .note { margin-top: 0; }
+.give .btn { min-height: 54px; padding: 0 28px; font-size: 18px; }
+.give img { height: 420px; }
+.helping { width: fit-content; background: var(--pale); padding: 4px 12px; font-weight: 600; }
+.helping b { font-weight: 820; font-stretch: 105%; }
+.head .helping { margin-top: 14px; }
+.adds { margin-top: 28px; border: 2px solid var(--ink); padding: 20px 24px 24px; max-width: 620px; }
+.adds > p { margin-top: 6px; }
+.adds .tabs { margin-top: 16px; }
+.after { margin: 14px 0 20px; }
+.placed { max-width: 900px; }
+.placed > li { grid-template-columns: 46px minmax(0, 1fr) auto; align-items: center; min-height: 72px; padding: 10px 12px; }
+.placed .here { background: var(--pale); }
+.placed .here h3 { font-size: 21px; }
+
 /* Maintainer */
+.badge img { width: auto; height: 20px; }
+.badge .yaml { overflow-wrap: anywhere; }
 .setup { margin-top: 26px; }
 .setup .btn { margin-top: 16px; }
 .setup details summary, .setup .soft { max-width: 70ch; }
@@ -445,6 +468,11 @@ dialog form > * + * { margin-top: 14px; }
   .rank .body p { grid-column: 2 / -1; }
   .demo .rank .body p { grid-column: 2; }
   .start, .cols, .do > li, .terms > li, .panel, .asks > li, .life .in, .maints .in, .demo .g { grid-template-columns: minmax(0, 1fr); }
+  .give { grid-template-columns: minmax(0, 1fr); }
+  .give .btn { width: 100%; }
+  .give img { height: 220px; }
+  .placed > li { grid-template-columns: 34px minmax(0, 1fr); }
+  .placed form { grid-column: 2; }
   .start img, .demo figure img, .maints img, .kinds img, .ph.wide img { height: 250px; }
   .found > li, .wall > li, .wall.repos > li { grid-template-columns: minmax(0, 1fr); }
   .found .go, .wall .go, .asks .go { justify-items: start; }

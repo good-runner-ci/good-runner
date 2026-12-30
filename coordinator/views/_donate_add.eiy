@@ -1,0 +1,2 @@
+<section class="adds"><h2>What will you add?</h2><p>Open the installer on the computer that will take the jobs.</p>
+<nav class="tabs" aria-label="Installers"><a href="/machines/add?on=mac">Mac</a><a href="/machines/add?on=windows">Windows</a><a href="/machines/add?on=linux">Linux</a></nav></section>

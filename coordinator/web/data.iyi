@@ -12,12 +12,21 @@ import db/db/errors::{DBError}
 import db/db/serializable::{db_serializable}
 import wire/sync::{Offer}
 import coordinator/store::{Store}
-import coordinator/notice::{APPLE_NOTICE_VERSION}
+import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
 import coordinator/web/model::{ALL_HOURS, Donor, MachineView, RepoView, RunningJob}
 
-pub DONOR_NOTICE_VERSION =          1
 pub PUBLIC_HELP_VERSION  =          1
+pub PRIVATE_HELP_VERSION =          1
 pub SESSION_SECONDS      = 604800_i64
+
+# Machines out of touch for longer than this aren't counted as helping.
+HELPING_DAYS = 7
+
+# Which notice a form accepts. The two are numbered apart, and a form for one
+# never passes for the other.
+pub def help_notice(is_private : Bool) : String
+  is_private ? "private-#{PRIVATE_HELP_VERSION}" : "public-#{PUBLIC_HELP_VERSION}"
+end
 
 pub struct Account
   getter id : String
@@ -198,7 +207,12 @@ pub struct Kept
   end
 
   pub def open? : Bool
-    !help_at.nil? && !is_private
+    !help_at.nil?
+  end
+
+  # What letting any donor in is called: a private repo's version isn't public.
+  pub def help_name : String
+    is_private ? "Open help" : "Public help"
   end
 
   pub def helped? : Bool
@@ -277,9 +291,11 @@ REPO_COLUMNS = "SELECT r.github_id AS id, r.full_name, r.description, r.private 
                "WHERE l.state <> 'ended' AND COALESCE(l.actual_job_id, l.hinted_job_id) = j.github_job_id) GROUP BY 1) s) q ON TRUE "
 
 # A private repo's name reaches the people invited to it and the donors whose
-# machines it approved. Everyone else gets the page for a repo that isn't there.
+# machines it approved. While it is open to any donor, it also answers to anyone
+# who already has its name. Otherwise it is the page for a repo that isn't there.
 VISIBLE = "(NOT r.private OR v.login IS NOT NULL OR EXISTS (SELECT 1 FROM approvals a JOIN machines m ON m.id = a.machine_id " \
-          "WHERE a.repo_id = r.github_id AND a.state = 'approved' AND m.account_id = $1)) "
+          "WHERE a.repo_id = r.github_id AND a.state = 'approved' AND m.account_id = $1) " \
+          "OR (r.public_help_accepted_at IS NOT NULL AND (c.repo_id IS NOT NULL OR (r.state = 'active' AND i.state = 'active')))) "
 
 LEASE_JOB = "JOIN jobs j ON j.github_job_id = COALESCE(l.actual_job_id, l.hinted_job_id) "
 
@@ -410,6 +426,25 @@ pub class WebStore
   pub def repo(me : Account, full_name : String) : RepoView? | DBError
     row = @store.db.query_one?(REPO_COLUMNS + "WHERE lower(r.full_name) = lower($3) AND " + VISIBLE, me.id, me.login, full_name, as: RepoRow)!
     row ? repo_view(row) : nil
+  end
+
+  # What anyone may see of a repo, signed in or not.
+  pub def repo_for_anyone(full_name : String) : RepoView? | DBError
+    row = @store.db.query_one?(REPO_COLUMNS + "WHERE lower(r.full_name) = lower($3) AND " + VISIBLE, "", "", full_name, as: RepoRow)!
+    row ? repo_view(row) : nil
+  end
+
+  # Machines that chose a public repo, may run its jobs and are still in touch.
+  # A private repo counts none, so its badge is the one an unknown repo gets.
+  pub def helping(full_name : String, now : Time) : Int32 | DBError
+    @store.db.query_one(
+      "SELECT count(*)::int FROM repos r JOIN installations i ON i.github_id = r.installation_id " \
+      "JOIN commitments c ON c.repo_id = r.github_id JOIN accounts d ON d.id = c.account_id JOIN machines m ON m.account_id = d.id " \
+      "WHERE lower(r.full_name) = lower($1) AND NOT r.private AND r.state = 'active' AND i.state = 'active' " \
+      "AND d.status = 'active' AND m.state = 'active' AND NOT m.paused AND m.last_seq > 0 AND m.last_seen_at > $2 " \
+      "AND (r.public_help_accepted_at IS NOT NULL OR EXISTS (SELECT 1 FROM approvals a WHERE a.repo_id = r.github_id AND a.machine_id = m.id AND a.state = 'approved'))",
+      full_name, now - Span.seconds(HELPING_DAYS * 86400), as: Int32
+    )
   end
 
   # The name of a repo whose maintainer turned on public help, for someone who
@@ -823,10 +858,10 @@ pub class WebStore
   end
 
   # Donors who already picked the repo now need its maintainer's word.
-  pub def stop_public_help(me : Account, repo_id : Int64, now : Time) : Nil | DBError
-    @store.revoke_public_help(repo_id, now)!
-    _ = @store.db.exec(REQUEST_APPROVALS + "AND r.github_id = $1 ON CONFLICT (repo_id, machine_id) DO NOTHING", repo_id)!
-    @store.record_audit(me.login, "public_help.off", "repo:#{repo_id}", "{}", now)
+  pub def stop_help(me : Account, k : Kept, now : Time) : Nil | DBError
+    @store.revoke_public_help(k.github_id, now)!
+    _ = @store.db.exec(REQUEST_APPROVALS + "AND r.github_id = $1 ON CONFLICT (repo_id, machine_id) DO NOTHING", k.github_id)!
+    @store.record_audit(me.login, k.is_private ? "private_help.off" : "public_help.off", "repo:#{k.github_id}", "{}", now)
   end
 
   pub def step_public_jobs(repo_id : Int64, up : Bool) : Nil | DBError
@@ -841,4 +876,4 @@ REQUEST_APPROVALS = "INSERT INTO approvals (repo_id, machine_id, state) " \
                     "SELECT r.github_id, m.id, 'pending' FROM machines m " \
                     "JOIN (SELECT account_id, repo_id FROM commitments UNION SELECT account_id, repo_id FROM asks) w ON w.account_id = m.account_id " \
                     "JOIN repos r ON r.github_id = w.repo_id " \
-                    "WHERE m.state IN ('active', 'draining') AND (r.private OR r.public_help_accepted_at IS NULL) "
+                    "WHERE m.state IN ('active', 'draining') AND r.public_help_accepted_at IS NULL "

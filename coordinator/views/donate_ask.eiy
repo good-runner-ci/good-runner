@@ -1,0 +1,18 @@
+<div class="give"><div>
+<h1><%= asking ? "Offer idle time to" : "Donate idle time to" %> <%= t_repo(r.name) %></h1>
+<p class="lede"><% unless r.about.empty? || (r.is_private && frame.nil?) %><%= r.about.rstrip('.') %>. <% end %><% if r.is_private %>Private repo.<% else %><a href="<%= GITHUB_URL %>/<%= r.name %>">See it on GitHub</a><% end %></p>
+<% if helping > 0 -%>
+<p class="helping"><b><%= helping %></b> <%= helping == 1 ? "machine is" : "machines are" %> helping</p>
+<% end -%>
+<p>good-runner turns a machine you aren’t using into a GitHub Actions runner for the repos you pick.<% if asking %> This repo’s maintainer approves each machine first. They see your GitHub login and, for each machine, its name, size and key fingerprint.<% elsif r.offer == "accept" %> <%= raw(r.approver) %> invited you by name and still approves each of your machines before it gets a job.<% end %></p>
+<form class="sign" method="post" action="/donate/<%= r.name %>" data-away><input type="hidden" name="form_token" value="<%= token %>"><input type="hidden" name="offer" value="<%= r.offer %>"><input type="hidden" name="notice" value="<%= notice ? r.notice : "" %>">
+<% if notice -%>
+<p class="note">With this button you accept donor notice version <%= DONOR_NOTICE_VERSION %> for your machines. Jobs run code you haven’t read, they use your internet connection, and there are no guarantees.<% if r.is_private %> The repo is private, and good-runner’s TLS has not been independently audited.<% end %> <a href="#notice">Read the whole notice</a></p>
+<% end -%>
+<button class="btn"><%= words %></button>
+<p class="soft"><% if frame.nil? %>You sign in with GitHub on the way. <% end %><%= asking ? "The repo joins your list once the maintainer approves a machine." : "The repo goes at the end of your list, and you can take it off at any time." %></p></form></div>
+<figure class="ph"><img src="/img/mini.webp" alt="A small desktop computer on a workbench"></figure></div>
+<% if notice -%>
+<div class="sec" id="notice"><h2>Donor notice, version <%= DONOR_NOTICE_VERSION %></h2>
+<%= render "_donor_terms.eiy" %></div>
+<% end -%>

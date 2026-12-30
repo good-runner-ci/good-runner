@@ -1,3 +1,4 @@
 module coordinator/notice
 
 pub APPLE_NOTICE_VERSION = 2
+pub DONOR_NOTICE_VERSION = 1

@@ -507,7 +507,7 @@ def run_test_private_repo_and_gates(store : Store) : Nil
     assert post_signed_webhook(handler, webhook_secret, "d-priv-1", "workflow_job", priv_wh).status_code == 202
     store.set_commitment(donor.id, 3001_i64, 1).or_panic
 
-    # Cannot enable public help on a private repo
+    # Accepting the public notice does nothing for a private repo
     bad_help = store.accept_public_help(3001_i64, "jwaldrip", 1, clock.utc_now)
     assert bad_help.is_a?(StoreError)
 
@@ -591,6 +591,29 @@ def run_test_private_repo_and_gates(store : Store) : Nil
     assert SyncResponse.from_json(stale.body).start.empty?
     assert store.db.query_one("SELECT private FROM repos WHERE github_id = 3002", as: Bool).or_panic
     assert store.db.query_one("SELECT public_help_accepted_at IS NULL FROM repos WHERE github_id = 3002", as: Bool).or_panic
+
+    # A private repo has a job waiting and this machine's owner chose it. Closed,
+    # it sends nothing. Opened by its own notice, it leases to the unapproved machine.
+    offers_sync = ->(seq : Int64) do
+      clock.advance(2_i64)
+      sent = dispatch(handler, signed_sync_request(mach.id, seed, clock.utc_now.to_unix, seq, SyncRequest.new("0.1.0", offers, 1, false, [] of LeaseReport))).response
+      SyncResponse.from_json(sent.body).start
+    end
+    assert offers_sync.call(9_i64).empty?
+    store.accept_public_help(3001_i64, "jwaldrip", 1, clock.utc_now, as_private: true).or_panic
+    opened = offers_sync.call(10_i64)
+    assert opened.size == 1
+    assert opened[0].repo == "org/secret-repo"
+    assert opened[0].limits.wall_seconds == 3600
+
+    # GitHub says it is public now, so the private notice no longer covers it.
+    store.db.exec("UPDATE leases SET state = 'ended', end_reason = 'completed', ended_at = $1 WHERE repo_id = 3001 AND state <> 'ended'", clock.utc_now).or_panic
+    store.db.exec("UPDATE jobs SET status = 'completed' WHERE repo_id = 3001").or_panic
+    priv_wh3 = workflow_job_webhook(3001_i64, "org/secret-repo", true, 4001_i64, 7006_i64, 9106_i64, "queued", ["good-runner/linux-arm64/9106"])
+    assert post_signed_webhook(handler, webhook_secret, "d-priv-3", "workflow_job", priv_wh3).status_code == 202
+    _ = gh_state.lock { |s| s.repo_private = false }
+    assert offers_sync.call(11_i64).empty?
+    assert store.db.query_one("SELECT NOT private AND public_help_accepted_at IS NULL FROM repos WHERE github_id = 3001", as: Bool).or_panic
 
     gh_listener.close
   end

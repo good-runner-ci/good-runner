@@ -11,11 +11,12 @@ import web/iyi_web/router::{Router}
 import coordinator/api::{Clock, SystemClock}
 import coordinator/github::{GitHubClient, GitHubError}
 import coordinator/store::{MachineRecord, StoreError, StoreErrorKind}
-import coordinator/web/data::{Account, Kept, Maintained, PUBLIC_HELP_VERSION, WebStore}
+import coordinator/web/badge::{badge}
+import coordinator/web/data::{Account, Kept, Maintained, PRIVATE_HELP_VERSION, PUBLIC_HELP_VERSION, WebStore, help_notice}
 import coordinator/web/model::{ALL_HOURS, Donor, MachineView, NIGHT_HOURS, RepoView}
 import coordinator/web/pages::{Frame, LABEL_PLATFORMS, Pages, Share, system_named}
 import coordinator/web/shelf::{Shelf}
-import coordinator/web/signin::{Signin, own_path}
+import coordinator/web/signin::{Departure, Signin, own_path}
 
 CONTENT_SECURITY_POLICY = "default-src 'none'; img-src 'self' data:; style-src 'self'; style-src-attr 'unsafe-inline'; script-src 'self'; " \
                           "font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -61,7 +62,7 @@ pub class Site
 
   # ---- Who is asking ----
 
-  private def visitor(env : Context) : Visitor? | DBError
+  def visitor(env : Context) : Visitor? | DBError
     session = signin.session_token(env)
     me = web.account_for(session, now)!
     me ? Visitor.new(me, session) : nil
@@ -89,10 +90,14 @@ pub class Site
       env.response.headers["Cache-Control"] = "no-store"
       return pages.sign_in(side, share, "/auth/github?to=" + URI.encode_www_form(env.request.path + (query.empty? ? "" : "?" + query)))
     end
-    pending = web.pending_count(found.me)!
     env.response.headers["Cache-Control"] = "no-store"
-    frame = Frame.new(found.me, side, at, title, signin.form_token(found.session), signin.said(env), pending, refresh)
+    frame = frame_for(env, found, side, at, title, refresh)!
     yield frame, found.me
+  end
+
+  def frame_for(env : Context, who : Visitor, side : String, at : String, title : String, refresh : Int32 = 0) : Frame | DBError
+    pending = web.pending_count(who.me)!
+    Frame.new(who.me, side, at, title, signin.form_token(who.session), signin.said(env), pending, refresh)
   end
 
   # A repo that isn't open to everyone gets the same words as one that isn't here.
@@ -230,6 +235,12 @@ pub def web_routes(site : Site) : Router
   router.post "/repos/:owner/:name/unblock" { |env| site.answer(env, unblock_repo(site, env)) }
   router.post "/repos/:owner/:name/report" { |env| site.answer(env, report_repo(site, env)) }
 
+  # ---- Donating from a badge ----
+  router.get "/badge/:owner/:name" { |env| site.answer(env, picture(site, env)) }
+  router.get "/donate/:owner/:name" { |env| site.answer(env, donate(site, env)) }
+  router.post "/donate/:owner/:name" { |env| site.answer(env, give(site, env)) }
+  router.post "/donate/:owner/:name/top" { |env| site.answer(env, give_first(site, env)) }
+
   # ---- Donor: machines ----
   router.get "/machines" { |env| site.answer(env, machines(site, env)) }
   router.get "/enrol" { |env| site.answer(env, enrol_link(site, env)) }
@@ -329,6 +340,13 @@ private def from_github(site : Site, env : Context) : String | DBError | Nil
     end
   end
   site.signin.start_session(env, session)
+  unless departure.wish.empty?
+    given = finish_giving(site, env, session, departure)
+    if given.is_a?(DBError)
+      site.broken(env, given)
+      return nil
+    end
+  end
   env.redirect(departure.back, 303)
 end
 
@@ -430,7 +448,7 @@ private def add_repo(site : Site, env : Context) : String | DBError | Nil
   site.change(env) do |me|
     site.with_repo(env, me) do |r|
       # The donor notice comes before the first commitment, whatever the page showed.
-      if !me.noticed? || r.invited
+      if r.needs_notice?(me.noticed?)
         env.redirect(r.path + "/notice", 303)
         next nil
       end
@@ -476,6 +494,99 @@ private def report_repo(site : Site, env : Context) : String | DBError | Nil
       end
       site.web.report(me, r.id, message[0, 2000], site.now)!
       site.go(env, r.path, "Report sent")
+    end
+  end
+end
+
+# ---- Donating from a badge ----
+
+# The picture in a README. GitHub fetches it through a cache, so the count may
+# be a few minutes old. Every repo without one gets the same answer.
+private def picture(site : Site, env : Context) : String | DBError | Nil
+  file = env.params.url["name"]? || ""
+  file = file[0, file.size - 4] if file.ends_with?(".svg")
+  counted = site.web.helping("#{env.params.url["owner"]? || ""}/#{file}", site.now)
+  STDERR.puts "web: badge: #{counted.message}" if counted.is_a?(DBError)
+  env.response.headers["Content-Type"] = "image/svg+xml; charset=utf-8"
+  env.response.headers["Cache-Control"] = "public, max-age=300, s-maxage=300"
+  badge(counted.is_a?(Int32) ? counted : 0)
+end
+
+# The page a badge links to. Looking at it changes nothing. It answers for a
+# private repo that isn't open to the visitor exactly as for one that isn't here.
+private def donate(site : Site, env : Context) : String | DBError | Nil
+  name = repo_param(env)
+  who = site.visitor(env)!
+  env.response.headers["Cache-Control"] = "no-store"
+  if who
+    frame = site.frame_for(env, who, "donor", "repos", name)!
+    r = site.web.repo(who.me, name)!
+    env.response.status_code = 404 if r.nil?
+    return site.pages.donate_none(name, frame) if r.nil?
+    helping = site.web.helping(r.name, site.now)!
+    return site.pages.donate_ask(r, helping, frame.form_token, frame) unless r.offer.empty? || who.me.suspended?
+    return site.pages.donate_done(frame, site.web.donor(who.me, site.now)!, r, helping)
+  end
+  r = site.web.repo_for_anyone(name)!
+  if r.nil?
+    env.response.status_code = 404
+    return site.pages.donate_none(name)
+  end
+  return site.pages.donate_off(r) if r.offer.empty?
+  # The button leaves for GitHub's sign-in, which the browser has to be told.
+  env.response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY.sub("form-action 'self'", "form-action 'self' " + site.signin.config.github_url)
+  site.pages.donate_ask(r, site.web.helping(r.name, site.now)!, site.signin.visit_token(env))
+end
+
+# The one button. Signed out, it goes by way of GitHub and is finished on return.
+private def give(site : Site, env : Context) : String | DBError | Nil
+  name = repo_param(env)
+  path = "/donate/" + name
+  wish = field(env, "offer") + ":" + field(env, "notice")
+  if site.visitor(env)!.nil?
+    unless site.signin.visit_token?(env, field(env, "form_token"))
+      site.refuse(env, 403, "That form has gone stale", "It didn’t come from the page you have open, so nothing was changed. Load the page again and retry.", path, "Load the page again")
+      return nil
+    end
+    site.signin.leave_to_sign_in(env, path, wish)
+    return nil
+  end
+  site.change(env) do |me|
+    grant(site, env, me, name, wish)!
+    env.redirect(path, 303)
+    nil
+  end
+end
+
+private def finish_giving(site : Site, env : Context, session : String, departure : Departure) : Nil | DBError
+  me = site.web.account_for(session, site.now)!
+  return nil if me.nil? || me.suspended?
+  grant(site, env, me, departure.back.sub("/donate/", ""), departure.wish)
+end
+
+# Does what the button said, or nothing: a repo that has changed since the page
+# was read is shown again as it is now. *wish* is the offer and the notice read.
+private def grant(site : Site, env : Context, me : Account, name : String, wish : String) : Nil | DBError
+  r = site.web.repo(me, name)!
+  return nil if r.nil? || r.offer.empty?
+  parts = wish.split(':', 2)
+  return nil if parts[0] != r.offer
+  if r.needs_notice?(me.noticed?)
+    if (parts[1]? || "") != r.notice
+      site.signin.say(env, "Nothing was added. Read the donor notice first")
+      return nil
+    end
+    site.web.accept_donor_notice(me, site.now)!
+  end
+  site.signin.say(env, commit(site, me, r)!)
+  nil
+end
+
+private def give_first(site : Site, env : Context) : String | DBError | Nil
+  site.change(env) do |me|
+    site.with_repo(env, me) do |r|
+      site.web.reorder(me, [r.id])! if r.listed?
+      site.go(env, "/donate/" + r.name, r.listed? ? "#{r.name} is now number 1" : "")
     end
   end
 end
@@ -734,9 +845,9 @@ end
 
 private def public_help(site : Site, env : Context) : String | DBError | Nil
   name = repo_param(env)
-  site.page(env, "maint", "setup", "Public help") do |frame, me|
+  site.page(env, "maint", "setup", "Before anyone may help") do |frame, me|
     k = site.web.kept_repo(me, name)!
-    if k.nil? || k.is_private || !k.installed || k.suspended?
+    if k.nil? || !k.installed || k.suspended?
       site.missing(env)
       next nil
     end
@@ -745,40 +856,42 @@ private def public_help(site : Site, env : Context) : String | DBError | Nil
 end
 
 # The maintainer's acceptance of the risk. Every part of it is checked here:
-# the role, the three statements, the version that was read, and that the
-# repo is public at this moment.
+# the role, each statement, which notice was read and its version, and that the
+# repo is as private or as public at this moment as that notice says.
 private def accept_public_help(site : Site, env : Context) : String | DBError | Nil
   site.change(env) do |me|
     site.maintain(env, me, repo_param(env)) do |k|
       back = k.path + "/public-help"
       if k.suspended?
-        site.refuse(env, 403, "This repo is suspended", "Public help can’t be turned on while it is.", k.path, "Back to setup")
+        site.refuse(env, 403, "This repo is suspended", "It can’t be opened to donors while it is.", k.path, "Back to setup")
         next nil
       end
-      unless ["reads", "evidence", "risk"].all? { |name| field(env, name) == "yes" }
-        site.refuse(env, 422, "Public help is still off", "All three statements have to be ticked to accept the risk.", back, "Back to the notice")
+      if field(env, "notice") != help_notice(k.is_private)
+        site.refuse(env, 409, "The notice has changed", "Read the current version before you accept it. #{k.help_name} is still off.", back, "Read the notice")
         next nil
       end
-      if field(env, "notice_version") != PUBLIC_HELP_VERSION.to_s
-        site.refuse(env, 409, "The notice has changed", "Read the current version before you accept it. Public help is still off.", back, "Read the notice")
+      statements = k.is_private ? ["reads", "copies", "found", "risk"] : ["reads", "evidence", "risk"]
+      unless statements.all? { |name| field(env, name) == "yes" }
+        site.refuse(env, 422, "#{k.help_name} is still off", "Every statement has to be ticked to accept the risk.", back, "Back to the notice")
         next nil
       end
       open = site.github.repository_public?(k.full_name, k.installation_id, k.github_id)
       if open.is_a?(GitHubError)
-        site.refuse(env, 502, "GitHub didn’t answer", "good-runner checks that the repo is public before it turns this on. Public help is still off.", back, "Back to the notice")
+        site.refuse(env, 502, "GitHub didn’t answer", "good-runner checks whether the repo is private before it turns this on. #{k.help_name} is still off.", back, "Back to the notice")
         next nil
       end
-      unless open
-        site.web.store.mark_repo_private(k.github_id, site.now)!
-        site.refuse(env, 403, "This repo is private", "Public help isn’t available for private repos.", k.path, "Back to setup")
+      if open == k.is_private
+        site.web.store.set_repo_visibility(k.github_id, !open, site.now)!
+        site.refuse(env, 409, "This repo is #{open ? "public" : "private"} now", "The notice you read was for a #{open ? "private" : "public"} repo, so nothing was turned on. There is a different one to read first.", back, "Read the notice")
         next nil
       end
-      case accepted = site.web.store.accept_public_help(k.github_id, me.login, PUBLIC_HELP_VERSION, site.now)
+      version = k.is_private ? PRIVATE_HELP_VERSION : PUBLIC_HELP_VERSION
+      case accepted = site.web.store.accept_public_help(k.github_id, me.login, version, site.now, as_private: k.is_private)
       in DBError    then accepted
-      in StoreError then site.refuse(env, 403, "Public help is still off", accepted.message, k.path, "Back to setup")
+      in StoreError then site.refuse(env, 409, "#{k.help_name} is still off", "The repo changed while you were reading. Nothing was turned on.", k.path, "Back to setup")
       in Nil
-        site.web.store.record_audit(me.login, "public_help.accepted", "repo:#{k.github_id}", %({"notice_version":#{PUBLIC_HELP_VERSION}}), site.now)!
-        site.go(env, k.path, "Public help is on")
+        site.web.store.record_audit(me.login, k.is_private ? "private_help.accepted" : "public_help.accepted", "repo:#{k.github_id}", %({"notice_version":#{version}}), site.now)!
+        site.go(env, k.path, "#{k.help_name} is on")
       end
     end
   end
@@ -787,8 +900,8 @@ end
 private def stop_public_help(site : Site, env : Context) : String | DBError | Nil
   site.change(env) do |me|
     site.maintain(env, me, repo_param(env)) do |k|
-      site.web.stop_public_help(me, k.github_id, site.now)!
-      site.go(env, k.path, "Public help is off")
+      site.web.stop_help(me, k, site.now)!
+      site.go(env, k.path, "#{k.help_name} is off")
     end
   end
 end
@@ -860,12 +973,18 @@ private def join(site : Site, env : Context, me : Account, r : RepoView) : Nil |
     site.refuse(env, 409, "#{r.name} can’t be added", r.blocked ? "You blocked it. Unblock it first." : "It isn’t taking donated machines right now.", r.path, "Back to #{r.name}")
   elsif r.listed? || r.asked
     env.redirect("/repos", 303)
-  elsif r.open? || r.invited || r.is_private
-    place = site.web.add_repo(me, r.id, site.now)!
-    site.go(env, "/repos", "#{r.name} is number #{place} on your list")
   else
-    site.web.ask_to_help(me, r.id, site.now)!
-    site.go(env, r.path, "The maintainer has your request")
+    done = commit(site, me, r)!
+    site.go(env, r.asks_first? ? r.path : "/repos", done)
   end
   nil
+end
+
+# The change itself, and the words for it.
+private def commit(site : Site, me : Account, r : RepoView) : String | DBError
+  if r.asks_first?
+    site.web.ask_to_help(me, r.id, site.now)!
+    return "The maintainer has your request"
+  end
+  "#{r.name} is number #{site.web.add_repo(me, r.id, site.now)!} on your list"
 end

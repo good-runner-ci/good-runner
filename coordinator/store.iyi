@@ -145,6 +145,7 @@ pub struct ClaimedLease
   getter arch : String
   getter isolation : String
   getter approved_lease : Bool
+  getter is_private : Bool
   getter ready_by_unix : Int64
   getter cpus : Int32
   getter memory_mb : Int32
@@ -162,6 +163,7 @@ pub struct ClaimedLease
     @arch : String,
     @isolation : String,
     @approved_lease : Bool,
+    @is_private : Bool,
     @ready_by_unix : Int64,
     @cpus : Int32,
     @memory_mb : Int32,
@@ -752,8 +754,8 @@ pub class Store
       "full_name = EXCLUDED.full_name, " \
       "description = CASE WHEN EXCLUDED.description = '' THEN repos.description ELSE EXCLUDED.description END, " \
       "private = EXCLUDED.private, " \
-      "public_help_accepted_at = CASE WHEN EXCLUDED.private THEN NULL ELSE repos.public_help_accepted_at END, " \
-      "public_help_accepted_by = CASE WHEN EXCLUDED.private THEN NULL ELSE repos.public_help_accepted_by END, " \
+      "public_help_accepted_at = CASE WHEN EXCLUDED.private <> repos.private THEN NULL ELSE repos.public_help_accepted_at END, " \
+      "public_help_accepted_by = CASE WHEN EXCLUDED.private <> repos.private THEN NULL ELSE repos.public_help_accepted_by END, " \
       "state = CASE WHEN repos.state <> 'active' AND EXCLUDED.state = 'active' THEN repos.state ELSE EXCLUDED.state END, " \
       "updated_at = EXCLUDED.updated_at",
       github_id, installation_id, full_name, description, is_private, state, now
@@ -773,23 +775,22 @@ pub class Store
     nil
   end
 
-  pub def accept_public_help(repo_id : Int64, accepted_by : String, notice_version : Int32, now : Time = Time.utc) : Nil | StoreError | DBError
+  # Opens a repo to every donor. *as_private* says which notice was accepted, and
+  # it only counts for a repo with that visibility.
+  pub def accept_public_help(repo_id : Int64, accepted_by : String, notice_version : Int32, now : Time = Time.utc, as_private : Bool = false) : Nil | StoreError | DBError
     if notice_version <= 0 || accepted_by.strip.empty?
       return StoreError.new(StoreErrorKind::InvalidInput, "accepted_by and positive notice_version are required")
     end
-    priv = @db.query_one?("SELECT private FROM repos WHERE github_id = $1", repo_id, as: Bool)!
-    if priv.nil?
+    known = @db.query_one?("SELECT github_id FROM repos WHERE github_id = $1", repo_id, as: Int64)!
+    if known.nil?
       return StoreError.new(StoreErrorKind::NotFound, "repo not found")
     end
-    if priv
-      return StoreError.new(StoreErrorKind::Forbidden, "private repos cannot enable public help")
-    end
-    _ = @db.exec(
-      "UPDATE repos SET public_help_accepted_at = $1, public_help_accepted_by = $2, notice_version = $3, updated_at = $1 " \
-      "WHERE github_id = $4 AND private = FALSE",
-      now, accepted_by, notice_version, repo_id
+    changed = @db.query_one?(
+      "UPDATE repos SET public_help_accepted_at = $1, public_help_accepted_by = $2, notice_version = $3, accepted_as_private = $5, updated_at = $1 " \
+      "WHERE github_id = $4 AND private = $5 RETURNING github_id",
+      now, accepted_by, notice_version, repo_id, as_private, as: Int64
     )!
-    nil
+    changed.nil? ? StoreError.new(StoreErrorKind::Forbidden, "the notice accepted is not the one for this repo's visibility") : nil
   end
 
   pub def revoke_public_help(repo_id : Int64, now : Time = Time.utc) : Nil | DBError
@@ -1006,7 +1007,7 @@ pub class Store
       disk_val = ctx.disk_mb > 0 ? ctx.disk_mb : 20480
       row = conn.query_one?(
         "SELECT j.github_job_id, j.repo_id, j.run_id, j.label, j.os, j.arch, " \
-        "r.full_name, r.installation_id, " \
+        "r.full_name, r.installation_id, r.private, " \
         "COALESCE(a.state = 'approved', FALSE) AS is_approved " \
         "FROM jobs j " \
         "JOIN repos r ON r.github_id = j.repo_id " \
@@ -1034,7 +1035,7 @@ pub class Store
         "  WHERE o->>'os' = j.os AND o->>'arch' = j.arch " \
         "    AND ((o->>'isolation' = 'vm' AND (j.os <> 'windows' OR $10)) OR (o->>'isolation' = 'host' AND $5 = TRUE)) " \
         ") " \
-        "AND ((NOT r.private AND r.public_help_accepted_at IS NOT NULL) OR a.state = 'approved') " \
+        "AND (r.public_help_accepted_at IS NOT NULL OR a.state = 'approved') " \
         "AND ( " \
         "  a.state = 'approved' " \
         "  OR (SELECT count(*) FROM leases ul WHERE ul.repo_id = r.github_id AND ul.state <> 'ended' AND ul.approved_lease = FALSE) < r.max_public_jobs " \
@@ -1043,17 +1044,17 @@ pub class Store
         "LIMIT 1 " \
         "FOR UPDATE OF j SKIP LOCKED",
         ctx.account_id, ctx.machine_id, now, ctx.offers_json, ctx.bare_metal_accepted, APPLE_NOTICE_VERSION, macos_enabled, MACOS_LEASE_DISK_MB, disk_val, windows_vm_enabled,
-        as: Tuple(Int64, Int64, Int64, String, String, String, String, Int64, Bool)
+        as: Tuple(Int64, Int64, Int64, String, String, String, String, Int64, Bool, Bool)
       )!
       next if row.nil?
 
-      job_id, repo_id, run_id, label, os, arch, full_name, inst_id, is_approved = row
+      job_id, repo_id, run_id, label, os, arch, full_name, inst_id, is_private, is_approved = row
       repo_lock = conn.query_one?("SELECT github_id FROM repos WHERE github_id = $1 FOR UPDATE", repo_id, as: Int64)!
       next if repo_lock.nil?
       unless is_approved
         has_capacity = conn.query_one?(
           "SELECT r.github_id FROM repos r WHERE r.github_id = $1 AND r.state = 'active' " \
-          "AND NOT r.private AND r.public_help_accepted_at IS NOT NULL " \
+          "AND r.public_help_accepted_at IS NOT NULL " \
           "AND (SELECT count(*) FROM leases l WHERE l.repo_id = r.github_id AND l.state <> 'ended' AND NOT l.approved_lease) < r.max_public_jobs",
           repo_id, as: Int64
         )!
@@ -1082,6 +1083,7 @@ pub class Store
         arch,
         isolation,
         is_approved,
+        is_private,
         ready_by.to_unix,
         ctx.cpus,
         ctx.memory_mb,
@@ -1115,7 +1117,7 @@ pub class Store
           "AND (l.os <> 'macos' OR (EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $3 AND nm.apple_notice_version = $5) " \
           "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $3 AND mr.repo_id = l.repo_id))) " \
           "AND ((l.approved_lease AND a.state = 'approved') OR " \
-          "(NOT l.approved_lease AND NOT r.private AND r.public_help_accepted_at IS NOT NULL)) " \
+          "(NOT l.approved_lease AND r.public_help_accepted_at IS NOT NULL)) " \
           "FOR UPDATE OF l, r",
           ctx.account_id, lease_id, ctx.machine_id, repo_id, APPLE_NOTICE_VERSION, as: String
         )!
@@ -1164,7 +1166,7 @@ pub class Store
             "AND (l.os <> 'macos' OR (EXISTS (SELECT 1 FROM machines nm WHERE nm.id = $3 AND nm.apple_notice_version = $4) " \
             "AND EXISTS (SELECT 1 FROM machine_macos_repos mr WHERE mr.machine_id = $3 AND mr.repo_id = l.repo_id))) " \
             "AND ((l.approved_lease AND a.state = 'approved') OR " \
-            "(NOT l.approved_lease AND NOT r.private AND r.public_help_accepted_at IS NOT NULL)) " \
+            "(NOT l.approved_lease AND r.public_help_accepted_at IS NOT NULL)) " \
             "FOR UPDATE OF l, r",
             ctx.account_id, id, ctx.machine_id, APPLE_NOTICE_VERSION, as: String
           )!
@@ -1184,10 +1186,13 @@ pub class Store
     accepted
   end
 
-  pub def mark_repo_private(repo_id : Int64, now : Time = Time.utc) : Nil | DBError
+  # Records the visibility GitHub reports. A change closes the repo to donors
+  # nobody approved, until its maintainer accepts the notice for what it is now.
+  pub def set_repo_visibility(repo_id : Int64, is_private : Bool, now : Time = Time.utc) : Nil | DBError
     _ = @db.exec(
-      "UPDATE repos SET private = TRUE, public_help_accepted_at = NULL, public_help_accepted_by = NULL, updated_at = $1 WHERE github_id = $2",
-      now, repo_id
+      "UPDATE repos SET private = $3, public_help_accepted_at = NULL, public_help_accepted_by = NULL, updated_at = $1 " \
+      "WHERE github_id = $2 AND private <> $3",
+      now, repo_id, is_private
     )!
     nil
   end

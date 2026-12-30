@@ -1,0 +1,19 @@
+<div class="notice warn"><a class="back" href="<%= k.path %>">Back to setup</a>
+<div class="head"><div><h1>Open help lets strangers read this private repo</h1><p class="lede">For <%= t(k.full_name) %>. This is open help notice version <%= PRIVATE_HELP_VERSION %>, for private repos only.</p></div></div>
+<ul class="terms">
+  <li><h2>They can read your private code</h2><p>Any donor can run this repo’s jobs, with no approval from you. The machine’s owner can read all the code a job checks out.</p></li>
+  <li><h2>They can read every secret the job sees</h2><p>That is the job’s <%= t("GITHUB_TOKEN") %> and every secret it is given.</p></li>
+  <li><h2>They can keep copies</h2><p>Turning this off stops new jobs. It doesn’t take back anything a donor has already read or saved.</p></li>
+  <li><h2>Anyone with the name can join</h2><p>good-runner doesn’t list the repo or show it in search. But anyone who knows or guesses <%= t(k.full_name) %> can see that it exists and donate to it.</p></li>
+  <li><h2>They can fake a result or poison a cache</h2><p>good-runner can’t detect it. Rerun on a runner you trust before you ship.</p></li>
+  <li><h2>The connection hasn’t been audited</h2><p>good-runner uses iyi’s own TLS, which has not been independently audited. Signing keys do not belong on donated hardware.</p></li>
+  <li><h2>There are no guarantees</h2><p>good-runner sandboxes jobs as well as it can. There are no guarantees, for the project or for the donor.</p></li>
+</ul>
+<form class="sign" method="post" action="<%= k.path %>/public-help"><%= frame.token %><input type="hidden" name="notice" value="<%= help_notice(true) %>">
+  <label class="tick"><input type="checkbox" name="reads" value="yes" required><span>I understand that strangers can read this repo’s private code and every secret its jobs see.</span></label>
+  <label class="tick"><input type="checkbox" name="copies" value="yes" required><span>I understand that they can keep copies after I turn this off.</span></label>
+  <label class="tick"><input type="checkbox" name="found" value="yes" required><span>I understand that anyone who knows or guesses the name can join.</span></label>
+  <label class="tick"><input type="checkbox" name="risk" value="yes" required><span>I accept this risk for <%= t(k.full_name) %>.</span></label>
+  <p class="err" role="alert"><%= problem %></p>
+  <div class="row"><button class="btn stop solid" data-gated>Accept and open it to any donor</button><a class="link" href="<%= k.path %>">Leave it off</a></div>
+  <p class="soft">Your login, the date and the notice version are recorded. You can turn it off at any time. If the repo becomes public, it turns off by itself.</p></form></div>

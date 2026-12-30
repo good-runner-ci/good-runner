@@ -7,7 +7,7 @@
   <noscript><button class="btn plain">Search</button></noscript></form>
 <div id="found">
 <% if others.empty? -%>
-<div class="nothing"><h3><%= listed.empty? ? (query.empty? ? "No public repo matches" : "No public repo matches “#{query}”") : "Every match is already on your list" %></h3><p>Private repos never appear in search. Ask the maintainer to invite you by your GitHub login.</p></div>
+<div class="nothing"><h3><%= listed.empty? ? (query.empty? ? "No public repo matches" : "No public repo matches “#{query}”") : "Every match is already on your list" %></h3><p>Private repos never appear in search. Ask the maintainer for their donate link, or to invite you by your GitHub login.</p></div>
 <% else -%>
 <% rows = others -%>
 <%= render "_found.eiy" %>
@@ -18,4 +18,4 @@
 <%= render "_found.eiy" %>
 <% end -%>
 </div>
-<p class="soft">Private repos are never listed or searchable. A maintainer has to invite <%= t(frame.me.login) %> by name.</p>
+<p class="soft">Private repos are never listed or searchable. You need the maintainer’s donate link, or an invitation to <%= t(frame.me.login) %>.</p>
