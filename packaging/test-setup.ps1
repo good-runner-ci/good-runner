@@ -53,10 +53,10 @@ if (-not (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $docker = Join-Path $env:ProgramFiles 'docker\docker.exe'
 $service = Get-Service docker -ErrorAction SilentlyContinue
 if (-not $service -or $service.Status -ne 'Running') {
-    Get-Content (Join-Path $env:LOCALAPPDATA 'good-runner\install.log')
+    Get-Content (Join-Path $env:ProgramFiles 'Good Runner\install.log')
     throw 'Docker Engine is not running.'
 }
-Get-Content (Join-Path $env:LOCALAPPDATA 'good-runner\install.log')
+Get-Content (Join-Path $env:ProgramFiles 'Good Runner\install.log')
 $said = & $docker run --rm --isolation=hyperv mcr.microsoft.com/windows/nanoserver:ltsc2022 cmd /c echo from-hyperv
 if ($LASTEXITCODE -ne 0 -or $said -notmatch 'from-hyperv') { throw 'A Hyper-V container did not run on the installed Docker Engine.' }
 $deadline = [DateTime]::UtcNow.AddSeconds(30)

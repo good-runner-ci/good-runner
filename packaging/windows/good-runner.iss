@@ -38,6 +38,7 @@ Source: "{#Release}\node\node.exe"; DestDir: "{app}\node"; Flags: ignoreversion
 Source: "{#Release}\node\LICENSE"; DestDir: "{app}\node"; Flags: ignoreversion
 Source: "..\install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\pins.env"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\donor.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -61,6 +62,7 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\git"
+Type: files; Name: "{app}\install.log"
 
 [Code]
 var
