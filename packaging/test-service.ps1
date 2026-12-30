@@ -3,10 +3,38 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $work = Join-Path $env:RUNNER_TEMP ('good-runner-install-' + [guid]::NewGuid())
 $oldLocalAppData = $env:LOCALAPPDATA
+
+# A folder the elevated scripts can use and the donor's own one-off tasks cannot.
+# A hosted runner's donor keeps the administrator group, so what stands for
+# "administrators only" here is a denial of batch logons, which scheduled tasks
+# are and this script is not. A junction planted in the donor's profile points at
+# it, and nothing in it may be read, changed or removed.
+$locked = Join-Path $work 'admin only'
+$secret = 'only administrators may read this'
+function New-Locked {
+    if ([Security.Principal.WindowsIdentity]::GetCurrent().Groups.Value -contains 'S-1-5-3') { throw 'This test cannot run from a scheduled task.' }
+    if (Test-Path -LiteralPath $locked) { Remove-Item -LiteralPath $locked -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $locked | Out-Null
+    & icacls $locked /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /deny '*S-1-5-3:(OI)(CI)F' /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not lock the folder.' }
+    New-Item -ItemType Directory -Path (Join-Path $locked 'good-runner\bin') | Out-Null
+    foreach ($name in @('bin\good-runner.exe', 'storage.json', 'install.log', 'uninstall-step.txt', 'setup-step.txt')) {
+        [IO.File]::WriteAllText((Join-Path $locked "good-runner\$name"), $secret)
+    }
+}
+function Get-Contents {
+    @(Get-ChildItem -LiteralPath $locked -Recurse -Force | Sort-Object FullName | ForEach-Object {
+        if ($_.PSIsContainer) { $_.FullName } else { "$($_.FullName): $([IO.File]::ReadAllText($_.FullName))" }
+    }) -join "`n"
+}
+function Add-Junction([string]$at, [string]$target) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $at) | Out-Null
+    New-Item -ItemType Junction -Path $at -Target $target | Out-Null
+}
 try {
     $env:LOCALAPPDATA = Join-Path $work 'local'
     $package = Join-Path $work 'package'
-    New-Item -ItemType Directory -Force -Path $package, (Join-Path $env:LOCALAPPDATA 'good-runner') | Out-Null
+    New-Item -ItemType Directory -Force -Path $package | Out-Null
     Push-Location $root
     try {
         & iyi build cmd/good_runner/main.iyi -o (Join-Path $package 'good-runner.exe') --no-color
@@ -14,9 +42,25 @@ try {
         & iyi build cmd/gr_engine/main.iyi -o (Join-Path $package 'gr-engine.exe') --no-color
         if ($LASTEXITCODE -ne 0) { throw 'Engine build failed.' }
     } finally { Pop-Location }
-    Copy-Item (Join-Path $PSScriptRoot 'install.ps1'), (Join-Path $PSScriptRoot 'pins.env') $package
+    Copy-Item (Join-Path $PSScriptRoot 'install.ps1'), (Join-Path $PSScriptRoot 'donor.ps1'), (Join-Path $PSScriptRoot 'pins.env'), (Join-Path $PSScriptRoot 'windows\uninstall.ps1') $package
     & node (Join-Path $PSScriptRoot 'test-manifest.js') $package
     if ($LASTEXITCODE -ne 0) { throw 'Failed to create signed manifest.' }
+
+    # Setup, over a donor folder that is a junction: it fails, and writes nothing
+    # through it.
+    $data = Join-Path $env:LOCALAPPDATA 'good-runner'
+    New-Locked
+    Add-Junction $data (Join-Path $locked 'good-runner')
+    $before = Get-Contents
+    $said = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'install.ps1') -Package 2>&1 | Out-String)
+    Write-Host $said
+    if ((Get-Contents) -ne $before) { throw "Setup wrote through a junction: $(Get-Contents)" }
+    if (-not $said.Contains('Could not copy Good Runner into')) { throw 'Setup did not stop at the junction.' }
+    if (Get-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue) { throw 'Setup went on past the junction.' }
+    & cmd /c rmdir $data
+    if ($LASTEXITCODE -ne 0) { throw 'Could not remove the junction.' }
+    New-Item -ItemType Directory -Force -Path $data | Out-Null
+
     $state = @{ version=1; coordinator_url='http://127.0.0.1:1'; machine_id='test'; machine_name='test'; seed_b64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('0123456789abcdef0123456789abcdef')); seq=0; active_leases=@(); pending_reports=@() } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText((Join-Path $env:LOCALAPPDATA 'good-runner\state.json'), $state)
     & (Join-Path $package 'install.ps1')
@@ -45,6 +89,23 @@ try {
             Where-Object { $_.Message -like '*good-runner*' } | Select-Object -First 10 TimeCreated, Id, Message | Format-List
         throw 'Scheduled agent did not start.'
     }
+
+    # Removal, with a junction above the donor folder, so a delete by name would
+    # land inside what only administrators may touch: nothing there is read or
+    # deleted. Run as the uninstaller runs it.
+    $env:LOCALAPPDATA = Join-Path $work 'planted'
+    New-Locked
+    Add-Junction $env:LOCALAPPDATA $locked
+    $before = Get-Contents
+    $said = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'uninstall.ps1') 2>&1 | Out-String)
+    Write-Host $said
+    if ($LASTEXITCODE -ne 0) { throw "Uninstall exited $LASTEXITCODE." }
+    if ((Get-Contents) -ne $before) { throw "Uninstall removed or changed what is behind a junction: $(Get-Contents)" }
+    $report = Join-Path $package 'job-data-left.txt'
+    if (Test-Path -LiteralPath $report) { $said += Get-Content -LiteralPath $report -Raw }
+    if ($said.Contains($secret)) { throw 'Uninstall read through a junction.' }
+    if (Get-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue) { throw 'The startup task is still registered.' }
+    Write-Host 'A junction in the donor profile led setup and removal nowhere.'
 } finally {
     Stop-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName 'good-runner' -Confirm:$false -ErrorAction SilentlyContinue

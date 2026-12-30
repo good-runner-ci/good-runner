@@ -2,7 +2,7 @@
 @[Unsafe("creates a process group so host job descendants can be stopped together")]
 module engine/host_control
 
-import std/dir::{Dir}
+import std/file::{File}
 import std/json::{JSON}
 import std/process::{ChildProcess, Process, ProcessStatus, Redirect}
 import std/socket::{IyiSocket}
@@ -15,10 +15,27 @@ import wire/guest::{GuestEvent, GuestEventKind, GuestRequest, HelloReply}
   end
 {% end %}
 
-pub def run_host_control(socket_path : String, work_dir : String, tools_dir : String) : Int32
+# A folder that is there, and not a link to one.
+private def directory(path : String) : File::Info?
+  info = File.info?(path, follow_symlinks: false)
+  info && info.directory? ? info : nil
+end
+
+private def same_directory?(path : String, was : File::Info) : Bool
+  info = directory(path)
+  !info.nil? && info.same_file?(was)
+end
+
+# *work_dir* and *tools_dir* must exist: nothing is made here. *executable*,
+# this program unless a test says otherwise, runs the job.
+pub def run_host_control(socket_path : String, work_dir : String, tools_dir : String, executable : String? = nil) : Int32
   {% unless flag?(:win32) %}
     return 3 unless LibHostProcessGroup.setpgid(0, 0) == 0
   {% end %}
+  # The folders this engine was started for, and the drive they are on.
+  work = directory(work_dir)
+  tools = directory(tools_dir)
+  return 3 if work.nil? || tools.nil?
   listener = IyiSocket.listen_unix(socket_path)
   defer listener.close
   accepted = listener.accept
@@ -36,10 +53,13 @@ pub def run_host_control(socket_path : String, work_dir : String, tools_dir : St
   obj = parsed.as_h?
   return 3 if obj.nil? || obj["lease_id"]?.nil? || obj["jit_config"]?.nil? || obj["runner_version"]?.nil?
   reply = HelloReply.from_json(line)
+  # The wait was long enough for a drive to go, or another to take its path.
+  unless same_directory?(work_dir, work) && same_directory?(tools_dir, tools)
+    STDERR.puts "the job's folder is not the one it was given"
+    return 3
+  end
   _ = sock.write("#{GuestEvent.new(GuestEventKind::Listening, reply.lease_id).to_json}\n")
-  Dir.mkdir_p(work_dir)
-  Dir.mkdir_p(tools_dir)
-  exe = Process.executable
+  exe = executable || Process.executable
   return 3 if exe.nil?
   child = Process.spawn(exe, args: ["run", "--work", work_dir, "--tools", tools_dir], input: Redirect::Pipe, output: Redirect::Inherit, error: Redirect::Pipe, env: {"GOOD_RUNNER_VERSION" => reply.runner_version, "GOOD_RUNNER_EVENT_STREAM" => "1"})
   unless child.is_a?(ChildProcess)

@@ -7,7 +7,7 @@ import std/digest::{SHA256}
 import std/file::{File}
 import std/json::{JSON}
 import std/path::{Path}
-import agent/storage::{make_storage_dir}
+import agent/storage::{drive_path_problem, make_storage_dir}
 import agent/update::{release_file_sha256, release_public_key, validate_macos_artifact_hashes, ReleaseError}
 import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import std/random::{Random}
@@ -51,6 +51,13 @@ def vz_trusted_helper?(helper : String, recipe_path : String) : Bool
   helper_hash = release_file_sha256(helper)
   return false if helper_hash.is_a?(ReleaseError)
   validate_macos_artifact_hashes(key, manifest, signature, recipe, helper_hash, expected_tools).nil?
+end
+
+# Why the helper may not work on *path*, or nil. storage.json lies beside the
+# admission lock. With the drive away there is nothing there to harm.
+private def run_folder_problem(lock : String, path : String) : String?
+  return nil unless File.info?(path, follow_symlinks: false)
+  drive_path_problem(Path[lock].parent.to_s, path)
 end
 
 pub class VzSandbox
@@ -97,6 +104,10 @@ impl Sandbox for VzSandbox
       return SandboxError.new("macOS VM helper is still stopping") if attempts >= 400
       _ = sleep(50)
       attempts = attempts + 1
+    end
+    # Cleanup deletes the run folder: not through a link, or on another drive.
+    if problem = run_folder_problem(@lock, @run_dir)
+      return SandboxError.new("cannot destroy macOS VM: #{problem}")
     end
     result = Process.run(@helper, ["cleanup", "--run", @run_dir, "--sock", @sock_dir, "--lock", @lock])
     if result.is_a?(ProcessResult) && result.success?
@@ -161,6 +172,9 @@ pub struct VzDriver
     # A helper without a control client exits on its startup timeout.
     _ = child.wait
     if Dir.exists?(run_dir)
+      if problem = run_folder_problem(@lock, run_dir)
+        return SandboxError.new("#{message}; #{problem}")
+      end
       return SandboxError.new("#{message}; untrusted macOS VM helper") unless vz_trusted_helper?(@helper, @recipe)
       result = Process.run(@helper, ["cleanup", "--run", run_dir, "--sock", sock_dir, "--lock", @lock])
       unless result.is_a?(ProcessResult) && result.success?
@@ -220,6 +234,10 @@ impl Driver for VzDriver
       end
       base = base_dir
       return base if base.is_a?(SandboxError)
+      config_dir = Path[@lock].parent.to_s
+      if problem = drive_path_problem(config_dir, base) || drive_path_problem(config_dir, "#{@state}/run")
+        return SandboxError.new("the job data folder cannot be used: #{problem}")
+      end
       checked = verify(spec.image, base)
       return checked if checked.is_a?(SandboxError)
       id = "gr-#{Random::Secure.hex(16)}"
@@ -291,6 +309,9 @@ impl Driver for VzDriver
     {% else %}
       parent = "#{@state}/run"
       return 0 unless Dir.exists?(parent)
+      if problem = run_folder_problem(@lock, parent)
+        return SandboxError.new("the job data folder cannot be used: #{problem}")
+      end
       return SandboxError.new("untrusted macOS VM helper") unless vz_trusted_helper?(@helper, @recipe)
       count = 0
       Dir.children(parent).each do |id|

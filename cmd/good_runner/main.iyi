@@ -23,7 +23,7 @@ import agent/policy::{valid_policy}
 import agent/setup::{bare_metal_allowed?, connect_page, open_in_browser, write_bare_metal}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateError, StateStore}
 import agent/status::{ConnectInfo, read_sync_status, remove_connect_info, write_connect_info}
-import agent/storage::{ProbeFailure, ProbeKind, Storage, StorageConfig, StorageRequest, StorageTools, Volume, command_probe, erase_storage, host_work_root, hyperv_data_dir, local_volume, make_storage_dir, read_storage_config, storage_drivers, storage_request_text, parse_storage_request, storage_root_problem, storage_vm_targets, vz_data_dir, write_storage_request}
+import agent/storage::{ProbeFailure, ProbeKind, Storage, StorageConfig, StorageRequest, StorageTools, Volume, command_probe, drive_path_problem, erase_storage, host_work_root, hyperv_data_dir, local_volume, make_storage_dir, read_storage_config, storage_drivers, storage_request_text, parse_storage_request, storage_root_problem, storage_vm_targets, vz_data_dir, write_storage_request}
 import agent/system_update::{host_system_update}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import agent/update::{RELEASE_BASE, ReleaseError, fetch_release_artifact, fetch_release_metadata, note_agent_start, release_public_key, stage_macos_bundle, verify_macos_bundle}
@@ -1147,6 +1147,10 @@ private def refresh_hyperv_image(state_dir : String) : Nil | SandboxError
   {% if flag?(:win32) %}
     data = hyperv_data_dir(state_dir, data_home)
     return nil unless File.exists?("#{data}/installed") || hyperv_host_ready
+    # The download unpacks into the folder, and old guests are deleted from it.
+    if problem = drive_path_problem(state_dir, data)
+      return SandboxError.new("the job data folder cannot be used: #{problem}")
+    end
     pull_hyperv_image_now(data)
   {% else %}
     nil
@@ -1265,12 +1269,12 @@ private def build_drivers(allow_bare_metal : Bool, state_dir : String) : DriverR
     containers = Path[data_home, "wincontainer"].to_s
     registry.register_with_policy(WinContainerDriver.new(executable, containers, windows_job_image(executable)))
     manifest = File.read?(Path[agent_directory, "images.manifest"].to_s)
-    registry.register_with_policy(HyperVDriver.new(hyperv_state_dir, hyperv_data_dir(state_dir, data_home), manifest.is_a?(String) ? hyperv_expected_guest(manifest) : "", executable))
+    registry.register_with_policy(HyperVDriver.new(hyperv_state_dir, hyperv_data_dir(state_dir, data_home), manifest.is_a?(String) ? hyperv_expected_guest(manifest) : "", executable, state_dir))
   {% end %}
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}
   engine_path = ENV["GOOD_RUNNER_ENGINE"]? || Path[Path[executable].parent, engine_name].to_s
   records = Path[data_home, "host"].to_s
-  registry.register_with_policy(HostDriver.new(engine_path, records, host_work_root(state_dir, data_home, host_os)), allow_bare_metal)
+  registry.register_with_policy(HostDriver.new(engine_path, records, host_work_root(state_dir, data_home, host_os), state_dir), allow_bare_metal)
   registry
 end
 

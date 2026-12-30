@@ -5,6 +5,7 @@ import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
 import std/random::{Random}
+import agent/storage::{StorageConfig, write_storage_config}
 import agent/sysinfo::{host_arch, host_os}
 import sandbox/driver::{Spec}
 import sandbox/host::{HostDriver, HostSandbox}
@@ -37,6 +38,8 @@ import wire/lease::{Limits}
       assert entries(records).size == 1
       assert entries(work) == entries(records)
       assert Path[sandbox.dir].parent.to_s == work
+      # Made before the engine runs, which makes none.
+      assert Dir.exists?("#{sandbox.dir}/work") && Dir.exists?("#{sandbox.dir}/tools")
 
       File.rename(drive, away)
       assert sandbox.destroy.nil?
@@ -51,6 +54,34 @@ import wire/lease::{Limits}
       assert driver.reap([] of String) == 1
       assert entries(records).empty?
       assert entries(work).empty?
+    end
+    FileUtils.rm_rf(tmp)
+  end
+
+  test "nothing is deleted through a link put on the way to a job's folder" do
+    tmp = "/tmp/gr-host-test-#{Random::Secure.hex(8)}"
+    state = Path[tmp, "state"].to_s
+    root = Path[tmp, "drive", "good-runner"].to_s
+    engine = Path[tmp, "engine"].to_s
+    victim = Path[tmp, "victim"].to_s
+    Dir.mkdir_p(state)
+    Dir.mkdir_p("#{root}/host")
+    File.write("#{root}/storage-id.json", "{\"id\":\"abc\"}")
+    assert write_storage_config(state, StorageConfig.new(root, "abc")).nil?
+    File.write(engine, "#!/bin/sh\nexec sleep 60\n")
+    File.chmod(engine, 0o700)
+    driver = HostDriver.new(engine, "#{state}/host", "#{root}/host")
+    sandbox = driver.start(spec("one"))
+    assert sandbox.is_a?(HostSandbox)
+    if sandbox.is_a?(HostSandbox)
+      name = Path[sandbox.dir].basename
+      Dir.mkdir_p("#{victim}/#{name}")
+      File.write("#{victim}/#{name}/kept", "not the job's")
+      FileUtils.rm_rf("#{root}/host")
+      File.symlink(victim, "#{root}/host")
+      assert sandbox.destroy.nil?
+      assert File.exists?("#{victim}/#{name}/kept")
+      assert entries("#{state}/host").size == 1
     end
     FileUtils.rm_rf(tmp)
   end
