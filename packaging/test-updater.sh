@@ -1,0 +1,278 @@
+#!/bin/sh
+# Runs only on a disposable hosted Mac: installs a test build's package, then
+# really runs the admin-level updater as root. Every difference from a release
+# is a build-time rewrite of the source (see update-feed.js): the test key, a
+# loopback feed, a 30 s timer, the older Apple container pin in the first build,
+# and ad-hoc signature requirements, because no signing identity exists here.
+#   test-updater.sh         the whole proof (refused outside GitHub Actions)
+#   test-updater.sh build   only build the test releases and packages; no root
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+mode=${1:-run}
+case "$mode" in run | build) ;; *) echo 'usage: test-updater.sh [build]' >&2; exit 2 ;; esac
+if [ "$mode" = run ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
+  echo 'This installs software as root; it runs only on a hosted runner.' >&2
+  exit 2
+fi
+[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo 'an Apple silicon Mac is required' >&2; exit 2; }
+. "$root/packaging/pins.env"
+pinned=$APPLE_CONTAINER_VERSION older=$APPLE_CONTAINER_PREVIOUS_VERSION
+broken=$(echo "$pinned" | awk -F. '{ printf "%d.%d.%d", $1, $2, $3 + 1 }')
+feed=http://127.0.0.1:47831
+downloads=$feed/releases/download
+work=$(mktemp -d)
+chmod 755 "$work"
+releases=$work/releases
+package=$work/package
+log=$work/syncs.log
+bin="$HOME/.local/share/good-runner/bin"
+current="$HOME/.local/share/good-runner/app/current"
+state_dir="$HOME/.local/state/good-runner"
+agent_plist="$HOME/Library/LaunchAgents/dev.goodrunner.agent.plist"
+support='/Library/Application Support/Good Runner'
+folder="$support/updater"
+status="$folder/status.json"
+program=/Library/PrivilegedHelperTools/dev.goodrunner.updater
+plist=/Library/LaunchDaemons/dev.goodrunner.updater.plist
+marker=/private/tmp/good-runner-broken-ran
+uid=$(id -u)
+mkdir -p "$releases/latest" "$releases/broken" "$package"
+cd "$root"
+
+line() { node packaging/update-feed.js line "$@"; }
+# A copy of this tree stamped <version>, in $work/src-<version>.
+tree() { # version
+  mkdir -p "$work/src-$1"
+  tar -C "$root" --exclude=./.git -cf - . | tar -C "$work/src-$1" -xf -
+  node packaging/update-feed.js stamp "$work/src-$1" "$1" "$downloads"
+}
+# Both places a release records Apple container's pin.
+pin() { # source-tree name value
+  line "$1/packaging/pins.env" "$2=" "$2=$3"
+  line "$1/agent/pins.iyi" "pub $2 " "pub $2 = \"$3\""
+}
+build_agent() { # version
+  mkdir -p "$releases/v$1"
+  (cd "$work/src-$1" && iyi build cmd/good_runner/main.iyi -o "$releases/v$1/good-runner-macos-arm64" --no-color)
+}
+sign_release() { node packaging/update-feed.js sign "$releases/v$1" "$1" "$downloads"; }
+
+# 0.0.101 pins the older container; its package installs that one. The updater it
+# installs runs from launchd every 30 s and accepts an ad-hoc signed app.
+tree 0.0.101
+src=$work/src-0.0.101
+pin "$src" APPLE_CONTAINER_VERSION "$older"
+pin "$src" APPLE_CONTAINER_SHA256 "$APPLE_CONTAINER_PREVIOUS_SHA256"
+line "$src/agent/updater.iyi" '<key>StartInterval</key>' '<key>StartInterval</key><integer>30</integer>'
+line "$src/agent/updater_macos.iyi" 'private APP_REQUIREMENT ' 'private APP_REQUIREMENT = "identifier \"dev.goodrunner.app\""'
+build_agent 0.0.101
+codesign --force --sign - -i good-runner-macos-arm64 "$releases/v0.0.101/good-runner-macos-arm64"
+(cd "$src" && iyi build --release cmd/good_runner_app/main.iyi -o "$work/app-program" --no-color)
+(cd "$src" && iyi build cmd/gr_engine/main.iyi -o "$package/gr-engine" --no-color)
+"$src/packaging/macos/build-app.sh" 0.0.101 "$work/app-program" "$releases/v0.0.101/gr-app-macos-arm64.tar.gz"
+sign_release 0.0.101
+install -m 755 "$releases/v0.0.101/good-runner-macos-arm64" "$package/good-runner"
+install -m 755 "$work/app-program" "$package/good-runner-app"
+cp "$releases/v0.0.101/images.manifest" "$releases/v0.0.101/images.manifest.sig" "$releases/v0.0.101/gr-app-macos-arm64.tar.gz" "$package/"
+"$src/packaging/macos/build-pkg.sh" 0.0.101 "$package" "$work/base.pkg"
+
+# 0.0.102 is this tree as it is: the current pin.
+tree 0.0.102
+build_agent 0.0.102
+sign_release 0.0.102
+
+# 0.0.103 pins a container package whose install always fails.
+mkdir -p "$work/scripts"
+printf '#!/bin/sh\necho ran >> %s\nexit 1\n' "$marker" > "$work/scripts/postinstall"
+chmod 755 "$work/scripts/postinstall"
+pkgbuild --nopayload --scripts "$work/scripts" --identifier com.apple.container-installer --version "$broken" "$releases/broken/container.pkg" >/dev/null
+tree 0.0.103
+src=$work/src-0.0.103
+pin "$src" APPLE_CONTAINER_VERSION "$broken"
+pin "$src" APPLE_CONTAINER_SHA256 "$(shasum -a 256 "$releases/broken/container.pkg" | awk '{ print $1 }')"
+pin "$src" APPLE_CONTAINER_PREVIOUS_VERSION "$pinned"
+pin "$src" APPLE_CONTAINER_PREVIOUS_SHA256 "$APPLE_CONTAINER_SHA256"
+line "$src/agent/updater.iyi" 'apple_container_release(APPLE_CONTAINER_VERSION,' "Pin.new(\"$downloads/broken/container.pkg\", APPLE_CONTAINER_SHA256)"
+build_agent 0.0.103
+sign_release 0.0.103
+
+# The admin step as the app runs it, with the one line that needs Apple's
+# signing replaced.
+cp packaging/macos/admin-step.sh "$work/admin-step-test.sh"
+line "$work/admin-step-test.sh" 'codesign --verify ' "codesign --verify --strict -R='identifier \"good-runner-macos-arm64\"' \"\$work/good-runner\" || {"
+sh -n "$work/admin-step-test.sh"
+codesign --verify --strict -R='identifier "good-runner-macos-arm64"' "$package/good-runner"
+if codesign --verify --strict -R='identifier "good-runner-macos-arm64" and anchor apple generic' "$package/good-runner" 2>/dev/null; then
+  echo 'an ad-hoc signature passed an Apple requirement' >&2
+  exit 1
+fi
+if [ "$mode" = build ]; then
+  echo "Built test releases 0.0.101 to 0.0.103 and their packages in $work."
+  exit 0
+fi
+
+node packaging/update-feed.js serve 47831 "$log" "$work/offer.json" "$releases" &
+feed_pid=$!
+diagnose() {
+  echo '--- status.json'; cat "$status"; echo
+  echo '--- selected'; cat "$folder/selected"
+  echo '--- config.json'; sudo cat "$folder/config.json"; echo
+  echo '--- updater.log'; sudo tail -60 "$folder/updater.log"
+  echo '--- launchd'; launchctl print system/dev.goodrunner.updater
+  echo '--- agent'; tail -40 "$state_dir/agent.out" "$state_dir/agent.err"
+  echo '--- setup.log'; cat "$state_dir/setup.log"
+  echo '--- install.log'; sudo grep -iE 'installer|container|good.?runner' /var/log/install.log | tail -60
+  echo '--- last syncs'; tail -5 "$log"
+}
+finish() {
+  code=$?
+  if [ "$code" -ne 0 ]; then diagnose >&2 || :; fi
+  kill "$feed_pid" 2>/dev/null || :
+}
+trap finish EXIT
+
+fail() { echo "$*" >&2; exit 1; }
+same() { [ "$2" = "$3" ] || fail "$1: expected $2, got $3"; }
+absent() { [ ! -e "$1" ] || fail "still there: $1"; }
+await() { # seconds description command...
+  deadline=$(($(date +%s) + $1)) what=$2
+  shift 2
+  until "$@"; do
+    [ "$(date +%s)" -lt "$deadline" ] || fail "timed out: $what"
+    sleep 2
+  done
+}
+# The next run rewrites status.json, so every check of one state reads one copy.
+snapshot=
+look() { snapshot=$(cat "$status" 2>/dev/null) || snapshot=; }
+field() { printf '%s' "$snapshot" | jq -r ".$1" 2>/dev/null || :; }
+receipt() { pkgutil --pkg-info "$1" 2>/dev/null | awk '$1 == "version:" { print $2 }'; }
+apple() { receipt com.apple.container-installer; }
+cli_says() { /usr/local/bin/container --version | grep -qF "container CLI version $1"; }
+# The installed version is in the sync log once the agent runs.
+synced() { node packaging/update-feed.js wait "$log" "$1" "$2"; }
+is_current() { [ "$(cat "$current" 2>/dev/null)" = "$1" ]; }
+loaded() { launchctl print "$1" >/dev/null 2>&1; }
+unloaded() { ! loaded "$1"; }
+offer() {
+  cp "$releases/v$1/releases.json" "$releases/latest/releases.json.tmp"
+  mv "$releases/latest/releases.json.tmp" "$releases/latest/releases.json"
+}
+# The copy says <state> for container moving from <from> to <to>.
+says() { # state from to
+  [ "$(field state)" = "$1" ] && [ "$(field component)" = container ] && [ "$(field from)" = "$2" ] && [ "$(field to)" = "$3" ]
+}
+waits() { look; says waiting "$1" "$2"; }
+settled() { # state
+  look
+  [ "$(field state)" != failed ] || [ "$1" = failed ] || fail "the updater reported: $(field error)"
+  [ "$(field state)" = "$1" ]
+}
+
+# A Mac with no Apple container, and /usr/local as macOS ships it: the hosted
+# image hands parts of it to the runner account, which the updater refuses.
+sudo rm -f "$marker"
+[ ! -e /usr/local/bin/container ] && [ ! -e /opt/homebrew/bin/container ] || fail 'this image already has Apple container'
+[ -z "$(apple)" ] || fail 'this image already has an Apple container receipt'
+for dir in /usr/local /usr/local/bin /usr/local/libexec; do
+  [ -d "$dir" ] || continue
+  ls -lde "$dir"
+  sudo chown root:wheel "$dir"
+  sudo chmod 755 "$dir"
+done
+
+offer 0.0.101
+node packaging/loopback-state.js "$state_dir/state.json" "$feed"
+sudo installer -pkg "$work/base.pkg" -target /
+same 'container installed by the package' "$older" "$(apple)"
+synced 0.0.101 600
+await 600 'the donor app 0.0.101' is_current 0.0.101
+
+# The real admin step refuses a program its publisher did not sign, and the
+# rewritten one still refuses a program that is not the agent.
+refused() { # admin-step agent
+  if said=$(sudo sh "$1" "$uid" "$2" --manage-container 2>&1); then fail "$1 accepted $2"; fi
+  echo "$said"
+  case "$said" in *'is not the Good Runner agent signed by its publisher'*) ;; *) fail "$1 did not say why it refused $2" ;; esac
+  absent "$program"
+  absent "$plist"
+}
+refused packaging/macos/admin-step.sh "$bin/good-runner"
+refused "$work/admin-step-test.sh" "$bin/gr-engine"
+
+# The agent is stopped, so the update that comes has nobody to answer it.
+launchctl bootout "gui/$uid/dev.goodrunner.agent"
+await 60 'the agent to stop' unloaded "gui/$uid/dev.goodrunner.agent"
+sudo sh "$work/admin-step-test.sh" "$uid" "$bin/good-runner" --manage-container
+loaded system/dev.goodrunner.updater || fail 'launchd did not take the updater'
+same 'owner of the updater' 0 "$(stat -f %u "$program")"
+same 'owner of its job' 0 "$(stat -f %u "$plist")"
+same 'recorded donor' "$uid" "$(sudo jq -r .donor "$folder/config.json")"
+# The old package is migrated: no root payload, setup app or receipt; the app is
+# the donor's.
+same 'package receipt' '' "$(receipt dev.goodrunner.agent)"
+absent "$support/good-runner"
+absent "$support/install.sh"
+absent '/Applications/Set up Good Runner.app'
+same 'owner of the app' "$uid" "$(stat -f %u '/Applications/Good Runner.app')"
+await 300 'the first run' settled current
+same 'container after the first run' "$older" "$(apple)"
+
+# A newer release: the updater replaces itself on its own timer, then holds the
+# container update until the agent answers.
+offer 0.0.102
+await 900 "container $older to $pinned to wait" waits "$older" "$pinned"
+same 'selected updater' 0.0.102 "$(sed -n 1p "$folder/selected")"
+"$folder/good-runner-0.0.102" version | grep -F 'good-runner 0.0.102 ('
+# The donor can write what is in `ready` and nothing else, and only the right id
+# releases the update.
+echo 'ready 00000000' > "$folder/ready"
+if touch "$folder/donor-file" 2>/dev/null; then fail 'the donor can create files in the updater folder'; fi
+if mv "$folder/ready" "$folder/moved" 2>/dev/null; then fail 'the donor can rename ready'; fi
+sleep 90
+waits "$older" "$pinned" || fail "the update did not wait: $snapshot"
+same 'container while held' "$older" "$(apple)"
+"$program" updater status
+echo "Held: $older stayed while nobody answered."
+
+launchctl bootstrap "gui/$uid" "$agent_plist"
+await 1800 "the update to $pinned" settled 'done'
+says 'done' "$older" "$pinned" || fail "unexpected status: $snapshot"
+same 'problem after the update' '' "$(field error)"
+same 'receipt' "$pinned" "$(apple)"
+cli_says "$pinned" || fail 'the CLI does not report the pin'
+same 'the agent answer' "ok $(field id)" "$(cat "$folder/ready")"
+echo "Updated Apple container from $older to $pinned."
+
+# A release whose package cannot install: the previous one comes back, and the
+# broken one is not tried again.
+offer 0.0.103
+await 900 "the broken $broken to fail" settled failed
+says failed "$pinned" "$broken" || fail "unexpected status: $snapshot"
+case "$(field error)" in *'the previous version was restored'*) ;; *) fail "not restored: $(field error)" ;; esac
+same 'receipt after a rollback' "$pinned" "$(apple)"
+cli_says "$pinned" || fail 'the CLI does not report the pin after the rollback'
+same 'broken installs' 1 "$(wc -l < "$marker" | tr -d ' ')"
+first=$(field at)
+sleep 100
+look
+says failed "$pinned" "$broken" || fail "unexpected status: $snapshot"
+[ "$(field at)" -gt "$first" ] || fail 'the updater did not run again, so nothing proves the broken version is left alone'
+same 'broken installs after more runs' 1 "$(wc -l < "$marker" | tr -d ' ')"
+same 'selected updater after more runs' 0.0.103 "$(sed -n 1p "$folder/selected")"
+echo "A broken $broken rolled back to $pinned and was not retried."
+
+GOOD_RUNNER_CONFIRMED=yes '/Applications/Uninstall Good Runner.app/Contents/MacOS/run'
+unloaded system/dev.goodrunner.updater || fail 'the updater is still loaded'
+unloaded "gui/$uid/dev.goodrunner.agent" || fail 'the agent is still loaded'
+unloaded "gui/$uid/dev.goodrunner.app" || fail 'the menu bar app is still loaded'
+for path in "$program" "$plist" "$support" '/Applications/Good Runner.app' '/Applications/Set up Good Runner.app' '/Applications/Uninstall Good Runner.app' "$HOME/.local/share/good-runner"; do
+  absent "$path"
+done
+same 'package receipts' '' "$(pkgutil --pkgs | grep -i goodrunner || :)"
+same 'leftovers' '' "$(sudo find /Library /Applications -iname '*goodrunner*' -o -iname '*good runner*' -o -iname '*good-runner*' 2>/dev/null || :)"
+same 'root-owned files of the donor' '' "$(find "$HOME/.local" "$HOME/Library/LaunchAgents" -user root 2>/dev/null || :)"
+if pgrep -f 'dev\.goodrunner\.updater|Good Runner/updater' >/dev/null; then fail 'an updater is still running'; fi
+# Apple's container is not ours to remove.
+same 'receipt after uninstall' "$pinned" "$(apple)"
+echo 'The admin updater installs, updates, rolls back and uninstalls on this Mac.'
