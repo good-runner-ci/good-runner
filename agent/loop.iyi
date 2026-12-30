@@ -588,6 +588,9 @@ pub class RunnerAgent
     end
 
     probed = @drivers.probe_offers(unavailable_drivers, withheld_targets)
+    if storage = @storage
+      probed = storage.without_bare_fallback(probed)
+    end
     if image = local_macos_image
       probed = probed.map do |offer|
         if offer.os == "macos" && offer.arch == "arm64" && offer.isolation == "vm"
@@ -919,9 +922,19 @@ pub class RunnerAgent
       return refuse_lease(lease.id, refusal)
     end
 
+    # The drive may have gone since this check-in looked, with the offers
+    # already made: looked at again before anything runs without a sandbox.
+    bare = lease.isolation == ISOLATION_HOST ? @storage : nil
+    bare.recheck if bare
     drv = @drivers.select_driver(lease, unavailable_drivers, withheld_targets)
     if drv.is_a?(DriverPolicyError)
       return refuse_lease(lease.id, drv.message)
+    end
+    if bare && bare.config.external?
+      allowed = bare.without_bare_fallback(@drivers.probe_offers(unavailable_drivers, withheld_targets))
+      unless allowed.any? { |offer| offer.isolation == ISOLATION_HOST && offer.os == lease.os && offer.arch == lease.arch }
+        return refuse_lease(lease.id, "no VM can run now, so this job will not run without a sandbox")
+      end
     end
 
     # Persist Offered before calling driver.start so crash mid-start leaves a trace.

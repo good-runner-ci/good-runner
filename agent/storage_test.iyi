@@ -6,14 +6,22 @@ import std/dir::{Dir}
 import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
+import std/process::{Process, ProcessResult}
 import std/time::{Time}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolResult, enrol}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent}
 import agent/state::{PersistedLease, StateStore}
 import agent/status::{read_sync_status}
-import agent/storage::{ProbeFailure, ProbeKind, Storage, StorageConfig, StorageKind, StorageRequest, StorageTools, Volume, clear_storage_request, command_probe, copy_and_compare, erase_storage, parse_volume, read_storage_config, storage_request_text, storage_root, volume_refusal, write_storage_config, write_storage_request}
+import agent/storage::{ProbeFailure, ProbeKind, Storage, StorageConfig, StorageKind, StorageRequest, StorageTools, Volume, clear_storage_request, command_probe, copy_and_compare, drive_path_problem, erase_storage, linked_path, parse_volume, read_storage_config, restrict_storage_root, storage_request_text, storage_root, volume_refusal, write_storage_config, write_storage_request}
+import agent/sysinfo::{host_arch, host_os}
 import agent/stub::{CoordinatorStub, FakeDriver, FakeGuestBehavior, make_temp_dir}
+import sandbox/driver::{SandboxError, Spec}
+import sandbox/host::{HostDriver}
+import sandbox/hyperv::{HyperVDriver, hyperv_generation}
+{% if flag?(:darwin) && flag?(:aarch64) %}
+  import sandbox/vz::{VzDriver}
+{% end %}
 import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease, LeaseState, Limits}
 import wire/sync::{Offer, SyncRequest}
 
@@ -481,4 +489,328 @@ test "a drive that is away at startup loses its jobs at once and is not reaped" 
   reports = store.state.pending_reports
   assert reports.size == 1
   assert reports[0].id == "l_on_drive" && reports[0].state == LeaseState::Ended
+end
+
+# A link to a folder: a junction on Windows, which needs no special right.
+private def link_dir(target : String, link : String) : Nil
+  {% if flag?(:win32) %}
+    result = Process.run("cmd", ["/c", "mklink", "/J", link.gsub("/", "\\"), target.gsub("/", "\\")])
+    assert result.is_a?(ProcessResult) && result.success?
+  {% else %}
+    File.symlink(target, link)
+  {% end %}
+end
+
+# Removes the link alone, never what it names.
+private def unlink_dir(link : String) : Nil
+  {% if flag?(:win32) %}
+    Dir.delete(link)
+  {% else %}
+    File.delete(link)
+  {% end %}
+end
+
+test "a storage.json short of any field is never read as the built-in place" do
+  tmp, home, drive = scene("storage_strict")
+  defer FileUtils.rm_rf(tmp)
+  path = Path[home, "storage.json"].to_s
+  whole = "\"version\":1,\"path\":\"\",\"id\":\"\",\"previous\":null,\"rebuild_macos\":true,\"macos_base\":false"
+  _ = File.write?(path, "{#{whole}}")
+  assert saved(home).rebuild_macos && !saved(home).external?
+  [
+    "{\"version\":1}",
+    "{#{whole.sub("\"path\":\"\",\"id\":\"\"", "\"path\":7,\"id\":7")}}",
+    "{#{whole.sub("\"previous\":null", "\"previous\":\"/mnt/x\"")}}",
+    "{#{whole.sub("\"previous\":null", "\"previous\":{}")}}",
+    "{#{whole.sub("\"previous\":null", "\"previous\":{\"path\":\"/mnt/x\",\"id\":\"\"}")}}",
+    "{#{whole.sub(",\"previous\":null", "")}}",
+    "{#{whole.sub("\"rebuild_macos\":true", "\"rebuild_macos\":\"yes\"")}}",
+  ].each do |text|
+    _ = File.write?(path, text)
+    assert read_storage_config(home).is_a?(String)
+    storage = mac_storage(home, tools)
+    assert storage.lost? && storage.held_drivers == ["vz"]
+  end
+end
+
+private def bad_on_the_drive : StorageTools
+  StorageTools.new(->(path : String, seconds : Int32) : Volume | ProbeFailure { fake_probe(path, seconds) },
+    copy: ->(source : String, destination : String) : String? { plain_copy(source, destination) },
+    verify: ->(root : String, old : String) : String? { root.includes?("good-runner") ? "bad image" : nil.as(String?) })
+end
+
+test "moving back from a copy that did not check out uses the kept one and writes nothing over it" do
+  tmp, home, drive = scene("storage_go_back")
+  defer FileUtils.rm_rf(tmp)
+  root = Path[drive, "good-runner"].to_s
+  other = Path[tmp, "other drive"].to_s
+  Dir.mkdir_p(other)
+  group do |g|
+    ask(home, "set", drive)
+    first = mac_storage(home, tools)
+    settle(first, g)
+    _ = File.write?("#{root}/vz/base/k1/disk.img", "rotten")
+    second = mac_storage(home, bad_on_the_drive)
+    second.finish_move
+
+    # Elsewhere would copy the bad one and forget the good one.
+    ask(home, "set", other)
+    settle(second, g)
+    assert second.status.detail.includes?("did not check out")
+    assert saved(home).path == root && !Dir.exists?(Path[other, "good-runner"].to_s)
+
+    ask(home, "builtin")
+    third = mac_storage(home, bad_on_the_drive)
+    settle(third, g)
+    assert third.restart_due?(true)
+    assert complete?(home) && !saved(home).external?
+    fourth = mac_storage(home, bad_on_the_drive)
+    fourth.finish_move
+    assert complete?(home) && !Dir.exists?(root) && saved(home).previous.nil?
+  end
+end
+
+test "when neither copy checks out a move back keeps both" do
+  tmp, home, drive = scene("storage_neither")
+  defer FileUtils.rm_rf(tmp)
+  root = Path[drive, "good-runner"].to_s
+  group do |g|
+    ask(home, "set", drive)
+    first = mac_storage(home, tools)
+    settle(first, g)
+    _ = File.write?("#{root}/vz/base/k1/disk.img", "rotten")
+    ask(home, "builtin")
+    second = mac_storage(home, tools(verdict: "bad image"))
+    second.finish_move
+    settle(second, g)
+    assert second.status.detail.includes?("Neither copy")
+  end
+  assert saved(home).path == root && complete?(home)
+  assert File.read?("#{root}/vz/base/k1/disk.img") == "rotten"
+end
+
+test "a folder with a marker this computer did not write is not taken over" do
+  tmp, home, drive = scene("storage_planted")
+  defer FileUtils.rm_rf(tmp)
+  root = Path[drive, "good-runner"].to_s
+  Dir.mkdir_p("#{root}/vz")
+  _ = File.write?(Path[root, "storage-id.json"].to_s, "{\"id\":\"planted\"}")
+  group do |g|
+    ask(home, "set", drive)
+    storage = mac_storage(home, tools)
+    settle(storage, g)
+    assert storage.status.detail.includes?("already holds other files")
+  end
+  assert !saved(home).external?
+end
+
+test "a drive given up and found again can be chosen again" do
+  tmp, home, drive = scene("storage_again")
+  defer FileUtils.rm_rf(tmp)
+  away = "#{drive}.away"
+  group do |g|
+    storage = moved(home, drive, g)
+    File.rename(drive, away)
+    ask(home, "abandon")
+    settle(storage, g)
+    File.rename(away, drive)
+    ask(home, "set", drive)
+    fresh = mac_storage(home, tools)
+    settle(fresh, g)
+    assert fresh.restart_due?(true)
+  end
+  assert saved(home).external?
+end
+
+test "a chosen folder reached through a link is refused, at the move and ever after" do
+  tmp, home, drive = scene("storage_linked")
+  defer FileUtils.rm_rf(tmp)
+  link = Path[tmp, "shortcut"].to_s
+  Dir.mkdir_p("#{drive}/jobs")
+  link_dir(drive, link)
+  group do |g|
+    ask(home, "set", "#{link}/jobs")
+    storage = mac_storage(home, tools)
+    settle(storage, g)
+    assert storage.status.detail.includes?("through a link")
+    assert !Dir.exists?("#{drive}/jobs/good-runner")
+
+    _ = moved(home, "#{drive}/jobs", g)
+  end
+  unlink_dir(link)
+  assert linked_path("#{drive}/jobs/good-runner/vz").nil?
+
+  # The folder above the chosen one swapped for a link to where it went.
+  real = "#{drive}.real"
+  File.rename(drive, real)
+  link_dir(real, drive)
+  root = "#{drive}/jobs/good-runner"
+  assert linked_path("#{root}/vz") == drive
+  assert mac_storage(home, tools).kind == StorageKind::Waiting
+  assert !drive_path_problem(home, "#{root}/vz/run").nil?
+  assert drive_path_problem(home, "#{home}/vz/run").nil?
+  _ = erase_storage(home, "macos")
+  assert File.exists?("#{real}/jobs/good-runner/vz/base/k1/disk.img")
+  unlink_dir(drive)
+end
+
+private def refused_for_the_folder?(result : String) : Bool
+  result.starts_with?("the job data folder cannot be used")
+end
+
+test "the drivers touch nothing in a folder that is no longer the one chosen" do
+  tmp, home, drive = scene("storage_drivers")
+  defer FileUtils.rm_rf(tmp)
+  root = Path[drive, "good-runner"].to_s
+  data = "#{root}/hyperv"
+  generation = hyperv_generation(data, "disk kernel")
+  Dir.mkdir_p(generation)
+  Dir.mkdir_p("#{root}/host")
+  _ = File.write?("#{data}/installed", "disk kernel\n")
+  _ = File.write?("#{generation}/base.vhdx", "disk")
+  _ = File.write?("#{generation}/kernel", "kernel")
+  _ = write_storage_config(home, StorageConfig.new(root, "abc"))
+  # Another disk at the drive's path: everything but the marker.
+  vm = HyperVDriver.new("#{home}/hyperv", data, "disk kernel", "", home).start(Spec.new("l1", "linux", "x64", "vm", "", Limits.new(1, 1024, 1024, 60)))
+  assert vm.is_a?(SandboxError) && refused_for_the_folder?(vm.message)
+  assert !Dir.exists?("#{data}/vms")
+  host = HostDriver.new("", "#{home}/records", "#{root}/host", home).start(Spec.new("l1", host_os, host_arch, "host", "", Limits.new(1, 1024, 1024, 60)))
+  assert host.is_a?(SandboxError) && refused_for_the_folder?(host.message)
+  assert Dir.children("#{root}/host").empty?
+end
+
+test "a link where a VM folder should be is not written through" do
+  tmp, home, drive = scene("storage_vm_link")
+  defer FileUtils.rm_rf(tmp)
+  data = "#{home}/hyperv"
+  generation = hyperv_generation(data, "disk kernel")
+  Dir.mkdir_p(generation)
+  _ = File.write?("#{data}/installed", "disk kernel\n")
+  _ = File.write?("#{generation}/base.vhdx", "disk")
+  _ = File.write?("#{generation}/kernel", "kernel")
+  link_dir(drive, "#{data}/vms")
+  vm = HyperVDriver.new(data, data, "disk kernel", "").start(Spec.new("l1", "linux", "x64", "vm", "", Limits.new(1, 1024, 1024, 60)))
+  assert vm.is_a?(SandboxError)
+  assert Dir.children(drive) == ["neighbour.txt"]
+  unlink_dir("#{data}/vms")
+end
+
+{% if flag?(:darwin) && flag?(:aarch64) %}
+  test "the macOS driver starts and reaps nothing through a link" do
+    tmp, home, drive = scene("storage_vz")
+    defer FileUtils.rm_rf(tmp)
+    root = Path[drive, "good-runner"].to_s
+    Dir.mkdir_p("#{root}/vz/run")
+    _ = File.write?(Path[root, "storage-id.json"].to_s, "{\"id\":\"abc\"}")
+    _ = write_storage_config(home, StorageConfig.new(root, "abc"))
+    recipe = Path[tmp, "recipe.json"].to_s
+    _ = File.write?(recipe, "{\"base_key\":\"k1\"}")
+    real = "#{drive}.real"
+    File.rename(drive, real)
+    link_dir(real, drive)
+    driver = VzDriver.new("#{tmp}/gr-vz", recipe, "#{tmp}/tools.img", "#{root}/vz", "#{home}/vz-admission.lock")
+    started = driver.start(Spec.new("l1", "macos", "arm64", "vm", "img@sha256:x", Limits.new(1, 1024, 1024, 60)))
+    assert started.is_a?(SandboxError) && refused_for_the_folder?(started.message)
+    reaped = driver.reap([] of String)
+    assert reaped.is_a?(SandboxError) && refused_for_the_folder?(reaped.message)
+    unlink_dir(drive)
+  end
+{% end %}
+
+{% if flag?(:win32) %}
+  private def permissions(path : String) : String
+    result = Process.run("icacls", [path])
+    result.is_a?(ProcessResult) ? result.stdout : ""
+  end
+
+  test "taking over a folder leaves nothing in it with permissions of its own" do
+    tmp = make_temp_dir("storage_acl")
+    defer FileUtils.rm_rf(tmp)
+    root = Path[tmp, "good-runner"].to_s
+    child = "#{root}\\left.txt"
+    Dir.mkdir_p(root)
+    _ = File.write?(child, "from before")
+    given = Process.run("icacls", [child, "/grant", "*S-1-1-0:(F)"])
+    assert given.is_a?(ProcessResult) && given.success?
+    assert permissions(child).includes?("Everyone")
+    assert restrict_storage_root(root).nil?
+    assert !permissions(child).includes?("Everyone") && !permissions(root).includes?("Everyone")
+
+    fresh = Path[tmp, "fresh"].to_s
+    assert restrict_storage_root(fresh).nil?
+    assert Dir.exists?(fresh) && !permissions(fresh).includes?("(I)")
+    assert !restrict_storage_root(Path[tmp, "gone", "good-runner"].to_s).nil?
+    assert !Dir.exists?(Path[tmp, "gone"].to_s)
+  end
+{% end %}
+
+private def mac_registry(tmp : String, vm : FakeDriver) : DriverRegistry
+  reg = DriverRegistry.new
+  reg.register(vm)
+  reg.register_with_policy(FakeDriver.new(Path[tmp, "bare"].to_s, "host", ["macos-arm64"]), true)
+  reg
+end
+
+private def bare_lease(id : String, os : String) : Lease
+  Lease.new(id, "o/r", os, "arm64", ISOLATION_HOST, "", "jit", "2.339.0", Time.utc.to_unix + 60_i64, Limits.new(2, 2048, 8192, 60))
+end
+
+test "on macOS a VM that stops being offered takes the bare metal offer with it" do
+  tmp, home, drive = scene("storage_fallback")
+  defer FileUtils.rm_rf(tmp)
+  root = Path[drive, "good-runner"].to_s
+  Dir.mkdir_p(root)
+  _ = File.write?(Path[root, "storage-id.json"].to_s, "{\"id\":\"abc\"}")
+  _ = write_storage_config(home, StorageConfig.new(root, "abc"))
+
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 10)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[home, "state.json"].to_s, stub.base_url, "fallback-runner").or_panic
+    assert enrol(store, EnrolConfig.new(stub.base_url, "fallback-runner", poll_interval_ms: 10)).is_a?(EnrolResult)
+    storage = Storage.new(home, "macos", ["vz"], ["macos-arm64"], tools)
+    storage.start
+    vm = FakeDriver.new(Path[tmp, "vm"].to_s, "vz", ["macos-arm64"])
+    agent = RunnerAgent.new(store, mac_registry(tmp, vm), agent_config, storage: storage)
+    _ = agent.sync_once(g)
+    assert offered(stub).includes?("host macos-arm64 host")
+
+    # The drive passes its check and the VM's own look for its image then fails.
+    vm.fail_probe = true
+    stub.queue_start(bare_lease("l_fallback", "macos"))
+    _ = agent.sync_once(g)
+    assert offered(stub).empty?
+    assert agent.active_lease_ids.empty?
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "a drive that goes between the check and the lease starts no job without a sandbox" do
+  tmp, home, drive = scene("storage_late_loss")
+  defer FileUtils.rm_rf(tmp)
+  root = Path[drive, "good-runner"].to_s
+  marker = Path[root, "storage-id.json"].to_s
+  Dir.mkdir_p(root)
+  _ = File.write?(marker, "{\"id\":\"abc\"}")
+  _ = write_storage_config(home, StorageConfig.new(root, "abc"))
+
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 10)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[home, "state.json"].to_s, stub.base_url, "late-runner").or_panic
+    assert enrol(store, EnrolConfig.new(stub.base_url, "late-runner", poll_interval_ms: 10)).is_a?(EnrolResult)
+    storage = Storage.new(home, "linux", ["vz"], ["linux-arm64"], tools)
+    storage.start
+    agent = RunnerAgent.new(store, registry(tmp, g), agent_config, storage: storage)
+    stub.queue_start(bare_lease("l_late", "linux"))
+    # The drive goes once the offers are on their way.
+    stub.on_sync = ->(req : SyncRequest) { File.delete(marker) if File.exists?(marker) }
+    _ = agent.sync_once(g)
+    stub.on_sync = nil
+    assert offered(stub).includes?("host linux-arm64 host")
+    assert agent.active_lease_ids.empty?
+    stub.close
+    g.cancel_children
+  end
 end

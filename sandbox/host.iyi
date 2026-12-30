@@ -10,7 +10,7 @@ import std/path::{Path}
 import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import std/random::{Random}
 import std/socket::{IyiSocket, SocketError}
-import agent/storage::{make_storage_dir}
+import agent/storage::{drive_path_problem, make_storage_dir}
 import agent/sysinfo::{host_arch, host_os}
 import agent/update::{guarded}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
@@ -22,10 +22,12 @@ import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 {% end %}
 
 # Removes a job's files from *dir*, then its record. With the drive that holds
-# the files away, the record stays, so that reap removes them when it returns.
-private def remove_job(record : String, dir : String, work_root : String) : Bool
+# the files away, or anything on the way to them now a link, the record stays,
+# so that reap removes them once the folder is as it was.
+private def remove_job(record : String, dir : String, work_root : String, config_dir : String) : Bool
   if dir != record
     return false unless Dir.exists?(work_root)
+    return false if drive_path_problem(config_dir, dir)
     return false unless guarded { FileUtils.rm_rf(dir) }
   end
   guarded { FileUtils.rm_rf(record) }
@@ -35,7 +37,7 @@ pub class HostSandbox
   # The job's work and tools, which may be on another drive than its record.
   getter dir : String
 
-  def initialize(@child : ChildProcess, @record : String, @dir : String, @work_root : String, @socket_path : String)
+  def initialize(@child : ChildProcess, @record : String, @dir : String, @work_root : String, @socket_path : String, @config_dir : String)
   end
 end
 
@@ -56,7 +58,7 @@ impl Sandbox for HostSandbox
       @child.kill
       _ = @child.wait
     end
-    _ = remove_job(@record, @dir, @work_root)
+    _ = remove_job(@record, @dir, @work_root, @config_dir)
     nil
   end
 end
@@ -64,10 +66,13 @@ end
 pub class HostDriver
   @root : String
   @engine : String
+  @config_dir : String
 
   # *root* holds each engine's record and socket; *work_root*, which may be on
-  # another drive, is for the jobs' work and tools.
-  def initialize(@engine : String, @root : String, @work_root : String)
+  # another drive, is for the jobs' work and tools. *config_dir* holds
+  # storage.json, which says whether it is.
+  def initialize(@engine : String, @root : String, @work_root : String, config_dir : String = "")
+    @config_dir = config_dir.empty? ? Path[@root].parent.to_s : config_dir
   end
 end
 
@@ -105,39 +110,43 @@ impl Driver for HostDriver
     # Checked before anything is written. Only this computer's own disk is made
     # in full: a chosen drive's folder is made one level at a time, under a
     # folder that is there.
+    if problem = drive_path_problem(@config_dir, dir)
+      return SandboxError.new("the job data folder cannot be used: #{problem}")
+    end
     if @work_root != @root && !Dir.exists?(@work_root)
       failed = make_storage_dir(@work_root)
       return SandboxError.new("the job data folder cannot be used: #{failed}") if failed
     end
     Dir.mkdir_p(record)
-    if dir != record
-      failed = make_storage_dir(dir)
-      if failed
-        _ = guarded { FileUtils.rm_rf(record) }
-        return SandboxError.new("the job data folder cannot be used: #{failed}")
-      end
+    # The engine gets folders that exist and makes none: a drive that goes
+    # before it uses them is not made again on whatever has its path then.
+    failed = dir == record ? nil : make_storage_dir(dir)
+    failed = failed || make_storage_dir(Path[dir, "work"].to_s) || make_storage_dir(Path[dir, "tools"].to_s)
+    if failed
+      _ = remove_job(record, dir, @work_root, @config_dir)
+      return SandboxError.new("the job data folder cannot be used: #{failed}")
     end
     sock = Path[record, "guest.sock"].to_s
     child = Process.spawn(@engine, args: ["host", "--listen", sock, "--work", Path[dir, "work"].to_s, "--tools", Path[dir, "tools"].to_s], input: Redirect::Null, output: Redirect::Inherit, error: Redirect::Inherit)
     unless child.is_a?(ChildProcess)
-      _ = remove_job(record, dir, @work_root)
+      _ = remove_job(record, dir, @work_root, @config_dir)
       return SandboxError.new("starting host engine failed")
     end
     identity = host_process_identity(child.pid)
     if identity.empty?
       child.kill
       _ = child.wait
-      _ = remove_job(record, dir, @work_root)
+      _ = remove_job(record, dir, @work_root, @config_dir)
       return SandboxError.new("could not identify host engine process")
     end
     result = File.write?(Path[record, "process"].to_s, "#{spec.lease_id}\n#{child.pid}\n#{identity}\n")
     if result.is_a?(Error)
       child.kill
       _ = child.wait
-      _ = remove_job(record, dir, @work_root)
+      _ = remove_job(record, dir, @work_root, @config_dir)
       return SandboxError.new("could not record host engine process")
     end
-    HostSandbox.new(child, record, dir, @work_root, sock)
+    HostSandbox.new(child, record, dir, @work_root, sock, @config_dir)
   end
 
   def reap(live : Array(String)) : Int32 | SandboxError
@@ -159,7 +168,7 @@ impl Driver for HostDriver
         stopped = stop_host_process(pid)
         return SandboxError.new("failed to stop orphan host engine #{pid}") unless stopped
       end
-      count = count + 1 if remove_job(record, Path[@work_root, entry].to_s, @work_root)
+      count = count + 1 if remove_job(record, Path[@work_root, entry].to_s, @work_root, @config_dir)
     end
     count
   end
