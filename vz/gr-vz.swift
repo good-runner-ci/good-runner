@@ -138,6 +138,10 @@ struct GoodRunnerVZ {
                 try cleanup(try options(Array(args.dropFirst())))
                 return
             }
+            if command == "volume" {
+                try volume(try options(Array(args.dropFirst())))
+                return
+            }
             guard command == "run" else { throw fail("unknown command") }
             guard #available(macOS 27, *) else { throw fail("macOS 27 or later required") }
             try await run(try options(Array(args.dropFirst())))
@@ -145,6 +149,38 @@ struct GoodRunnerVZ {
             fputs("gr-vz: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
+    }
+
+    /// Facts about the drive a folder is on, as one line of JSON.
+    static func volume(_ opts: [String: String]) throws {
+        let path = try require(opts, "--path")
+        // Listing is what macOS gates, not statfs: a drive the user has not
+        // allowed fails here, which is also what raises the prompt.
+        guard let directory = opendir(path) else { throw fail(String(cString: strerror(errno))) }
+        errno = 0
+        let entry = readdir(directory)
+        let code = errno
+        closedir(directory)
+        if entry == nil && code != 0 { throw fail(String(cString: strerror(code))) }
+        var info = statfs()
+        guard statfs(path, &info) == 0 else { throw fail(String(cString: strerror(errno))) }
+        let values = try URL(fileURLWithPath: path, isDirectory: true).resourceValues(forKeys: [
+            .volumeIsEncryptedKey, .volumeSupportsFileCloningKey,
+        ])
+        let filesystem = withUnsafeBytes(of: info.f_fstypename) {
+            String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+        let facts: [String: Any] = [
+            "filesystem": filesystem,
+            "local": info.f_flags & UInt32(MNT_LOCAL) != 0,
+            "read_only": info.f_flags & UInt32(MNT_RDONLY) != 0,
+            "owners": info.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) == 0,
+            "encrypted": values.volumeIsEncrypted ?? false,
+            "clones": values.volumeSupportsFileCloning ?? false,
+            "free": UInt64(info.f_bavail) * UInt64(info.f_bsize),
+        ]
+        print(
+            String(decoding: try JSONSerialization.data(withJSONObject: facts), as: UTF8.self))
     }
 
     static func verify(_ opts: [String: String]) throws {
@@ -214,9 +250,8 @@ struct GoodRunnerVZ {
             id.dropFirst(3).allSatisfy({ $0.isHexDigit && !$0.isUppercase }),
             sockets.path == "/tmp/gr-vz-\(id)"
         else { throw fail("invalid cleanup paths") }
-        let lock = open(
-            run.deletingLastPathComponent().appendingPathComponent(".admission.lock").path,
-            O_CREAT | O_RDWR, 0o600)
+        // The lock is not beside the run folders: their drive may be gone.
+        let lock = open(try require(opts, "--lock"), O_CREAT | O_RDWR, 0o600)
         guard lock >= 0 else { throw fail("cannot open admission lock") }
         defer { close(lock) }
         guard flock(lock, LOCK_EX) == 0 else { throw fail("cannot lock admission") }
@@ -283,8 +318,7 @@ struct GoodRunnerVZ {
                     contentsOf: base.appendingPathComponent("hardware-model.bin")))
         else { throw fail("invalid hardware model") }
         let parent = run.deletingLastPathComponent()
-        let lock = open(
-            parent.appendingPathComponent(".admission.lock").path, O_CREAT | O_RDWR, 0o600)
+        let lock = open(try require(opts, "--lock"), O_CREAT | O_RDWR, 0o600)
         guard lock >= 0 else { throw fail("cannot open admission lock: \(errno)") }
         defer { close(lock) }
         guard flock(lock, LOCK_EX) == 0 else { throw fail("cannot lock VM admission: \(errno)") }

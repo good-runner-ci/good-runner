@@ -14,6 +14,7 @@ on:
       - 'db/migrations/**'
       - 'scripts/register-github-app.sh'
       - 'cmd/register_app/**'
+      - 'packaging/test-storage-macos.sh'
       - '.github/workflows/ci.yml'
   push:
     branches: [main]
@@ -22,6 +23,7 @@ on:
       - 'iyi.sum'
       - '**/*.iyi'
       - 'vz/**'
+      - 'packaging/test-storage-macos.sh'
       - 'images/macos/**'
       - 'coordinator/Dockerfile'
       - 'coordinator/views/**'
@@ -80,6 +82,37 @@ jobs:
         run: |
           swiftc -parse-as-library vz/gr-stream.swift vz/tests/stream.swift -o "$RUNNER_TEMP/vz-stream-tests"
           "$RUNNER_TEMP/vz-stream-tests"
+
+  # Real volumes, from disk images: a move there and back, the drive taken
+  # away, a drive that is refused, and the bare-metal engine's disclaim.
+  test-storage-macos:
+    name: Test job data on another drive (macos)
+    runs-on: xcode-27
+    env:
+      IYI_VERSION: 0.22.0
+      STOOP_ENV: |
+        GITHUB_RUN_ID
+        GITHUB_RUN_ATTEMPT
+    defaults:
+      run:
+        shell: stoop sh {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
+        shell: bash
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        # stoop: unwrapped -- pre-fetches modules before iyi build (iyilang/iyi#246)
+        shell: bash
+        run: iyi mod tidy --check
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: test-storage-macos
+      - name: Run storage tests
+        run: sh packaging/test-storage-macos.sh
 
   fmt:
     name: Format
