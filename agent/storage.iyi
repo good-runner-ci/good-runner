@@ -937,8 +937,16 @@ pub class Storage
     group do |g|
       g.spawn(unit: :same) do
         # A drive pulled out mid-move panics a file operation; the move fails,
-        # not the agent.
-        unless guarded { move(request, sent, bare_metal) }
+        # not the agent. Not `guarded`: the app calls that from a second thread,
+        # and the compiler takes any block given to it to run there too.
+        ended = group do |inner|
+          task = inner.spawn(unit: :same) do
+            move(request, sent, bare_metal)
+            true
+          end
+          task.value.is_a?(Bool)
+        end
+        unless ended
           refuse(sent, request.folder, "The move failed. Check that the drive is connected and choose again.")
         end
         done.send(true)

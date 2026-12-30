@@ -3,7 +3,8 @@
 # It takes no paths from the agent except the directories to install files from,
 # and installs only what it can verify for itself: guest files a release-signed
 # manifest names by digest, a release-signed copy of itself that is strictly
-# newer, and the Firecracker archive it pins.
+# newer, and the Firecracker archive it pins. Where VM disks are kept is an
+# administrator's to say (sandbox/fcstorage), never the agent's.
 @[Unsafe("copies bytes between sockets for the agent's guest connections")]
 module sandbox/fchelper
 
@@ -18,6 +19,7 @@ import agent/pins::{FIRECRACKER_SHA256, FIRECRACKER_SHA256_ARM64, FIRECRACKER_VE
 import agent/sysinfo::{AGENT_VERSION}
 import agent/update::{RELEASE_BASE, ReleaseError, parse_update_metadata, release_file_sha256, release_public_key, verify_component_metadata, verify_release_signature, verify_update_metadata}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import sandbox/fcstorage::{FC_STORAGE_CONFIG, FC_STORAGE_JAIL, FcStorage}
 import sandbox/firecracker::{FirecrackerDriver, FirecrackerSandbox}
 import sandbox/splice::{splice_sockets}
 import wire/lease::{Limits}
@@ -25,7 +27,7 @@ import wire/sync::{UpdateInfo}
 
 pub FC_HELPER_SOCKET = "/run/good-runner/firecracker.sock"
 pub FC_GUEST_DIR     = "/var/lib/good-runner/guest"
-pub FC_JAIL_DIR      = "/var/lib/good-runner/jail"
+pub FC_JAIL_DIR      = FC_STORAGE_JAIL
 pub FC_LIB_DIR       = "/usr/local/lib/good-runner"
 {% if flag?(:linux) && flag?(:aarch64) %}
   pub KERNEL_MARKER = "goodrunner.dev/linux-arm64-kernel@sha256:"
@@ -258,9 +260,14 @@ end
 pub class FcHelperState
   getter sandboxes : Hash(String, FirecrackerSandbox)
 
-  def initialize(@driver : FirecrackerDriver, @guest_dir : String, @public_key : String, @lib_dir : String)
+  def initialize(@driver : FirecrackerDriver, @guest_dir : String, @public_key : String, @lib_dir : String, storage_config : String = FC_STORAGE_CONFIG)
     @sandboxes = {} of String => FirecrackerSandbox
     @starting = 0
+    @storage = FcStorage.new(@driver.jail_base, storage_config)
+    # One fiber at a time mounts or unmounts the jail. *placing* counts the
+    # starts that have it and have not yet become a sandbox.
+    @switching = false
+    @placing = 0
     # One replacement at a time; VMs are refused only while a verified one is
     # published. Both stay set once the helper is replaced: it is about to exit.
     @replacing = false
@@ -299,14 +306,21 @@ pub class FcHelperState
       sandbox = @sandboxes[words[1]]?
       return "ok" unless sandbox
       failed = sandbox.destroy
+      if failed.is_a?(SandboxError) && @storage.lost?
+        @storage.drop
+        failed = sandbox.abandon
+      end
       return "err #{failed.message}" if failed.is_a?(SandboxError)
       @sandboxes.delete(words[1])
+      release_storage
       "ok"
     when "reap"
       live = words.size == 2 ? words[1].split(',') : [] of String
+      return abandon_others(live) if @storage.lost?
       reaped = @driver.reap(live)
       return "err #{reaped.message}" if reaped.is_a?(SandboxError)
       @sandboxes.keys.each { |id| @sandboxes.delete(id) unless live.includes?(id) }
+      release_storage
       "ok #{reaped}"
     else
       "err unknown request"
@@ -315,6 +329,35 @@ pub class FcHelperState
 
   def sandbox(lease : String) : FirecrackerSandbox?
     @sandboxes[lease]?
+  end
+
+  # The drive under the jail has gone, and the records on it with it: ends the
+  # VMs it still knows by their processes, without reading the jail.
+  private def abandon_others(live : Array(String)) : String
+    ended = 0
+    @sandboxes.keys.each do |lease|
+      next if live.includes?(lease)
+      failed = @sandboxes[lease].abandon
+      return "err #{failed.message}" if failed.is_a?(SandboxError)
+      @sandboxes.delete(lease)
+      ended = ended + 1
+    end
+    release_storage
+    "ok #{ended}"
+  end
+
+  private def lock_storage : Nil
+    while @switching
+      _ = sleep(20)
+    end
+    @switching = true
+  end
+
+  # Lets the drive go once nothing runs or starts, so that it ejects.
+  private def release_storage : Nil
+    lock_storage
+    @storage.release if @sandboxes.empty? && @starting == 0
+    @switching = false
   end
 
   private def replace(what : String, source : String) : String
@@ -353,14 +396,31 @@ pub class FcHelperState
     {% end %}
     spec = Spec.new(lease, "linux", arch, "vm", "#{@guest_dir}/rootfs.ext4", Limits.new(cpus, memory_mb, disk_mb, 0))
     @starting += 1
-    defer @starting -= 1
+    reply = place(spec)
+    @starting -= 1
+    release_storage unless reply == "ok"
+    reply
+  end
+
+  private def place(spec : Spec) : String
+    lock_storage
+    refused = @storage.prepare(@sandboxes.empty? && @placing == 0)
+    @placing += 1 unless refused
+    @switching = false
+    return "err storage: #{refused}" if refused
+    reply = boot(spec)
+    @placing -= 1
+    reply
+  end
+
+  private def boot(spec : Spec) : String
     started = @driver.start(spec)
     return "err #{started.message}" if started.is_a?(SandboxError)
     unless started.is_a?(FirecrackerSandbox)
       _ = started.destroy
       return "err unexpected sandbox"
     end
-    @sandboxes[lease] = started
+    @sandboxes[spec.lease_id] = started
     "ok"
   end
 end
