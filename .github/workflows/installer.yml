@@ -10,6 +10,7 @@ on:
       - 'cmd/good_runner_app/**'
       - 'cmd/gr_engine/**'
       - 'cmd/window_check/**'
+      - 'coordinator/releases.iyi'
       - 'sandbox/**'
       - 'wire/**'
       - 'packaging/**'
@@ -26,6 +27,7 @@ on:
       - 'cmd/good_runner_app/**'
       - 'cmd/gr_engine/**'
       - 'cmd/window_check/**'
+      - 'coordinator/releases.iyi'
       - 'sandbox/**'
       - 'wire/**'
       - 'packaging/**'
@@ -150,6 +152,53 @@ jobs:
         # stoop: unwrapped -- installs a startup task with the elevated context
         shell: pwsh
         run: ./packaging/test-update.ps1
+
+  # The admin-level updater, run for real as root and as SYSTEM: test builds of
+  # this tree update the third-party software their package or setup installed,
+  # roll back a broken version and uninstall.
+  updater:
+    name: Admin updater (${{ matrix.os }})
+    if: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install iyi (Unix)
+        if: ${{ runner.os != 'Windows' }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Install iyi (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $prefix = Join-Path $env:RUNNER_TEMP 'iyi'
+          $script = Join-Path $env:RUNNER_TEMP 'install-iyi.ps1'
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/iyilang/iyi/v$($env:IYI_VERSION)/install.ps1" -OutFile $script
+          & powershell -ExecutionPolicy Bypass -File $script -Version $env:IYI_VERSION -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+      - name: Fetch dependencies
+        shell: bash
+        run: iyi mod tidy --check
+      - name: Install, update, roll back and uninstall (macOS)
+        if: ${{ runner.os == 'macOS' }}
+        # stoop: unwrapped -- installs a root daemon and Apple's container with sudo
+        run: packaging/test-updater.sh
+      - name: Install, update, roll back and uninstall (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        # stoop: unwrapped -- installs a SYSTEM task and Docker Engine
+        shell: pwsh
+        run: ./packaging/test-updater.ps1
 
   # The status window, drawn off screen from invented files. The pictures are
   # uploaded because only a person can say whether they match the mock.

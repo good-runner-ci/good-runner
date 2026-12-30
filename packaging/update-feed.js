@@ -1,10 +1,12 @@
-// CI only: the loopback side of the unattended update proof (test-update.sh and
-// test-update.ps1). `serve` is a coordinator that answers each sync with at most
+// CI only: the loopback side of the unattended update proofs (test-update.* and
+// test-updater.*). `serve` is a coordinator that answers each sync with at most
 // one update and records the version that asked; in pull requests it also serves
-// releases signed with the test key, never a release signing credential.
+// releases signed with the test key, never a release signing credential. The
+// admin updater's feed is `<release base>/latest/releases.json`.
 //
 //   update-feed.js serve <port> <syncs.log> <offer.json> [releases dir]
 //   update-feed.js stamp <source tree> <version> <release base> [--crash]
+//   update-feed.js line <file> <line start> <new line>
 //   update-feed.js sign <release dir> <version> <release base>
 //   update-feed.js offer <releases.json> <platform>
 //   update-feed.js wait <syncs.log> <version> <seconds>
@@ -27,12 +29,24 @@ function replace(path, pattern, line) {
   writeFileSync(path, text.replace(pattern, line));
 }
 
-// A test build: its own version, the test key and a loopback download address.
+// A build-time seam for a test build: replaces the one line that starts with
+// `start`, keeping its indentation. The product reads no override when it runs.
+function line(path, start, replacement) {
+  const lines = readFileSync(path, 'utf8').split('\n');
+  const found = lines.flatMap((text, index) => (text.trimStart().startsWith(start) ? [index] : []));
+  if (found.length !== 1) throw new Error(`${path}: ${found.length} lines start with ${start}, expected 1`);
+  const text = lines[found[0]];
+  lines[found[0]] = text.slice(0, text.length - text.trimStart().length) + replacement + (text.endsWith('\r') ? '\r' : '');
+  writeFileSync(path, lines.join('\n'));
+}
+
+// A test build: its own version, the test key and loopback download addresses.
 function stamp(tree, version, base, option) {
   const update = join(tree, 'agent', 'update.iyi');
   replace(join(tree, 'agent', 'sysinfo.iyi'), /^pub AGENT_VERSION = "[^"]+"$/m, `pub AGENT_VERSION = "${version}"`);
   replace(update, /^pub RELEASE_KEY_BASE64 = "[^"]+"$/m, `pub RELEASE_KEY_BASE64 = "${publicKey}"`);
   replace(update, /^pub RELEASE_BASE = "[^"]+"$/m, `pub RELEASE_BASE = "${base}"`);
+  replace(join(tree, 'coordinator', 'releases.iyi'), /^pub RELEASE_FEED_URL = "[^"]+"$/m, `pub RELEASE_FEED_URL = "${base}/latest/releases.json"`);
   // A release that installs and reports its version, then dies every time it runs.
   if (option === '--crash') {
     replace(join(tree, 'cmd', 'good_runner', 'main.iyi'), /^( +)rolled_back = note_agent_start\([^\n]*\n(?:[^\n]*\n)*?\1end\r?\n/m, '$&  return 70\n');
@@ -121,6 +135,7 @@ function steady(log, first, last) {
 const commands = {
   serve,
   stamp,
+  line,
   sign: signRelease,
   offer: (releases, platform) => {
     const update = JSON.parse(readFileSync(releases, 'utf8'))[platform];
