@@ -803,7 +803,7 @@ private def ask_storage(state_dir : String, request : StorageRequest) : Int32
     print_err("cannot ask Good Runner: #{wrote.message}")
     return 1
   end
-  puts "Asked Good Runner. Nothing moves until no job is running: good-runner storage status"
+  puts "Asked Good Runner. It acts once no job is running: good-runner storage status"
   0
 end
 

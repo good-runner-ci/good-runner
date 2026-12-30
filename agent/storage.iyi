@@ -26,8 +26,10 @@ pub STORAGE_TICK_SECONDS = 15
 # The first look at a new one, which may wait for the donor to answer a prompt.
 pub STORAGE_SET_SECONDS = 600
 # Room jobs may grow into, and what is always left free.
-pub STORAGE_GROWTH_BYTES = 21474836480_i64
+pub STORAGE_GROWTH_BYTES  = 21474836480_i64
 pub STORAGE_RESERVE_BYTES = 10737418240_i64
+
+# How often the size of the job data is measured again.
 private SIZE_SECONDS = 600_i64
 
 pub enum StorageKind
@@ -881,22 +883,24 @@ pub class Storage
     end
     measure if was_lost != lost? || Time.utc.to_unix - @sized_at >= SIZE_SECONDS
     return if @restart
+    # A request withdrawn while it waited holds nothing.
+    @holding = false
     sent = storage_request_text(@dir)
     return if sent.nil?
     request = parse_storage_request(sent)
     return if request.nil?
     @refusal = ""
     @refused_folder = ""
-    case request.action
-    when "abandon" then abandon(sent, idle)
-    when "rebuild" then rebuild(sent)
-    else
-      @moving = true
-      @moving_detail = "Checking the folder."
-      group.spawn(unit: :same) do
-        run_move(request, sent, bare_metal)
-        0
-      end
+    return abandon(sent, idle) if request.action == "abandon"
+    if @unreadable
+      return refuse(sent, "", "storage.json cannot be read. To use this computer's disk: good-runner storage abandon --yes")
+    end
+    return rebuild(sent) if request.action == "rebuild"
+    @moving = true
+    @moving_detail = "Checking the folder."
+    group.spawn(unit: :same) do
+      run_move(request, sent, bare_metal)
+      0
     end
   end
 
@@ -980,7 +984,7 @@ pub class Storage
       end
     else
       info = File.info?(folder, follow_symlinks: false)
-      return refuse(sent, folder, "Choose a folder, not a file or a link.") unless info && info.directory?
+      return refuse(sent, folder, "Choose a folder, not a file or a link.") unless Path[folder].absolute? && info && info.directory?
       if refusal = volume_refusal(@os, folder, volume, needed, bare_metal)
         return refuse(sent, folder, refusal)
       end
@@ -1085,7 +1089,7 @@ pub class Storage
   end
 
   private def abandon(sent : String, idle : Bool) : Nil
-    unless @config.external?
+    unless @config.external? || @unreadable
       clear_storage_request(@dir, sent)
       return
     end

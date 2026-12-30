@@ -1,0 +1,467 @@
+module agent/storage_test
+
+import std/base64::{Base64}
+import std/curve25519::{Ed25519}
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/time::{Time}
+import agent/drivers::{DriverRegistry}
+import agent/enrol::{EnrolConfig, EnrolResult, enrol}
+import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent}
+import agent/state::{PersistedLease, StateStore}
+import agent/status::{read_sync_status}
+import agent/storage::{ProbeFailure, ProbeKind, Storage, StorageConfig, StorageKind, StorageRequest, StorageTools, Volume, clear_storage_request, copy_and_compare, erase_storage, parse_volume, read_storage_config, storage_request_text, storage_root, volume_refusal, write_storage_config, write_storage_request}
+import agent/stub::{CoordinatorStub, FakeDriver, FakeGuestBehavior, make_temp_dir}
+import wire/lease::{ISOLATION_HOST, ISOLATION_VM, Lease, LeaseState, Limits}
+import wire/sync::{Offer, SyncRequest}
+
+private ROOMY = 1099511627776_i64
+
+# A drive is a directory: there while it is there.
+private def fake_probe(path : String, seconds : Int32) : Volume | ProbeFailure
+  return ProbeFailure.new(ProbeKind::Missing, "No such file or directory") unless Dir.exists?(path)
+  Volume.new("apfs", free: ROOMY)
+end
+
+private def plain_copy(source : String, destination : String) : String?
+  FileUtils.cp_r(source, destination)
+  nil
+end
+
+private def tools(stop_at : String = "", verdict : String = "") : StorageTools
+  StorageTools.new(->(path : String, seconds : Int32) : Volume | ProbeFailure { fake_probe(path, seconds) },
+    copy: ->(source : String, destination : String) : String? { plain_copy(source, destination) },
+    verify: ->(root : String, old : String) : String? { verdict.empty? ? nil : verdict },
+    checkpoint: ->(step : String) : Bool { step != stop_at })
+end
+
+private def mac_storage(home : String, tools : StorageTools) : Storage
+  storage = Storage.new(home, "macos", ["vz"], ["macos-arm64"], tools)
+  storage.start
+  storage
+end
+
+# A state directory with one macOS image, and an empty folder on a "drive".
+private def scene(label : String) : {String, String, String}
+  tmp = make_temp_dir(label)
+  home = Path[tmp, "state"].to_s
+  drive = Path[tmp, "GR Drive"].to_s
+  Dir.mkdir_p("#{home}/vz/base/k1")
+  Dir.mkdir_p(drive)
+  _ = File.write?("#{home}/vz/base/k1/base.json", "{}")
+  _ = File.write?("#{home}/vz/base/k1/disk.img", "the image")
+  _ = File.write?(Path[drive, "neighbour.txt"].to_s, "the donor's")
+  {tmp, home, drive}
+end
+
+# Ticks until the move under way, if any, has ended.
+private def settle(storage : Storage, g : IyiGroup) : Nil
+  storage.tick(g, true, false)
+  n = 0
+  while storage.moving? && n < 1000
+    _ = sleep(5)
+    n = n + 1
+  end
+  assert !storage.moving?
+end
+
+private def complete?(root : String) : Bool
+  text = File.read?("#{root}/vz/base/k1/disk.img")
+  text.is_a?(String) && text == "the image" && File.exists?("#{root}/vz/base/k1/base.json")
+end
+
+private def saved(home : String) : StorageConfig
+  config = read_storage_config(home)
+  assert config.is_a?(StorageConfig)
+  config.is_a?(StorageConfig) ? config : StorageConfig.new
+end
+
+private def ask(home : String, action : String, folder : String = "") : Nil
+  _ = write_storage_request(home, StorageRequest.new(action, folder))
+end
+
+# Moves to the drive and finishes, as two runs of the agent.
+private def moved(home : String, drive : String, g : IyiGroup) : Storage
+  ask(home, "set", drive)
+  first = mac_storage(home, tools)
+  settle(first, g)
+  assert first.restart_due?(true)
+  second = mac_storage(home, tools)
+  second.finish_move
+  second
+end
+
+test "without storage.json the data stays where it was and nothing is written" do
+  tmp, home, drive = scene("storage_builtin")
+  defer FileUtils.rm_rf(tmp)
+  storage = mac_storage(home, tools)
+  group do |g|
+    settle(storage, g)
+  end
+  assert storage.kind == StorageKind::Builtin
+  assert storage.held_drivers.empty? && storage.withheld_targets.empty? && !storage.holding_jobs?
+  assert storage.status.state == "builtin" && storage.status.waiting.empty?
+  assert storage.status.bytes > 0_i64
+  assert storage_root(home, home) == home
+  assert !File.exists?(Path[home, "storage.json"].to_s)
+end
+
+test "a move copies, restarts, verifies and only then deletes the old copy" do
+  tmp, home, drive = scene("storage_move")
+  defer FileUtils.rm_rf(tmp)
+  root = Path[drive, "good-runner"].to_s
+  group do |g|
+    ask(home, "set", drive)
+    first = mac_storage(home, tools)
+    # A running job: the move waits, and no new one starts.
+    first.tick(g, false, false)
+    n = 0
+    while !first.holding_jobs? && n < 1000
+      _ = sleep(5)
+      n = n + 1
+    end
+    assert first.holding_jobs? && first.held_drivers == ["vz"] && first.withheld_targets == ["macos-arm64"]
+    assert first.status.state == "moving"
+    assert !Dir.exists?(root)
+    settle(first, g)
+    assert first.restart_due?(true) && !first.restart_due?(false)
+    assert saved(home).path == root
+    assert storage_request_text(home).nil?
+    assert complete?(home) && complete?(root)
+
+    second = mac_storage(home, tools)
+    assert second.kind == StorageKind::Ready && second.held_drivers.empty?
+    second.finish_move
+    assert complete?(root) && !Dir.exists?(Path[home, "vz", "base"].to_s)
+    assert saved(home).previous.nil? && saved(home).macos_base
+    assert second.status.state == "ready" && second.status.place == "GR Drive"
+    assert File.exists?(Path[drive, "neighbour.txt"].to_s)
+
+    # And back again: the same move in reverse.
+    ask(home, "builtin")
+    third = mac_storage(home, tools)
+    settle(third, g)
+    assert third.restart_due?(true)
+    fourth = mac_storage(home, tools)
+    fourth.finish_move
+    assert complete?(home) && !Dir.exists?(root)
+    assert File.exists?(Path[drive, "neighbour.txt"].to_s)
+  end
+end
+
+test "killing the agent at any step of a move leaves one complete copy, and a retry finishes" do
+  ["checked", "idle", "created", "copying", "copied", "written", "verified", "deleted"].each do |step|
+    tmp, home, drive = scene("storage_kill_#{step}")
+    root = Path[drive, "good-runner"].to_s
+    group do |g|
+      ask(home, "set", drive)
+      first = mac_storage(home, tools(step))
+      settle(first, g)
+      second = mac_storage(home, tools(step))
+      second.finish_move
+      # What storage.json names after the kill is whole.
+      config = saved(home)
+      assert complete?(config.external? ? config.path : home)
+
+      third = mac_storage(home, tools)
+      third.finish_move
+      settle(third, g)
+      fourth = mac_storage(home, tools)
+      fourth.finish_move
+      assert saved(home).path == root
+      assert saved(home).previous.nil?
+      assert complete?(root)
+      assert !Dir.exists?(Path[home, "vz", "base"].to_s)
+      assert !Dir.exists?(Path[root, "vz", "incoming"].to_s)
+      assert storage_request_text(home).nil?
+    end
+    FileUtils.rm_rf(tmp)
+  end
+end
+
+test "a copy that does not verify keeps the old one" do
+  tmp, home, drive = scene("storage_unverified")
+  defer FileUtils.rm_rf(tmp)
+  group do |g|
+    ask(home, "set", drive)
+    first = mac_storage(home, tools)
+    settle(first, g)
+    second = mac_storage(home, tools(verdict: "bad image"))
+    second.finish_move
+  end
+  assert complete?(home)
+  previous = saved(home).previous
+  assert !previous.nil?
+end
+
+test "a lost drive holds its driver until a restart, and giving it up asks for a rebuild" do
+  tmp, home, drive = scene("storage_lost")
+  defer FileUtils.rm_rf(tmp)
+  away = "#{drive}.away"
+  group do |g|
+    storage = moved(home, drive, g)
+    File.rename(drive, away)
+    settle(storage, g)
+    assert storage.kind == StorageKind::Waiting
+    assert storage.held_drivers == ["vz"] && storage.withheld_targets == ["macos-arm64"]
+    assert storage.status.waiting == ["macOS"] && storage.status.place == "GR Drive"
+    assert storage.lease_detail == "the drive \"GR Drive\" was disconnected"
+    # Nothing is made where the drive was, or on this disk in its place.
+    assert !Dir.exists?(drive) && !Dir.exists?(Path[home, "vz", "base"].to_s)
+
+    ask(home, "builtin")
+    settle(storage, g)
+    assert storage.status.state == "waiting"
+    assert saved(home).external?
+
+    ask(home, "abandon")
+    storage.tick(g, false, false)
+    assert saved(home).external?
+    storage.tick(g, true, false)
+    assert storage.restart_due?(true)
+    assert !saved(home).external? && saved(home).rebuild_macos
+
+    fresh = mac_storage(home, tools)
+    assert fresh.rebuild_macos? && fresh.held_drivers.empty?
+    fresh.rebuilt_macos
+    assert !saved(home).rebuild_macos
+  end
+end
+
+test "a storage.json that cannot be read is never treated as none" do
+  tmp, home, drive = scene("storage_corrupt")
+  defer FileUtils.rm_rf(tmp)
+  _ = File.write?(Path[home, "storage.json"].to_s, "{\"version\":1,")
+  storage = mac_storage(home, tools)
+  assert storage.lost? && storage.held_drivers == ["vz"]
+  assert !Dir.exists?(storage_root(home, home))
+  group do |g|
+    ask(home, "set", drive)
+    settle(storage, g)
+    assert !Dir.exists?(Path[drive, "good-runner"].to_s)
+    ask(home, "abandon")
+    settle(storage, g)
+  end
+  assert storage.restart_due?(true)
+  assert !File.exists?(Path[home, "storage.json"].to_s) && complete?(home)
+end
+
+test "a refused folder is explained, left untouched, and changes nothing" do
+  tmp, home, drive = scene("storage_refused")
+  defer FileUtils.rm_rf(tmp)
+  exfat = StorageTools.new(->(path : String, seconds : Int32) : Volume | ProbeFailure do
+    found = Volume.new("exfat", free: ROOMY)
+    found
+  end)
+  group do |g|
+    ask(home, "set", drive)
+    storage = mac_storage(home, exfat)
+    settle(storage, g)
+    status = storage.status
+    assert status.state == "refused" && status.place == "GR Drive"
+    assert status.detail.includes?("APFS")
+    assert storage.held_drivers.empty? && !storage.holding_jobs?
+    assert storage_request_text(home).nil?
+    assert !Dir.exists?(Path[drive, "good-runner"].to_s)
+
+    # A folder of that name that holds something else is left alone too.
+    Dir.mkdir_p(Path[drive, "good-runner", "mine"].to_s)
+    ask(home, "set", drive)
+    other = mac_storage(home, tools)
+    settle(other, g)
+    assert other.status.detail.includes?("already holds other files")
+  end
+end
+
+private def refused?(os : String, folder : String, volume : Volume, bare_metal : Bool = false) : Bool
+  !volume_refusal(os, folder, volume, 1_i64, bare_metal).nil?
+end
+
+test "drives are refused for what each system needs" do
+  apfs = Volume.new("apfs", free: ROOMY)
+  assert volume_refusal("macos", "/Volumes/Ext 2", apfs, 1_i64, true).nil?
+  assert refused?("macos", "/Volumes/Ext 2", Volume.new("apfs", local: false, free: ROOMY))
+  assert refused?("macos", "/Volumes/Ext 2", Volume.new("apfs", read_only: true, free: ROOMY))
+  assert refused?("macos", "/Volumes/Ext 2", Volume.new("hfs", free: ROOMY))
+  assert refused?("macos", "/Users/a/Library/CloudStorage/Drive", apfs)
+  assert volume_refusal("macos", "/Volumes/Ext 2", Volume.new("apfs", free: 10_i64), 11_i64, false) != nil
+  assert !refused?("windows", "D:\\", Volume.new("NTFS", free: ROOMY))
+  assert refused?("windows", "D:\\jobs", Volume.new("ReFS", free: ROOMY))
+  assert refused?("windows", "D:\\jobs", Volume.new("NTFS", free: ROOMY, compressed: true))
+  assert refused?("windows", "D:\\jobs", Volume.new("NTFS", free: ROOMY, efs: true))
+  assert refused?("windows", "\\\\server\\share", Volume.new("NTFS", free: ROOMY))
+  noexec = Volume.new("ext4", free: ROOMY, noexec: true)
+  assert !refused?("linux", "/mnt/data", noexec)
+  assert refused?("linux", "/mnt/data", noexec, true)
+  assert refused?("linux", "/mnt/data", Volume.new("vfat", free: ROOMY))
+  parsed = parse_volume("{\"filesystem\":\"apfs\",\"local\":true,\"read_only\":false,\"owners\":false,\"encrypted\":false,\"clones\":true,\"free\":5}")
+  assert !parsed.nil?
+  assert parse_volume("{\"filesystem\":\"apfs\",\"free\":5}").nil?
+end
+
+test "the request is kept when a newer one has replaced the one acted on" do
+  tmp = make_temp_dir("storage_request")
+  defer FileUtils.rm_rf(tmp)
+  ask(tmp, "builtin")
+  sent = storage_request_text(tmp)
+  assert !sent.nil?
+  ask(tmp, "abandon")
+  clear_storage_request(tmp, sent || "")
+  assert !storage_request_text(tmp).nil?
+end
+
+test "erase removes only Good Runner's folders from the drive" do
+  tmp, home, drive = scene("storage_erase")
+  defer FileUtils.rm_rf(tmp)
+  root = Path[drive, "good-runner"].to_s
+  group do |g|
+    _ = moved(home, drive, g)
+  end
+  away = "#{drive}.away"
+  File.rename(drive, away)
+  lines = erase_storage(home, "macos")
+  assert lines.is_a?(Array(String))
+  if lines.is_a?(Array(String))
+    assert lines[0].includes?("left in")
+  end
+  File.rename(away, drive)
+
+  group do |g|
+    _ = moved(home, drive, g)
+  end
+  _ = File.write?(Path[root, "kept.txt"].to_s, "the donor's")
+  _ = erase_storage(home, "macos")
+  assert !Dir.exists?(Path[root, "vz"].to_s)
+  assert File.exists?(Path[root, "kept.txt"].to_s)
+  assert File.exists?(Path[drive, "neighbour.txt"].to_s)
+  assert !File.exists?(Path[home, "storage.json"].to_s)
+end
+
+{% unless flag?(:win32) %}
+  test "a macOS image is copied with cp and compared" do
+    tmp, home, drive = scene("storage_cp")
+    defer FileUtils.rm_rf(tmp)
+    copy = Path[drive, "copy"].to_s
+    assert copy_and_compare(Path[home, "vz"].to_s, copy).nil?
+    assert File.read?("#{copy}/base/k1/disk.img") == "the image"
+    assert !copy_and_compare(Path[home, "missing"].to_s, Path[drive, "none"].to_s).nil?
+  end
+{% end %}
+
+private def send_stop(stop_ch : Channel(Bool)) : Nil
+  if !stop_ch.closed? && stop_ch.send_ready?
+    _ = stop_ch.send(true)
+  end
+end
+
+private def agent_config : AgentConfig
+  seed = "0123456789abcdef0123456789abcdef"
+  manifest = "img@sha256:x\n"
+  sig = Base64.encode(Ed25519.sign(seed, "good-runner-images-v1\n#{manifest}"))
+  AgentConfig.new(default_retry_ms: 10, dial_retry_ms: 5, allow_bare_metal: true,
+    image_manifest: manifest, image_signature: sig, image_public_key: Ed25519.public_key(seed))
+end
+
+private def offered(stub : CoordinatorStub) : Array(String)
+  stub.syncs[stub.syncs.size - 1].req.offers.map { |offer| "#{offer.driver} #{offer.os}-#{offer.arch} #{offer.isolation}" }
+end
+
+private def registry(tmp : String, g : IyiGroup) : DriverRegistry
+  reg = DriverRegistry.new
+  reg.register(FakeDriver.new(Path[tmp, "vm"].to_s, "vz", ["linux-arm64"], behavior: FakeGuestBehavior::StayRunningUntilStopped, group: g))
+  reg.register(FakeDriver.new(Path[tmp, "other"].to_s, "containers", ["linux-x64"]))
+  reg.register_with_policy(FakeDriver.new(Path[tmp, "bare"].to_s, "host", ["linux-arm64"]), true)
+  reg
+end
+
+test "a missing marker withdraws the VM and bare metal offers until the drive is back and the agent restarted" do
+  tmp, home, drive = scene("storage_agent")
+  defer FileUtils.rm_rf(tmp)
+  root = Path[drive, "good-runner"].to_s
+  marker = Path[root, "storage-id.json"].to_s
+  vm_offer = "vz linux-arm64 vm"
+  bare_offer = "host linux-arm64 host"
+  other_offer = "containers linux-x64 vm"
+  Dir.mkdir_p(root)
+  _ = File.write?(marker, "{\"id\":\"abc\"}")
+  _ = write_storage_config(home, StorageConfig.new(root, "abc"))
+
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 10)
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(Path[home, "state.json"].to_s, stub.base_url, "storage-runner").or_panic
+    assert enrol(store, EnrolConfig.new(stub.base_url, "storage-runner", poll_interval_ms: 10)).is_a?(EnrolResult)
+    storage = Storage.new(home, "linux", ["vz"], ["linux-arm64"], tools)
+    storage.start
+    agent = RunnerAgent.new(store, registry(tmp, g), agent_config, storage: storage)
+
+    stub.queue_start(Lease.new("l_drive", "o/r", "linux", "arm64", ISOLATION_VM, "img@sha256:x", "jit", "2.339.0", Time.utc.to_unix + 60_i64, Limits.new(2, 2048, 8192, 60)))
+    _ = agent.sync_once(g)
+    assert offered(stub).includes?(vm_offer) && offered(stub).includes?(bare_offer)
+    assert agent.active_lease_ids == ["l_drive"]
+
+    File.delete(marker)
+    _ = agent.sync_once(g)
+    assert offered(stub) == [other_offer]
+    assert agent.active_lease_ids.empty?
+    assert stub.has_report?("l_drive", LeaseState::Ended, "driver_error: the drive \"GR Drive\" was disconnected")
+
+    # A job the coordinator sends anyway is not run outside the VM.
+    stub.queue_start(Lease.new("l_bare", "o/r", "linux", "arm64", ISOLATION_HOST, "", "jit", "2.339.0", Time.utc.to_unix + 60_i64, Limits.new(2, 2048, 8192, 60)))
+    _ = agent.sync_once(g)
+    assert agent.active_lease_ids.empty?
+
+    stop_ch = Channel(Bool).new(1)
+    stub.on_sync = ->(req : SyncRequest) { send_stop(stop_ch) }
+    assert agent.run(stop_ch).nil?
+    stub.on_sync = nil
+    written = read_sync_status(home)
+    assert !written.nil?
+    if written
+      said = written.storage
+      assert !said.nil?
+      if said
+        assert said.state == "waiting" && said.place == "GR Drive" && said.detail.includes?("GR Drive")
+      end
+    end
+
+    _ = File.write?(marker, "{\"id\":\"abc\"}")
+    result = agent.run(Channel(Bool).new(1))
+    assert result.is_a?(AgentError)
+    if result.is_a?(AgentError)
+      assert result.kind == AgentErrorKind::Restart
+    end
+    assert offered(stub) == [other_offer]
+
+    restarted = Storage.new(home, "linux", ["vz"], ["linux-arm64"], tools)
+    restarted.start
+    again = RunnerAgent.new(store, registry(tmp, g), agent_config, storage: restarted)
+    _ = again.sync_once(g)
+    assert offered(stub).includes?(vm_offer) && offered(stub).includes?(bare_offer)
+
+    stub.close
+    g.cancel_children
+  end
+end
+
+test "a drive that is away at startup loses its jobs at once and is not reaped" do
+  tmp, home, drive = scene("storage_startup")
+  defer FileUtils.rm_rf(tmp)
+  _ = write_storage_config(home, StorageConfig.new(Path[drive, "gone", "good-runner"].to_s, "abc"))
+  store = StateStore.load_or_init(Path[home, "state.json"].to_s, "http://127.0.0.1:1", "r").or_panic
+  _ = store.upsert_active_lease(PersistedLease.new("l_on_drive", "vz", "linux", "arm64", ISOLATION_VM, LeaseState::Running, 0_i64))
+  driver = FakeDriver.new(Path[tmp, "vm"].to_s, "vz", ["linux-arm64"])
+  driver.fail_reap = true
+  reg = DriverRegistry.new
+  reg.register(driver)
+  storage = Storage.new(home, "linux", ["vz"], ["linux-arm64"], tools)
+  storage.start
+  agent = RunnerAgent.new(store, reg, storage: storage)
+  _ = agent.startup_recover
+  assert store.state.active_leases.empty?
+  reports = store.state.pending_reports
+  assert reports.size == 1
+  assert reports[0].id == "l_on_drive" && reports[0].state == LeaseState::Ended
+end
