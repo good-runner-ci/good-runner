@@ -23,8 +23,9 @@ import agent/joblog::{Job, write_jobs}
 import agent/setup::{bare_metal_allowed?, write_bare_metal}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateError, StateStore}
 import agent/status::{ConnectInfo, SyncStatus, set_paused, write_connect_info, write_sync_status}
+import cmd/good_runner_app/first_run::{FirstRun, Setup, Task}
 import cmd/good_runner_app/look::{AMBER, STOP, Tones, palette}
-import cmd/good_runner_app/window::{StatusScreen}
+import cmd/good_runner_app/window::{Outcome, StatusScreen}
 import wire/sync::{Offer, ZoneHours}
 
 # 21:32 on a January Friday, seven hours behind UTC.
@@ -114,20 +115,32 @@ def folder(work : String, name : String, connected : Bool = true) : String
   dir
 end
 
-def open(dark : Bool = false, now : Int64 = NOW) : StatusScreen
-  screen = StatusScreen.new(show: false, clock: -> { now })
+# A Mac described, so that the pictures do not depend on the one they are made on.
+# *admin* is whether the password step is left, *own* whether the donor brought an
+# Apple container of their own.
+def mac(place : String = "installed", admin : Bool = true, own : Bool = false, macos_jobs : Bool = false) : Setup
+  Setup.new(-> { place }, -> { true }, -> { macos_jobs }, -> { admin }, -> { !own }, -> { own }, -> { !admin })
+end
+
+def open(dark : Bool = false, now : Int64 = NOW, setup : Setup = mac, first : Bool = false) : StatusScreen
+  screen = StatusScreen.new(show: false, clock: -> { now }, mac: setup)
   screen.dark = dark
+  screen.first_run if first
+  settle(screen)
+  if !first && screen.strip.bounds.w == 0
+    STDERR.puts "the window was never laid out, so nothing in it can be clicked"
+    exit 1
+  end
+  screen
+end
+
+def settle(screen : StatusScreen) : Nil
   # Windows draws no frame for a hidden window, so step alone would leave every
   # widget without a place to click. Wrapped lines settle on the second pass.
   3.times do
     screen.window.step
     _ = screen.window.ui.prepare
   end
-  if screen.strip.bounds.w == 0
-    STDERR.puts "the window was never laid out, so nothing in it can be clicked"
-    exit 1
-  end
-  screen
 end
 
 def shoot(screen : StatusScreen, out_dir : String, name : String) : Shot
@@ -361,9 +374,211 @@ def check_linking(check : Check, work : String, out_dir : String) : Nil
   screen.window.close
 end
 
+CODE_INFO = ConnectInfo.new("HTPC3N8V", "a30d 71ce 5f82 0b94 e6c1 38fa d247 9e05 1cb8 64f3 802a d75e 49b0 c61f 0e93 b52d", "https://goodrunner.example/connect", NOW + 600)
+
+# Opens a new Mac at its first step and lets *walk* take it on from there.
+def first_shot(check : Check, work : String, out_dir : String, name : String, headline : String, setup : Setup = mac, dark : Bool = false, & : StatusScreen, FirstRun, String -> Nil) : Nil
+  dir = folder(work, name, connected: false)
+  screen = open(dark, setup: setup, first: true)
+  first = screen.first
+  if first.nil?
+    check.that(false, "#{name}: there is no first run")
+    return
+  end
+  yield screen, first, dir
+  settle(screen)
+  shot = shoot(screen, out_dir, name)
+  check.that(screen.headline.text == headline, "#{name}: the headline says #{screen.headline.text}")
+  whole = Rect.new(0_f32, 0_f32, screen.window.size[0].to_f32, screen.window.size[1].to_f32)
+  check.that(shot.count(whole, AMBER) == 0, "#{name}: amber without trouble")
+  screen.window.close
+end
+
+def install(screen : StatusScreen, failure : String = "") : Nil
+  screen.act
+  screen.finished(Outcome.new(Task::Install, failure))
+end
+
+def check_moving(check : Check, work : String, out_dir : String) : Nil
+  title = "Move Good Runner to Applications"
+  first_shot(check, work, out_dir, "first-move", title, mac("disk-image")) { |_, _, _| }
+  first_shot(check, work, out_dir, "first-move-dark", title, mac("disk-image"), dark: true) { |_, _, _| }
+  first_shot(check, work, out_dir, "first-move-elsewhere", title, mac("translocated")) { |_, _, _| }
+  first_shot(check, work, out_dir, "first-move-failed", title, mac("disk-image")) do |screen, first, _|
+    screen.act
+    check.that(first.working && screen.action.disabled, "moving can be started twice")
+    screen.finished(Outcome.new(Task::Move, "There isn't enough free space in Applications."))
+    check.that(screen.action.text == "Move to Applications", "a failed move cannot be tried again")
+  end
+  first_shot(check, work, out_dir, "first-moved", title, mac("disk-image")) do |screen, _, _|
+    screen.act
+    screen.finished(Outcome.new(Task::Move, ""))
+  end
+end
+
+def check_first_choices(check : Check, work : String, out_dir : String) : Nil
+  title = "Choose what may run"
+  first_shot(check, work, out_dir, "first-choose", title) do |_, first, _|
+    check.that(!first.host.checked && !first.macos.checked, "a choice starts turned on")
+  end
+  first_shot(check, work, out_dir, "first-hours", title) do |screen, _, dir|
+    FileUtils.rm_rf(dir)
+    b = screen.strip.bounds
+    screen.window.inject MouseDown.new(b.x + 4, b.y + 60, MouseButton::Left)
+    screen.window.inject MouseMove.new(b.x + b.w * 18 / 24, b.y + 60)
+    screen.window.inject MouseUp.new(b.x + b.w * 18 / 24, b.y + 60, MouseButton::Left)
+    check.that(!read_hours_request(dir).nil?, "hours set before anything is installed were lost")
+  end
+  first_shot(check, work, out_dir, "first-choose-dark", title, dark: true) { |_, _, _| }
+  first_shot(check, work, out_dir, "first-ask-host", title) do |screen, first, _|
+    at = first.host.bounds
+    click(screen, at.x + 20, at.y + 12)
+    check.that(!screen.window.ui.modal.nil? && !first.host.checked, "jobs without a sandbox did not ask first")
+    press(screen, Key::Enter)
+    check.that(!first.host.checked, "Enter alone let jobs out of the sandbox")
+    click(screen, at.x + 20, at.y + 12)
+  end
+  first_shot(check, work, out_dir, "first-ask-macos", title) do |screen, first, _|
+    at = first.macos.bounds
+    click(screen, at.x + 20, at.y + 12)
+    press(screen, Key::Escape)
+    check.that(screen.window.ui.modal.nil? && !first.macos.checked, "Escape turned macOS jobs on")
+    click(screen, at.x + 20, at.y + 12)
+  end
+  first_shot(check, work, out_dir, "first-ask-macos-agreed", title) { |screen, first, _| agree(check, screen, first) }
+  first_shot(check, work, out_dir, "first-choices-on", title) do |screen, first, _|
+    agree(check, screen, first)
+    press(screen, Key::Tab)
+    press(screen, Key::Tab)
+    press(screen, Key::Enter)
+    check.that(screen.window.ui.modal.nil? && first.macos.checked, "agreeing did not turn macOS jobs on")
+    at = first.host.bounds
+    click(screen, at.x + 20, at.y + 12)
+    press(screen, Key::Tab)
+    press(screen, Key::Enter)
+    check.that(first.host.checked, "Allow did not turn on jobs without a sandbox")
+  end
+  first_shot(check, work, out_dir, "first-installing", title) do |screen, _, _|
+    screen.act
+    check.that(screen.action.disabled, "installing can be started twice")
+  end
+  first_shot(check, work, out_dir, "first-install-failed", title) do |screen, first, _|
+    install(screen, "This Mac needs macOS 27 or later.")
+    check.that(first.step.choose? && screen.action.text == "Try again", "a failed install moved on")
+  end
+end
+
+# Clicks the sentence, not the box: both have to work.
+def agree(check : Check, screen : StatusScreen, first : FirstRun) : Nil
+  at = first.macos.bounds
+  click(screen, at.x + 20, at.y + 12)
+  settle(screen)
+  press(screen, Key::Tab)
+  press(screen, Key::Space)
+  _ = check
+end
+
+def check_first_password(check : Check, work : String, out_dir : String) : Nil
+  first_shot(check, work, out_dir, "first-admin", "Finish setup") { |screen, _, _| install(screen) }
+  first_shot(check, work, out_dir, "first-admin-own", "Finish setup", mac(own: true)) { |screen, _, _| install(screen) }
+  first_shot(check, work, out_dir, "first-admin-failed", "Finish setup") do |screen, first, _|
+    install(screen)
+    screen.act
+    screen.finished(Outcome.new(Task::Password, "Setup isn't finished. You can try again."))
+    check.that(first.step.admin?, "a refused password moved on")
+  end
+end
+
+def check_first_connect(check : Check, work : String, out_dir : String) : Nil
+  first_shot(check, work, out_dir, "first-connect", "Connect this computer", mac(admin: false, own: true)) do |screen, first, _|
+    install(screen)
+    check.that(first.step.connect?, "a Mac with nothing left asked for a password")
+  end
+  first_shot(check, work, out_dir, "first-connect-installing", "Connect this computer") do |screen, _, _|
+    install(screen)
+    screen.act
+    screen.finished(Outcome.new(Task::Password, ""))
+  end
+  first_shot(check, work, out_dir, "first-connect-skipped", "Connect this computer") do |screen, first, _|
+    install(screen)
+    first.skip
+  end
+  first_shot(check, work, out_dir, "first-connect-failed", "Connect this computer", mac(admin: false, own: true)) do |screen, _, _|
+    install(screen)
+    # There is no agent in the folder this looks in.
+    home = ENV["HOME"]?
+    local = ENV["LOCALAPPDATA"]?
+    ENV["HOME"] = work
+    ENV["LOCALAPPDATA"] = work
+    screen.act
+    ENV["HOME"] = home if home
+    ENV["LOCALAPPDATA"] = local if local
+    check.that(screen.action.text == "Try again", "a failed sign-in cannot be tried again")
+  end
+  ["first-code", "first-code-dark"].each do |name|
+    first_shot(check, work, out_dir, name, "Finish in your browser", mac(admin: false, own: true), dark: name == "first-code-dark") do |screen, _, dir|
+      install(screen)
+      _ = write_connect_info(dir, CODE_INFO)
+      screen.update
+      check.that(screen.action.text == "Open the page again", "#{name}: the button says #{screen.action.text}")
+    end
+  end
+end
+
+# The window right after the first run, by what the donor chose.
+def check_after(check : Check, work : String, out_dir : String) : Nil
+  missing = "applecontainer: no compatible Apple container CLI found"
+  linux = [Offer.new("linux", "arm64", "vm", "applecontainer")]
+  bare = [Offer.new("macos", "arm64", "none", "host")]
+  {
+    "first-connected"  => {mac(admin: false, own: true), "Ready for jobs", "Pause new jobs", linux, ""},
+    "first-almost"     => {mac(admin: false), "Almost ready", "Pause new jobs", [] of Offer, missing},
+    "first-nothing"    => {mac, "Not taking jobs yet", "Finish setup", [] of Offer, missing},
+    "first-other-jobs" => {mac, "Ready for jobs", "Pause new jobs", bare, missing},
+    "first-macos-jobs" => {mac(macos_jobs: true), "Ready for jobs", "Pause new jobs", [] of Offer, missing},
+  }.each do |name, (setup, headline, action, offers, trouble)|
+    dir = folder(work, name)
+    write_sync_status(dir, SyncStatus.new(NOW - 5, 0, "", trouble, trouble_since: trouble.empty? ? nil : NOW - 600, offers: offers, slots: offers.empty? ? 0 : 1))
+    screen = open(setup: setup)
+    shot = shoot(screen, out_dir, name)
+    check.that(screen.headline.text == headline, "#{name}: the headline says #{screen.headline.text}")
+    check.that(screen.action.text == action, "#{name}: the button says #{screen.action.text}")
+    check.that(shot.count(screen.strip.bounds, AMBER) == 0, "#{name}: amber for a step that was skipped")
+    screen.window.close
+  end
+
+  # The agent has not reported yet when the browser says it is connected.
+  dir = folder(work, "first-joining", connected: false)
+  screen = open(setup: mac(admin: false, own: true), first: true)
+  install(screen)
+  store = StateStore.load_or_init(Path[dir, "state.json"].to_s, "https://goodrunner.example", "Test computer")
+  _ = store.set_enrolled("machine-1", "https://goodrunner.example", "Test computer") if store.is_a?(StateStore)
+  screen.update
+  settle(screen)
+  _ = shoot(screen, out_dir, "first-joining")
+  check.that(screen.first.nil? && screen.headline.text == "Almost ready", "joining: the headline says #{screen.headline.text}")
+  check.that(screen.action.text == "Pause new jobs", "joining: the button says #{screen.action.text}")
+  screen.window.close
+end
+
+# The one piece of work that is safe to do for real: the window runs this program
+# with "finish-setup", which refuses. It goes through the window's own thread.
+def check_worker(check : Check, work : String) : Nil
+  dir = folder(work, "worker")
+  write_sync_status(dir, SyncStatus.new(NOW - 5, 0, "", "applecontainer: no compatible Apple container CLI found"))
+  screen = open(setup: mac)
+  screen.act
+  check.that(screen.action.disabled, "finishing setup can be started twice")
+  _ = screen.window.every(50) { screen.window.close unless screen.action.disabled; nil }
+  _ = screen.window.after(20_000) { screen.window.close; nil }
+  screen.run
+  check.that(screen.action.text == "Finish setup" && screen.detail.text == "Setup isn't finished. You can try again.", "a refused password says #{screen.detail.text}")
+end
+
 def main : Int32
   Kilim.telemetry = false
   out_dir = Program.args.first?
+  return 1 if out_dir == "finish-setup"
   if out_dir.nil?
     STDERR.puts "usage: window-check FOLDER"
     return 2
@@ -384,6 +599,12 @@ def main : Int32
   check_linking(check, work, out_dir)
   check_hours(check, work, out_dir)
   check_choices(check, work, out_dir)
+  check_moving(check, work, out_dir)
+  check_first_choices(check, work, out_dir)
+  check_first_password(check, work, out_dir)
+  check_first_connect(check, work, out_dir)
+  check_after(check, work, out_dir)
+  check_worker(check, work)
   FileUtils.rm_rf(work)
   return 1 if check.failed > 0
   puts "The window draws every state, and the hours it saves are the hours it shows."

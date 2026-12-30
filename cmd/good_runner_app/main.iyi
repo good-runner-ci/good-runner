@@ -1,7 +1,9 @@
 # The menu bar app (notification area on Windows): what this computer is doing,
 # Pause and Resume, and a small status window. It only reads and writes the files
-# the agent keeps; closing it leaves the agent running. On a Mac without the
-# updater it also offers "Finish setup", the one step that asks for a password.
+# the agent keeps; closing it leaves the agent running. On a Mac it is also the
+# installer: the disk image's copy carries the agent (agent/firstrun), and
+# without the updater it offers "Finish setup", the one step that asks for a
+# password.
 #
 # The agent keeps newer copies of this app (agent/appdir). Every command hands
 # over to a newer one first, and the icon moves to it when one is published.
@@ -12,7 +14,17 @@
 #                            sign-in, "window disconnect" asks to disconnect
 #   good-runner-app status   the same words, printed
 #   good-runner-app finish-setup   the password prompt, run by the menu
-#   good-runner-app snapshot FILE.bmp   the window drawn off screen, for CI
+#   good-runner-app snapshot FILE.bmp [first-run]   drawn off screen, for CI
+#
+# On a Mac, from the dragged-in copy:
+#   good-runner-app            the first-run window while there is something to
+#                              set up; the status window if the icon is already up
+#   good-runner-app window first-run   that screen
+#   good-runner-app install [--bare-metal] [--macos-jobs] [--no-admin]
+#                              the same without a window
+#   good-runner-app move       into Applications, as the first-run button does
+#   good-runner-app place      installed, disk-image or translocated
+#   good-runner-app uninstall  asks, then removes Good Runner
 #   good-runner-app licences the licences of the typefaces it carries
 module cmd/good_runner_app/main
 
@@ -24,10 +36,12 @@ import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import kilim
 import kilim/kilim/tray::{TrayItem, serve_tray}
 import agent/appdir::{CurrentApp, current_app, version_newer}
+import agent/bounded::{run_bounded}
+import agent/firstrun::{install, move, needed?, place, resources}
 import cmd/good_runner_app/look::{LICENCES}
 import cmd/good_runner_app/window::{StatusScreen, open_website, read_view, toggle_pause}
 import agent/sysinfo::{AGENT_VERSION}
-import agent/updater_macos::{admin_step_available, admin_step_command, manage_container?}
+import agent/updater_macos::{UNINSTALL, admin_step_available, admin_step_command, manage_container?}
 
 OPEN_STATUS  = 1
 TOGGLE_PAUSE = 2
@@ -36,6 +50,7 @@ OPEN_WEBSITE = 4
 QUIT         = 5
 DISCONNECT   = 6
 FINISH_SETUP = 7
+REMOVE       = 8
 # The version already handed to, so a copy that says it is older cannot loop.
 HANDOVER      = "GOOD_RUNNER_APP_HANDOVER"
 CHECK_SECONDS = 5
@@ -46,9 +61,9 @@ private def open_window(then_do : String = "") : Nil
 end
 
 # Its own process: the menu must not wait while the donor is asked.
-private def start_finish_setup : Nil
+private def start_step(step : String) : Nil
   program = Process.executable || return
-  _ = Process.spawn(program, args: ["finish-setup"], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+  _ = Process.spawn(program, args: [step], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
 end
 
 private def finish_setup : Int32
@@ -59,6 +74,71 @@ private def finish_setup : Int32
   command = admin_step_command(id.stdout.strip, agent, manage_container?)
   done = Process.run(command[0], command[1, command.size - 1])
   done.is_a?(ProcessResult) && done.success? ? 0 : 1
+end
+
+private def install_command(flags : Array(String)) : Int32
+  bare_metal = false
+  macos_jobs = false
+  admin = true
+  flags.each do |flag|
+    case flag
+    when "--bare-metal" then bare_metal = true
+    when "--macos-jobs" then macos_jobs = true
+    when "--no-admin"   then admin = false
+    else
+      STDERR.puts "usage: good-runner-app install [--bare-metal] [--macos-jobs] [--no-admin]"
+      return 2
+    end
+  end
+  problem = install(bare_metal, macos_jobs)
+  unless problem.empty?
+    STDERR.puts problem
+    return 1
+  end
+  if admin && admin_step_available && finish_setup != 0
+    STDERR.puts "Good Runner is installed, but the password step did not finish. Finish setup stays in its menu."
+    return 1
+  end
+  puts "Good Runner is installed."
+  0
+end
+
+private def move_command : Int32
+  problem = move
+  return 0 if problem.empty?
+  STDERR.puts problem
+  1
+end
+
+# The same script the old package's "Uninstall Good Runner" runs.
+private def uninstall : Int32
+  {% if flag?(:darwin) %}
+    done = Process.run("/bin/sh", ["-c", UNINSTALL], capture: false)
+    done.is_a?(ProcessResult) && done.success? ? 0 : 1
+  {% else %}
+    STDERR.puts "Remove Good Runner the way this system removes programs."
+    1
+  {% end %}
+end
+
+# Whether this is a dragged-in copy with something left to do: it is still on the
+# disk image, or the donor's agent is missing or older than the one it carries.
+private def first_launch? : Bool
+  !resources.empty? && (place != "installed" || needed?)
+end
+
+# Whether a person opened the app (not launchd) while the icon is already up, so
+# starting another icon would show two.
+private def opened_again? : Bool
+  {% if flag?(:darwin) %}
+    return false unless (ENV["XPC_SERVICE_NAME"]? || "").starts_with?("application.")
+    id = run_bounded("/usr/bin/id", ["-u"], 30)
+    return false if id.nil?
+    job = run_bounded("/bin/launchctl", ["print", "gui/#{id.stdout.strip}/dev.goodrunner.app"], 30)
+    !job.nil? && job.success? && job.stdout.includes?("state = running")
+  {% else %}
+    false
+  {% end %}
 end
 
 private def icon_path : String
@@ -88,6 +168,9 @@ private def menu : Array(TrayItem)
     items << TrayItem.new(view.removed.empty? ? "Connect this computer…" : "Connect again…", CONNECT)
   end
   items << TrayItem.new("Open Good Runner website", OPEN_WEBSITE)
+  {% if flag?(:darwin) %}
+    items << TrayItem.new("Remove Good Runner…", REMOVE)
+  {% end %}
   items << TrayItem.separator
   items << TrayItem.new("Close this menu (jobs keep running)", QUIT)
   items
@@ -99,7 +182,8 @@ private def pick(id : Int32) : Nil
   when TOGGLE_PAUSE then toggle_pause
   when CONNECT      then open_window("connect")
   when DISCONNECT   then open_window("disconnect")
-  when FINISH_SETUP then start_finish_setup
+  when FINISH_SETUP then start_step("finish-setup")
+  when REMOVE       then start_step("uninstall")
   when OPEN_WEBSITE then open_website
   when QUIT         then exit 0
   end
@@ -190,18 +274,31 @@ def main : Int32
   # kilim would send its own error reports; a donor's computer sends nothing of theirs.
   Kilim.telemetry = false
   command = Program.args.first?
+  setup = command.nil? && first_launch?
+  # Setting up is about this copy and what it carries, so it never hands over.
+  own = setup || command == "install" || command == "move" || command == "place" ||
+        (command == "window" && Program.args[1]? == "first-run") ||
+        (command == "snapshot" && Program.args[2]? == "first-run")
   # The icon child is the version its parent chose.
-  published = command == "tray" ? nil : current_app
+  published = command == "tray" || own ? nil : current_app
   hand_over(command, published) unless published.nil?
+  if setup || (command.nil? && opened_again?)
+    screen = StatusScreen.new
+    screen.first_run if setup
+    screen.run
+    return 0
+  end
   case command
   when "window"
     screen = StatusScreen.new
+    screen.first_run if Program.args[1]? == "first-run"
     screen.connect if Program.args[1]? == "connect" && !read_view.connected
     screen.ask_disconnect if Program.args[1]? == "disconnect"
     screen.run
   when "snapshot"
     path = Program.args[1]? || "good-runner.bmp"
     screen = StatusScreen.new(show: false)
+    screen.first_run if Program.args[2]? == "first-run"
     screen.window.step
     _ = screen.window.screenshot(path)
     screen.window.close
@@ -212,6 +309,14 @@ def main : Int32
     puts LICENCES
   when "finish-setup"
     return finish_setup
+  when "install"
+    return install_command(Program.args[1, Program.args.size - 1])
+  when "move"
+    return move_command
+  when "place"
+    puts place
+  when "uninstall"
+    return uninstall
   when "tray"
     serve_icon
   else

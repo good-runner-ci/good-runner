@@ -116,7 +116,7 @@ if [ "$mode" = pr ]; then
   cp "$built/images.manifest" "$built/images.manifest.sig" "$package/"
   if [ "$os" = Darwin ]; then
     cp "$built/gr-app-$platform.tar.gz" "$package/"
-    packaging/macos/build-pkg.sh "$from" "$package" "$work/base.pkg"
+    packaging/macos/build-dmg.sh "$from" "$package" "$work/base.dmg"
   else
     packaging/linux/build-deb.sh "$deb" "$from" "$package" "$work/base.deb"
   fi
@@ -125,7 +125,13 @@ else
   [ -n "$base" ] && [ "$base" != "$tag" ] || { echo "no earlier public release to update from: '$base'" >&2; exit 1; }
   from=${base#v} to=${tag#v}
   if [ "$os" = Darwin ]; then
-    gh release download "$base" --repo "$repo" -p good-runner-macos.pkg -O "$work/base.pkg"
+    # Releases up to the disk image shipped a package, and their donors have to
+    # keep updating.
+    if gh release view "$base" --repo "$repo" --json assets --jq '.assets[].name' | grep -qx good-runner-macos.dmg; then
+      gh release download "$base" --repo "$repo" -p good-runner-macos.dmg -O "$work/base.dmg"
+    else
+      gh release download "$base" --repo "$repo" -p good-runner-macos.pkg -O "$work/base.pkg"
+    fi
   else
     gh release download "$base" --repo "$repo" -p "good-runner-$platform.deb" -O "$work/base.deb"
   fi
@@ -143,7 +149,13 @@ fi
 candidate="$releases/v$to"
 
 node packaging/loopback-state.js "$state_dir/state.json" "$feed"
-if [ "$os" = Darwin ]; then
+if [ -f "$work/base.dmg" ]; then
+  # As a donor would: drag the app to Applications, which sets itself up.
+  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$work/image" "$work/base.dmg"
+  ditto "$work/image/Good Runner.app" '/Applications/Good Runner.app'
+  hdiutil detach -quiet "$work/image"
+  '/Applications/Good Runner.app/Contents/MacOS/good-runner-app' install --no-admin
+elif [ "$os" = Darwin ]; then
   sudo installer -pkg "$work/base.pkg" -target / || {
     sudo grep -iE 'postinstall|good.?runner|install\.sh|error' /var/log/install.log | tail -60
     exit 1
@@ -155,7 +167,7 @@ fi
 synced "$from" 600
 same 'installed version' "$from" "$(said)"
 if [ "$mode" = pr ]; then await 600 "app $from" is_current "$from"; fi
-# A desktop session starts the Linux icon; the Mac package already started its own.
+# A desktop session starts the Linux icon; installing on a Mac already started its own.
 if [ "$os" = Linux ]; then
   dbus-run-session -- /usr/lib/good-runner/good-runner-app > "$work/app.log" 2>&1 &
   app_pid=$!

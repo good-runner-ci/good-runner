@@ -32,7 +32,9 @@ private APP_REQUIREMENT = "identifier \"dev.goodrunner.app\" and anchor apple ge
 # What the password prompt runs, read at build time so no file is read as root.
 pub ADMIN_STEP = {{ read_file("#{__DIR__}/../packaging/macos/admin-step.sh") }}
 
-private UNINSTALL = {{ read_file("#{__DIR__}/../packaging/macos/uninstall") }}
+# What removes Good Runner from a Mac, as the app's menu and the old package's
+# "Uninstall Good Runner" run it.
+pub UNINSTALL = {{ read_file("#{__DIR__}/../packaging/macos/uninstall") }}
 
 # How a command ended, and what it said.
 pub struct MacRan

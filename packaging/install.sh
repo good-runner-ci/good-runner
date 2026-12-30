@@ -1,9 +1,10 @@
 #!/bin/sh
-# Installs good-runner for one donating account. Two ways in:
+# Installs good-runner for one donating account. Ways in:
 #   - the donor runs it from an unpacked release; root steps go through sudo.
 #   - a package runs it as root; GOOD_RUNNER_DONOR (or pkexec) names the donor.
-# A package install (root, or GOOD_RUNNER_PACKAGE=1) doesn't connect the machine:
-# `good-runner setup` does.
+#   - the Mac app runs the copy it carries, as the donor (agent/firstrun).
+# A package install (root, or GOOD_RUNNER_PACKAGE=1, which the Mac app sets)
+# doesn't connect the machine: `good-runner setup` does.
 set -eu
 if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" != arm64 ]; then
   echo 'Intel Macs are not supported yet. An Apple silicon Mac is required.' >&2
@@ -255,8 +256,28 @@ EOF
       sleep 2
     done
     as_donor launchctl kickstart -k "$label"
-    # The menu bar icon, from the Mac package or a later update; it starts again at
-    # each login. `good-runner app` picks the newest copy.
+    # The dragged-in app carries the small app archive: publish it as an update
+    # would, so the icon runs from the donor's own copy and updates like any other.
+    app_root="$HOME/.local/share/good-runner/app"
+    if [ -f "$here/gr-app-macos-arm64.tar.gz" ] && [ -n "$this_version" ]; then
+      published=$(cat "$app_current" 2>/dev/null || true)
+      if ! newer "$published" "$this_version"; then
+        if [ ! -x "$app_root/$this_version/Good Runner.app/Contents/MacOS/good-runner-app" ]; then
+          as_donor rm -rf "$app_root/.installing" "$app_root/$this_version"
+          as_donor mkdir -p "$app_root/.installing"
+          as_donor tar -xzf "$here/gr-app-macos-arm64.tar.gz" -C "$app_root/.installing"
+          as_donor mv "$app_root/.installing" "$app_root/$this_version"
+        fi
+        printf '%s\n' "$this_version" | as_donor tee "$app_current.tmp" >/dev/null
+        as_donor mv "$app_current.tmp" "$app_current"
+      fi
+      # Copies of a downloaded app keep its quarantine mark, which would make
+      # macOS ask about each of them. The app they came from passed that check.
+      as_donor xattr -dr com.apple.quarantine "$bin" "$app_root" 2>/dev/null || true
+    fi
+    # The menu bar icon, from the app published above, the old package's copy or a
+    # later update; it starts again at each login. `good-runner app` picks the
+    # newest one.
     if [ -x '/Applications/Good Runner.app/Contents/MacOS/good-runner-app' ] || [ -f "$app_current" ]; then
       app_plist="$agents/dev.goodrunner.app.plist"
       cat > "$unit" <<EOF

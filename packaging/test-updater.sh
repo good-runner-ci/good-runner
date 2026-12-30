@@ -1,6 +1,7 @@
 #!/bin/sh
-# Runs only on a disposable hosted Mac: installs a test build's package, then
-# really runs the admin-level updater as root. Every difference from a release
+# Runs only on a disposable hosted Mac: installs a test build the way the old
+# package did, then really runs the admin-level updater as root, which also
+# takes the old package's files away. Every difference from a release
 # is a build-time rewrite of the source (see update-feed.js): the test key, a
 # loopback feed, a 30 s timer, the older Apple container pin in the first build,
 # and ad-hoc signature requirements, because no signing identity exists here.
@@ -57,8 +58,33 @@ build_agent() { # version
 }
 sign_release() { node packaging/update-feed.js sign "$releases/v$1" "$1" "$downloads"; }
 
-# 0.0.101 pins the older container; its package installs that one. The updater it
-# installs runs from launchd every 30 s and accepts an ad-hoc signed app.
+# What the old package left on a Mac, which the admin step takes away: its
+# payload, its two apps, its copy of Good Runner and its receipt.
+old_app() { # name id
+  app="$old/Applications/$1.app/Contents"
+  mkdir -p "$app/MacOS"
+  install -m 755 packaging/macos/uninstall "$app/MacOS/run"
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>run</string><key>CFBundleIdentifier</key><string>dev.goodrunner.%s</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n' "$2" > "$app/Info.plist"
+}
+old_package() { # out.pkg
+  old="$work/old"
+  payload="$old$support"
+  mkdir -p "$payload" "$old/Applications"
+  for file in good-runner gr-engine; do install -m 755 "$package/$file" "$payload/$file"; done
+  for file in images.manifest images.manifest.sig; do install -m 644 "$package/$file" "$payload/$file"; done
+  install -m 755 packaging/install.sh "$payload/install.sh"
+  install -m 644 "$work/src-0.0.101/packaging/pins.env" "$payload/pins.env"
+  tar -xzf "$package/gr-app-macos-arm64.tar.gz" -C "$old/Applications"
+  old_app 'Set up Good Runner' setup
+  old_app 'Uninstall Good Runner' uninstall
+  # App bundles must stay where they are put, not follow a copy found elsewhere.
+  pkgbuild --analyze --root "$old" "$work/components.plist" >/dev/null
+  for index in 0 1 2; do plutil -replace "$index.BundleIsRelocatable" -bool NO "$work/components.plist"; done
+  pkgbuild --root "$old" --component-plist "$work/components.plist" --identifier dev.goodrunner.agent --version 0.0.101 --install-location / "$1" >/dev/null
+}
+
+# 0.0.101 pins the older container, installed below. The updater it installs
+# runs from launchd every 30 s and accepts an ad-hoc signed app.
 tree 0.0.101
 src=$work/src-0.0.101
 pin "$src" APPLE_CONTAINER_VERSION "$older"
@@ -74,7 +100,7 @@ sign_release 0.0.101
 install -m 755 "$releases/v0.0.101/good-runner-macos-arm64" "$package/good-runner"
 install -m 755 "$work/app-program" "$package/good-runner-app"
 cp "$releases/v0.0.101/images.manifest" "$releases/v0.0.101/images.manifest.sig" "$releases/v0.0.101/gr-app-macos-arm64.tar.gz" "$package/"
-"$src/packaging/macos/build-pkg.sh" 0.0.101 "$package" "$work/base.pkg"
+old_package "$work/base.pkg"
 
 # 0.0.102 is this tree as it is: the current pin.
 tree 0.0.102
@@ -120,7 +146,6 @@ diagnose() {
   echo '--- updater.log'; sudo tail -60 "$folder/updater.log"
   echo '--- launchd'; launchctl print system/dev.goodrunner.updater
   echo '--- agent'; tail -40 "$state_dir/agent.out" "$state_dir/agent.err"
-  echo '--- setup.log'; cat "$state_dir/setup.log"
   echo '--- install.log'; sudo grep -iE 'installer|container|good.?runner' /var/log/install.log | tail -60
   echo '--- last syncs'; tail -5 "$log"
 }
@@ -183,8 +208,13 @@ done
 
 offer 0.0.101
 node packaging/loopback-state.js "$state_dir/state.json" "$feed"
+curl -fsSL -o "$work/container.pkg" "https://github.com/apple/container/releases/download/$older/container-$older-installer-signed.pkg"
+echo "$APPLE_CONTAINER_PREVIOUS_SHA256  $work/container.pkg" | shasum -a 256 -c -
+sudo installer -pkg "$work/container.pkg" -target /
+same 'container installed' "$older" "$(apple)"
 sudo installer -pkg "$work/base.pkg" -target /
-same 'container installed by the package' "$older" "$(apple)"
+# The old package then ran this for the donor.
+GOOD_RUNNER_PACKAGE=1 "$support/install.sh"
 synced 0.0.101 600
 await 600 'the donor app 0.0.101' is_current 0.0.101
 

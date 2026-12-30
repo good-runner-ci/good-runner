@@ -18,16 +18,27 @@ import cmd/good_runner_app/look::{AMBER, TYPED, Tones, WHITE, outline}
 
 pub STRIP_H = 156_f32
 # The rule along the top and the bottom.
-EDGE   =  2_f32
-AXIS_H = 24_f32
+pub EDGE   =  2_f32
+pub AXIS_H = 24_f32
 # A job shorter than this many units is still drawn this wide.
 JOB_MIN_W = 6_f32
 HATCH_GAP = 7_f32 * 1.41421356_f32
 
-AXIS_FONT = Font.new(14_f32, face: TYPED)
+pub AXIS_FONT = Font.new(14_f32, face: TYPED)
 MARK_FONT = Font.new(14_f32, true, face: TYPED)
 TAG_FONT  = Font.new(16_f32, true, face: TYPED)
 TAG_H     = 23.6_f32
+
+# The lines that fill what is closed, *w* by *h*.
+pub def hatching(w : Float32, h : Float32) : Path
+  path = Path.new
+  x = 0.7071_f32
+  while x < w + h
+    path.move_to(x, 0_f32).line_to(x - h, h)
+    x += HATCH_GAP
+  end
+  path
+end
 
 # One end of the hours. A slider, so the keyboard and a screen reader know what to
 # do with it, drawn as a line with its time on top.
@@ -276,15 +287,9 @@ pub class DayStrip < Widget
   end
 
   def draw_hatch(c : Canvas, color : Color) : Nil
-    h = bounds.h - 2 * EDGE
     path = @hatch
     if path.nil?
-      path = Path.new
-      x = 0.7071_f32
-      while x < bounds.w + h
-        path.move_to(x, 0_f32).line_to(x - h, h)
-        x += HATCH_GAP
-      end
+      path = hatching(bounds.w, bounds.h - 2 * EDGE)
       @hatch = path
     end
     c.stroke_path(path, 1_f32, color, bounds.x, bounds.y + EDGE, cap: LineCap::Butt)

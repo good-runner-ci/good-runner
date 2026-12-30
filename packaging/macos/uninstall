@@ -1,20 +1,45 @@
 #!/bin/sh
-# The "Uninstall Good Runner" app. Apple's container tool stays: other things may
-# use it.
+# Removes Good Runner: the app's "Remove Good Runner" menu item, and the
+# "Uninstall Good Runner" app an older package left. Apple's container tool
+# stays: other things may use it. A password is asked only when something here
+# belongs to an administrator.
 if [ "${GOOD_RUNNER_CONFIRMED:-}" != yes ]; then
   osascript -e 'display dialog "Remove Good Runner from this Mac? Jobs running now will stop." buttons {"Cancel", "Remove"} default button "Cancel"' 2>/dev/null |
     grep -q 'Remove' || exit 0
 fi
-launchctl bootout "gui/$(id -u)/dev.goodrunner.agent" 2>/dev/null || true
-rm -f "$HOME/Library/LaunchAgents/dev.goodrunner.agent.plist"
-launchctl bootout "gui/$(id -u)/dev.goodrunner.app" 2>/dev/null || true
-rm -f "$HOME/Library/LaunchAgents/dev.goodrunner.app.plist"
-rm -rf "$HOME/.local/share/good-runner" "$HOME/.local/state/good-runner"
-# The admin updater removes its own program and launchd job before its folder goes.
-remove='if [ -x /Library/PrivilegedHelperTools/dev.goodrunner.updater ]; then /Library/PrivilegedHelperTools/dev.goodrunner.updater updater uninstall || exit 1; fi; rm -rf "/Library/Application Support/Good Runner" "/Applications/Good Runner.app" "/Applications/Set up Good Runner.app" "/Applications/Uninstall Good Runner.app"; pkgutil --forget dev.goodrunner.agent >/dev/null 2>&1 || true'
-if [ "${GOOD_RUNNER_CONFIRMED:-}" = yes ]; then
-  sudo sh -c "$remove"
-else
-  osascript -e "do shell script \"$(printf '%s' "$remove" | sed 's/"/\\"/g')\" with administrator privileges" &&
-    osascript -e 'display alert "Good Runner is removed" message "Remove this Mac on goodrunner.dev too."'
+
+# What the admin step or the old package installed, and apps the donor cannot
+# delete itself.
+admin=
+if [ -e /Library/PrivilegedHelperTools/dev.goodrunner.updater ] || [ -e '/Library/Application Support/Good Runner' ] ||
+  pkgutil --pkg-info dev.goodrunner.agent >/dev/null 2>&1; then
+  admin=1
 fi
+for app in '/Applications/Good Runner.app' '/Applications/Set up Good Runner.app' '/Applications/Uninstall Good Runner.app'; do
+  [ ! -e "$app" ] || { [ -O "$app" ] && [ -w /Applications ]; } || admin=1
+done
+# First, so that a refused password leaves everything as it was. The updater
+# removes its own program and launchd job before its folder goes.
+if [ -n "$admin" ]; then
+  remove='if [ -x /Library/PrivilegedHelperTools/dev.goodrunner.updater ]; then /Library/PrivilegedHelperTools/dev.goodrunner.updater updater uninstall || exit 1; fi; rm -rf "/Library/Application Support/Good Runner" "/Applications/Good Runner.app" "/Applications/Set up Good Runner.app" "/Applications/Uninstall Good Runner.app"; pkgutil --forget dev.goodrunner.agent >/dev/null 2>&1 || true'
+  if [ "${GOOD_RUNNER_CONFIRMED:-}" = yes ]; then
+    sudo sh -c "$remove" || exit 1
+  else
+    osascript -e "do shell script \"$(printf '%s' "$remove" | sed 's/"/\\"/g')\" with administrator privileges" || exit 1
+  fi
+fi
+
+launchctl bootout "gui/$(id -u)/dev.goodrunner.agent" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/dev.goodrunner.agent.plist" "$HOME/Library/LaunchAgents/dev.goodrunner.app.plist"
+# A macOS download still running is a process group of its own.
+download=$(cat "$HOME/.local/state/good-runner/macos-setup.pid" 2>/dev/null) || download=
+case "$download" in
+  '' | *[!0-9]*) ;;
+  *) if ps -o command= -p "$download" | grep -q 'good-runner macos setup'; then kill -s TERM -- "-$download" 2>/dev/null || true; fi ;;
+esac
+rm -rf "$HOME/.local/share/good-runner" "$HOME/.local/state/good-runner" '/Applications/Good Runner.app' "$HOME/Applications/Good Runner.app"
+if [ "${GOOD_RUNNER_CONFIRMED:-}" != yes ]; then
+  osascript -e 'display alert "Good Runner is removed" message "Remove this Mac on goodrunner.dev too."'
+fi
+# Last: stopping the icon's job also ends this script when the menu started it.
+launchctl bootout "gui/$(id -u)/dev.goodrunner.app" 2>/dev/null || true
