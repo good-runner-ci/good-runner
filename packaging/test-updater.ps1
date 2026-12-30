@@ -142,9 +142,12 @@ exit main
     [IO.File]::WriteAllText((Join-Path $fake 'main.iyi'), $program.Replace('@VERSION@', $broken))
     $zipRoot = Join-Path $work 'broken-zip'
     New-Item -ItemType Directory -Force -Path (Join-Path $zipRoot 'docker') | Out-Null
-    Build $source cmd/broken_dockerd/main.iyi (Join-Path $zipRoot 'docker\dockerd.exe')
-    foreach ($name in @('docker.exe', 'containerd-shim-runhcs-v1.exe')) {
-        Copy-Item -LiteralPath (Join-Path $zipRoot 'docker\dockerd.exe') -Destination (Join-Path $zipRoot "docker\$name")
+    # Built aside: the linker leaves a .pdb beside it, and the updater refuses an
+    # archive with any file it does not expect.
+    $built = Join-Path $fake 'dockerd.exe'
+    Build $source cmd/broken_dockerd/main.iyi $built
+    foreach ($name in @('dockerd.exe', 'docker.exe', 'containerd-shim-runhcs-v1.exe')) {
+        Copy-Item -LiteralPath $built -Destination (Join-Path $zipRoot "docker\$name")
     }
     $zip = Join-Path $releases "broken\docker-$broken.zip"
     & "$env:SystemRoot\System32\tar.exe" -a -cf $zip -C $zipRoot docker
@@ -205,9 +208,10 @@ exit main
     # broken one is not tried again.
     Set-Offer '0.0.103'
     Wait-Until 900 "the broken $broken to fail" { Test-Docker failed $pinned $broken }
-    if ($script:seen.error -notlike '*the previous version was restored*') { throw "Not restored: $($script:seen.error)" }
+    # Refused at the start of the new daemon, so the files were swapped and put back.
+    if ($script:seen.error -notlike '*the Docker service did not start; the previous version was restored*') { throw "Not rolled back from a failed start: $($script:seen.error)" }
     Assert-Same 'server version after a rollback' $pinned (Get-DockerVersion)
-    $starts = @(Get-Content -LiteralPath $marker).Count
+    $starts = @(Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue).Count
     if ($starts -lt 1) { throw 'The broken daemon was never started, so nothing was rolled back from it.' }
     $first = $script:seen.at
     Start-Sleep -Seconds 150
