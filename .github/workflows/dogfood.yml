@@ -1,0 +1,124 @@
+name: Dogfood
+
+# Copies of CI's quick Linux jobs on a donated Good Runner machine. They add to
+# ci.yml and gate nothing: the GitHub-hosted jobs stay the checks that count.
+# A separate workflow, so a job waiting for an offline donor never holds CI open.
+on:
+  # Pull requests only. A donated machine holds the job's cache token, so no job
+  # of a main push, whose caches every ref reads, is ever given to one.
+  pull_request:
+    paths:
+      - 'iyi.mod'
+      - 'iyi.sum'
+      - '**/*.iyi'
+      - 'scripts/register-github-app.sh'
+      - 'cmd/register_app/**'
+      - '.github/workflows/dogfood.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# No id-token and no secrets: the machine's owner can read everything a job gets.
+permissions:
+  contents: read
+
+jobs:
+  # stoop: unwrapped -- a skip would mean the donated machine ran nothing, and it
+  # is not trusted to record a pass that a gate job could reuse.
+  linux:
+    name: ${{ matrix.name }} (good-runner)
+    # Never a fork's code on a donor's machine.
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: good-runner/linux-arm64/${{ github.run_id }}/${{ matrix.id }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: fmt
+            name: Format
+            run: iyi fmt --check wire sandbox engine agent cmd
+          - id: coordinator-fmt
+            name: Coordinator Format
+            run: iyi fmt --check coordinator cmd/coordinator
+          - id: check
+            name: Check
+            run: |
+              for f in wire/*.iyi sandbox/driver.iyi engine/*.iyi agent/*.iyi cmd/gr_engine/main.iyi cmd/good_runner/main.iyi cmd/good_runner_app/main.iyi; do
+                case "$f" in *_test.iyi) continue ;; esac
+                iyi check "$f" --no-color
+              done
+          - id: coordinator-check
+            name: Coordinator Check
+            run: |
+              for f in coordinator/*.iyi coordinator/web/*.iyi cmd/coordinator/main.iyi; do
+                case "$f" in *_test.iyi) continue ;; esac
+                iyi check "$f" --no-color
+              done
+          - id: test
+            name: Test
+            run: iyi test -v
+          - id: register-app
+            name: GitHub App registration integration
+            run: cmd/register_app/integration_test.sh
+    env:
+      IYI_VERSION: 0.22.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install iyi
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Fetch iyi dependencies
+        run: iyi mod tidy --check
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.run }}
+
+  # Temporary: what a released agent does with the rest of ci.yml's steps.
+  # stoop: unwrapped -- a probe of the machine, removed before this merges.
+  probe:
+    name: Probe (good-runner)
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: good-runner/linux-arm64/${{ github.run_id }}/probe
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          uname -m
+          id
+          . /etc/os-release && echo "$PRETTY_NAME"
+          cc --version | head -1
+          node --version
+          git --version
+          echo "engine_rev=${GOOD_RUNNER_ENGINE_REV:-unknown} cpus=$(nproc)"
+          free -m
+          df -h .
+      - uses: jwaldrip/stoop@v0
+        continue-on-error: true
+        with:
+          scope: dogfood-probe
+      - name: Custom shell template
+        continue-on-error: true
+        shell: stoop sh {0}
+        run: echo "ran through stoop sh"
+      - name: Unset shell pipefail
+        continue-on-error: true
+        run: false | true
+      - name: Docker daemon
+        continue-on-error: true
+        run: docker info
+      - uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: probe-cache
+          key: dogfood-probe-${{ github.run_id }}
+      - name: Artifact input
+        run: mkdir -p probe-cache && echo ok > probe-cache/file
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: dogfood-probe
+          path: probe-cache/file
+          retention-days: 1

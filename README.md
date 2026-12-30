@@ -145,7 +145,7 @@ A machine only runs jobs without a sandbox if its owner turns that on.
 | Works | Not yet |
 |---|---|
 | JavaScript actions, such as `actions/checkout`, with their pre and post steps; composite and local actions | Job containers, service containers and Docker actions |
-| `run` steps in `bash`, `sh`, `pwsh`, `powershell` and `cmd`; caches, artifacts and OIDC tokens | |
+| `run` steps in `bash`, `sh`, `pwsh`, `powershell`, `cmd`, `python` and custom `shell:` commands holding `{0}`; caches, artifacts and OIDC tokens | |
 | Expressions, `hashFiles()`, step outputs, environment files, secret masking | |
 
 When a job needs something the engine doesn't support, the step fails and says what is missing. It is never skipped quietly.

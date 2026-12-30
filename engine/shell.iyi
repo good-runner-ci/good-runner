@@ -1,4 +1,4 @@
-# Run step script execution for bash and sh.
+# Run step script execution: built-in shells and `shell:` templates with {0}.
 module engine/shell
 
 import std/dir::{Dir}
@@ -6,6 +6,7 @@ import std/file::{File, IOError}
 import std/path::{Path}
 import std/env::{ENV}
 import std/process::{Process, ProcessError, ProcessStatus, Redirect}
+import std/text
 import engine/commands::{CommandProcessor}
 
 pub struct ShellError
@@ -46,27 +47,21 @@ pub def run_script(
   timeout_ms : Int64 = 0_i64,
   cancel_ch : Channel(Bool)? = nil,
 ) : ShellResult | ShellError | IOError | ProcessError
-  resolved_cmd, resolved_args = resolve_shell(shell_name)!
+  # The step's PATH, so a shell that an earlier step added to GITHUB_PATH is found.
+  search_path = env["PATH"]? || ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  resolved_cmd, resolved_args, kind = resolve_shell(shell_name, search_path)!
 
   Dir.mkdir_p(temp_dir)
-  low_shell = shell_name.strip.downcase
-  extension = if low_shell == "cmd"
-                "cmd"
-              elsif low_shell == "pwsh" || low_shell == "powershell"
-                "ps1"
-              else
-                {% if flag?(:win32) %} low_shell.empty? ? "ps1" : "sh" {% else %} "sh" {% end %}
-              end
-  script_path = Path[temp_dir, "step_#{step_id}.#{extension}"].to_s
+  script_path = Path[temp_dir, "step_#{step_id}#{script_extension(kind)}"].to_s
   normalized = replace_crlf(script)
-  if extension == "ps1"
+  if kind == "pwsh" || kind == "powershell"
     normalized = "$ErrorActionPreference = 'stop'\n#{normalized}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }\n"
-  elsif extension == "cmd"
+  elsif kind == "cmd"
     normalized = "@echo off\r\n#{normalized}\r\n"
   end
   File.write?(script_path, normalized)!
 
-  argv = resolved_args.map { |arg| arg == "{0}" ? script_path : arg }
+  argv = resolved_args.map { |arg| arg.gsub("{0}", script_path) }
 
   child = Process.spawn(
     resolved_cmd,
@@ -173,55 +168,111 @@ pub def run_script(
   ShellResult.new(1, timed_out, was_cancelled, lines)
 end
 
-private def resolve_shell(shell_name : String) : Tuple(String, Array(String)) | ShellError
+# Resolves a `shell:` value to {program, arguments, kind}, as GitHub's runner does:
+# the first word names the program, the rest is an argument template holding {0}.
+# A built-in name alone gets that shell's default template.
+private def resolve_shell(shell_name : String, search_path : String) : Tuple(String, Array(String), String) | ShellError
   trimmed = shell_name.strip
-  low = trimmed.downcase
-  if low.empty?
+  if trimmed.empty?
     {% if flag?(:win32) %}
-      if pwsh_path = find_on_path("pwsh")
-        return {pwsh_path, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", "{0}"]}
-      elsif powershell_path = find_on_path("powershell")
-        return {powershell_path, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", "{0}"]}
+      ["pwsh", "powershell"].each do |name|
+        if path = find_on_path(name, search_path)
+          return {path, split_arguments(default_template(name)), name}
+        end
       end
       return ShellError.new("neither 'pwsh' nor 'powershell' was found on PATH")
     {% end %}
-    if bash_path = find_on_path("bash")
-      return {bash_path, ["--noprofile", "--norc", "-e", "-o", "pipefail", "{0}"]}
-    elsif sh_path = find_on_path("sh")
-      return {sh_path, ["-e", "{0}"]}
+    # An unset shell runs without the pipefail that `shell: bash` adds.
+    if path = find_on_path("bash", search_path) || find_on_path("sh", search_path)
+      return {path, split_arguments(default_template("sh")), "sh"}
     end
     return ShellError.new("neither 'bash' nor 'sh' was found on PATH")
-  elsif low == "bash"
-    if bash_path = find_on_path("bash")
-      return {bash_path, ["--noprofile", "--norc", "-e", "-o", "pipefail", "{0}"]}
-    end
-    return ShellError.new("shell 'bash' requested but 'bash' was not found on PATH")
-  elsif low == "sh"
-    if sh_path = find_on_path("sh")
-      return {sh_path, ["-e", "{0}"]}
-    end
-    return ShellError.new("shell 'sh' requested but 'sh' was not found on PATH")
-  elsif low == "pwsh" || low == "powershell"
-    if shell_path = find_on_path(low)
-      return {shell_path, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", "{0}"]}
-    end
-    return ShellError.new("shell #{trimmed.inspect} was not found on PATH")
-  elsif low == "cmd"
-    if shell_path = find_on_path("cmd")
-      return {shell_path, ["/D", "/E:ON", "/V:OFF", "/S", "/C", "CALL", "{0}"]}
-    end
-    return ShellError.new("shell 'cmd' was not found on PATH")
   end
-  ShellError.new("unsupported shell #{trimmed.inspect}")
+
+  command, _, template = trimmed.partition(" ")
+  kind = command.downcase
+  path = find_on_path(command, search_path)
+  return ShellError.new("shell #{command.inspect} was not found on PATH") unless path
+  template = default_template(kind) if template.strip.empty?
+  unless template.includes?("{0}")
+    return ShellError.new("invalid shell #{trimmed.inspect}: it must be bash, sh, pwsh, powershell, cmd, python or a command holding {0}")
+  end
+  {path, split_arguments(template), kind}
 end
 
-private def find_on_path(bin : String) : String?
-  path_env = ENV["PATH"]? || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+private def default_template(kind : String) : String
+  case kind
+  when "bash"               then "--noprofile --norc -e -o pipefail {0}"
+  when "sh"                 then "-e {0}"
+  when "python"             then "{0}"
+  when "pwsh", "powershell" then "-NoLogo -NoProfile -NonInteractive -File {0}"
+  when "cmd"                then "/D /E:ON /V:OFF /S /C CALL {0}"
+  else                           ""
+  end
+end
+
+private def script_extension(kind : String) : String
+  case kind
+  when "bash", "sh"         then ".sh"
+  when "python"             then ".py"
+  when "pwsh", "powershell" then ".ps1"
+  when "cmd"                then ".cmd"
+  else                           ""
+  end
+end
+
+# Splits an argument string the way the official runner's process launch does:
+# blanks separate, double quotes group, a backslash only escapes a double quote.
+private def split_arguments(text : String) : Array(String)
+  args = [] of String
+  current = String::Builder.new
+  started = false
+  quoted = false
+  backslashes = 0
+  text.each_byte do |byte|
+    if byte == '\\'.ord
+      backslashes += 1
+      started = true
+      next
+    end
+    if byte == '"'.ord
+      (backslashes // 2).times { current << '\\' }
+      if backslashes.odd?
+        current << '"'
+      else
+        quoted = !quoted
+      end
+      backslashes = 0
+      started = true
+      next
+    end
+    backslashes.times { current << '\\' }
+    backslashes = 0
+    if (byte == ' '.ord || byte == '\t'.ord) && !quoted
+      if started
+        args << current.to_s
+        current = String::Builder.new
+        started = false
+      end
+    else
+      current.write_byte(byte)
+      started = true
+    end
+  end
+  backslashes.times { current << '\\' }
+  args << current.to_s if started
+  args
+end
+
+private def find_on_path(bin : String, search_path : String) : String?
+  {% if flag?(:win32) %}
+    bin = "#{bin}.exe" unless bin.downcase.ends_with?(".exe")
+  {% end %}
+  return File.exists?(bin) ? bin : nil if Path[bin].absolute?
   separator = {% if flag?(:win32) %} ';' {% else %} ':' {% end %}
-  path_env.split(separator).each do |dir|
+  search_path.split(separator).each do |dir|
     next if dir.empty?
-    executable = {% if flag?(:win32) %} "#{bin}.exe" {% else %} bin {% end %}
-    cand = Path[dir, executable].to_s
+    cand = Path[dir, bin].to_s
     return cand if File.exists?(cand)
   end
   nil

@@ -1,6 +1,7 @@
 module engine/steps_test
 
 import std/dir::{Dir}
+import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/http::{Request, Response, Server}
 import std/json::{JSON}
@@ -105,6 +106,79 @@ test "run_job executes run steps, masks secrets, uploads results, and completes 
   assert uploaded_job_log.includes?("unsupported docker action")
   assert uploaded_job_log.includes?("alpine:3.20")
   _ = uploaded_step_log
+
+  FileUtils.rm_rf(tmp)
+end
+
+# The stoop arrangement: one step puts a program on GITHUB_PATH, and the job's
+# default shell and a step's own shell both run their scripts through it.
+test "run_job runs shell templates from job defaults and steps with a program from GITHUB_PATH" do
+  tmp = Path["/tmp", "gr_steps_shell_1"].to_s
+  FileUtils.rm_rf(tmp)
+  bin = Path[tmp, "bin"].to_s
+  Dir.mkdir_p(bin)
+  wrapper = Path[bin, "grwrap"].to_s
+  File.write?(wrapper, "#!/bin/sh\necho \"wrapped by $1\"\nexec \"$@\"\n").or_panic
+  File.chmod(wrapper, 0o755)
+
+  l = IyiSocket.listen("127.0.0.1", 0)
+  base_url = "http://127.0.0.1:#{l.local_port}"
+  uploaded_job_log = ""
+
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(l, workers: 1) do |req|
+        if req.path == "/renewjob"
+          Response.new(200, %({"lockedUntil":"2099-01-01T00:00:00Z"}))
+        elsif req.path.ends_with?("/GetJobLogsSignedBlobURL")
+          Response.new(200, %({"logs_url":"#{base_url}/blob/job?sig=1","blob_storage_type":"BLOB_STORAGE_TYPE_AZURE"}))
+        elsif req.path.ends_with?("/GetStepLogsSignedBlobURL")
+          Response.new(200, %({"logs_url":"#{base_url}/blob/step?sig=1","blob_storage_type":"BLOB_STORAGE_TYPE_AZURE"}))
+        elsif req.path == "/blob/job" && req.method == "PUT"
+          uploaded_job_log = req.body unless req.body.empty?
+          Response.new(201, "")
+        elsif req.path == "/blob/step"
+          Response.new(201, "")
+        else
+          Response.new(200, "{}")
+        end
+      end
+      0
+    end
+
+    g.spawn(unit: :same) do
+      job_json = %({
+        "messageType":"RunnerJobRequest",
+        "plan":{"planId":"plan-1"},
+        "timeline":{"id":"tl-1"},
+        "jobId":"job-1",
+        "jobDisplayName":"Shells",
+        "jobName":"shells",
+        "requestId":1,
+        "billingOwnerId":"owner-1",
+        "resources":{"endpoints":[{"name":"SystemVssConnection","url":"#{base_url}","authorization":{"parameters":{"AccessToken":"job_tok_123"}},"data":{"ResultsServiceUrl":"#{base_url}"}}]},
+        "variables":{},
+        "contextData":{"github":{"t":2,"d":[{"k":"repository","v":{"t":0,"s":"good-runner-ci/good-runner"}}]}},
+        "defaults":[{"type":2,"map":[{"Key":"run","Value":{"type":2,"map":[{"Key":"shell","Value":"grwrap sh {0}"}]}}]}],
+        "steps":[
+          {"id":"11111111-1111-1111-1111-111111111111","name":"s1","contextName":"s1","displayName":"Add","condition":"success()","reference":{"type":"script"},"inputs":{"type":2,"map":[{"Key":"script","Value":"echo #{bin} >> \\"$GITHUB_PATH\\""},{"Key":"shell","Value":"sh"}]}},
+          {"id":"22222222-2222-2222-2222-222222222222","name":"s2","contextName":"s2","displayName":"Default","condition":"success()","reference":{"type":"script"},"inputs":{"type":2,"map":[{"Key":"script","Value":"echo from-default"}]}},
+          {"id":"33333333-3333-3333-3333-333333333333","name":"s3","contextName":"s3","displayName":"Own","condition":"success()","reference":{"type":"script"},"inputs":{"type":2,"map":[{"Key":"script","Value":"echo from-step"},{"Key":"shell","Value":"grwrap bash -e {0}"}]}}
+        ]
+      })
+      msg = AgentJobRequestMessage.from_json_text(job_json).as(AgentJobRequestMessage)
+      cancel_ch = Channel(Bool).new(1)
+      res = run_job(msg, Path[tmp, "work"].to_s, Path[tmp, "tools"].to_s, "gr-test-1", cancel_ch)
+      _ = l.close
+      assert res == "succeeded"
+      0
+    end
+  end
+
+  assert uploaded_job_log.includes?("wrapped by sh")
+  assert uploaded_job_log.includes?("from-default")
+  assert uploaded_job_log.includes?("wrapped by bash")
+  assert uploaded_job_log.includes?("from-step")
 
   FileUtils.rm_rf(tmp)
 end

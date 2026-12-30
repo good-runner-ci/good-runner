@@ -42,3 +42,48 @@ test "runs bash script, masks secrets, processes file commands, and rejects unsu
 
   FileUtils.rm_rf(tmp)
 end
+
+test "shell templates put the script where {0} is, keeping quoted arguments whole" do
+  tmp = Path["/tmp", "gr_shell_test_2"].to_s
+  FileUtils.rm_rf(tmp)
+  Dir.mkdir_p(tmp)
+  cp = CommandProcessor.new(Masker.new, false)
+  env = {"PATH" => "/usr/local/bin:/usr/bin:/bin"}
+
+  res = run_script("echo from-script", "bash -c \"echo 'two  spaces'; . \\\"{0}\\\"\"", tmp, tmp, "s1", env, cp)
+  assert res.is_a?(ShellResult)
+  if res.is_a?(ShellResult)
+    assert res.exit_code == 0
+    assert res.lines == ["two  spaces", "from-script"]
+  end
+
+  # A command with no {0} would never run the script, so it is refused.
+  none = run_script("echo hi", "bash -e", tmp, tmp, "s2", env, cp)
+  assert none.is_a?(ShellError)
+  if none.is_a?(ShellError)
+    assert none.message.includes?("{0}")
+  end
+
+  FileUtils.rm_rf(tmp)
+end
+
+test "an unset shell has no pipefail and shell bash does" do
+  tmp = Path["/tmp", "gr_shell_test_3"].to_s
+  FileUtils.rm_rf(tmp)
+  Dir.mkdir_p(tmp)
+  cp = CommandProcessor.new(Masker.new, false)
+  env = {"PATH" => "/usr/local/bin:/usr/bin:/bin"}
+
+  unset = run_script("false | true", "", tmp, tmp, "s1", env, cp)
+  assert unset.is_a?(ShellResult)
+  if unset.is_a?(ShellResult)
+    assert unset.exit_code == 0
+  end
+  bash = run_script("false | true", "bash", tmp, tmp, "s2", env, cp)
+  assert bash.is_a?(ShellResult)
+  if bash.is_a?(ShellResult)
+    assert bash.exit_code != 0
+  end
+
+  FileUtils.rm_rf(tmp)
+end
