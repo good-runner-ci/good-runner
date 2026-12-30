@@ -321,11 +321,13 @@ end
 {% end %}
 
 # Ends this installation's VM if HCS still runs it, takes its access off the
-# disks and removes its files. A system tagged otherwise is left alone. A VM
-# whose last handle just closed may stay listed without its tag while HCS ends
-# it, so an untagged one is waited for. The
-# files stay, so that reap tries again, until the access is gone; with the drive
-# that holds them away, the VM is ended and they wait for it. Safe to call
+# disks and removes its files. Only a system tagged as this installation's is
+# ever ended, and one tagged otherwise is left alone with its files. A VM whose
+# last handle just closed may stay listed without its tag while HCS ends it, for
+# minutes when Hyper-V is slow to: it is waited for, then its access and files
+# are taken without it, as *id* names files this installation made. The files
+# stay, so that reap tries again, until the access is gone and nothing holds the
+# disk; with the drive that holds them away, they wait for it. Safe to call
 # again.
 private def remove_vm(config_dir : String, state_dir : String, data_dir : String, id : String) : Nil | SandboxError
   {% if flag?(:win32) %}
@@ -339,9 +341,8 @@ private def remove_vm(config_dir : String, state_dir : String, data_dir : String
       holder = hcs_holder(systems, id, hyperv_owner_prefix(state_dir))
       break unless holder == Holder::Another
       owner = hcs_owner(systems, id)
-      if !owner.empty? || waited >= 30000
-        return SandboxError.new("VM #{id} is listed with owner #{owner.inspect}, not this installation's; left alone")
-      end
+      return SandboxError.new("VM #{id} is listed with owner #{owner.inspect}, not this installation's; left alone") unless owner.empty?
+      break if waited >= 30000
       _ = sleep(200)
       waited = waited + 200
     end
@@ -435,7 +436,10 @@ private def stop_bridge(bridge : ChildProcess) : Nil
   bridge.stdin.close
   group do |g|
     g.spawn do
-      bridge.kill unless sleep(60000).is_a?(Cancelled)
+      unless sleep(60000).is_a?(Cancelled)
+        STDERR.puts("the Hyper-V bridge did not exit; killing it")
+        bridge.kill
+      end
       0
     end
     _ = bridge.wait
