@@ -16,7 +16,7 @@
 <%= asks("revoke", "Revoke this key", "btn stop solid") %>
 <% elsif donor.suspended -%>
 <% elsif !m.synced -%>
-<p>Good Runner hasn’t checked in from this machine. It starts with the computer: restart it, or open Set up Good Runner there.</p>
+<p>Good Runner hasn’t checked in from this machine. It starts with the computer: restart it, or open Good Runner there and choose Restart Good Runner.</p>
 <% elsif m.offline?(now) -%>
 <p>It hasn’t checked in since <% if at = m.seen_at %><%= moment(at, "inline") %><% end %>. If it’s switched off or asleep, it picks up from the top of your list when it wakes. Nothing is waiting on it.</p>
 <% elsif m.no_show_pause? -%>
