@@ -1,4 +1,3 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" role="img" aria-label="good-runner">
-<path d="M1.6 8.6L5.8 12.8L10 7.6" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-<g transform="translate(9.7 7.9) rotate(-50)"><rect x="0" y="-2.6" width="3.4" height="5.2" rx="1.2"/><rect x="3" y="-2" width="2.7" height="1.3" rx=".5"/><rect x="3" y=".7" width="2.7" height="1.3" rx=".5"/></g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" role="img" aria-label="good-runner">
+<path transform="translate(1.27) skewX(-10)" d="M9 11H5.5a3.5 3.5 0 0 1 0-7H8a1 1 0 0 1 1 1v7a3 3 0 0 1-3 3H2.7M12.9 11V6.5A2.5 2.5 0 0 1 15.4 4h.7" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

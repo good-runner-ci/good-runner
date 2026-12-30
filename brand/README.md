@@ -13,7 +13,8 @@ The SVGs are the sources. `render.sh` makes the PNGs from them.
 |---|---|
 | `avatar` | GitHub organization and App picture, on pale |
 | `app-icon` | The app on macOS and Linux: the mark on a rounded tile |
-| `tray` | Black menu bar template for the Mac, drawn for 16px |
+| `tray` | The letters g and r, one stroke each, as a black menu bar template for the Mac, drawn for 18px |
+| `tray-windows` | The same letters in white on a forest tile, for the Windows taskbar. `render.sh` makes `tray.ico` from it |
 | `logo-light`, `logo-dark` | Mark and name, for light and dark pages |
 | `mark-light`, `mark-dark` | Mark alone, 24px and up |
 | `mark-small-light`, `mark-small-dark` | Mark below 24px |

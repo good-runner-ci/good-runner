@@ -13,10 +13,10 @@ render banner 1760
 # The two photographs are one ink on one paper, so a small palette holds them. GitHub's social preview limit is 1 MB.
 for f in social-preview banner; do magick "$f.png" -dither None -colors 32 "PNG8:$f.png"; done
 
-# The app icon, and the menu bar's: a square black template for the Mac, an .ico for Windows.
+# The app icon, and the menu bar's "gr": a square black template for the Mac, white on a forest tile in an .ico for Windows.
 render app-icon 1024
 rsvg-convert -w 36 -h 36 tray.svg -o tray-mac.png
-magick avatar.png -define icon:auto-resize=64,48,40,32,24,20,16 tray.ico
+rsvg-convert -w 64 tray-windows.svg | magick - -define icon:auto-resize=64,48,40,32,24,20,16 tray.ico
 
 # What the site serves: the pictures its links unfurl with, and its icons.
 site=../coordinator/public
