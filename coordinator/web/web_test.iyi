@@ -398,7 +398,7 @@ end
 
 # Every system gets a download, never a build command.
 def run_test_add_machine_offers_installers(rig : Rig, donor : Browser) : Nil
-  {"mac" => "good-runner-macos.pkg", "windows" => "good-runner-setup.exe", "linux" => "good-runner-linux-x64.deb"}.each do |system, file|
+  {"mac" => "good-runner-macos.dmg", "windows" => "good-runner-setup.exe", "linux" => "good-runner-linux-x64.deb"}.each do |system, file|
     body = rig.get(donor, "/machines/add?on=" + system).body
     assert body.includes?("/releases/latest/download/" + file)
     assert !body.includes?("iyi build")
