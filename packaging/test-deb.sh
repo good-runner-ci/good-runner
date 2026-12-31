@@ -78,6 +78,12 @@ cat "$units/good-runner-open.path" "$units/good-runner.service.d/quit.conf" >"$w
 "$agent" quit-units | sudo sh -s "$HOME"
 cat "$units/good-runner-open.path" "$units/good-runner.service.d/quit.conf" | cmp - "$work/units"
 systemd-analyze verify good-runner.service good-runner-open.path
+# The same for staying awake: the app has root run it on an older install.
+systemctl is-active good-runner-awake.path
+cat "$units/good-runner-awake.path" "$units/good-runner-awake.service" "$units/good-runner.service.d/awake.conf" >"$work/awake"
+"$agent" awake-units | sudo sh -s "$HOME"
+cat "$units/good-runner-awake.path" "$units/good-runner-awake.service" "$units/good-runner.service.d/awake.conf" | cmp - "$work/awake"
+systemd-analyze verify good-runner-awake.path good-runner-awake.service
 
 sudo apt-get purge -y good-runner | tee "$work/purge"
 grep -F "Removed job data from $drive/jobs/good-runner" "$work/purge"
@@ -86,11 +92,13 @@ sudo test ! -e "$drive/good-runner-vm"
 test "$(cat "$drive/jobs/neighbour.txt")" = 'the donor keeps this'
 sudo umount "$drive"
 sudo rmdir "$drive"
-for unit in good-runner-open.path good-runner.service good-runner-firecracker.service; do
+for unit in good-runner-awake.path good-runner-awake.service good-runner-open.path good-runner.service good-runner-firecracker.service; do
   if systemctl is-active "$unit" >/dev/null 2>&1; then echo "$unit is still running" >&2; exit 1; fi
 done
 test ! -e "$units/good-runner.service.d"
 test ! -e "$units/good-runner-open.path"
+test ! -e "$units/good-runner-awake.path"
+test ! -e "$units/good-runner-awake.service"
 test ! -e "$HOME/.local/share/good-runner"
 test ! -e /usr/lib/good-runner
 

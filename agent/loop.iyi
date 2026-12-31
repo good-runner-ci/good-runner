@@ -11,6 +11,7 @@ import std/json::{JSON}
 import std/socket::{IPv4Address, IPAddress, Resolver, SocketError}
 import std/time::{Time}
 import std/uri::{URI}
+import agent/awake::{AwakeHold, AwakeState, hold_awake?, keep_awake_on?, on_mains_power?, write_awake}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import wire/guest::{GuestEvent, GuestEventKind}
 import wire/lease::{EndReason, ISOLATION_HOST, Lease, LeaseState}
@@ -244,6 +245,10 @@ end
 # How long quitting waits for the coordinator to hear of it.
 private GOODBYE_MS = 5000
 
+# How often the hold on sleep is looked at again, and the power source behind it.
+private AWAKE_TICK_MS       =   2000
+private POWER_CHECK_SECONDS = 10_i64
+
 # How long after a job ends its result is still asked for.
 private RESULT_WAIT_SECONDS = 1800_i64
 
@@ -326,6 +331,10 @@ pub class RunnerAgent
   @hold : String
   @host_accepted : Bool
   @trouble_since : Int64?
+  # When the coordinator last answered.
+  @heard_at : Int64?
+  # The hold on the system's sleep, once something has asked for it.
+  @awake : AwakeHold?
 
   def initialize(
     @store : StateStore,
@@ -464,6 +473,54 @@ pub class RunnerAgent
 
   private def stopped_by_donor? : Bool
     @draining || !@leaving.nothing? || policy_paused(policy_path)
+  end
+
+  # Whether a job could reach this computer and start now: it has heard from the
+  # coordinator lately, nothing holds it back, and the donor's hours allow it.
+  private def can_take_job?(now : Int64) : Bool
+    heard = @heard_at
+    return false if heard.nil? || now - heard > STALE_AFTER_SECONDS
+    return false unless @store.enrolled? && !@store.replaced?
+    return false if @offers.empty? || !@hold.empty? || stopped_by_donor? || holding_for_storage?
+    in_hours?(now)
+  end
+
+  # Holds the computer awake while it should be, looking every few seconds until
+  # cancelled. A running job holds it too; on battery nothing does.
+  def tend_awake : Nil
+    awake = @awake ||= AwakeHold.new(@dir)
+    plugged = false
+    looked = 0_i64
+    said = nil.as(AwakeState?)
+    wrote = 0_i64
+    loop do
+      now = Time.utc.to_unix
+      running = !@active.empty?
+      keep = keep_awake_on?(@dir)
+      can_take = keep && can_take_job?(now)
+      wanted = hold_awake?(true, running, keep, can_take)
+      if wanted && now - looked >= POWER_CHECK_SECONDS
+        plugged = on_mains_power?
+        looked = now
+      end
+      state = awake.set(hold_awake?(plugged, running, keep, can_take))
+      state = AwakeState::OnBattery if wanted && !plugged
+      # Never asked to on battery: look at once when it is next wanted.
+      looked = 0_i64 unless wanted
+      if state != said || now - wrote >= 30
+        write_awake(@dir, state, now)
+        said = state
+        wrote = now
+      end
+      break if sleep(AWAKE_TICK_MS).is_a?(Cancelled)
+    end
+  end
+
+  # Lets the computer sleep again, for an agent that is ending.
+  def release_awake : Nil
+    awake = @awake
+    return if awake.nil?
+    write_awake(@dir, awake.set(false), Time.utc.to_unix)
   end
 
   # Hours set on this computer count at once, before the coordinator has them.
@@ -706,7 +763,7 @@ pub class RunnerAgent
 
     resp = ask_coordinator(req)!
     keep_installed_version
-
+    @heard_at = Time.utc.to_unix
     acked = @store.clear_acked_reports(pending_ids)
     if acked.is_a?(StateError)
       return AgentError.new(AgentErrorKind::StateFailure, acked.message)
@@ -885,6 +942,7 @@ pub class RunnerAgent
 
   # Takes a new identity, dropping what the coordinator said about the old one.
   private def link(fresh : StateStore) : Nil
+    @heard_at = nil
     @store = fresh
     @hours = nil
     @offers = [] of Offer

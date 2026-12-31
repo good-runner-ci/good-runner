@@ -1,0 +1,45 @@
+#!/bin/sh
+# Lets Good Runner keep this computer awake while it can take jobs. Run by root
+# with the donor's home folder: from install.sh, and once by the app on a
+# computer that was set up before it could.
+#   - The agent makes the file "keep-awake.hold"; systemd then starts a unit that
+#     holds sleep off until the file or the agent is gone.
+#   - root holds it: logind ignores a sleep inhibitor of the account that asks to
+#     suspend, so the donor's own would not stop their desktop dozing off, and it
+#     refuses one to a service outside a session.
+# No power setting changes, and the screen may still turn off.
+set -eu
+home=${1:-}
+case "$home" in /*) ;; *) echo 'The home folder is required.' >&2; exit 2;; esac
+case "$home" in *'"'*|*'\'*|*'%'*|*'$'*|*'&'*|*'<'*|*'>'*|*"'"*|*'
+'*) echo 'Unsupported home directory characters.' >&2; exit 2;; esac
+units=/etc/systemd/system
+[ -f "$units/good-runner.service" ] || { echo 'Good Runner is not installed.' >&2; exit 1; }
+flag=$home/.local/state/good-runner/keep-awake.hold
+mkdir -p "$units/good-runner.service.d"
+# Run as the donor: a stopped or crashed agent leaves no request behind.
+cat > "$units/good-runner.service.d/awake.conf" <<UNIT
+[Service]
+ExecStopPost=-/bin/rm -f "$flag"
+UNIT
+cat > "$units/good-runner-awake.service" <<UNIT
+[Unit]
+Description=Keeps this computer awake while Good Runner can take jobs
+After=good-runner.service
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/systemd-inhibit --what=sleep "--who=Good Runner" "--why=Good Runner is ready for GitHub Actions jobs" --mode=block /bin/sh -c 'pid=\$\$(systemctl show -p MainPID --value good-runner.service); while [ -f "$flag" ] && [ -d "/proc/\$\$pid" ]; do sleep 2; done; [ ! -f "$flag" ] || sleep 5'
+UNIT
+cat > "$units/good-runner-awake.path" <<UNIT
+[Unit]
+Description=Keeps this computer awake when Good Runner asks
+[Path]
+PathExists=$flag
+Unit=good-runner-awake.service
+[Install]
+WantedBy=multi-user.target
+UNIT
+chmod 755 "$units/good-runner.service.d"
+chmod 644 "$units/good-runner.service.d/awake.conf" "$units/good-runner-awake.service" "$units/good-runner-awake.path"
+systemctl daemon-reload
+systemctl enable --now good-runner-awake.path

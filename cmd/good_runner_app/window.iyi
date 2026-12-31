@@ -22,6 +22,7 @@ import agent/bounded::{run_bounded}
 import agent/day::{Block, DAY_MINUTES, LIST_ROWS, Stretch, clock, hours_words, job_url, length_words, listed, minute_of_day, offset_minutes, plain, state_word, stretches, todays_jobs}
 import agent/firstrun::{install, move}
 import agent/hours::{ALL_DAY_MASK, read_hours_request, write_hours_request}
+import agent/awake::{AWAKE_PATH_UNIT, AWAKE_UNITS, AwakeState, keep_awake_on?, read_awake, set_keep_awake}
 import agent/joblog::{Job, read_jobs}
 import agent/quit::{Quit, read_quit, write_quit}
 import agent/setup::{bare_metal_allowed?, isolation_summary, open_in_browser, write_bare_metal}
@@ -191,6 +192,25 @@ end
 # The same in the middle of a sentence.
 private def here : String
   {% if flag?(:darwin) %} "this Mac" {% else %} "this computer" {% end %}
+end
+
+private AWAKE_LABEL = "Stay awake when plugged in"
+
+private def awake_line(state : AwakeState?) : String
+  case state
+  when AwakeState::Held      then "Staying awake now"
+  when AwakeState::OnBattery then "On battery, can sleep"
+  when AwakeState::Refused   then "Couldn't stay awake"
+  else                            AWAKE_LABEL
+  end
+end
+
+private def awake_needs_approval? : Bool
+  {% if flag?(:linux) %}
+    !File.exists?(AWAKE_PATH_UNIT)
+  {% else %}
+    false
+  {% end %}
 end
 
 private def icon_words : String
@@ -521,6 +541,9 @@ pub class StatusScreen
   # Whether Good Runner shows an icon, and the way out.
   getter icon : Switch
   getter leave : Button
+  # Whether this computer stays awake for jobs, and whether it is doing so now.
+  getter awake : Switch
+  getter awake_words : Label
   getter frame : Frame
   # Starts this program again to do one thing.
   property step : Array(String) -> ChildProcess? = ->(args : Array(String)) { launch(args) }
@@ -567,6 +590,12 @@ pub class StatusScreen
     @icon.calm = true
     @icon.spoken_name = icon_words
     @leave = Link.new("Quit Good Runner")
+    @awake = Switch.new("")
+    @awake.calm = true
+    @awake.spoken_name = AWAKE_LABEL
+    @awake_words = text(AWAKE_LABEL)
+    @awake_allow = Link.new("Allow once")
+    @awake_allow.visible = false
     @press = text("", wrap: true)
     @code = text("", CODE)
     @print = text("", PRINT, wrap: true)
@@ -616,7 +645,8 @@ pub class StatusScreen
 
   private def hours_area : Widget
     words = filling(padded(@hours, "3 0"))
-    Kilim.row([words, @all_day, @nights, @elsewhere] of Widget, spacing: 18_f32, classes: "rule-under", style: "padding 8 24 9 24")
+    awake = Kilim.row([@awake, padded(@awake_words, "3 0 0 0"), @awake_allow] of Widget, spacing: 8_f32)
+    Kilim.row([words, @all_day, @nights, @elsewhere, awake] of Widget, spacing: 18_f32, classes: "rule-under", style: "padding 8 24 9 24")
   end
 
   private def storage_area : Widget
@@ -688,6 +718,8 @@ pub class StatusScreen
     @storage_link.on_click = -> { change_storage; nil }
     @disconnect.on_click = -> { ask_disconnect; nil }
     @icon.on_change = ->(on : Bool) { save_icon(on); nil }
+    @awake.on_change = ->(on : Bool) { save_awake(on); nil }
+    @awake_allow.on_click = -> { allow_awake; nil }
     @leave.on_click = -> { ask_quit; nil }
     @rows.each_with_index { |row, i| row.on_click = -> { pick_row(i); nil } }
     @window.on_system_dark { |on| self.dark = on }
@@ -738,6 +770,25 @@ pub class StatusScreen
 
   private def ask(question : Widget) : Nil
     @window.ui.show_modal(@frame.over(question))
+  end
+
+  private def save_awake(on : Bool) : Nil
+    failed = set_keep_awake(state_dir, on)
+    @note = "Couldn't save that choice: #{failed.message}" if failed.is_a?(IOError)
+    update
+  end
+
+  # Linux set up before the computer could be kept awake: an administrator says
+  # yes once.
+  private def allow_awake : Nil
+    _ = start("pkexec", ["/bin/sh", "-c", AWAKE_UNITS, "sh", ENV["HOME"]? || ""])
+  end
+
+  private def show_awake(view : View, now : Int64) : Nil
+    @awake.checked = keep_awake_on?(state_dir)
+    state = read_awake(state_dir, now)
+    @awake_allow.visible = awake_needs_approval? && state != AwakeState::Held
+    @awake_words.text = awake_line(state)
   end
 
   private def save_icon(on : Bool) : Nil
@@ -989,6 +1040,7 @@ pub class StatusScreen
   end
 
   private def show_hours(view : View, now : Int64) : Nil
+    show_awake(view, now)
     # Until anyone sets hours a computer takes jobs all day, as on the website.
     sync = view.sync
     known = read_hours_request(state_dir) || (sync.nil? ? nil : sync.hours) || ZoneHours.new(ALL_DAY_MASK, "UTC", 0)
@@ -1314,6 +1366,7 @@ pub class StatusScreen
   @carry_area : Box
   @first_area : Box
   @hours_row : Widget
+  @awake_allow : Button
   @later : Label
   @finish : Button
 

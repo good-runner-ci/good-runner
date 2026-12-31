@@ -61,8 +61,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not remove the junction.' }
     New-Item -ItemType Directory -Force -Path $data | Out-Null
 
-    $state = @{ version=1; coordinator_url='http://127.0.0.1:1'; machine_id='test'; machine_name='test'; seed_b64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('0123456789abcdef0123456789abcdef')); seq=0; active_leases=@(); pending_reports=@() } | ConvertTo-Json -Compress
-    [IO.File]::WriteAllText((Join-Path $env:LOCALAPPDATA 'good-runner\state.json'), $state)
+    # A coordinator that answers, and jobs without a sandbox allowed: a machine a
+    # job could reach, which is when it is kept awake.
+    $coordinator = Start-Process node -ArgumentList "`"$(Join-Path $PSScriptRoot 'update-feed.js')`"", 'serve', '47832', "`"$(Join-Path $work 'syncs.log')`"", "`"$(Join-Path $work 'offer.json')`"" -PassThru -NoNewWindow
+    $state = @{ version=1; coordinator_url='http://127.0.0.1:47832'; machine_id='test'; machine_name='test'; seed_b64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('0123456789abcdef0123456789abcdef')); seq=0; active_leases=@(); pending_reports=@() } | ConvertTo-Json -Compress
+    $stateFile = Join-Path $env:LOCALAPPDATA 'good-runner\state.json'
+    [IO.File]::WriteAllText($stateFile, $state)
+    & (Join-Path $package 'good-runner.exe') bare-metal on --state $stateFile
+    if ($LASTEXITCODE -ne 0) { throw 'Could not allow jobs without a sandbox.' }
     & (Join-Path $package 'install.ps1')
     $task = Get-ScheduledTask -TaskName 'good-runner'
     $kinds = @($task.Triggers | Where-Object Enabled | ForEach-Object { $_.CimClass.CimClassName })
@@ -90,6 +96,80 @@ try {
         throw 'Scheduled agent did not start.'
     }
 
+    # The system itself has to list the hold while it is wanted, and only then.
+    $agent = Join-Path $env:LOCALAPPDATA 'good-runner\bin\good-runner.exe'
+    function Get-Requests { & powercfg.exe /requests | Out-String }
+    function Expect-Listed([bool]$wanted, [string]$when) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(90)
+        do {
+            $requests = Get-Requests
+            $listed = $requests.Contains('Good Runner is ready for GitHub Actions jobs')
+            if ($listed -eq $wanted) { break }
+            Start-Sleep -Seconds 1
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($listed -ne $wanted) {
+            Write-Host $requests
+            & $agent status --state $stateFile
+            throw "The hold is listed: $listed. Wanted: $wanted ($when)."
+        }
+        Write-Host "Listed by the system: $listed ($when)"
+        if ($listed) { Write-Host ($requests -split '(?m)^DISPLAY:|^AWAYMODE:' -match 'SYSTEM:') }
+    }
+    function Invoke-Agent { & $agent @args --state $stateFile; if ($LASTEXITCODE -ne 0) { throw "good-runner $args failed." } }
+    $principal = (Get-ScheduledTask -TaskName 'good-runner').Principal
+    Write-Host "The agent runs as a $($principal.LogonType) task."
+    Expect-Listed $true 'installed, connected and able to take a job'
+    $status = Invoke-Agent status | Out-String
+    Write-Host $status
+    if ($status -notmatch 'keep_awake: on' -or $status -notmatch 'staying_awake: yes') { throw 'The status does not say the computer is held awake.' }
+    Invoke-Agent keep-awake off
+    Expect-Listed $false 'the donor turned it off'
+    Invoke-Agent keep-awake on
+    Expect-Listed $true 'the donor turned it on again'
+    Invoke-Agent policy pause
+    Expect-Listed $false 'paused'
+    Invoke-Agent policy run
+    Expect-Listed $true 'resumed'
+    # Killed outright, the agent cannot let go itself: its handle closes.
+    Get-Process good-runner | Stop-Process -Force
+    Expect-Listed $false 'the agent was killed'
+    Stop-ScheduledTask -TaskName 'good-runner'
+
+    # A person who is not an administrator runs the agent as an interactive task.
+    # A runner cannot sign a second account in, so the agent is started as one.
+    $standard = 'grawake'
+    $password = ConvertTo-SecureString ('Gr!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+    $theirs = Join-Path $env:PUBLIC ('good-runner-awake-' + [guid]::NewGuid())
+    New-LocalUser -Name $standard -Password $password -AccountNeverExpires | Out-Null
+    try {
+        New-Item -ItemType Directory -Path $theirs | Out-Null
+        Copy-Item (Join-Path $package 'good-runner.exe'), (Join-Path $package 'gr-engine.exe') $theirs
+        [IO.File]::WriteAllText("$theirs\state.json", $state)
+        & "$theirs\good-runner.exe" bare-metal on --state "$theirs\state.json"
+        & icacls.exe $theirs /grant "${standard}:(OI)(CI)M" /T /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not share the folder.' }
+        $credential = [pscredential]::new("$env:COMPUTERNAME\$standard", $password)
+        $theirAgent = Start-Process "$theirs\good-runner.exe" -ArgumentList 'run', '--state', "`"$theirs\state.json`"" -Credential $credential -LoadUserProfile -UseNewEnvironment -WorkingDirectory $theirs -RedirectStandardOutput "$theirs\out.txt" -RedirectStandardError "$theirs\err.txt" -PassThru
+        try { Expect-Listed $true "run by $standard, who is not an administrator" }
+        catch {
+            Write-Host "Started: exited=$($theirAgent.HasExited) code=$(if ($theirAgent.HasExited) { $theirAgent.ExitCode })"
+            Get-Process good-runner -IncludeUserName -ErrorAction SilentlyContinue | Format-Table Id, UserName, Path | Out-String | Write-Host
+            Get-ChildItem -LiteralPath $theirs | Format-Table Name, Length | Out-String | Write-Host
+            foreach ($file in 'out.txt', 'err.txt', 'status.json', 'awake') {
+                Write-Host "--- $file"
+                Get-Content -LiteralPath "$theirs\$file" -ErrorAction SilentlyContinue | Out-String | Write-Host
+            }
+            throw
+        }
+        Get-Process good-runner -IncludeUserName | Format-Table Id, UserName, Path | Out-String | Write-Host
+        Get-Process good-runner | Stop-Process -Force
+        Expect-Listed $false "$standard's agent was killed"
+    } finally {
+        Get-Process good-runner -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Remove-LocalUser -Name $standard
+        Remove-Item -LiteralPath $theirs -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     # Removal, with a junction above the donor folder, so a delete by name would
     # land inside what only administrators may touch: nothing there is read or
     # deleted. Run as the uninstaller runs it.
@@ -107,6 +187,7 @@ try {
     if (Get-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue) { throw 'The startup task is still registered.' }
     Write-Host 'A junction in the donor profile led setup and removal nowhere.'
 } finally {
+    if ($coordinator) { Stop-Process -Id $coordinator.Id -Force -ErrorAction SilentlyContinue }
     Stop-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName 'good-runner' -Confirm:$false -ErrorAction SilentlyContinue
     $env:LOCALAPPDATA = $oldLocalAppData

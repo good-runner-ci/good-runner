@@ -95,11 +95,14 @@ class Live
     x, y = header
     # Windows' own runner has a screen the window only just fits on.
     down = {{ flag?(:win32) ? -20 : 40 }}
-    drag(x, y, 60, down)
+    # Windows places each new window further along, and that screen is 1024 wide:
+    # dragged to the right, the corner can end up off it, where no drag reaches.
+    across = {{ flag?(:win32) ? -60 : 60 }}
+    drag(x, y, across, down)
     _ = @screen.window.after(2300) do
       at = @screen.window.position
       puts "dragged from #{@at} to #{at}"
-      that((at[0] - @at[0] - 60).abs <= 12 && (at[1] - @at[1] - down).abs <= 12, "dragging the header by 60, #{down} moved the window from #{@at} to #{at}")
+      that((at[0] - @at[0] - across).abs <= 12 && (at[1] - @at[1] - down).abs <= 12, "dragging the header by #{across}, #{down} moved the window from #{@at} to #{at}")
       that(@screen.window.size == @size, "dragging the header changed the size to #{@screen.window.size}")
       {% if flag?(:linux) %}
         that(@hand.asked == 8, "the header asked the window manager for #{@hand.asked}")
