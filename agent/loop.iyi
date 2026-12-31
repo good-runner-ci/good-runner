@@ -245,6 +245,10 @@ end
 # How long quitting waits for the coordinator to hear of it.
 private GOODBYE_MS = 5000
 
+# How often the hold on sleep is looked at again, and the power source behind it.
+private AWAKE_TICK_MS       =   2000
+private POWER_CHECK_SECONDS = 10_i64
+
 # How long after a job ends its result is still asked for.
 private RESULT_WAIT_SECONDS = 1800_i64
 
