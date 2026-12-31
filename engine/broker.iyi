@@ -52,6 +52,29 @@ pub struct TaskAgentMessage
   end
 end
 
+pub alias SessionAnswer = TaskAgentSession | BrokerError | OAuthError | Cancelled | SocketError | HTTPError
+
+# Asks for a session again after a failure of GitHub or of the network, waiting
+# *waits* milliseconds between tries. A machine that has just booted often loses
+# its first call, and GitHub's own runner keeps asking. A refusal is final.
+pub def open_broker_session(waits : Array(Int32), attempt : Proc(SessionAnswer)) : SessionAnswer
+  waits.each do |wait|
+    answer = attempt.call
+    case answer
+    in TaskAgentSession
+      return answer
+    in Cancelled
+      return answer
+    in BrokerError
+      return answer unless answer.kind == BrokerErrorKind::HttpFailure
+    in OAuthError, SocketError, HTTPError
+      nil
+    end
+    _ = sleep(wait)
+  end
+  attempt.call
+end
+
 pub class BrokerClient
   @base_url : String
   @oauth : TokenClient
