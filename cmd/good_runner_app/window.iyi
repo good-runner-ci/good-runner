@@ -786,10 +786,9 @@ pub class StatusScreen
 
   private def show_awake(view : View, now : Int64) : Nil
     @awake.checked = keep_awake_on?(state_dir)
-    approval = awake_needs_approval?
-    @awake_allow.visible = approval
     state = read_awake(state_dir, now)
-    @awake_words.text = approval ? AWAKE_LABEL : awake_line(state)
+    @awake_allow.visible = awake_needs_approval? && state != AwakeState::Held
+    @awake_words.text = awake_line(state)
   end
 
   private def save_icon(on : Bool) : Nil

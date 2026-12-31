@@ -151,7 +151,16 @@ try {
         $credential = [pscredential]::new("$env:COMPUTERNAME\$standard", $password)
         $theirAgent = Start-Process "$theirs\good-runner.exe" -ArgumentList 'run', '--state', "`"$theirs\state.json`"" -Credential $credential -LoadUserProfile -UseNewEnvironment -WorkingDirectory $theirs -RedirectStandardOutput "$theirs\out.txt" -RedirectStandardError "$theirs\err.txt" -PassThru
         try { Expect-Listed $true "run by $standard, who is not an administrator" }
-        catch { Get-Content "$theirs\out.txt", "$theirs\err.txt" -ErrorAction SilentlyContinue; throw }
+        catch {
+            Write-Host "Started: exited=$($theirAgent.HasExited) code=$(if ($theirAgent.HasExited) { $theirAgent.ExitCode })"
+            Get-Process good-runner -IncludeUserName -ErrorAction SilentlyContinue | Format-Table Id, UserName, Path | Out-String | Write-Host
+            Get-ChildItem -LiteralPath $theirs | Format-Table Name, Length | Out-String | Write-Host
+            foreach ($file in 'out.txt', 'err.txt', 'status.json', 'awake') {
+                Write-Host "--- $file"
+                Get-Content -LiteralPath "$theirs\$file" -ErrorAction SilentlyContinue | Out-String | Write-Host
+            }
+            throw
+        }
         Get-Process good-runner -IncludeUserName | Format-Table Id, UserName, Path | Out-String | Write-Host
         Get-Process good-runner | Stop-Process -Force
         Expect-Listed $false "$standard's agent was killed"
