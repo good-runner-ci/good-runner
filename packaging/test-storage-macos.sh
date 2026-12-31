@@ -54,6 +54,8 @@ cat >"$tmp/eject" <<'EOF'
 #!/bin/sh
 for attempt in $(jot 30); do
   hdiutil detach "$1" >/dev/null 2>&1 && exit 0
+  # detach can report failure after the volume has already gone.
+  [ -e "$1" ] || exit 0
   sleep 1
 done
 lsof +f -- "$1" >&2
