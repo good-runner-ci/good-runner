@@ -4,9 +4,8 @@ name: Dogfood
 # ci.yml and gate nothing: the GitHub-hosted jobs stay the checks that count.
 # A separate workflow, so a job waiting for an offline donor never holds CI open.
 #
-# Off until the repository variable GOOD_RUNNER_DOGFOOD is "true". The donor is
-# linux-arm64 and iyi 0.22.0 ships no compiler for it, so every job here stops at
-# "Install iyi". Set the variable once IYI_VERSION names a release that does.
+# Runs while the repository variable GOOD_RUNNER_DOGFOOD is "true". The jobs ask
+# for linux-x64 because iyi 0.22.0 ships no compiler for linux-arm64.
 on:
   # Pull requests only. A donated machine holds the job's cache token, so no job
   # of a main push, whose caches every ref reads, is ever given to one.
@@ -33,7 +32,7 @@ jobs:
   linux:
     # Never a fork's code on a donor's machine.
     if: ${{ vars.GOOD_RUNNER_DOGFOOD == 'true' && github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: good-runner/linux-arm64/${{ github.run_id }}/${{ matrix.job }}
+    runs-on: good-runner/linux-x64/${{ github.run_id }}/${{ matrix.job }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
