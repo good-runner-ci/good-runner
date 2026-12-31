@@ -202,29 +202,29 @@ end
 
 test "a dragged-in app is brought up to the current copy, and only when it is older and the new one is signed" do
   {% if flag?(:darwin) %}
-  tmp = make_temp_dir("dragged")
-  root = "#{tmp}/app"
-  app = "#{tmp}/Applications/Good Runner.app"
-  write("#{root}/0.0.9/Good Runner.app/Contents/Info.plist", plist_of("0.0.9"))
-  write("#{root}/0.0.9/Good Runner.app/Contents/MacOS/good-runner-app", "new app", 0o755)
-  write("#{root}/current", "0.0.9\n")
-  write("#{app}/Contents/Info.plist", plist_of("0.0.8"))
-  write("#{app}/Contents/MacOS/good-runner-app", "old app", 0o755)
-  signed = ->(path : String) { true }
+    tmp = make_temp_dir("dragged")
+    root = "#{tmp}/app"
+    app = "#{tmp}/Applications/Good Runner.app"
+    write("#{root}/0.0.9/Good Runner.app/Contents/Info.plist", plist_of("0.0.9"))
+    write("#{root}/0.0.9/Good Runner.app/Contents/MacOS/good-runner-app", "new app", 0o755)
+    write("#{root}/current", "0.0.9\n")
+    write("#{app}/Contents/Info.plist", plist_of("0.0.8"))
+    write("#{app}/Contents/MacOS/good-runner-app", "old app", 0o755)
+    signed = ->(path : String) { true }
 
-  assert !refresh_admin_app(root, app, ->(path : String) { false }).nil?
-  assert content("#{app}/Contents/MacOS/good-runner-app") == "old app"
+    assert !refresh_admin_app(root, app, ->(path : String) { false }).nil?
+    assert content("#{app}/Contents/MacOS/good-runner-app") == "old app"
 
-  assert refresh_admin_app(root, app, signed).nil?
-  assert content("#{app}/Contents/MacOS/good-runner-app") == "new app"
-  assert !Dir.exists?("#{tmp}/Applications/.Good Runner.app.new")
-  assert !Dir.exists?("#{tmp}/Applications/.Good Runner.app.old")
+    assert refresh_admin_app(root, app, signed).nil?
+    assert content("#{app}/Contents/MacOS/good-runner-app") == "new app"
+    assert !Dir.exists?("#{tmp}/Applications/.Good Runner.app.new")
+    assert !Dir.exists?("#{tmp}/Applications/.Good Runner.app.old")
 
-  write("#{app}/Contents/Info.plist", plist_of("0.0.10"))
-  write("#{app}/Contents/MacOS/good-runner-app", "newer app", 0o755)
-  assert refresh_admin_app(root, app, signed).nil?
-  assert content("#{app}/Contents/MacOS/good-runner-app") == "newer app"
-  FileUtils.rm_rf(tmp)
+    write("#{app}/Contents/Info.plist", plist_of("0.0.10"))
+    write("#{app}/Contents/MacOS/good-runner-app", "newer app", 0o755)
+    assert refresh_admin_app(root, app, signed).nil?
+    assert content("#{app}/Contents/MacOS/good-runner-app") == "newer app"
+    FileUtils.rm_rf(tmp)
   {% end %}
 end
 
