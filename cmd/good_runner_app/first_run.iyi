@@ -21,6 +21,7 @@ import agent/updater_macos::{admin_step_available, manage_container?}
 import cmd/good_runner_app/ask::{Ask, LicenceAsk, mark_tick}
 import cmd/good_runner_app/day_strip::{AXIS_FONT, AXIS_H, EDGE, hatching}
 import cmd/good_runner_app/look::{BODY, BODY_BOLD, CODE, PRINT, Switch, TYPED, Tones, WHITE, baseline, draw_ring, filler, filling, outline, padded, space, text}
+import wire/regular::{path_exists?}
 
 # What the first run and the window after it need to know of this Mac. Some answers
 # run programs, so each is asked for only when it matters.
@@ -46,7 +47,7 @@ pub struct Setup
       -> { macos_jobs? },
       -> { admin_step_available },
       -> { manage_container? },
-      -> { File.exists?("/usr/local/bin/container") || File.exists?("/opt/homebrew/bin/container") },
+      -> { path_exists?("/usr/local/bin/container") || path_exists?("/opt/homebrew/bin/container") },
       -> {
         layout = updater_layout
         !layout.nil? && !layout.plist.empty? && File.exists?(layout.plist)

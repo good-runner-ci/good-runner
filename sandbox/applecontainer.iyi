@@ -9,6 +9,7 @@ import std/process::{Process, ProcessError, ProcessResult}
 import std/random::{Random}
 import std/socket::{IyiSocket, SocketError}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import wire/regular::{path_exists?}
 
 pub LEASE_LABEL       = "good-runner.lease"
 pub GUEST_SOCKET_PATH = "/run/gr-guest.sock"
@@ -65,7 +66,7 @@ impl Sandbox for AppleContainerSandbox
       low = msg.downcase
       if res.success? || low.includes?("not found") || low.includes?("does not exist") || low.includes?("no such")
         @destroyed = true
-        File.delete(@host_sock_path) if File.exists?(@host_sock_path)
+        File.delete(@host_sock_path) if path_exists?(@host_sock_path)
         _ = Dir.delete?(@host_sock_dir)
         return nil
       end
@@ -97,7 +98,7 @@ pub struct AppleContainerDriver
   pub def self.select_container_cli(candidates : Array(String)) : String | SandboxError
     reasons = [] of String
     candidates.each do |path|
-      next unless File.exists?(path)
+      next unless path_exists?(path)
       version = Process.run(path, ["--version"])
       unless version.is_a?(ProcessResult) && version.success?
         reasons << "#{path}: version check failed"
@@ -366,7 +367,7 @@ impl Driver for AppleContainerDriver
         end
         if dir = t.host_sock_dir
           sock = "#{dir}/guest.sock"
-          File.delete(sock) if File.exists?(sock)
+          File.delete(sock) if path_exists?(sock)
           _ = Dir.delete?(dir)
         end
         reaped = reaped + 1

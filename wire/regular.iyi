@@ -1,0 +1,31 @@
+# Looking before opening. On macOS `File.exists?` opens the path, and opening a
+# FIFO waits until another process opens its other end, so a job that plants one
+# could stop the agent. Reading or writing a FIFO waits the same way on every
+# Unix. A link is judged by what it names.
+module wire/regular
+
+import std/file::{File, IOError}
+
+# Whether anything is at *path*. Nothing is opened.
+pub def path_exists?(path : String) : Bool
+  !File.info?(path).nil?
+end
+
+# Something other than a regular file is at *path*: a folder, FIFO, socket or
+# device.
+pub def special?(path : String) : Bool
+  info = File.info?(path)
+  !info.nil? && !info.file?
+end
+
+# `File.read?` of a regular file. Anything else there is refused.
+pub def read_regular?(path : String) : String | IOError
+  return IOError.new("read", path, 22) if special?(path)
+  File.read?(path)
+end
+
+# `File.write?` to a regular file, or to a new one.
+pub def write_regular?(path : String, contents : String) : Nil | IOError
+  return IOError.new("write", path, 22) if special?(path)
+  File.write?(path, contents)
+end

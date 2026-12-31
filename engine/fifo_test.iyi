@@ -1,0 +1,58 @@
+# A step can put a FIFO wherever the engine reads or writes in the workspace.
+# Nothing here may wait on one: before the fix, each of these tests hangs.
+module engine/fifo_test
+
+import std/dir::{Dir}
+import std/file::{IOError}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{Process}
+import std/random::{Random}
+import engine/commands::{CommandProcessor}
+import engine/composite::{CompositeManifest}
+import engine/files::{StepCommandFiles, parse_kv_file, read_path_file, read_step_summary}
+import engine/launch::{ActionManifest}
+import engine/mask::{Masker}
+import engine/shell::{run_script}
+
+{% unless flag?(:win32) %}
+  private def scratch : String
+    path = "/tmp/gr-fifo-engine-#{Random::Secure.hex(8)}"
+    Dir.mkdir_p(path)
+    path
+  end
+
+  private def plant(dir : String, name : String) : String
+    path = Path[dir, name].to_s
+    Process.run("mkfifo", [path]).or_panic
+    path
+  end
+
+  test "a FIFO in place of a step's command file stops no read" do
+    dir = scratch
+    path = plant(dir, "output")
+    assert parse_kv_file(path).is_a?(IOError)
+    assert read_path_file(path).is_a?(IOError)
+    assert read_step_summary(path).is_a?(IOError)
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a FIFO where the next step's files go stops no write" do
+    dir = scratch
+    plant(dir, "set_env_next")
+    assert StepCommandFiles.create(dir, "next").is_a?(IOError)
+
+    plant(dir, "step_s1.sh")
+    env = {"PATH" => "/usr/bin:/bin"}
+    assert run_script("echo hi", "bash", dir, dir, "s1", env, CommandProcessor.new(Masker.new, false)).is_a?(IOError)
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a FIFO in place of an action's manifest stops no load" do
+    dir = scratch
+    plant(dir, "action.yml")
+    assert CompositeManifest.load_from_dir(dir).is_a?(IOError)
+    assert ActionManifest.load_from_dir(dir).is_a?(IOError)
+    FileUtils.rm_rf(dir)
+  end
+{% end %}

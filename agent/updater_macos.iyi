@@ -16,6 +16,7 @@ import agent/pins::{APPLE_CONTAINER_PREVIOUS_VERSION, APPLE_CONTAINER_VERSION}
 import agent/sysinfo::{AGENT_VERSION}
 import agent/update::{ReleaseError, guarded}
 import agent/updater::{Component, UpdaterLayout, apple_container_pin, apple_container_previous_pin, unsafe_path, updater_layout}
+import wire/regular::{path_exists?, read_regular?}
 
 private APPLE_RECEIPT = "com.apple.container-installer"
 
@@ -176,7 +177,7 @@ private def apple_restore(host : MacHost, package : String) : Nil | ReleaseError
   return ReleaseError.new("what was installed before is not recorded; nothing was changed") if before.nil?
   found = receipt_version(host, APPLE_RECEIPT)
   return found if found.is_a?(ReleaseError)
-  if found == before && !(before.empty? && File.exists?(host.cli))
+  if found == before && !(before.empty? && path_exists?(host.cli))
     # The receipt never moved, so nothing is removed. Installing the same
     # version over it repairs files a stopped install left half written.
     return before == APPLE_CONTAINER_PREVIOUS_VERSION ? run_installer(host, package) : nil
@@ -188,10 +189,10 @@ private def apple_restore(host : MacHost, package : String) : Nil | ReleaseError
     return ReleaseError.new("there is no approved package of #{before}; nothing was removed")
   end
   # A removal that fails still leaves the previous package to be installed over it.
-  _ = host.run.call(host.remover, ["-k"]) if File.exists?(host.remover)
+  _ = host.run.call(host.remover, ["-k"]) if path_exists?(host.remover)
   if before.empty?
     left = receipt_version(host, APPLE_RECEIPT)
-    return nil if left.is_a?(String) && left.empty? && !File.exists?(host.cli)
+    return nil if left.is_a?(String) && left.empty? && !path_exists?(host.cli)
     return ReleaseError.new("Apple's container could not be removed")
   end
   installed = run_installer(host, package)
@@ -225,7 +226,7 @@ pub def macos_components : Array(Component)
 end
 
 private def working_cli?(host : MacHost, cli : String) : Bool
-  return false unless File.exists?(cli)
+  return false unless path_exists?(cli)
   ran = host.run.call(cli, ["--version"])
   words = "container CLI version "
   return false unless ran.ok && ran.output.starts_with?(words)
@@ -240,9 +241,9 @@ pub def manage_container?(host : MacHost = mac_host) : Bool
   found = receipt_version(host, APPLE_RECEIPT)
   return false if found.is_a?(ReleaseError)
   # A copy without a receipt is someone's own.
-  return false if found.empty? && File.exists?(host.cli)
+  return false if found.empty? && path_exists?(host.cli)
   return true unless working_cli?(host, host.homebrew) || working_cli?(host, host.cli)
-  !found.empty? && !File.exists?(host.homebrew)
+  !found.empty? && !path_exists?(host.homebrew)
 end
 
 # Whether the admin step still has work: no job launchd took, or an old package
@@ -300,7 +301,7 @@ end
 private def package_app?(host : MacHost, app : String, identifier : String) : Bool
   info = File.info?(app, follow_symlinks: false)
   return false if info.nil? || !info.directory? || info.owner_id != host.owner
-  plist = File.read?(Path[app, "Contents", "Info.plist"].to_s)
+  plist = read_regular?(Path[app, "Contents", "Info.plist"].to_s)
   plist.is_a?(String) && plist.includes?("<string>#{identifier}</string>")
 end
 
@@ -395,7 +396,7 @@ private def refresh_uninstaller(host : MacHost, stage : String, problems : Array
   recover_app(host, stage, name, problems)
   target = Path[host.applications, name].to_s
   return unless package_app?(host, target, "dev.goodrunner.uninstall")
-  script = File.read?(Path[[target, "Contents", "MacOS", "run"]].to_s)
+  script = read_regular?(Path[[target, "Contents", "MacOS", "run"]].to_s)
   return if script.is_a?(String) && script == UNINSTALL
   copy = Path[stage, name].to_s
   discard(host, copy, problems)

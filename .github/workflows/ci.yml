@@ -378,7 +378,7 @@ jobs:
         with:
           scope: test-agent-macos
       - name: Run agent tests
-        run: iyi test -v agent cmd/good_runner
+        run: iyi test -v agent cmd/good_runner engine/fifo_test.iyi sandbox/fifo_test.iyi
 
   test-agent-windows:
     name: Test agent (windows)

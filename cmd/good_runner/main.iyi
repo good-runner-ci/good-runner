@@ -45,6 +45,7 @@ import sandbox/wincontainer::{WinContainerDriver, run_wincontainer_bridge}
 import agent/image::{ImageError, validate_approved_image}
 import wire/sign::{fingerprint_groups}
 import wire/sync::{Offer}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 DEFAULT_COORDINATOR_URL = "https://goodrunner.dev"
 AGENT_LABEL             = "dev.goodrunner.agent"
@@ -146,7 +147,7 @@ end
 # The guided form, which installers start: a page in the browser carries the code.
 private def show_connect_page(state_path : String, user_code : String, fingerprint : String, verify_url : String) : Nil
   page = Path[Path[state_path].parent, "connect.html"].to_s
-  written = File.write?(page, connect_page(user_code, fingerprint, verify_url))
+  written = write_regular?(page, connect_page(user_code, fingerprint, verify_url))
   if written.is_a?(IOError)
     print_err("cannot write #{page}: #{written.message}")
   elsif open_in_browser(page)
@@ -206,7 +207,7 @@ private def cmd_enrol(args : Array(String), guided : Bool = false) : Int32
 
   # A computer that is already connected is left alone, unless asked to relink or
   # its account has removed it.
-  if guided && File.exists?(state_path)
+  if guided && path_exists?(state_path)
     current = StateStore.load(state_path)
     if current.is_a?(StateStore) && current.enrolled?
       coordinator_url = current.coordinator_url unless chose_coordinator
@@ -297,7 +298,7 @@ private def cmd_disconnect(args : Array(String)) : Int32
     end
   end
 
-  unless File.exists?(state_path)
+  unless path_exists?(state_path)
     puts "This computer is not connected"
     return 0
   end
@@ -639,7 +640,7 @@ end
 private def wait_until_connected(state_path : String, state_dir : String) : Bool
   told = false
   loop do
-    if File.exists?(state_path)
+    if path_exists?(state_path)
       store = StateStore.load(state_path)
       return true unless store.is_a?(StateStore) && !store.enrolled?
     end
@@ -842,7 +843,7 @@ private def verify_moved(state_dir : String, root : String, old : String) : Stri
   {% if flag?(:darwin) && flag?(:aarch64) %}
     bundle = verify_macos_install(agent_directory)
     return bundle.message if bundle.is_a?(ReleaseError)
-    recipe = File.read?(Path[bundle, "macos-recipe.json"].to_s)
+    recipe = read_regular?(Path[bundle, "macos-recipe.json"].to_s)
     return "cannot read the macOS recipe" unless recipe.is_a?(String)
     driver = vz_driver(bundle, state_dir, "#{root}/vz")
     base = driver.base_dir
@@ -998,7 +999,7 @@ end
 private def macos_base_step(bin : String, storage : Storage, state_path : String) : Unfinished?
   # Looked at again later: the drive is away or the data is on the move.
   return Unfinished.new("") if storage.lost? || storage.holding_jobs? || storage.moving?
-  recipe = File.read?(Path[bin, "macos-recipe.json"].to_s)
+  recipe = read_regular?(Path[bin, "macos-recipe.json"].to_s)
   return nil unless recipe.is_a?(String)
   parsed = JSON.parse?(recipe)
   fields = parsed ? parsed.as_h? : nil
@@ -1151,7 +1152,7 @@ end
 # The Windows job image named by the manifest beside this agent, or "" when there is none.
 private def windows_job_image(executable : String) : String
   return "" if executable.empty?
-  manifest = File.read?(Path[Path[executable].parent, "images.manifest"].to_s)
+  manifest = read_regular?(Path[Path[executable].parent, "images.manifest"].to_s)
   manifest.is_a?(String) ? WinContainerDriver.image_from_manifest(manifest) : ""
 end
 
@@ -1184,8 +1185,8 @@ private def cmd_windows_image(args : Array(String)) : Int32
     return 1
   end
   directory = Path[executable].parent
-  manifest = File.read?(Path[directory, "images.manifest"].to_s)
-  signature = File.read?(Path[directory, "images.manifest.sig"].to_s)
+  manifest = read_regular?(Path[directory, "images.manifest"].to_s)
+  signature = read_regular?(Path[directory, "images.manifest.sig"].to_s)
   key = release_public_key
   unless manifest.is_a?(String) && signature.is_a?(String) && key.is_a?(String)
     print_err("cannot read the signed image manifest")
@@ -1346,14 +1347,14 @@ private def build_drivers(allow_bare_metal : Bool, state_dir : String) : DriverR
     end
   {% end %}
   {% if flag?(:linux) && (flag?(:x86_64) || flag?(:aarch64)) %}
-    manifest = File.read?(Path[agent_directory, "images.manifest"].to_s)
+    manifest = read_regular?(Path[agent_directory, "images.manifest"].to_s)
     expected = manifest.is_a?(String) ? expected_guest(manifest) : ""
     registry.register_with_policy(FcHelperDriver.new(FC_HELPER_SOCKET, expected))
   {% end %}
   {% if flag?(:win32) %}
     containers = Path[data_home, "wincontainer"].to_s
     registry.register_with_policy(WinContainerDriver.new(executable, containers, windows_job_image(executable)))
-    manifest = File.read?(Path[agent_directory, "images.manifest"].to_s)
+    manifest = read_regular?(Path[agent_directory, "images.manifest"].to_s)
     registry.register_with_policy(HyperVDriver.new(hyperv_state_dir, hyperv_data_dir(state_dir, data_home), manifest.is_a?(String) ? hyperv_expected_guest(manifest) : "", executable, state_dir))
   {% end %}
   engine_name = {% if flag?(:win32) %} "gr-engine.exe" {% else %} "gr-engine" {% end %}

@@ -12,6 +12,7 @@ import std/env::{ENV}
 import std/file::{File, IOError}
 import std/path::{Path}
 import std/process::{Process}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 pub struct CurrentApp
   getter version : String
@@ -87,8 +88,8 @@ end
 
 private def current_version(root : String) : String?
   path = Path[root, "current"].to_s
-  return nil unless File.exists?(path)
-  raw = File.read?(path)
+  return nil unless path_exists?(path)
+  raw = read_regular?(path)
   return nil unless raw.is_a?(String)
   version = raw.strip
   version_numbers(version).nil? ? nil : version
@@ -99,7 +100,7 @@ pub def current_app(root : String = app_root) : CurrentApp?
   version = current_version(root)
   return nil if version.nil?
   executable = app_executable(root, version)
-  return nil unless File.exists?(executable)
+  return nil unless path_exists?(executable)
   CurrentApp.new(version, executable)
 end
 
@@ -108,12 +109,12 @@ end
 pub def publish_app(root : String, version : String) : Nil | AppError
   return AppError.new("invalid app version #{version}") if version_numbers(version).nil?
   executable = app_executable(root, version)
-  return AppError.new("app version #{version} has no program") unless File.exists?(executable)
+  return AppError.new("app version #{version} has no program") unless path_exists?(executable)
   previous = current_version(root)
   return nil if previous == version
   path = Path[root, "current"].to_s
   tmp = "#{path}.tmp.#{Process.pid}"
-  wrote = File.write?(tmp, "#{version}\n")
+  wrote = write_regular?(tmp, "#{version}\n")
   return AppError.new("cannot write #{tmp}: #{wrote.message}") if wrote.is_a?(IOError)
   File.rename(tmp, path)
   prune(root, version, previous)

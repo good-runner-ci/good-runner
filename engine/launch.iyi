@@ -12,6 +12,7 @@ import std/socket::{SocketError}
 import std/tar::{TarError, TarReader}
 import std/yaml::{YAML}
 import engine/message::{StepReference, StepSourceType}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 pub struct LaunchError
   getter message : String
@@ -83,15 +84,15 @@ pub struct ActionManifest
   pub def self.load_from_dir(action_dir : String) : ActionManifest | LaunchError | IOError
     yml = Path[action_dir, "action.yml"].to_s
     yaml = Path[action_dir, "action.yaml"].to_s
-    chosen = if File.exists?(yml)
+    chosen = if path_exists?(yml)
                yml
-             elsif File.exists?(yaml)
+             elsif path_exists?(yaml)
                yaml
              else
                return LaunchError.new("action manifest (action.yml/action.yaml) not found in #{action_dir}")
              end
 
-    raw = File.read?(chosen)!
+    raw = read_regular?(chosen)!
     doc = YAML.parse?(raw)
     if doc.nil?
       return LaunchError.new("invalid YAML in #{chosen}")
@@ -246,11 +247,11 @@ pub struct LaunchClient
       return LaunchError.new(extract_err.message) if extract_err.is_a?(ZipError)
     {% else %}
       tar_path = Path[dest_dir, "_download.tar.gz"].to_s
-      File.write?(tar_path, resp.body)!
+      write_regular?(tar_path, resp.body)!
       file = File.open?(tar_path, "r")!
       extract_err = TarReader.new(file).extract(dest_dir)
       _ = file.close?
-      File.delete(tar_path) if File.exists?(tar_path)
+      File.delete(tar_path) if path_exists?(tar_path)
       if extract_err.is_a?(TarError)
         return extract_err
       end
@@ -266,7 +267,7 @@ pub struct LaunchClient
 end
 
 private def find_extracted_root(dest_dir : String) : String
-  if File.exists?(Path[dest_dir, "action.yml"].to_s) || File.exists?(Path[dest_dir, "action.yaml"].to_s)
+  if path_exists?(Path[dest_dir, "action.yml"].to_s) || path_exists?(Path[dest_dir, "action.yaml"].to_s)
     return dest_dir
   end
   entries = Dir.children(dest_dir)

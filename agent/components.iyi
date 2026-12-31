@@ -18,6 +18,7 @@ import agent/appdir::{AppError, app_executable, current_app, publish_app}
 import agent/pins::{FIRECRACKER_SHA256, FIRECRACKER_SHA256_ARM64, FIRECRACKER_VERSION, GIT_ASSET_VERSION, GIT_SHA256, GIT_VERSION, NODE_SHA256_DARWIN_ARM64, NODE_SHA256_LINUX_ARM64, NODE_SHA256_LINUX_X64, NODE_SHA256_WIN_X64, NODE_VERSION}
 import agent/update::{ReleaseError, guarded, newer_version?}
 import sandbox/driver::{SandboxError}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 {% if flag?(:win32) %}
   lib LibJobObject
@@ -144,7 +145,7 @@ private def fetch_pinned(pin : Pin, fetch : Proc(String, String | ReleaseError),
   body = fetch.call(pin.url)
   return body if body.is_a?(ReleaseError)
   return ReleaseError.new("the download does not match its pinned checksum") unless SHA256.hexdigest(body) == pin.sha256
-  wrote = File.write?(path, body)
+  wrote = write_regular?(path, body)
   return ReleaseError.new("cannot save the download: #{wrote.message}") if wrote.is_a?(IOError)
   nil
 end
@@ -206,7 +207,7 @@ pub def converge_node(bin : String, os : String, pin : Pin?, fetch : Proc(String
   restore_interrupted(target)
   name = os == "windows" ? "node.exe" : "node"
   program = Path[[target, name]].to_s
-  return nil unless File.exists?(program)
+  return nil unless path_exists?(program)
   expected = "v#{NODE_VERSION}"
   return nil if reports?(program, expected)
   return Unfinished.new("no Node release is pinned for this computer", false) if pin.nil?
@@ -235,8 +236,8 @@ pub def converge_git(bin : String, program_files : String, pin : Pin, fetch : Pr
   target = Path[[bin, "git"]].to_s
   restore_interrupted(target)
   program = Path[[target, "cmd", "git.exe"]].to_s
-  program = Path[[program_files, "Good Runner", "git", "cmd", "git.exe"]].to_s unless File.exists?(program)
-  return nil unless File.exists?(program)
+  program = Path[[program_files, "Good Runner", "git", "cmd", "git.exe"]].to_s unless path_exists?(program)
+  return nil unless path_exists?(program)
   expected = "git version #{GIT_VERSION}"
   return nil if reports?(program, expected)
   stage = Path[[bin, ".git-staging"]].to_s
@@ -293,27 +294,27 @@ pub def app_program(root : String, admin : String) : String?
   if current = current_app(root)
     return current.executable
   end
-  File.exists?(admin) ? admin : nil
+  path_exists?(admin) ? admin : nil
 end
 
 # The donor's copy of the app, at *version*. *fetch* gets a signed release asset.
 pub def converge_app(root : String, admin : String, version : String, artifact : String, fetch : Proc(String, String | ReleaseError)) : Unfinished?
-  return nil unless File.exists?(admin) || File.exists?(Path[[root, "current"]].to_s)
+  return nil unless path_exists?(admin) || path_exists?(Path[[root, "current"]].to_s)
   if current = current_app(root)
     return nil if current.version == version
   end
-  unless File.exists?(app_executable(root, version))
+  unless path_exists?(app_executable(root, version))
     stage = Path[[root, ".staging"]].to_s
     return Unfinished.new("the app was not updated: cannot prepare #{stage}") unless fresh_directory(stage)
     defer remove_tree(stage)
     body = fetch.call(artifact)
     return Unfinished.new("the app was not updated: #{body.message}") if body.is_a?(ReleaseError)
     archive = Path[[stage, "app.tar.gz"]].to_s
-    wrote = File.write?(archive, body)
+    wrote = write_regular?(archive, body)
     return Unfinished.new("the app was not updated: #{wrote.message}") if wrote.is_a?(IOError)
     return Unfinished.new("the app was not updated: cannot unpack it") unless extract(archive, stage)
     _ = guarded { File.delete(archive) }
-    unless File.exists?(app_executable(root, ".staging"))
+    unless path_exists?(app_executable(root, ".staging"))
       return Unfinished.new("the app was not updated: its archive has no program")
     end
     target = Path[[root, version]].to_s
@@ -338,14 +339,14 @@ end
 # macOS: the login item starts whatever version is current.
 pub def converge_app_plist(path : String, bin : String, reload : Proc(String, Bool)) : Unfinished?
   wanted = app_plist(bin)
-  if File.exists?(path)
-    have = File.read?(path)
+  if path_exists?(path)
+    have = read_regular?(path)
     return nil if have.is_a?(String) && have == wanted
   end
   unless guarded { Dir.mkdir_p(Path[path].parent.to_s) }
     return Unfinished.new("the menu bar item was not updated: cannot write #{path}")
   end
-  wrote = File.write?(path, wanted)
+  wrote = write_regular?(path, wanted)
   return Unfinished.new("the menu bar item was not updated: #{wrote.message}") if wrote.is_a?(IOError)
   _ = guarded { File.chmod(path, 0o644) }
   return Unfinished.new("the new menu bar icon appears after you next log in", false) unless reload.call(path)
@@ -415,7 +416,7 @@ pub def converge_helper(link : HelperLink, state_dir : String, executable : Stri
     defer remove_tree(stage)
     signed = metadata.call
     return Unfinished.new("the sandbox helper was not updated: #{signed.message}") if signed.is_a?(ReleaseError)
-    wrote = File.write?(Path[[stage, "good-runner.update.json"]].to_s, signed)
+    wrote = write_regular?(Path[[stage, "good-runner.update.json"]].to_s, signed)
     return Unfinished.new("the sandbox helper was not updated: #{wrote.message}") if wrote.is_a?(IOError)
     unless guarded { FileUtils.cp(executable, Path[[stage, "good-runner"]].to_s) }
       return Unfinished.new("the sandbox helper was not updated: cannot copy the agent")
@@ -440,7 +441,7 @@ pub def converge_helper(link : HelperLink, state_dir : String, executable : Stri
 end
 
 private def base_complete?(base : String) : Bool
-  File.exists?("#{base}/base.json") && File.exists?("#{base}/disk.img") && File.exists?("#{base}/aux.img") && File.exists?("#{base}/hardware-model.bin")
+  path_exists?("#{base}/base.json") && path_exists?("#{base}/disk.img") && path_exists?("#{base}/aux.img") && path_exists?("#{base}/hardware-model.bin")
 end
 
 private def other_bases(root : String, key : String) : Array(String)

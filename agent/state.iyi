@@ -14,6 +14,7 @@ import std/time::{Time}
 import wire/lease::{EndReason, LeaseState}
 import wire/sign::{SignError, encode_public_key, key_fingerprint}
 import wire/sync::{LeaseReport}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 pub STATE_VERSION = 1
 
@@ -215,10 +216,10 @@ pub class StateStore
   end
 
   pub def self.load(path : String) : StateStore | StateError
-    unless File.exists?(path)
+    unless path_exists?(path)
       return StateError.new("state file not found at #{path}; run 'good-runner enrol' first")
     end
-    raw = File.read?(path)
+    raw = read_regular?(path)
     if raw.is_a?(IOError)
       return StateError.new("failed to read state file #{path}: #{raw.message}")
     end
@@ -233,7 +234,7 @@ pub class StateStore
     coordinator_url : String = "",
     machine_name : String = "",
   ) : StateStore | StateError
-    if File.exists?(path)
+    if path_exists?(path)
       store = load(path)!
       changed = false
       if !coordinator_url.empty? && store.state.coordinator_url != coordinator_url
@@ -319,8 +320,8 @@ pub class StateStore
 
   # True once the app or setup has dropped or replaced this identity on disk.
   def replaced? : Bool
-    return true unless File.exists?(@path)
-    raw = File.read?(@path)
+    return true unless path_exists?(@path)
+    raw = read_regular?(@path)
     return false if raw.is_a?(IOError)
     parsed = AgentState.from_json_text(raw)
     parsed.is_a?(AgentState) && parsed.seed_b64 != @disk_seed
@@ -337,7 +338,7 @@ pub class StateStore
     defer lock.close
     waited = lock.flock_exclusive
     return StateError.new("interrupted waiting for the state lock") if waited.is_a?(Cancelled)
-    if File.exists?(@path) && replaced?
+    if path_exists?(@path) && replaced?
       return StateError.new("this computer's connection was changed by another process")
     end
     write_state
@@ -356,7 +357,7 @@ pub class StateStore
 
     dir = File.dirname(@path)
     aside = Path[dir, "state.removed-#{Time.utc.to_unix}-#{Process.pid}.json"].to_s
-    kept = File.write?(aside, @state.to_json_text)
+    kept = write_regular?(aside, @state.to_json_text)
     return StateError.new("failed to keep the old key in #{aside}: #{kept.message}") if kept.is_a?(IOError)
     File.chmod(aside, 0o600)
 
@@ -374,14 +375,14 @@ pub class StateStore
     end
     # What the old machine last reported says nothing about the next one.
     status = Path[dir, "status.json"].to_s
-    File.delete(status) if File.exists?(status)
+    File.delete(status) if path_exists?(status)
     nil
   end
 
   private def write_state : Nil | StateError
     tmp = "#{@path}.tmp.#{Process.pid}"
     payload = @state.to_json_text
-    wrote = File.write?(tmp, payload)
+    wrote = write_regular?(tmp, payload)
     if wrote.is_a?(IOError)
       return StateError.new("failed to write temp state #{tmp}: #{wrote.message}")
     end

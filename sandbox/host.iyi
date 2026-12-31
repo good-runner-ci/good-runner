@@ -14,6 +14,7 @@ import agent/storage::{drive_path_problem, make_storage_dir}
 import agent/sysinfo::{host_arch, host_os}
 import agent/update::{guarded}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 {% unless flag?(:win32) %}
   lib LibHostKill
@@ -82,7 +83,7 @@ impl Driver for HostDriver
   end
 
   def probe : Array(String) | SandboxError
-    return [] of String unless File.exists?(@engine)
+    return [] of String unless path_exists?(@engine)
     os = host_os
     arch = host_arch
     return [] of String if os == "unknown" || arch == "unknown"
@@ -139,7 +140,7 @@ impl Driver for HostDriver
       _ = remove_job(record, dir, @work_root, @config_dir)
       return SandboxError.new("could not identify host engine process")
     end
-    result = File.write?(Path[record, "process"].to_s, "#{spec.lease_id}\n#{child.pid}\n#{identity}\n")
+    result = write_regular?(Path[record, "process"].to_s, "#{spec.lease_id}\n#{child.pid}\n#{identity}\n")
     if result.is_a?(Error)
       child.kill
       _ = child.wait
@@ -155,7 +156,7 @@ impl Driver for HostDriver
     Dir.children(@root).each do |entry|
       record = Path[@root, entry].to_s
       next unless Dir.exists?(record)
-      raw = File.read?(Path[record, "process"].to_s)
+      raw = read_regular?(Path[record, "process"].to_s)
       next unless raw.is_a?(String)
       parts = raw.lines
       next if parts.size < 3 || live.includes?(parts[0].strip)

@@ -13,6 +13,7 @@ import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import std/random::{Random}
 import std/socket::{IyiSocket, SocketError}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import wire/regular::{path_exists?, read_regular?}
 
 {% if flag?(:darwin) %}
   lib LibVzPeer
@@ -35,11 +36,11 @@ end
 def vz_trusted_helper?(helper : String, recipe_path : String) : Bool
   dir = Path[recipe_path].parent
   return false unless Path[helper].parent.to_s == dir.to_s
-  recipe = File.read?(recipe_path)
+  recipe = read_regular?(recipe_path)
   return false unless recipe.is_a?(String)
   return false unless dir.basename == SHA256.hexdigest(recipe)
-  manifest = File.read?("#{dir}/images.manifest")
-  signature = File.read?("#{dir}/images.manifest.sig")
+  manifest = read_regular?("#{dir}/images.manifest")
+  signature = read_regular?("#{dir}/images.manifest.sig")
   return false unless manifest.is_a?(String) && signature.is_a?(String)
   json = JSON.parse?(recipe)
   obj = json ? json.as_h? : nil
@@ -147,7 +148,7 @@ pub struct VzDriver
   end
 
   def base_dir : String | SandboxError
-    contents = File.read?(@recipe)
+    contents = read_regular?(@recipe)
     return SandboxError.new("cannot read macOS recipe") unless contents.is_a?(String)
     parsed = JSON.parse?(contents)
     return SandboxError.new("invalid macOS recipe") if parsed.nil?
@@ -205,7 +206,7 @@ impl Driver for VzDriver
       [] of String
     {% else %}
       return [] of String if @growth_mb <= 0
-      return [] of String unless File.exists?(@helper) && File.exists?(@recipe) && File.exists?(@tools)
+      return [] of String unless path_exists?(@helper) && path_exists?(@recipe) && path_exists?(@tools)
       base = base_dir
       return [] of String if base.is_a?(SandboxError)
       # Offering macOS without room for a VM only turns jobs into driver errors.
@@ -213,8 +214,8 @@ impl Driver for VzDriver
       if room.is_a?(ProcessResult) && room.success? && !vz_has_room?(room.stdout, @growth_mb)
         return SandboxError.new("not enough free disk for a macOS VM")
       end
-      return [] of String unless File.exists?("#{base}/base.json") && File.exists?("#{base}/disk.img") && File.exists?("#{base}/aux.img") && File.exists?("#{base}/hardware-model.bin")
-      meta = File.read?("#{base}/base.json")
+      return [] of String unless path_exists?("#{base}/base.json") && path_exists?("#{base}/disk.img") && path_exists?("#{base}/aux.img") && path_exists?("#{base}/hardware-model.bin")
+      meta = read_regular?("#{base}/base.json")
       return [] of String unless meta.is_a?(String)
       parsed = JSON.parse?(meta)
       return [] of String if parsed.nil? || parsed.as_h?.nil?
@@ -317,7 +318,7 @@ impl Driver for VzDriver
       Dir.children(parent).each do |id|
         next unless id.starts_with?("gr-")
         next unless Dir.exists?("#{parent}/#{id}")
-        record = File.read?("#{parent}/#{id}/lease.json")
+        record = read_regular?("#{parent}/#{id}/lease.json")
         if !record.is_a?(String)
           return SandboxError.new("untrusted macOS VM helper") unless vz_trusted_helper?(@helper, @recipe)
           result = Process.run(@helper, ["cleanup", "--run", "#{parent}/#{id}", "--sock", "/tmp/gr-vz-#{id}", "--lock", @lock])

@@ -1,0 +1,48 @@
+# A job without a sandbox can put a FIFO wherever the donor can write. Nothing
+# here may wait on one: before the fix, these tests hang.
+module sandbox/fifo_test
+
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{Process}
+import std/random::{Random}
+import sandbox/applecontainer::{AppleContainerDriver}
+import sandbox/driver::{SandboxError}
+import sandbox/fchelper::{install_guest}
+import sandbox/host::{HostDriver}
+
+{% unless flag?(:win32) %}
+  private def scratch : String
+    path = "/tmp/gr-fifo-sandbox-#{Random::Secure.hex(8)}"
+    Dir.mkdir_p(path)
+    path
+  end
+
+  private def plant(path : String) : String
+    Dir.mkdir_p(Path[path].parent.to_s)
+    Process.run("mkfifo", [path]).or_panic
+    path
+  end
+
+  test "cleanup passes over a job record whose file is a FIFO" do
+    dir = scratch
+    records = Path[dir, "host"].to_s
+    plant(Path[records, "job", "process"].to_s)
+    driver = HostDriver.new(Path[dir, "engine"].to_s, records, Path[dir, "work"].to_s)
+    assert driver.reap([] of String) == 0
+    FileUtils.rm_rf(dir)
+  end
+
+  test "a FIFO where a program or a guest file goes is not opened" do
+    dir = scratch
+    cli = plant(Path[dir, "container"].to_s)
+    driver = HostDriver.new(cli, Path[dir, "host"].to_s, Path[dir, "work"].to_s)
+    assert !driver.probe.is_a?(SandboxError)
+    assert AppleContainerDriver.select_container_cli([cli]).is_a?(SandboxError)
+
+    plant(Path[dir, "source", "images.manifest"].to_s)
+    assert install_guest(Path[dir, "source"].to_s, Path[dir, "guest"].to_s, "").is_a?(SandboxError)
+    FileUtils.rm_rf(dir)
+  end
+{% end %}

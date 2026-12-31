@@ -14,6 +14,7 @@ import std/file::{File, IOError}
 import std/path::{Path}
 import agent/hours::{write_private}
 import agent/update::{guarded}
+import wire/regular::{path_exists?, read_regular?}
 
 # The agent's exit code when the donor quit: systemd does not start it again.
 pub QUIT_EXIT = 86
@@ -50,7 +51,7 @@ private def open_path(dir : String) : String
 end
 
 private def remove(path : String) : Nil
-  _ = guarded { File.delete(path) } if File.exists?(path)
+  _ = guarded { File.delete(path) } if path_exists?(path)
 end
 
 private def word(quit : Quit) : String
@@ -66,8 +67,8 @@ end
 
 pub def read_quit(dir : String) : Quit
   path = quit_path(dir)
-  return Quit::No unless File.exists?(path)
-  text = File.read?(path)
+  return Quit::No unless path_exists?(path)
+  text = read_regular?(path)
   return Quit::No unless text.is_a?(String)
   said = text.strip
   [Quit::AfterJobs, Quit::Now, Quit::Finishing, Quit::Stopping, Quit::Done].find { |quit| word(quit) == said } || Quit::No

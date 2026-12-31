@@ -49,6 +49,7 @@ import cmd/good_runner_app/look::{LICENCES}
 import cmd/good_runner_app/window::{StatusScreen, open_website, read_view, toggle_pause}
 import agent/sysinfo::{AGENT_VERSION}
 import agent/updater_macos::{UNINSTALL, admin_step_available, admin_step_command, manage_container?}
+import wire/regular::{path_exists?}
 
 OPEN_STATUS  = 1
 TOGGLE_PAUSE = 2
@@ -159,7 +160,7 @@ private def icon_path : String
     # A downloaded copy brings its own; the Debian package installs a theme icon.
     exe = Process.executable || ""
     beside = Path[Path[exe].parent, "good-runner.png"].to_s
-    File.exists?(beside) ? beside : "good-runner"
+    path_exists?(beside) ? beside : "good-runner"
   {% end %}
 end
 

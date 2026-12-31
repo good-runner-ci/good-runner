@@ -82,6 +82,17 @@ test "install refuses a symlinked guest file" do
   _ = Process.run("rm", ["-rf", root])
 end
 
+# `cp` of a FIFO would wait for a writer for good.
+test "install refuses a FIFO guest file" do
+  root = scratch
+  stage(root, "kernel bytes", "rootfs bytes")
+  _ = Process.run("rm", ["#{root}/source/vmlinux"])
+  made = Process.run("mkfifo", ["#{root}/source/vmlinux"])
+  assert made.is_a?(ProcessResult) && made.success?
+  assert install_guest("#{root}/source", "#{root}/guest", Ed25519.public_key(SEED)).is_a?(SandboxError)
+  _ = Process.run("rm", ["-rf", root])
+end
+
 # Replacing the helper uses GNU dd and mv; it only ever runs on Linux.
 {% if flag?(:linux) %}
   NEWER  = "999.0.0"

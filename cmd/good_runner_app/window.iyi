@@ -38,6 +38,7 @@ import cmd/good_runner_app/look::{BODY, BODY_BOLD, CODE, DETAIL, Link, PRINT, Pr
 import cmd/good_runner_app/zone::{ZoneName}
 import sandbox/fchelper::{FC_HELPER_SOCKET}
 import wire/sync::{ZoneHours}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 DEFAULT_WEBSITE = "https://goodrunner.dev"
 pub WIDTH           = 848
@@ -165,7 +166,7 @@ end
 
 private def start_container : ChildProcess?
   # A menu bar app is started without a shell's PATH.
-  found = ["/usr/local/bin/container", "/opt/homebrew/bin/container"].find { |path| File.exists?(path) }
+  found = ["/usr/local/bin/container", "/opt/homebrew/bin/container"].find { |path| path_exists?(path) }
   start(found || "container", ["system", "start"])
 end
 
@@ -385,14 +386,14 @@ private def admin_step_path(state : String) : String
 end
 
 private def pending_admin_step(state : String) : StorageRequest?
-  text = File.read?(admin_step_path(state))
+  text = read_regular?(admin_step_path(state))
   return nil unless text.is_a?(String)
   lines = text.split('\n')
   lines.size < 2 ? nil : StorageRequest.new(lines[0], lines[1])
 end
 
 private def forget_admin_step(state : String) : Nil
-  File.delete(admin_step_path(state)) if File.exists?(admin_step_path(state))
+  File.delete(admin_step_path(state)) if path_exists?(admin_step_path(state))
 end
 
 # A storage request on the window's second thread: before the donor is asked, a
@@ -780,7 +781,7 @@ pub class StatusScreen
 
   private def disconnect : Nil
     program = agent_binary
-    if File.exists?(program)
+    if path_exists?(program)
       @leaving = start(program, ["disconnect"])
       @note = nil
     else
@@ -799,7 +800,7 @@ pub class StatusScreen
   # Setup opens the sign-in page in the browser and waits there; no terminal needed.
   pub def connect : Nil
     program = agent_binary
-    if File.exists?(program)
+    if path_exists?(program)
       @setup = start(program, ["setup", "--browser"])
       @note = nil
     else
@@ -820,7 +821,7 @@ pub class StatusScreen
       @setup = nil
     end
     path = Path[state_dir, "connect.json"].to_s
-    File.delete(path) if File.exists?(path)
+    File.delete(path) if path_exists?(path)
     update
   end
 
@@ -1154,7 +1155,7 @@ pub class StatusScreen
     {% if flag?(:linux) %}
       # Only an administrator may tell the part that runs VMs where to keep them.
       if File.exists?(FC_HELPER_SOCKET)
-        saved = File.write?(admin_step_path(state_dir), "#{request.action}\n#{request.folder}\n")
+        saved = write_regular?(admin_step_path(state_dir), "#{request.action}\n#{request.folder}\n")
         if saved.is_a?(IOError)
           @note = "Couldn't save that choice: #{saved.message}"
           return update

@@ -4,6 +4,7 @@ module engine/files
 import std/dir::{Dir}
 import std/file::{File, IOError}
 import std/path::{Path}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
 
 pub STEP_SUMMARY_LIMIT = 1048576
 
@@ -82,7 +83,7 @@ pub struct StepCommandFiles
     sum_p = Path[dir, "step_summary_#{suffix}"].to_s
 
     [env_p, path_p, out_p, state_p, sum_p].each do |p|
-      File.write?(p, "")!
+      write_regular?(p, "")!
     end
     StepCommandFiles.new(env_p, path_p, out_p, state_p, sum_p)
   end
@@ -98,8 +99,8 @@ end
 
 # Parses GITHUB_ENV / GITHUB_OUTPUT / GITHUB_STATE key-value and heredoc files.
 pub def parse_kv_file(path : String) : Array(EnvPair) | FileCommandError | IOError
-  return [] of EnvPair unless File.exists?(path)
-  content = File.read?(path)!
+  return [] of EnvPair unless path_exists?(path)
+  content = read_regular?(path)!
   return [] of EnvPair if content.empty?
 
   # Normalize CRLF so heredoc delimiters and line contents agree on any host.
@@ -162,8 +163,8 @@ pub def blocked_env_key?(key : String) : Bool
 end
 
 pub def read_path_file(path : String) : Array(String) | IOError
-  return [] of String unless File.exists?(path)
-  content = File.read?(path)!
+  return [] of String unless path_exists?(path)
+  content = read_regular?(path)!
   lines = split_lines(content)
   result = [] of String
   lines.each do |line|
@@ -173,8 +174,8 @@ pub def read_path_file(path : String) : Array(String) | IOError
 end
 
 pub def read_step_summary(path : String) : String | FileCommandError | IOError
-  return "" unless File.exists?(path)
-  content = File.read?(path)!
+  return "" unless path_exists?(path)
+  content = read_regular?(path)!
   if content.bytesize > STEP_SUMMARY_LIMIT
     return FileCommandError.new("step summary exceeds #{STEP_SUMMARY_LIMIT} bytes")
   end

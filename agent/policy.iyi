@@ -5,6 +5,7 @@ import std/file::{File}
 import std/path::{Path}
 import agent/hours::{write_private}
 import wire/sync::{ZoneHours}
+import wire/regular::{path_exists?, read_regular?}
 
 pub def valid_policy(raw : String) : Bool
   fields = raw.strip.split(' ')
@@ -24,8 +25,8 @@ end
 # exists but is unreadable or malformed fails closed. Hours are UTC, with an
 # inclusive start and exclusive end; a range may cross midnight.
 pub def policy_allows_jobs(path : String, now : Int64) : Bool
-  return true unless File.exists?(path)
-  raw = File.read?(path)
+  return true unless path_exists?(path)
+  raw = read_regular?(path)
   return false unless raw.is_a?(String)
   return false unless valid_policy(raw)
   fields = raw.strip.split(' ')
@@ -47,8 +48,8 @@ end
 # Whether the donor has stopped new jobs on this computer. A policy that cannot
 # be read or understood stops them too.
 pub def policy_paused(path : String) : Bool
-  return false unless File.exists?(path)
-  raw = File.read?(path)
+  return false unless path_exists?(path)
+  raw = read_regular?(path)
   return true unless raw.is_a?(String)
   return true unless valid_policy(raw)
   fields = raw.strip.split(' ')
@@ -58,8 +59,8 @@ end
 # The words of "run S E", the daily hours that older versions kept in this
 # file; nil when *path* holds anything else.
 private def old_hours(path : String) : Array(String)?
-  return nil unless File.exists?(path)
-  raw = File.read?(path)
+  return nil unless path_exists?(path)
+  raw = read_regular?(path)
   return nil unless raw.is_a?(String)
   return nil unless valid_policy(raw)
   fields = raw.strip.split(' ')
@@ -113,7 +114,7 @@ pub def retire_old_policy(dir : String) : Nil
     return nil if write_private(policy, "run\n").is_a?(Error)
   end
   remembered = Path[dir, "policy.resume"].to_s
-  File.delete(remembered) if File.exists?(remembered)
+  File.delete(remembered) if path_exists?(remembered)
   nil
 end
 
