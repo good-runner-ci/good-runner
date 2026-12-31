@@ -282,6 +282,11 @@ pub def admin_step_command(donor : String, agent : String, manage_container : Bo
   command
 end
 
+# Who must have signed a copy of the app before it goes into Applications.
+pub def app_requirement : String
+  APP_REQUIREMENT
+end
+
 private def there?(path : String) : Bool
   !File.info?(path, follow_symlinks: false).nil?
 end

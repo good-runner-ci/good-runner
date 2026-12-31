@@ -14,7 +14,7 @@ import std/http::{HTTP, HTTPError, Response}
 import std/path::{Path}
 import std/process::{Process, ProcessResult}
 import std/socket::{SocketError}
-import agent/appdir::{AppError, app_executable, current_app, publish_app}
+import agent/appdir::{AppError, app_executable, current_app, publish_app, version_newer}
 import agent/pins::{FIRECRACKER_SHA256, FIRECRACKER_SHA256_ARM64, FIRECRACKER_VERSION, GIT_ASSET_VERSION, GIT_SHA256, GIT_VERSION, NODE_SHA256_DARWIN_ARM64, NODE_SHA256_LINUX_ARM64, NODE_SHA256_LINUX_X64, NODE_SHA256_WIN_X64, NODE_VERSION}
 import agent/update::{ReleaseError, guarded, newer_version?}
 import sandbox/driver::{SandboxError}
@@ -326,6 +326,55 @@ pub def converge_app(root : String, admin : String, version : String, artifact :
   if failed = published
     return Unfinished.new("the app was not updated: #{failed.message}")
   end
+  nil
+end
+
+private def bundle_version(plist : String) : String?
+  at = plist.index("<key>CFBundleShortVersionString</key>")
+  return nil if at.nil?
+  open = plist.index("<string>", at)
+  return nil if open.nil?
+  from = open + "<string>".size
+  to = plist.index("</string>", from)
+  to.nil? ? nil : plist[from, to - from]
+end
+
+# An app dragged into Applications is the donor's own file and no installer touches
+# it again, so it would keep the program and icon it came with. Puts the current
+# copy there when that one is older. One that is not ours, or sits in a folder the
+# donor cannot write, is left alone. *signed* checks the copy before it goes in.
+pub def refresh_admin_app(root : String, app : String, signed : Proc(String, Bool)) : Unfinished?
+  folder = Path[app].parent.to_s
+  staged = Path[folder, ".Good Runner.app.new"].to_s
+  old = Path[folder, ".Good Runner.app.old"].to_s
+  # A swap that stopped halfway left the old app aside.
+  _ = rename(old, app) if Dir.exists?(old) && !Dir.exists?(app)
+  current = current_app(root)
+  return nil if current.nil?
+  info = File.info?(app, follow_symlinks: false)
+  ours = File.info?(root)
+  return nil if info.nil? || ours.nil? || !info.directory? || info.owner_id != ours.owner_id
+  plist = read_regular?(Path[[app, "Contents", "Info.plist"]].to_s)
+  return nil unless plist.is_a?(String) && plist.includes?("<string>dev.goodrunner.app</string>")
+  have = bundle_version(plist)
+  return nil if have.nil? || !version_newer(current.version, have)
+  remove_tree(staged)
+  remove_tree(old)
+  source = Path[[root, current.version, "Good Runner.app"]].to_s
+  copied = Process.run("/bin/cp", ["-R", "-P", "-X", source, staged])
+  unless copied.is_a?(ProcessResult) && copied.success?
+    remove_tree(staged)
+    return nil
+  end
+  unless signed.call(staged)
+    remove_tree(staged)
+    return Unfinished.new("the app in Applications was not updated: the new one is not signed by Good Runner's publisher")
+  end
+  moved = rename(app, old) && rename(staged, app)
+  _ = rename(old, app) if !moved && !Dir.exists?(app)
+  remove_tree(staged)
+  return Unfinished.new("the app in Applications was not updated: macOS did not let it be replaced") unless moved
+  remove_tree(old)
   nil
 end
 

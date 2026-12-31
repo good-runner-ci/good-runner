@@ -13,7 +13,7 @@ import std/signal::{Signal}
 import std/time::{Time}
 import std/tls::{TlsConfig, TlsVersion}
 import agent/appdir::{app_root, current_app}
-import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, reload_launch_agent, supervise}
+import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, refresh_admin_app, reload_launch_agent, supervise}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, ask_standing, disconnect_machine, enrol}
 import agent/firstrun::{pause_macos_download, resume_macos_download}
@@ -30,7 +30,7 @@ import agent/system_update::{host_system_update}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
 import agent/update::{RELEASE_BASE, ReleaseError, fetch_release_artifact, fetch_release_metadata, note_agent_start, release_public_key, stage_macos_bundle, verify_macos_bundle}
 import agent/updater::{Component, UpdaterLayout, admin_only, grant_donor_write, host_updater, install_updater, probe_updater, read_updater_status, register_updater, run_updater, stop_updater, uninstall_updater, unregister_updater, updater_layout}
-import agent/updater_macos::{macos_components, remove_package_install}
+import agent/updater_macos::{app_requirement, macos_components, remove_package_install}
 import agent/updater_windows::{windows_components}
 import sandbox/applecontainer::{AppleContainerDriver}
 import sandbox/driver::{SandboxError}
@@ -591,6 +591,11 @@ private def app_step(bin : String) : Unfinished?
   {% if flag?(:darwin) %}
     return left if left
     return nil if current_app(root).nil?
+    stale = refresh_admin_app(root, "/Applications/Good Runner.app", ->(app : String) {
+      checked = Process.run("/usr/bin/codesign", ["--verify", "--strict", "--deep", "-R=#{app_requirement}", app])
+      checked.is_a?(ProcessResult) && checked.success?
+    })
+    return stale if stale
     home = ENV["HOME"]? || ""
     return nil if home.empty?
     # install.sh writes the path under HOME; keep its spelling for the same folder.

@@ -542,3 +542,54 @@ test "host relay maintains 8-connection pool, serves hello, refuses disallowed t
     sb.destroy
   end
 end
+
+test "a job that ends while a name is being looked up does not stop the relay" do
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  defer listener.close
+  dns = UdpSocket.bind("127.0.0.1", 0)
+  defer dns.close
+  server = "127.0.0.1:#{dns.local_port}"
+  sb = LoopbackSandbox.new(listener.local_port)
+  policy = EgressPolicy.from_subnets(["192.168.1.0/24"], observed_ip: "1.2.3.4").or_panic
+  conf = ResolvConf.new(nameservers: [server], search: [] of String, ndots: 1, timeout_ms: 2000, attempts: 1)
+  resolver = Resolver.from_config(conf, "")
+
+  relay_res_ch = Channel(Int32).new(1)
+  group do |g|
+    g.spawn(unit: :same) do
+      res = HostRelay.serve(sb, "lease_42", "{\"jit\":1}", "2.339.0", policy, resolver: resolver, upstream_servers: [server])
+      assert res.is_a?(HostRelayResult)
+      _ = relay_res_ch.send(1)
+      0
+    end
+
+    pool = [] of IyiSocket
+    while pool.size < POOL_SIZE
+      pool << listener.accept.or_panic
+    end
+    ctrl = pool[0]
+    _ = ctrl.write("#{GuestRequest.hello.to_json}\n").or_panic
+    _ = read_line(ctrl)
+    pool << listener.accept.or_panic
+
+    query = DnsMessage.query(0x2345_u16, "example.com", DnsRecord::TXT)
+    frame = Bytes.new(2 + query.size)
+    frame[1] = query.size.to_u8
+    (frame.to_unsafe + 2).copy_from(query.to_unsafe, query.size)
+    _ = pool[1].write("#{GuestRequest.dns.to_json}\n").or_panic
+    _ = pool[1].write(frame).or_panic
+    received = dns.receive_from(4096).or_panic
+
+    # The job ends, and the host closes the lease's sockets, before the answer.
+    _ = ctrl.write("#{GuestEvent.new(GuestEventKind::JobFinished, "0").to_json}\n").or_panic
+    ctrl.close
+    _ = sleep(100)
+    question = DnsMessage.parse(received[0]).or_panic
+    answer = DnsResponder.build_response(question.id, question.flags, question.question_name, question.question_type, question.question_class, DnsMessage::RCODE_NOERROR, [] of IPv4Address)
+    _ = dns.send_to(answer, received[1], received[2])
+
+    pool.each { |c| c.close unless c.closed? }
+    _ = relay_res_ch.receive
+    sb.destroy
+  end
+end
