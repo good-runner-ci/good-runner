@@ -292,7 +292,10 @@ end
 private def spawn_tcp(g : IyiGroup, egress : GuestEgress?, sock : IyiSocket, ip : String, port : Int32, sid : Int32, open_sockets : Hash(Int32, IyiSocket), release : Proc(Nil)) : Nil
   g.spawn(unit: :same) do
     defer release.call
-    if eg = egress
+    # The session may have ended before this ran.
+    if sock.closed?
+      nil
+    elsif eg = egress
       eg.handle_tcp(sock, ip, port)
     else
       _ = sock.write(TcpReply.new(false, "egress policy disabled").to_json + "\n")
@@ -307,7 +310,7 @@ private def spawn_dns(g : IyiGroup, egress : GuestEgress?, sock : IyiSocket, sid
   g.spawn(unit: :same) do
     defer release.call
     if eg = egress
-      eg.handle_dns(sock)
+      eg.handle_dns(sock) unless sock.closed?
     end
     open_sockets.delete(sid)
     sock.close unless sock.closed?

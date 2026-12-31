@@ -778,7 +778,7 @@ impl GuestEgress for HostEgress
         callback.call(ip, port, reason)
       end
       @state.record_tcp_denied
-      _ = sock.write("#{TcpReply.new(false, reason).to_json}\n")
+      _ = HostRelay.reply_if_open(sock, TcpReply.new(false, reason))
       return
     end
     HostRelay.handle_tcp(sock, ip, port, Bytes.new(0), @state)
@@ -858,6 +858,7 @@ pub struct HostRelay
     leftover : Bytes,
     state : RelayState,
   ) : Nil
+    return if guest_sock.closed?
     if reason = state.policy.check_tcp(ip, port)
       state.record_tcp_denied
       _ = guest_sock.write("#{TcpReply.new(false, reason).to_json}\n")
@@ -903,10 +904,13 @@ pub struct HostRelay
     state : RelayState,
   ) : Nil
     pending = leftover
-    while !state.stopping?
+    while !state.stopping? && !guest_sock.closed?
       # Read 2-byte big-endian length prefix with periodic stop check when idle
       guest_sock.read_timeout_ms = 250
       len_bytes_res = read_exact_stoppable(guest_sock, pending, 2, state)
+      # The session closes its sockets whenever the job ends, so look after each
+      # wait: using a closed one panics, and that strands the whole lease.
+      break if guest_sock.closed?
       guest_sock.read_timeout_ms = nil
       break if len_bytes_res.nil?
       len_bytes, pending = len_bytes_res
@@ -914,6 +918,7 @@ pub struct HostRelay
       break if qlen <= 0 || qlen > MAX_DNS_PACKET
 
       q_res = read_exact(guest_sock, pending, qlen)
+      break if guest_sock.closed?
       guest_sock.read_timeout_ms = nil
       break if q_res.nil?
       q_bytes, pending = q_res
@@ -931,6 +936,7 @@ pub struct HostRelay
       frame[0] = ((reply.size >> 8) & 0xFF).to_u8
       frame[1] = (reply.size & 0xFF).to_u8
       (frame.to_unsafe + 2).copy_from(reply.to_unsafe, reply.size)
+      break if guest_sock.closed?
       wrote = guest_sock.write(frame)
       break unless wrote.is_a?(Int32)
     end
