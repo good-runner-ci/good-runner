@@ -73,6 +73,8 @@ jobs:
       - name: Build job image
         shell: pwsh
         run: |
+          # Hosted Windows runners sometimes start with Docker's service stopped.
+          Start-Service docker
           docker build -t good-runner-win images\windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           docker run --rm --isolation=hyperv --network none good-runner-win cmd /c "pwsh -v && git --version && node -v && bash --version && C:\gr\gr-engine.exe relay"

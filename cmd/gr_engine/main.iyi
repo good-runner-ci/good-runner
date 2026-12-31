@@ -609,9 +609,12 @@ private def start_guest_dockerd : ChildProcess?
   {% if flag?(:linux) %}
     return nil if ENV["GOOD_RUNNER_SKIP_DOCKERD"]? == "1"
     return nil unless File.exists?("/usr/bin/dockerd")
+    # Apple's container mounts /proc/sys read-only, and Docker writes there for
+    # every container it connects. The job already owns this VM, and its way out
+    # is the host's filter, so it is made writable. Elsewhere it already is.
     proc = Process.spawn(
       "sh",
-      args: ["-c", "exec dockerd --iptables=false --ip-forward=false --storage-driver=overlay2 >/tmp/dockerd.log 2>&1"],
+      args: ["-c", "mount -o remount,rw /proc/sys 2>/dev/null; exec dockerd --iptables=false --ip-forward=false --storage-driver=overlay2 >/tmp/dockerd.log 2>&1"],
       input: Redirect::Null,
       output: Redirect::Null,
       error: Redirect::Null
