@@ -43,19 +43,16 @@ Source: "uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Good Runner\Good Runner"; Filename: "{app}\good-runner-app.exe"; Parameters: "window"; IconFilename: "{app}\good-runner.ico"
-Name: "{autoprograms}\Good Runner\Set up Good Runner"; Filename: "{localappdata}\good-runner\bin\good-runner.exe"; Parameters: "setup"
+Name: "{autoprograms}\Good Runner\Set up Good Runner"; Filename: "{app}\good-runner.exe"; Parameters: "setup"
 Name: "{autoprograms}\Good Runner\Good Runner website"; Filename: "https://goodrunner.dev/machines"
 
 [Run]
-; As the person who started setup, so the browser is theirs.
-Filename: "{localappdata}\good-runner\bin\good-runner.exe"; Parameters: "setup"; Description: "Connect this PC"; Flags: nowait postinstall runasoriginaluser skipifsilent
+; As the person who started setup, so the browser is theirs. From {app}: an
+; approval typed by another administrator makes {localappdata} that account's,
+; which the person cannot open.
+Filename: "{app}\good-runner.exe"; Parameters: "setup"; Description: "Connect this PC"; Flags: nowait postinstall runasoriginaluser skipifsilent
 ; The notification area icon, now rather than at the next sign-in.
 Filename: "{app}\good-runner-app.exe"; Flags: nowait runasoriginaluser
-
-[Registry]
-; Turning virtualization on needs a restart; the connect page then opens at next sign-in.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\RunOnce"; ValueType: string; ValueName: "GoodRunnerSetup"; ValueData: """{localappdata}\good-runner\bin\good-runner.exe"" setup"; Flags: uninsdeletevalue; Check: NeedRestart
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "GoodRunnerApp"; ValueData: """{app}\good-runner-app.exe"""; Flags: uninsdeletevalue
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\uninstall.ps1"""; Flags: runhidden; RunOnceId: "goodrunner"

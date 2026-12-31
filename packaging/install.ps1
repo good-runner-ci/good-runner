@@ -1,6 +1,7 @@
-# Run in an elevated PowerShell for the donating user, from an unpacked release or
-# by the setup program. -Package leaves connecting to `good-runner setup`.
-param([switch]$Package, [switch]$BareMetal)
+# Run in an elevated PowerShell, from an unpacked release or by the setup program.
+# It installs for the person signed in (see donor.ps1), or for -Account.
+# -Package leaves connecting to `good-runner setup`.
+param([switch]$Package, [switch]$BareMetal, [string]$Account)
 $ErrorActionPreference = 'Stop'
 # Started from PowerShell 7, Windows PowerShell inherits its module path and then
 # can't load its own modules (Get-FileHash, DISM and the rest).
@@ -13,9 +14,6 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Open PowerShell as administrator to register the startup task.'
 }
 if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required.' }
-# Never opened from here: see donor.ps1.
-$bin = Join-Path $env:LOCALAPPDATA 'good-runner\bin'
-$state = Join-Path $env:LOCALAPPDATA 'good-runner\state.json'
 # Only administrators can write here.
 $records = Join-Path $env:ProgramFiles 'Good Runner'
 foreach ($name in @('donor.ps1', 'good-runner.exe', 'gr-engine.exe', 'images.manifest', 'images.manifest.sig')) {
@@ -27,6 +25,14 @@ if ($Package) {
     New-Item -ItemType Directory -Force -Path $records | Out-Null
     Start-Transcript -Path (Join-Path $records 'install.log') -Force | Out-Null
 }
+$donor = Get-Donor -Account $Account
+Write-Host "Installing for $($donor.Name)."
+# Uninstall looks here for whose files to remove.
+New-Item -ItemType Directory -Force -Path $records | Out-Null
+Set-Content -LiteralPath (Join-Path $records 'donor') -Value $donor.User.Value
+# Never opened from here: see donor.ps1.
+$bin = Join-Path $donor.LocalAppData 'good-runner\bin'
+$state = Join-Path $donor.LocalAppData 'good-runner\state.json'
 # A step that fails below must not leave an already registered agent stopped.
 trap { Start-ScheduledTask -TaskName 'good-runner' -ErrorAction SilentlyContinue; break }
 # A running agent holds its files open, so an upgrade stops it first.
@@ -89,6 +95,9 @@ $homeEdition = $version.EditionID -like 'Core*'
 $manifest = Join-Path $PSScriptRoot 'images.manifest'
 $hasLinux = Select-String -LiteralPath $manifest -SimpleMatch 'goodrunner.dev/linux-x64-hyperv@sha256:' -Quiet
 $restartNeeded = $false
+# A signed-in standard user's agent runs in that sign-in, which does not carry a
+# group joined here until they sign in again.
+$joined = $false
 if ($hasLinux) {
     try {
         if ($version.InstallationType -eq 'Client') {
@@ -109,11 +118,12 @@ if ($hasLinux) {
         }
         # Members may manage virtual machines without administrator rights.
         $hyperVAdmins = Get-LocalGroup -SID 'S-1-5-32-578'
-        if (-not (Get-LocalGroupMember -Group $hyperVAdmins -Member $identity.Name -ErrorAction SilentlyContinue)) {
-            Add-LocalGroupMember -Group $hyperVAdmins -Member $identity.Name
+        if (-not (Get-LocalGroupMember -Group $hyperVAdmins -Member $donor.Name -ErrorAction SilentlyContinue)) {
+            Add-LocalGroupMember -Group $hyperVAdmins -Member $donor.Name
+            $joined = $true
             # Only what setup added is removed on uninstall.
             New-Item -ItemType Directory -Force -Path $records | Out-Null
-            Add-Content -LiteralPath (Join-Path $records 'hyperv-admin-added') -Value $identity.User.Value
+            Add-Content -LiteralPath (Join-Path $records 'hyperv-admin-added') -Value $donor.User.Value
         }
         # After a restart the agent fetches the guest itself, as a newer agent does
         # when it starts.
@@ -170,8 +180,9 @@ if ($hasImage -and -not $homeEdition -and -not (Get-Service docker, com.docker.s
             Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
         }
         if (-not (Get-LocalGroup -Name docker-users -ErrorAction SilentlyContinue)) { New-LocalGroup -Name docker-users | Out-Null }
-        if (-not (Get-LocalGroupMember -Group docker-users -Member $identity.Name -ErrorAction SilentlyContinue)) {
-            Add-LocalGroupMember -Group docker-users -Member $identity.Name
+        if (-not (Get-LocalGroupMember -Group docker-users -Member $donor.Name -ErrorAction SilentlyContinue)) {
+            Add-LocalGroupMember -Group docker-users -Member $donor.Name
+            $joined = $true
         }
         & (Join-Path $env:ProgramFiles 'docker\dockerd.exe') --register-service --group docker-users
         if ($LASTEXITCODE -ne 0) { throw 'Could not register the Docker service.' }
@@ -182,6 +193,11 @@ if ($hasImage -and -not $homeEdition -and -not (Get-Service docker, com.docker.s
     }
 }
 $global:LASTEXITCODE = 0
+# A Docker installed for an earlier donor lets this one in too.
+if ((Test-Path -LiteralPath (Join-Path $records 'docker-installed')) -and -not (Get-LocalGroupMember -Group docker-users -Member $donor.Name -ErrorAction SilentlyContinue)) {
+    Add-LocalGroupMember -Group docker-users -Member $donor.Name -ErrorAction Continue
+    $joined = $true
+}
 # The updater keeps itself and the Docker setup installed current. It runs as
 # SYSTEM, so it is only ever made from a program the setup program put under
 # Program Files: what was unpacked anywhere else is not checked by anything and
@@ -196,7 +212,7 @@ if ($fromSetup) { try {
     try {
         $copy = Join-Path $staging 'good-runner.exe'
         Copy-Item -LiteralPath $packaged -Destination $copy
-        $arguments = @('updater', 'install', '--donor', "*$($identity.User.Value)")
+        $arguments = @('updater', 'install', '--donor', "*$($donor.User.Value)")
         if (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Good Runner\docker-installed')) { $arguments += '--manage-docker' }
         & $copy @arguments
         if ($LASTEXITCODE -ne 0) { throw "good-runner updater install exited $LASTEXITCODE." }
@@ -220,11 +236,17 @@ if (-not $Package) {
 Invoke-Donor ('if exist "{1}" "{0}" status --state "{1}"' -f $packaged, $state)
 if ($LASTEXITCODE -ne 0) { throw 'Cannot load enrolled state.' }
 # The agent pulls the Windows job image itself once Docker answers.
-$action = New-ScheduledTaskAction -Execute $exe -Argument ('run --state "{0}"' -f $state)
-# Sign-in starts it too, should it have stopped since the last boot; a running
-# one is left alone.
-$triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User $identity.Name))
-$taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType S4U -RunLevel Limited
+if ($donor.Logon -eq 'S4U') {
+    $action = New-ScheduledTaskAction -Execute $exe -Argument ('run --state "{0}"' -f $state)
+    # Sign-in starts it too, should it have stopped since the last boot; a
+    # running one is left alone.
+    $triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User $donor.Name))
+} else {
+    # In their own session, so without a console window in front of them.
+    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument ('--headless "{0}" run --state "{1}"' -f $exe, $state)
+    $triggers = @(New-ScheduledTaskTrigger -AtLogOn -User $donor.Name)
+}
+$taskPrincipal = New-ScheduledTaskPrincipal -UserId $donor.Name -LogonType $donor.Logon -RunLevel Limited
 # Without the battery switches a laptop neither starts it nor keeps it running
 # once unplugged.
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
@@ -236,8 +258,22 @@ $scheduler.Connect()
 $task = $scheduler.GetFolder('\').GetTask('good-runner')
 $sddl = $task.GetSecurityDescriptor(4)
 # An upgrade keeps what is there. 0x20 is the right to start it.
-$may = [Security.AccessControl.RawSecurityDescriptor]::new($sddl).DiscretionaryAcl | Where-Object { $_.SecurityIdentifier -eq $identity.User -and ($_.AccessMask -band 0x20) }
-if (-not $may) { $task.SetSecurityDescriptor("$sddl(A;;GRGX;;;$($identity.User.Value))", 0) }
-Start-ScheduledTask -TaskName 'good-runner'
+$may = [Security.AccessControl.RawSecurityDescriptor]::new($sddl).DiscretionaryAcl | Where-Object { $_.SecurityIdentifier -eq $donor.User -and ($_.AccessMask -band 0x20) }
+if (-not $may) { $task.SetSecurityDescriptor("$sddl(A;;GRGX;;;$($donor.User.Value))", 0) }
+# A new group reaches their sign-in only after a restart, which starts the agent.
+if ($joined -and $donor.Logon -ne 'S4U') { $restartNeeded = $true } else { Start-ScheduledTask -TaskName 'good-runner' }
+# The menu app starts at the donor's sign-in, and after a restart the connect
+# page opens. The setup program cannot write these itself: its own user registry
+# is the administrator's.
+if ($Package) {
+    $run = 'HKCU\Software\Microsoft\Windows\CurrentVersion'
+    Invoke-Donor ('reg add "{0}\Run" /v GoodRunnerApp /t REG_SZ /d "\"{1}\"" /f' -f $run, (Join-Path $records 'good-runner-app.exe'))
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'The menu app will not start at sign-in.' }
+    if ($restartNeeded) {
+        Invoke-Donor ('reg add "{0}\RunOnce" /v GoodRunnerSetup /t REG_SZ /d "\"{1}\" setup" /f' -f $run, (Join-Path $records 'good-runner.exe'))
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'Open "Set up Good Runner" after restarting.' }
+    }
+    $global:LASTEXITCODE = 0
+}
 if ($Package) { Stop-Transcript | Out-Null }
 if ($restartNeeded) { exit 3010 }

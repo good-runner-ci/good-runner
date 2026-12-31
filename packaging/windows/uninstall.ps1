@@ -15,21 +15,27 @@ $running = @(Get-Process good-runner, good-runner-app, gr-engine -ErrorAction Si
 $running | Stop-Process -Force -ErrorAction SilentlyContinue
 $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $updater -Recurse -Force -ErrorAction SilentlyContinue
-# Includes the self-updated app in app\ . The donor's jobs can write here, so
-# nothing in it is opened by this elevated script: see donor.ps1.
-$data = Join-Path $env:LOCALAPPDATA 'good-runner'
-# Job data on a drive the donor chose goes first, while the note of where it is
-# still exists. The folder is the donor's to name, so the donor's own program
-# deletes it.
-$config = Join-Path $data 'storage.json'
-$program = Join-Path $data 'bin\good-runner.exe'
 # good-runner-setup.exe shows this when it is done: the drive was away, or
 # something kept the data from being removed.
 $report = Join-Path $PSScriptRoot 'job-data-left.txt'
 Remove-Item -LiteralPath $report -Force -ErrorAction SilentlyContinue
 $left = @()
+$record = Join-Path $PSScriptRoot 'donor'
 try {
     . (Join-Path $PSScriptRoot 'donor.ps1')
+    # Whoever setup installed for, which need not be the administrator removing it.
+    $sid = Get-Content -LiteralPath $record -TotalCount 1 -ErrorAction SilentlyContinue
+    $donor = if ($sid) { Resolve-Donor ([Security.Principal.SecurityIdentifier]::new($sid)) } else { Get-Donor }
+    # Includes the self-updated app in app\ . The donor's jobs can write here, so
+    # nothing in it is opened by this elevated script: see donor.ps1.
+    $data = Join-Path $donor.LocalAppData 'good-runner'
+    # Job data on a drive the donor chose goes first, while the note of where it
+    # is still exists. The folder is the donor's to name, so the donor's own
+    # program deletes it.
+    $config = Join-Path $data 'storage.json'
+    $program = Join-Path $data 'bin\good-runner.exe'
+    $run = 'HKCU\Software\Microsoft\Windows\CurrentVersion'
+    Invoke-Donor ('(reg delete "{0}\Run" /v GoodRunnerApp /f & reg delete "{0}\RunOnce" /v GoodRunnerSetup /f) >nul 2>&1 & exit 0' -f $run) -Minutes 2
     try {
         $said = @(Invoke-Donor ('if exist "{0}" if exist "{1}" "{1}" storage erase' -f $config, $program) -Quiet -Minutes 10)
         $said | Write-Host
@@ -43,8 +49,9 @@ try {
     Invoke-Donor ('(if exist "{0}" rmdir /s /q "{0}") & if exist "{0}" exit 1' -f $data) -Minutes 10
     if ($LASTEXITCODE -ne 0) { $left += "Some files are left in $data" }
 } catch {
-    $left += "Some files are left in ${data}: $($_.Exception.Message)"
+    $left += "Some files are left in your AppData\Local\good-runner: $($_.Exception.Message)"
 }
+Remove-Item -LiteralPath $record -Force -ErrorAction SilentlyContinue
 if ($left) {
     # Some of it is what the donor's program printed: a few short lines of it.
     $left | Select-Object -First 8 | ForEach-Object { $_.Substring(0, [Math]::Min($_.Length, 500)) } | Set-Content -LiteralPath $report -Encoding UTF8
