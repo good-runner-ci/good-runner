@@ -256,7 +256,9 @@ impl Driver for VzDriver
       return SandboxError.new("cannot start macOS VM: #{child.message}") unless child.is_a?(ChildProcess)
       n = 0
       control = nil.as(IyiSocket?)
-      while control.nil? && n < 200
+      # A donor's machine is often busy with its owner's work, and the helper
+      # copies the VM's disks before it opens the socket: allow it 90 seconds.
+      while control.nil? && n < 1800
         attempt = IyiSocket.connect_unix("#{sock_dir}/control.sock")
         if attempt.is_a?(IyiSocket)
           unless vz_helper_peer?(attempt, child)
