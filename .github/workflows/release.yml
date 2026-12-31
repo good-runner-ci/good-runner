@@ -383,6 +383,14 @@ jobs:
             [[ "$WINDOWS_IMAGE" =~ ^"$image":windows@sha256:[0-9a-f]{64}$ ]]
             printf '%s\n' "$WINDOWS_IMAGE" >> out/images.manifest
           fi
+          # A machine runs only the images its own release lists, and the
+          # coordinator's pins move apart from releases. Listing the last
+          # release's too means machines on this one take jobs on either side of
+          # a move. Its own pins are written first, at most three of them.
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern images.manifest --dir "$RUNNER_TEMP/previous"
+          while read -r ref; do
+            grep -qxF "$ref" out/images.manifest || printf '%s\n' "$ref" >> out/images.manifest
+          done < <(grep -E "^$image(:windows)?@sha256:[0-9a-f]{64}$" "$RUNNER_TEMP/previous/images.manifest" | head -n 3)
           recipe_sha=$(sha256sum out/macos-recipe.json | cut -d ' ' -f 1)
           printf 'goodrunner.dev/macos-arm64@sha256:%s\n' "$recipe_sha" >> out/images.manifest
           printf 'macOS VM image: `goodrunner.dev/macos-arm64@sha256:%s`\n' "$recipe_sha" >> "$GITHUB_STEP_SUMMARY"
