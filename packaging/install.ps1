@@ -95,6 +95,9 @@ $homeEdition = $version.EditionID -like 'Core*'
 $manifest = Join-Path $PSScriptRoot 'images.manifest'
 $hasLinux = Select-String -LiteralPath $manifest -SimpleMatch 'goodrunner.dev/linux-x64-hyperv@sha256:' -Quiet
 $restartNeeded = $false
+# A signed-in standard user's agent runs in that sign-in, which does not carry a
+# group joined here until they sign in again.
+$joined = $false
 if ($hasLinux) {
     try {
         if ($version.InstallationType -eq 'Client') {
@@ -117,6 +120,7 @@ if ($hasLinux) {
         $hyperVAdmins = Get-LocalGroup -SID 'S-1-5-32-578'
         if (-not (Get-LocalGroupMember -Group $hyperVAdmins -Member $donor.Name -ErrorAction SilentlyContinue)) {
             Add-LocalGroupMember -Group $hyperVAdmins -Member $donor.Name
+            $joined = $true
             # Only what setup added is removed on uninstall.
             New-Item -ItemType Directory -Force -Path $records | Out-Null
             Add-Content -LiteralPath (Join-Path $records 'hyperv-admin-added') -Value $donor.User.Value
@@ -178,6 +182,7 @@ if ($hasImage -and -not $homeEdition -and -not (Get-Service docker, com.docker.s
         if (-not (Get-LocalGroup -Name docker-users -ErrorAction SilentlyContinue)) { New-LocalGroup -Name docker-users | Out-Null }
         if (-not (Get-LocalGroupMember -Group docker-users -Member $donor.Name -ErrorAction SilentlyContinue)) {
             Add-LocalGroupMember -Group docker-users -Member $donor.Name
+            $joined = $true
         }
         & (Join-Path $env:ProgramFiles 'docker\dockerd.exe') --register-service --group docker-users
         if ($LASTEXITCODE -ne 0) { throw 'Could not register the Docker service.' }
@@ -191,6 +196,7 @@ $global:LASTEXITCODE = 0
 # A Docker installed for an earlier donor lets this one in too.
 if ((Test-Path -LiteralPath (Join-Path $records 'docker-installed')) -and -not (Get-LocalGroupMember -Group docker-users -Member $donor.Name -ErrorAction SilentlyContinue)) {
     Add-LocalGroupMember -Group docker-users -Member $donor.Name -ErrorAction Continue
+    $joined = $true
 }
 # The updater keeps itself and the Docker setup installed current. It runs as
 # SYSTEM, so it is only ever made from a program the setup program put under
@@ -230,11 +236,17 @@ if (-not $Package) {
 Invoke-Donor ('if exist "{1}" "{0}" status --state "{1}"' -f $packaged, $state)
 if ($LASTEXITCODE -ne 0) { throw 'Cannot load enrolled state.' }
 # The agent pulls the Windows job image itself once Docker answers.
-$action = New-ScheduledTaskAction -Execute $exe -Argument ('run --state "{0}"' -f $state)
-# Sign-in starts it too, should it have stopped since the last boot; a running
-# one is left alone.
-$triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User $donor.Name))
-$taskPrincipal = New-ScheduledTaskPrincipal -UserId $donor.Name -LogonType S4U -RunLevel Limited
+if ($donor.Logon -eq 'S4U') {
+    $action = New-ScheduledTaskAction -Execute $exe -Argument ('run --state "{0}"' -f $state)
+    # Sign-in starts it too, should it have stopped since the last boot; a
+    # running one is left alone.
+    $triggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User $donor.Name))
+} else {
+    # In their own session, so without a console window in front of them.
+    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument ('--headless "{0}" run --state "{1}"' -f $exe, $state)
+    $triggers = @(New-ScheduledTaskTrigger -AtLogOn -User $donor.Name)
+}
+$taskPrincipal = New-ScheduledTaskPrincipal -UserId $donor.Name -LogonType $donor.Logon -RunLevel Limited
 # Without the battery switches a laptop neither starts it nor keeps it running
 # once unplugged.
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
@@ -248,7 +260,8 @@ $sddl = $task.GetSecurityDescriptor(4)
 # An upgrade keeps what is there. 0x20 is the right to start it.
 $may = [Security.AccessControl.RawSecurityDescriptor]::new($sddl).DiscretionaryAcl | Where-Object { $_.SecurityIdentifier -eq $donor.User -and ($_.AccessMask -band 0x20) }
 if (-not $may) { $task.SetSecurityDescriptor("$sddl(A;;GRGX;;;$($donor.User.Value))", 0) }
-Start-ScheduledTask -TaskName 'good-runner'
+# A new group reaches their sign-in only after a restart, which starts the agent.
+if ($joined -and $donor.Logon -ne 'S4U') { $restartNeeded = $true } else { Start-ScheduledTask -TaskName 'good-runner' }
 # The menu app starts at the donor's sign-in, and after a restart the connect
 # page opens. The setup program cannot write these itself: its own user registry
 # is the administrator's.

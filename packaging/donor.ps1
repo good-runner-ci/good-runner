@@ -34,7 +34,11 @@ function Resolve-Donor {
         if ($folder) { Join-Path ([Environment]::ExpandEnvironmentVariables($folder)) 'AppData\Local' }
     }
     if (-not $data) { throw "$name has no profile on this PC. Sign in as them once, then run setup again." }
-    [pscustomobject]@{ Name = $name; User = $Sid; LocalAppData = $data }
+    # A task that runs while its account is signed out (S4U) can be registered
+    # for the administrator running this, but Windows refuses it for a standard
+    # user. Theirs run while they are signed in.
+    $logon = if ($Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User) { 'S4U' } else { 'Interactive' }
+    [pscustomobject]@{ Name = $name; User = $Sid; LocalAppData = $data; Logon = $logon }
 }
 
 # Runs $Command in cmd as the donor, shows what it prints (with -Quiet, returns
@@ -62,7 +66,7 @@ function Invoke-Donor {
     try {
         $connection = $pipe.BeginWaitForConnection($null, $null)
         $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument ('/d /s /c "({0}) > \\.\pipe\{1} 2>&1"' -f $Command, $channel)
-        $limited = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType S4U -RunLevel Limited
+        $limited = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType $identity.Logon -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         Register-ScheduledTask -TaskName $name -Action $action -Principal $limited -Settings $settings -Force -ErrorAction Stop | Out-Null
         Start-ScheduledTask -TaskName $name -ErrorAction Stop

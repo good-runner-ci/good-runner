@@ -172,8 +172,9 @@ if ([IO.File]::ReadAllText("$drive\neighbour.txt") -ne 'the donor keeps this') {
 $told = Get-Content -LiteralPath $removal -Raw
 if (-not $told.Contains("job data is left in $away") -or $told -match 'was not removed') { Get-Content $removal -Tail 60; throw 'The folder left behind was not named.' }
 
-# Someone without administrator rights: an administrator's approval runs setup,
-# and Good Runner must still be theirs, down to the account its agent runs as.
+# Someone without administrator rights. Their tasks run only while they are
+# signed in, which a runner cannot do for a second account, so what is checked
+# here is what setup decides for them and that Windows accepts it.
 $name = 'grstandard'
 $password = ConvertTo-SecureString ('Gr!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
 New-LocalUser -Name $name -Password $password -AccountNeverExpires | Out-Null
@@ -182,32 +183,14 @@ try {
     # A profile, as anyone who has signed in has.
     $signedIn = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/c', 'exit 0' -WorkingDirectory $env:SystemRoot -Credential ([pscredential]::new("$env:COMPUTERNAME\$name", $password)) -LoadUserProfile -Wait -PassThru
     if ($signedIn.ExitCode -ne 0) { throw "Could not sign in as $name." }
+    $them = Get-Donor -Account "$env:COMPUTERNAME\$name"
     $sid = (Get-LocalUser -Name $name).SID.Value
-    $theirs = Join-Path (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath 'AppData\Local\good-runner'
-
-    $setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
-    $null = $setup.Handle
-    $setup.WaitForExit()
-    if ($setup.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "Setup exited $($setup.ExitCode)." }
-    Get-Process good-runner-app -ErrorAction SilentlyContinue | Stop-Process -Force
-    # The setup program finds the signed-in person from their desktop, which a
-    # runner has none of, so they are named here.
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$app\install.ps1" -Package -Account "$env:COMPUTERNAME\$name"
-    if ($LASTEXITCODE -ne 0) { Get-Content "$app\install.log"; throw "Installing for a standard user exited $LASTEXITCODE." }
-
-    function Get-TheirAgent {
-        @(Get-CimInstance Win32_Process -Filter "Name='good-runner.exe'" | Where-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid -eq $sid })
-    }
-    Wait-For 60 'the agent running as the standard user' { Get-TheirAgent }
-    if (-not (Test-Path -LiteralPath "$theirs\bin\good-runner.exe")) { throw "The agent is not in the standard user's profile: $theirs" }
-    if ((Get-Content -LiteralPath "$app\donor" -TotalCount 1) -ne $sid) { throw 'Uninstall would not know whose files to remove.' }
-    if (Get-LocalGroupMember -SID 'S-1-5-32-544' -Member $name -ErrorAction SilentlyContinue) { throw 'The standard user was made an administrator.' }
-
-    $uninstall = Start-Process -FilePath "$app\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$removal" -Wait -PassThru
-    if ($uninstall.ExitCode -ne 0) { throw "Uninstall exited $($uninstall.ExitCode)." }
-    Wait-For 60 'the second removal' { -not (Test-Path -LiteralPath $app) }
-    if (Test-Path -LiteralPath $theirs) { Get-Content $removal -Tail 60; throw "Still present after uninstall: $theirs" }
-    if (Get-TheirAgent) { throw 'The agent is still running as the standard user.' }
+    $folder = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+    if ($them.User.Value -ne $sid -or $them.LocalAppData -ne (Join-Path $folder 'AppData\Local')) { throw "Setup would install for $($them.Name) into $($them.LocalAppData)." }
+    if ($them.Logon -ne 'Interactive' -or (Get-Donor).Logon -ne 'S4U') { throw 'Wrong kind of task for one of the accounts.' }
+    $task = New-ScheduledTaskPrincipal -UserId $them.Name -LogonType $them.Logon -RunLevel Limited
+    Register-ScheduledTask -TaskName 'good-runner-standard' -Action (New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument '--headless cmd.exe /c exit 0') -Principal $task | Out-Null
+    Unregister-ScheduledTask -TaskName 'good-runner-standard' -Confirm:$false
 } finally {
     Remove-LocalUser -Name $name
 }
