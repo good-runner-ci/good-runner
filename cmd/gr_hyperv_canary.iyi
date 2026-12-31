@@ -16,13 +16,17 @@ import std/process::{ChildProcess, Process, ProcessResult, Redirect}
 import std/random::{Random}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
+import std/user::{User}
 import agent/guest::{GuestSessionOutcomeKind, run_guest_session}
 import agent/storage::{ProbeFailure, Storage, StorageConfig, StorageRequest, StorageTools, Volume, command_probe, host_work_root, hyperv_data_dir, local_volume, make_storage_dir, read_storage_config, storage_drivers, storage_root_problem, storage_vm_targets, write_storage_request}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import sandbox/egress::{HostEgress}
 import sandbox/host::{HostDriver, HostSandbox}
-import sandbox/hyperv::{HyperVDriver, hcs_vm_id, hyperv_generation, hyperv_installed, hyperv_listing, hyperv_vms, run_hyperv_bridge}
+import sandbox/hyperv::{HyperVDriver, hcs_document, hcs_property, hcs_vm_id, hyperv_generation, hyperv_installed, hyperv_listing, hyperv_vms, run_hyperv_bridge}
 import wire/lease::{Lease, Limits}
+{% if flag?(:win32) %}
+  import sandbox/hcs::{HcsApi}
+{% end %}
 
 def progress(message : String) : Nil
   STDERR.puts(message)
@@ -178,6 +182,46 @@ def crash_checks(driver : Driver, state : String, data : String) : Int32
     progress("a killed bridge left no VM and no files")
   end
   failures
+end
+
+# HCS can go on listing a VM it is ending, without its owner tag, long after the
+# bridge is gone. Reap takes the files and access such a VM left, and never ends
+# it. Stood in for by a running VM made with no owner, under the id of the left
+# files and on a disk elsewhere, so that nothing holds them.
+def untagged_checks(driver : Driver, data : String) : Int32
+  {% if flag?(:win32) %}
+    api = HcsApi.load
+    return check(false, api.message) if api.is_a?(SandboxError)
+    id = hcs_vm_id(Random::Secure.hex(16))
+    generation = hyperv_generation(data, "canary canary")
+    image = "#{generation}/base.vhdx"
+    directory = "#{data}/vms/#{id}"
+    disk = Path[directory, "disk.vhdx"].to_s
+    other = Path[data, "untagged.vhdx"].to_s
+    Dir.mkdir_p(directory)
+    recorded = File.write?("#{directory}/lease", "canary-untagged").is_a?(Error) || File.write?("#{directory}/image", generation).is_a?(Error)
+    return check(false, "cannot write the left files") if recorded
+    failed = api.create_differencing(disk, image) || api.create_differencing(other, image) ||
+             api.grant(id, image) || api.grant(id, disk) || api.grant(id, other)
+    return check(false, "cannot prepare the untagged VM: #{failed.message}") if failed
+    system = api.create(id, hcs_document("", "#{generation}/kernel", other, User.current.id, 1, 1024))
+    return check(false, "cannot make the untagged VM: #{system.message}") if system.is_a?(SandboxError)
+    started = system.start
+    return check(false, "cannot start the untagged VM: #{started.message}") if started
+    progress("HCS with an untagged VM: #{hyperv_listing}")
+    removed = driver.reap([] of String)
+    failures = check(!removed.is_a?(SandboxError), "reap with an untagged VM: #{removed.is_a?(SandboxError) ? removed.message : ""}")
+    failures = failures + check(!Dir.exists?(directory), "its left files remain: #{entries(directory).join(", ")}")
+    properties = system.properties
+    failures = failures + check(properties.is_a?(String) && hcs_property(properties, "State") == "Running", "the untagged VM was ended")
+    failures = failures + grant_checks(image)
+    _ = system.terminate
+    system.close
+    _ = api.revoke(id, other)
+    failures
+  {% else %}
+    0
+  {% end %}
 end
 
 # No VM and no per-VM file may outlast the canary.
@@ -416,6 +460,7 @@ def storage_checks(state : String) : Int32
   end
   lease = "canary-#{ENV["GITHUB_RUN_ID"]? || "local"}-#{ENV["GITHUB_RUN_ATTEMPT"]? || "1"}"
   failures = failures + pool_checks(driver, lease) + crash_checks(driver, hv_state, data) + leftover_checks(hv_state, data) + grant_checks(image)
+  failures = failures + untagged_checks(driver, data)
 
   work = host_work_root(state, state, "windows")
   host = HostDriver.new(engine, "#{state}/host", work)
