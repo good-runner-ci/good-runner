@@ -143,7 +143,7 @@ try {
     New-LocalUser -Name $standard -Password $password -AccountNeverExpires | Out-Null
     try {
         New-Item -ItemType Directory -Path $theirs | Out-Null
-        Copy-Item (Join-Path $package 'good-runner.exe') $theirs
+        Copy-Item (Join-Path $package 'good-runner.exe'), (Join-Path $package 'gr-engine.exe') $theirs
         [IO.File]::WriteAllText("$theirs\state.json", $state)
         & "$theirs\good-runner.exe" bare-metal on --state "$theirs\state.json"
         & icacls.exe $theirs /grant "${standard}:(OI)(CI)M" /T /Q | Out-Null

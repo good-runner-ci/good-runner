@@ -12,8 +12,8 @@ cleanup() {
       sudo systemctl stop good-runner-awake.service >/dev/null 2>&1 || :
       sudo rm -rf /etc/systemd/system/good-runner.service /etc/systemd/system/good-runner.service.d /etc/systemd/system/good-runner-open.path \
         /etc/systemd/system/good-runner-awake.path /etc/systemd/system/good-runner-awake.service
+      sudo rm -f /etc/polkit-1/rules.d/10-good-runner-test.rules /etc/systemd/sleep.conf.d/zz-good-runner-test.conf
       sudo systemctl daemon-reload
-      sudo rm -f /etc/polkit-1/rules.d/10-good-runner-test.rules
       ;;
     Darwin) launchctl bootout "gui/$(id -u)/dev.goodrunner.agent" >/dev/null 2>&1 || : ;;
   esac
@@ -69,9 +69,12 @@ case "$(uname -s)" in
         grep -F '"sleep" "Good Runner" "Good Runner is ready for GitHub Actions jobs" "block" 0 '
     }
     # What logind answers the donor's own account asking to suspend, once this
-    # test lets it suspend as a person at the desktop may.
-    printf 'polkit.addRule(function(a, s) { if (a.id == "org.freedesktop.login1.suspend" && s.user == "%s") return polkit.Result.YES; });\n' "$(id -un)" |
+    # test lets it suspend as a person at the desktop may. The hosted image turns
+    # suspending off; it is only ever asked about here, never done.
+    printf 'polkit.addRule(function(a, s) { if ((a.id == "org.freedesktop.login1.suspend" || a.id == "org.freedesktop.login1.suspend-multiple-sessions") && s.user == "%s") return polkit.Result.YES; });\n' "$(id -un)" |
       sudo tee /etc/polkit-1/rules.d/10-good-runner-test.rules >/dev/null
+    sudo mkdir -p /etc/systemd/sleep.conf.d
+    printf '[Sleep]\nAllowSuspend=yes\n' | sudo tee /etc/systemd/sleep.conf.d/zz-good-runner-test.conf >/dev/null
     donor_suspend() { busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanSuspend; }
     ;;
   Darwin)

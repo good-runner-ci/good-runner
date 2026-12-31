@@ -501,6 +501,8 @@ def check_awake(check : Check, work : String, out_dir : String) : Nil
   check.that(!screen.awake.checked, "the choice to sleep was forgotten")
   words = screen.awake_words.text
   check.that(words == "On battery, can sleep", "a laptop on battery says “#{words}”")
+  # The words changed, and the switch before them moved.
+  at = screen.awake.bounds
   click(screen, at.x + 20, at.y + 12)
   check.that(keep_awake_on?(dir) && screen.awake.checked, "the switch did not keep the computer awake again")
   screen.window.close
