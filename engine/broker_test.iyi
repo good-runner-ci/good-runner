@@ -4,7 +4,7 @@ import std/base64::{Base64}
 import std/http::{Request, Response, Server}
 import std/json::{JSON}
 import std/socket::{IyiSocket}
-import engine/broker::{BrokerClient, BrokerError, BrokerErrorKind, TaskAgentMessage, TaskAgentSession}
+import engine/broker::{BrokerClient, BrokerError, BrokerErrorKind, SessionAnswer, TaskAgentMessage, TaskAgentSession, open_broker_session}
 import engine/jit::{OAuthCredentials}
 import engine/oauth::{TokenClient}
 
@@ -28,4 +28,34 @@ test "BrokerClient creates session, handles 204/200 messages, and classifies Run
   assert e.message == "too old"
   _ = l.close
   _ = port
+end
+
+class Tries
+  property count : Int32 = 0
+end
+
+test "a session is asked for again after a failed call, and a refusal is final" do
+  tries = Tries.new
+  answer = open_broker_session([1, 1, 1], -> : SessionAnswer {
+    tries.count = tries.count + 1
+    return TaskAgentSession.new("sess-2") if tries.count == 3
+    BrokerError.new(BrokerErrorKind::HttpFailure, "cut off")
+  })
+  assert tries.count == 3
+  assert answer.is_a?(TaskAgentSession)
+
+  refused = Tries.new
+  no = open_broker_session([1, 1, 1], -> : SessionAnswer {
+    refused.count = refused.count + 1
+    BrokerError.new(BrokerErrorKind::Unauthorized, "no")
+  })
+  assert refused.count == 1
+  assert no.is_a?(BrokerError)
+
+  down = Tries.new
+  _ = open_broker_session([1, 1], -> : SessionAnswer {
+    down.count = down.count + 1
+    BrokerError.new(BrokerErrorKind::HttpFailure, "still cut off")
+  })
+  assert down.count == 3
 end
