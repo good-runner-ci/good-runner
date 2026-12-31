@@ -4,6 +4,39 @@
 # opens a path in it: what has to happen there is a command the donor runs
 # without administrator rights, through a one-off task.
 #
+# The donor is the person signed in where setup was started. That is not always
+# the account this runs as: someone without administrator rights types an
+# administrator's name and password at the prompt, and the elevated process is
+# then the administrator's.
+function Get-Donor {
+    param([string]$Account)
+    if ($Account) {
+        return Resolve-Donor ([Security.Principal.NTAccount]::new($Account).Translate([Security.Principal.SecurityIdentifier]))
+    }
+    # The desktop of this session belongs to whoever signed in to it. A session
+    # with no desktop (a remote shell, CI) has only the account this runs as.
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $desktop = Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $owner = if ($desktop) { (Invoke-CimMethod -InputObject $desktop -MethodName GetOwnerSid -ErrorAction SilentlyContinue).Sid }
+    if ($owner) { return Resolve-Donor ([Security.Principal.SecurityIdentifier]::new($owner)) }
+    Resolve-Donor ([Security.Principal.WindowsIdentity]::GetCurrent().User)
+}
+
+# The profile folder comes from the machine's own list, which only
+# administrators write, never from anything the donor can set.
+function Resolve-Donor {
+    param([Security.Principal.SecurityIdentifier]$Sid)
+    $name = $Sid.Translate([Security.Principal.NTAccount]).Value
+    $data = if ($Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User) {
+        $env:LOCALAPPDATA
+    } else {
+        $folder = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($Sid.Value)" -ErrorAction SilentlyContinue).ProfileImagePath
+        if ($folder) { Join-Path ([Environment]::ExpandEnvironmentVariables($folder)) 'AppData\Local' }
+    }
+    if (-not $data) { throw "$name has no profile on this PC. Sign in as them once, then run setup again." }
+    [pscustomobject]@{ Name = $name; User = $Sid; LocalAppData = $data }
+}
+
 # Runs $Command in cmd as the donor, shows what it prints (with -Quiet, returns
 # it instead) and leaves its exit code in $LASTEXITCODE. The output comes back
 # over a pipe, never a file. The donor's own programs write it, and any of the
@@ -11,7 +44,7 @@
 # never trusted.
 function Invoke-Donor {
     param([string]$Command, [switch]$Quiet, [int]$Minutes = 0)
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $identity = if ($script:donor) { $script:donor } else { Get-Donor }
     $name = 'good-runner-donor-step'
     $channel = "good-runner-$([guid]::NewGuid().ToString('N'))"
     # The donor's token without administrator rights may write to it. cmd opens

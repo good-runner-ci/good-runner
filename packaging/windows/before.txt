@@ -7,7 +7,7 @@ BY DEFAULT, JOBS RUN ISOLATED, USING WINDOWS' OWN VIRTUALIZATION
 
 Each job gets a fresh one, none of your files are shared with it, and it is deleted when the job ends.
 
-Setup turns on Virtual Machine Platform (Hyper-V on Windows Server) and adds your account to Hyper-V Administrators, whose members can manage any virtual machine on this PC. Except on Windows Home, it also turns on Hyper-V and installs Docker Engine to manage the Windows containers (not Docker Desktop). It may need one restart.
+Setup turns on Virtual Machine Platform (Hyper-V on Windows Server) and adds your account to Hyper-V Administrators, whose members can manage any virtual machine on this PC. That is the account you are signed in to, even if an administrator's password approves setup. Except on Windows Home, it also turns on Hyper-V and installs Docker Engine to manage the Windows containers (not Docker Desktop). It may need one restart.
 
 Running jobs without a sandbox, directly on this PC, is a separate box on a later page. It is off unless you tick it.
 

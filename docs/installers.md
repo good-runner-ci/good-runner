@@ -32,6 +32,8 @@ Removing also deletes job data kept on [another drive](#job-data-on-another-driv
 
 Windows Home support is new and not yet tried on a Home PC; it would run Linux jobs only. The installer adds the account to Hyper-V Administrators, whose members can manage any virtual machine on the PC; on Windows that is close to administrator access, and the job itself runs inside the VM, not as that account.
 
+On Windows, Good Runner is installed for the person signed in, not for the account that approves setup. Someone without administrator rights types an administrator's password at the prompt; the agent, its files and its startup task are still theirs, and they are the account added to Hyper-V Administrators.
+
 Docker Engine and containerd drive Windows containers through the same Windows Host Compute Service, so switching to containerd would not make jobs faster. The overhead worth avoiding is Docker Desktop, which the installer never brings.
 
 ## The Mac app

@@ -171,4 +171,44 @@ if ([IO.File]::ReadAllText("$drive\neighbour.txt") -ne 'the donor keeps this') {
 # The folder left on the drive that is away is named, and nothing else went wrong.
 $told = Get-Content -LiteralPath $removal -Raw
 if (-not $told.Contains("job data is left in $away") -or $told -match 'was not removed') { Get-Content $removal -Tail 60; throw 'The folder left behind was not named.' }
+
+# Someone without administrator rights: an administrator's approval runs setup,
+# and Good Runner must still be theirs, down to the account its agent runs as.
+$name = 'grstandard'
+$password = ConvertTo-SecureString ('Gr!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+New-LocalUser -Name $name -Password $password -AccountNeverExpires | Out-Null
+try {
+    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $name
+    # A profile, as anyone who has signed in has.
+    $signedIn = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/c', 'exit 0' -WorkingDirectory $env:SystemRoot -Credential ([pscredential]::new("$env:COMPUTERNAME\$name", $password)) -LoadUserProfile -Wait -PassThru
+    if ($signedIn.ExitCode -ne 0) { throw "Could not sign in as $name." }
+    $sid = (Get-LocalUser -Name $name).SID.Value
+    $theirs = Join-Path (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath 'AppData\Local\good-runner'
+
+    $setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
+    $null = $setup.Handle
+    $setup.WaitForExit()
+    if ($setup.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "Setup exited $($setup.ExitCode)." }
+    Get-Process good-runner-app -ErrorAction SilentlyContinue | Stop-Process -Force
+    # The setup program finds the signed-in person from their desktop, which a
+    # runner has none of, so they are named here.
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$app\install.ps1" -Package -Account "$env:COMPUTERNAME\$name"
+    if ($LASTEXITCODE -ne 0) { Get-Content "$app\install.log"; throw "Installing for a standard user exited $LASTEXITCODE." }
+
+    function Get-TheirAgent {
+        @(Get-CimInstance Win32_Process -Filter "Name='good-runner.exe'" | Where-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid -eq $sid })
+    }
+    Wait-For 60 'the agent running as the standard user' { Get-TheirAgent }
+    if (-not (Test-Path -LiteralPath "$theirs\bin\good-runner.exe")) { throw "The agent is not in the standard user's profile: $theirs" }
+    if ((Get-Content -LiteralPath "$app\donor" -TotalCount 1) -ne $sid) { throw 'Uninstall would not know whose files to remove.' }
+    if (Get-LocalGroupMember -SID 'S-1-5-32-544' -Member $name -ErrorAction SilentlyContinue) { throw 'The standard user was made an administrator.' }
+
+    $uninstall = Start-Process -FilePath "$app\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$removal" -Wait -PassThru
+    if ($uninstall.ExitCode -ne 0) { throw "Uninstall exited $($uninstall.ExitCode)." }
+    Wait-For 60 'the second removal' { -not (Test-Path -LiteralPath $app) }
+    if (Test-Path -LiteralPath $theirs) { Get-Content $removal -Tail 60; throw "Still present after uninstall: $theirs" }
+    if (Get-TheirAgent) { throw 'The agent is still running as the standard user.' }
+} finally {
+    Remove-LocalUser -Name $name
+}
 Write-Host 'Windows setup installs, runs and uninstalls cleanly.'
