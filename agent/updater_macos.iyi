@@ -28,7 +28,7 @@ private OPTION_RECEIPTS = ["dev.goodrunner.bare", "dev.goodrunner.macosjobs"]
 private PAYLOAD         = ["good-runner", "gr-engine", "gr-vz", "images.manifest", "images.manifest.sig", "macos-recipe.json", "macos-tools.img", "install.sh", "pins.env", "Set up macOS jobs.command", "node/node", "node/LICENSE", "options/bare-metal", "options/macos-jobs"]
 private PAYLOAD_FOLDERS = ["node", "options"]
 
-pub APP_REQUIREMENT = "identifier \"dev.goodrunner.app\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"8H7HVPHS87\""
+private APP_REQUIREMENT = "identifier \"dev.goodrunner.app\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"8H7HVPHS87\""
 
 # What the password prompt runs, read at build time so no file is read as root.
 pub ADMIN_STEP = {{ read_file("#{__DIR__}/../packaging/macos/admin-step.sh") }}
@@ -280,6 +280,11 @@ pub def admin_step_command(donor : String, agent : String, manage_container : Bo
   command.concat([ADMIN_STEP, donor, agent])
   command << "--manage-container" if manage_container
   command
+end
+
+# Who must have signed a copy of the app before it goes into Applications.
+pub def app_requirement : String
+  APP_REQUIREMENT
 end
 
 private def there?(path : String) : Bool

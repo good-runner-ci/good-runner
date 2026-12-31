@@ -201,6 +201,7 @@ private def plist_of(version : String) : String
 end
 
 test "a dragged-in app is brought up to the current copy, and only when it is older and the new one is signed" do
+  {% if flag?(:darwin) %}
   tmp = make_temp_dir("dragged")
   root = "#{tmp}/app"
   app = "#{tmp}/Applications/Good Runner.app"
@@ -224,6 +225,7 @@ test "a dragged-in app is brought up to the current copy, and only when it is ol
   assert refresh_admin_app(root, app, signed).nil?
   assert content("#{app}/Contents/MacOS/good-runner-app") == "newer app"
   FileUtils.rm_rf(tmp)
+  {% end %}
 end
 
 test "the macOS login item is written and reloaded only when it differs from install.sh's" do
