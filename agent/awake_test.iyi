@@ -1,0 +1,102 @@
+module agent/awake_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/process::{Process, ProcessResult}
+import agent/awake::{AwakeHold, AwakeState, hold_awake?, keep_awake_on?, linux_plugged?, mac_plugged?, read_awake, set_keep_awake, windows_plugged?, write_awake}
+import agent/stub::{make_temp_dir}
+
+private def supply(root : String, name : String, fields : Hash(String, String)) : Nil
+  dir = Path[root, name].to_s
+  Dir.mkdir_p(dir)
+  fields.each { |field, value| File.write(Path[dir, field].to_s, "#{value}\n") }
+end
+
+test "never holds on battery" do
+  assert hold_awake?(false, true, true, true) == false
+end
+
+test "holds for a running job even with the choice off" do
+  assert hold_awake?(true, true, false, false)
+end
+
+test "holds between jobs only while the choice is on and a job could arrive" do
+  assert hold_awake?(true, false, true, true)
+  assert hold_awake?(true, false, false, true) == false
+  assert hold_awake?(true, false, true, false) == false
+end
+
+test "is on until the donor turns it off" do
+  dir = make_temp_dir("awake-choice")
+  defer FileUtils.rm_rf(dir)
+  assert keep_awake_on?(dir)
+  _ = set_keep_awake(dir, false)
+  assert keep_awake_on?(dir) == false
+  _ = set_keep_awake(dir, true)
+  assert keep_awake_on?(dir)
+end
+
+test "stops believing a hold the agent has not repeated" do
+  dir = make_temp_dir("awake-state")
+  defer FileUtils.rm_rf(dir)
+  write_awake(dir, AwakeState::Held, 1000_i64)
+  assert read_awake(dir, 1060_i64) == AwakeState::Held
+  assert read_awake(dir, 1200_i64).nil?
+end
+
+test "reads what a Mac is drawing from" do
+  assert mac_plugged?("Now drawing from 'AC Power'\n")
+  assert mac_plugged?("Now drawing from 'Battery Power'\n -InternalBattery-0\t80%; discharging\n") == false
+end
+
+test "reads what Windows says, a desktop with no battery counting as plugged in" do
+  assert windows_plugged?(1, 0)
+  assert windows_plugged?(0, 1) == false
+  assert windows_plugged?(255, 128)
+  assert windows_plugged?(255, 255) == false
+end
+
+test "counts a Linux desktop with only a mouse battery as plugged in" do
+  root = make_temp_dir("awake-desktop")
+  defer FileUtils.rm_rf(root)
+  supply(root, "hidpp_battery_0", {"type" => "Battery", "scope" => "Device", "status" => "Discharging"})
+  assert linux_plugged?(root)
+end
+
+test "tells a Linux laptop on its charger from one on its battery" do
+  root = make_temp_dir("awake-laptop")
+  defer FileUtils.rm_rf(root)
+  supply(root, "BAT0", {"type" => "Battery", "status" => "Charging"})
+  supply(root, "AC", {"type" => "Mains", "online" => "1"})
+  assert linux_plugged?(root)
+  supply(root, "BAT0", {"type" => "Battery", "status" => "Discharging"})
+  supply(root, "AC", {"type" => "Mains", "online" => "0"})
+  assert linux_plugged?(root) == false
+end
+
+test "counts a laptop charging over USB-C as plugged in" do
+  root = make_temp_dir("awake-usbc")
+  defer FileUtils.rm_rf(root)
+  supply(root, "BAT0", {"type" => "Battery", "status" => "Charging"})
+  supply(root, "ucsi-source-psy-1", {"type" => "USB", "online" => "1"})
+  assert linux_plugged?(root)
+end
+
+{% if flag?(:darwin) %}
+  private def listed?(pid : Int64) : Bool
+    told = Process.run("/usr/bin/pmset", ["-g", "assertions"])
+    told.is_a?(ProcessResult) && told.stdout.includes?("caffeinate asserting on behalf of Process ID #{pid}")
+  end
+
+  test "is listed by the system while held and gone when released" do
+    hold = AwakeHold.new(Dir.tempdir)
+    assert hold.set(true) == AwakeState::Held
+    _ = sleep(1000)
+    assert listed?(Process.pid)
+    assert hold.set(false) == AwakeState::Released
+    _ = sleep(1000)
+    assert listed?(Process.pid) == false
+  end
+{% end %}

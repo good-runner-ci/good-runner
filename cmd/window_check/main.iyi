@@ -20,6 +20,7 @@ import kilim
 import kilim/kilim/canvas::{Color}
 import kilim/kilim/event::{Key, KeyDown, Mods, MouseButton, MouseDown, MouseMove, MouseUp}
 import kilim/kilim/geom::{Rect}
+import agent/awake::{AwakeState, keep_awake_on?, write_awake}
 import agent/day::{Block, DAY_MINUTES}
 import agent/hours::{read_hours_request, write_hours_request}
 import agent/joblog::{Job, write_jobs}
@@ -477,6 +478,34 @@ def check_icon(check : Check, work : String, out_dir : String) : Nil
   screen.window.close
 end
 
+# The switch for staying awake sits beside the hours, starts on, is remembered,
+# and says when this computer is being held awake.
+def check_awake(check : Check, work : String, out_dir : String) : Nil
+  dir = folder(work, "awake")
+  write_sync_status(dir, status)
+  write_awake(dir, AwakeState::Held, NOW - 5)
+  screen = open
+  check.that(screen.awake.checked, "staying awake starts turned off")
+  words = screen.awake_words.text
+  check.that(words == "Staying awake now", "a held computer says “#{words}”")
+  edge = screen.strip.bounds.x + screen.strip.bounds.w
+  ends = screen.awake_words.bounds.x + screen.awake_words.bounds.w
+  check.that(ends <= edge + 0.5_f32, "the words for staying awake end at #{ends}")
+  _ = shoot(screen, out_dir, "awake")
+  at = screen.awake.bounds
+  click(screen, at.x + 20, at.y + 12)
+  check.that(!keep_awake_on?(dir) && !screen.awake.checked, "the switch did not let the computer sleep")
+  screen.window.close
+  write_awake(dir, AwakeState::OnBattery, NOW - 5)
+  screen = open
+  check.that(!screen.awake.checked, "the choice to sleep was forgotten")
+  words = screen.awake_words.text
+  check.that(words == "On battery, can sleep", "a laptop on battery says “#{words}”")
+  click(screen, at.x + 20, at.y + 12)
+  check.that(keep_awake_on?(dir) && screen.awake.checked, "the switch did not keep the computer awake again")
+  screen.window.close
+end
+
 # The header of our own: the system's title bar takes no room above it, and what
 # is in its place is there.
 def check_frame(check : Check, work : String, out_dir : String) : Nil
@@ -896,6 +925,7 @@ def main : Int32
   check_storage(check, work, out_dir)
   check_quitting(check, work, out_dir)
   check_icon(check, work, out_dir)
+  check_awake(check, work, out_dir)
   check_frame(check, work, out_dir)
   check_moving(check, work, out_dir)
   check_first_choices(check, work, out_dir)

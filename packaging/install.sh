@@ -221,6 +221,8 @@ EOF
     as_root install -m 644 "$unit" /etc/systemd/system/good-runner.service
     # So that quitting Good Runner and opening it again need no password.
     "$here/good-runner" quit-units | as_root sh -s "$HOME"
+    # So that it can keep the computer awake while it can take jobs.
+    "$here/good-runner" awake-units | as_root sh -s "$HOME"
     as_root systemctl enable good-runner.service
     as_root systemctl restart good-runner.service
     ;;

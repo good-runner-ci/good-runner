@@ -102,6 +102,7 @@ Root writes only to `good-runner-vm` at the drive's mount point, which it owns, 
 | `connect.json` | reads the code and fingerprint while setup waits; Cancel deletes it |
 | `hours.request.json` | writes new hours here, and the agent sends them with its next sync |
 | `policy`, `bare-metal` | writes pause and the choice to run jobs without a sandbox |
+| `keep-awake`, `awake` | writes whether to stay awake; reads whether the agent is holding sleep off now |
 | `icon` | writes `off` to hide the icon; the program behind it stays, looks every second and shows it again on `on` |
 | `quit` | writes and reads a quit; see below |
 
@@ -123,6 +124,18 @@ Root writes only to `good-runner-vm` at the drive's mount point, which it owns, 
 | Linux | the agent exits with 86, which `good-runner.service` does not restart after; `good-runner-firecracker.service` stops with it | the app makes the file `open`, and `good-runner-open.path` starts the service | none; a computer set up with 0.0.29 or earlier asks for an administrator's password the first time it quits |
 
 The administrator's updater on Windows and macOS is not part of this: it still runs for a moment every hour.
+
+## Staying awake
+
+A computer that sleeps drops out. On mains power the agent holds system sleep off while a job runs, and between jobs while it can take one: connected, not paused, inside the donor's hours, and with something it can run. A laptop on its battery is left to sleep, and a desktop with no battery counts as plugged in. The screen may still turn off, sleep chosen by hand still works on macOS and Windows, and no power setting changes. **Stay awake when plugged in** in the status window, or `good-runner keep-awake off`, turns it off between jobs; a running job still holds it.
+
+| | What holds it | How it ends with the agent |
+|---|---|---|
+| macOS | `caffeinate -s -w <agent>` | caffeinate watches the agent's process |
+| Windows | a power request for the system, listed by `powercfg /requests` | the handle closes with the process |
+| Linux | `good-runner-awake.service`, root's `systemd-inhibit` for `sleep`, started while the agent's file `keep-awake.hold` is there | the unit watches the agent's process |
+
+On Linux root holds it because logind ignores a sleep inhibitor of the account that asks to suspend, so one the agent held would not stop the donor's own desktop dozing off. While it is held, choosing Suspend by hand asks for an administrator. A computer set up before this needs **Allow once** in the status window, or a newer installer.
 
 ## Updates
 

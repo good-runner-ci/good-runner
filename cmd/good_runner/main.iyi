@@ -13,6 +13,7 @@ import std/signal::{Signal}
 import std/time::{Time}
 import std/tls::{TlsConfig, TlsVersion}
 import agent/appdir::{app_root, current_app}
+import agent/awake::{AWAKE_UNITS, AwakeState, keep_awake_on?, read_awake, set_keep_awake}
 import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, refresh_admin_app, reload_launch_agent, supervise}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, ask_standing, disconnect_machine, enrol}
@@ -82,6 +83,12 @@ def main : Int32
     cmd_disconnect(args)
   when "bare-metal"
     cmd_bare_metal(args)
+  when "keep-awake"
+    cmd_keep_awake(args)
+  when "awake-units"
+    # What install.sh has root run on Linux.
+    print AWAKE_UNITS
+    0
   when "run"
     cmd_run(args)
   when "app"
@@ -511,7 +518,13 @@ private def run_connected(state_path : String, coordinator_url : String, cfg : A
       end
     end
 
+    g.spawn(unit: :same) do
+      agent.tend_awake
+      0
+    end
+
     res = agent.run(stop_ch)
+    agent.release_awake
     # What else this program started ends with it.
     exit leave(state_dir) if res.is_a?(AgentError) && res.kind == AgentErrorKind::Quit
     g.cancel_children
@@ -793,6 +806,36 @@ private def cmd_status(args : Array(String)) : Int32
   puts "active_leases: #{store.state.active_leases.size}"
   puts "pending_reports: #{store.state.pending_reports.size}"
   puts "offers: #{offers.size}"
+  puts "keep_awake: #{keep_awake_on?(state_dir) ? "on" : "off"}"
+  puts "staying_awake: #{awake_words(read_awake(state_dir, Time.utc.to_unix))}"
+  0
+end
+
+private def awake_words(state : AwakeState?) : String
+  case state
+  when AwakeState::Held          then "yes"
+  when AwakeState::OnBattery     then "no (on battery)"
+  when AwakeState::NeedsApproval then "no (run a newer installer once, or allow it in the Good Runner window)"
+  when AwakeState::Refused       then "no (the system would not allow it)"
+  else                                "no"
+  end
+end
+
+private def cmd_keep_awake(args : Array(String)) : Int32
+  state_path = ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path
+  unless (args.size == 2 || (args.size == 4 && args[2] == "--state")) && (args[1] == "on" || args[1] == "off")
+    print_err("usage: good-runner keep-awake <on|off> [--state PATH]")
+    return 2
+  end
+  state_path = args[3] if args.size == 4
+  dir = Path[state_path].parent.to_s
+  Dir.mkdir_p(dir)
+  failed = set_keep_awake(dir, args[1] == "on")
+  if failed.is_a?(IOError)
+    print_err("cannot record the choice: #{failed.message}")
+    return 1
+  end
+  puts args[1] == "on" ? "This computer stays awake while it can take jobs, when plugged in" : "This computer may sleep between jobs; a running job still keeps it awake"
   0
 end
 
@@ -1478,11 +1521,12 @@ private def updater_usage : Int32
 end
 
 private def print_usage : Nil
-  puts "usage: good-runner <setup|enrol|disconnect|run|reap|status|policy|bare-metal|storage|app|macos|linux-image|hyperv-image|windows-image|updater|version> [options]"
+  puts "usage: good-runner <setup|enrol|disconnect|run|reap|status|policy|bare-metal|keep-awake|storage|app|macos|linux-image|hyperv-image|windows-image|updater|version> [options]"
   puts "storage: keep job data on another drive (set FOLDER), move it back (builtin), or show where it is"
   puts "setup: connect this computer from your browser; --relink to connect it again with a new key"
   puts "disconnect: remove this computer from your account"
   puts "bare-metal: on or off, whether jobs may run without a sandbox"
+  puts "keep-awake: on or off, whether this computer stays awake while it can take jobs"
   puts "macos: setup or verify"
   puts "linux-image: pull the guest for Firecracker jobs (Linux x64 or arm64)"
   puts "hyperv-image: pull the guest for Hyper-V Linux jobs (Windows)"

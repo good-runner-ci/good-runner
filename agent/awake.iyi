@@ -1,0 +1,260 @@
+# Keeping the computer from sleeping while it can take jobs. Only system sleep
+# is held off: the display may still turn off, and no power setting changes.
+# The hold ends with the agent. It is a caffeinate child that watches this
+# process on macOS, a power request handle on Windows, and on Linux a unit of
+# systemd's that stops when the agent does (packaging/linux/awake-units).
+@[Unsafe("calls Windows power functions and fills the structures they read")]
+module agent/awake
+
+import std/dir::{Dir}
+import std/file::{File, IOError}
+import std/int
+import std/path::{Path}
+import std/process::{ChildProcess, Process, ProcessResult, Redirect}
+import std/unicode::{Unicode}
+import agent/hours::{write_private}
+import agent/update::{guarded}
+import wire/regular::{path_exists?, read_regular?}
+
+{% if flag?(:win32) %}
+  lib LibPower
+    fun PowerCreateRequest(context : Void*) : Void*
+    fun PowerSetRequest(request : Void*, kind : Int32) : Int32
+    fun PowerClearRequest(request : Void*, kind : Int32) : Int32
+    fun GetSystemPowerStatus(status : UInt8*) : Int32
+  end
+{% end %}
+
+# Run by root with the donor's home folder, on Linux.
+pub AWAKE_UNITS     = {{ read_file("#{__DIR__}/../packaging/linux/awake-units") }}
+pub AWAKE_PATH_UNIT = "/etc/systemd/system/good-runner-awake.path"
+
+# How long an unchanged state stays believable; the agent writes it again well
+# before then.
+AWAKE_STALE_SECONDS = 90_i64
+
+# What the operating system lists beside the hold.
+REASON = "Good Runner is ready for GitHub Actions jobs"
+
+pub enum AwakeState : Int32
+  # Sleep is being held off.
+  Held
+  # Nothing to stay awake for, or the donor turned it off.
+  Released
+  # Wanted, but this laptop is running on its battery.
+  OnBattery
+  # Linux set up before this: an administrator has to allow it once.
+  NeedsApproval
+  # The system would not take the hold.
+  Refused
+end
+
+# The donor's choice; on until turned off.
+pub def keep_awake_on?(dir : String) : Bool
+  path = Path[dir, "keep-awake"].to_s
+  return true unless path_exists?(path)
+  text = read_regular?(path)
+  !text.is_a?(String) || text.strip != "off"
+end
+
+pub def set_keep_awake(dir : String, on : Bool) : Nil | IOError
+  write_private(Path[dir, "keep-awake"].to_s, on ? "on\n" : "off\n")
+end
+
+# Whether sleep is to be held off: never on battery, always while a job runs,
+# and otherwise while the donor's choice is on and a job could arrive.
+pub def hold_awake?(plugged : Bool, job_running : Bool, keep_on : Bool, can_take : Bool) : Bool
+  plugged && (job_running || (keep_on && can_take))
+end
+
+private def awake_path(dir : String) : String
+  Path[dir, "awake"].to_s
+end
+
+# Best effort, as the rest of the status is.
+pub def write_awake(dir : String, state : AwakeState, now : Int64) : Nil
+  _ = write_private(awake_path(dir), "#{state.value} #{now}\n")
+end
+
+# What the agent last said, or nil when it has not said lately.
+pub def read_awake(dir : String, now : Int64) : AwakeState?
+  path = awake_path(dir)
+  return nil unless path_exists?(path)
+  text = read_regular?(path)
+  return nil unless text.is_a?(String)
+  fields = text.strip.split(' ')
+  return nil unless fields.size == 2
+  value = fields[0].to_i?
+  at = fields[1].to_i64?
+  return nil if value.nil? || at.nil? || now - at > AWAKE_STALE_SECONDS
+  AwakeState.from_value?(value)
+end
+
+# `pmset -g ps` names what the Mac is drawing from; a desktop says AC.
+pub def mac_plugged?(pmset : String) : Bool
+  pmset.includes?("'AC Power'")
+end
+
+# ACLineStatus and BatteryFlag of SYSTEM_POWER_STATUS. Flag 128 is "no battery",
+# 255 "unknown".
+pub def windows_plugged?(ac_line : Int32, battery_flag : Int32) : Bool
+  return true if battery_flag != 255 && battery_flag & 128 != 0
+  ac_line == 1
+end
+
+private def supply_field(root : String, name : String, field : String) : String
+  path = Path[root, name, field].to_s
+  return "" unless path_exists?(path)
+  text = read_regular?(path)
+  text.is_a?(String) ? text.strip : ""
+end
+
+# *root* is /sys/class/power_supply. A mouse or headset has a battery of its
+# own, marked "Device", which says nothing about this computer's power.
+pub def linux_plugged?(root : String) : Bool
+  names = [] of String
+  _ = guarded { names = Dir.children(root) }
+  battery = false
+  discharging = false
+  mains = false
+  usb_online = false
+  names.each do |name|
+    next if supply_field(root, name, "scope") == "Device"
+    kind = supply_field(root, name, "type")
+    online = supply_field(root, name, "online") == "1"
+    if kind == "Battery"
+      battery = true
+      discharging = true if supply_field(root, name, "status") == "Discharging"
+    elsif kind == "Mains"
+      return true if online
+      mains = true
+    elsif kind.starts_with?("USB")
+      usb_online = true if online
+    end
+  end
+  return true unless battery
+  return false if discharging
+  usb_online || !mains
+end
+
+# Whether this computer runs on mains power. One with no battery does.
+pub def on_mains_power? : Bool
+  {% if flag?(:darwin) %}
+    told = Process.run("/usr/bin/pmset", ["-g", "ps"])
+    told.is_a?(ProcessResult) && mac_plugged?(told.stdout)
+  {% elsif flag?(:linux) %}
+    linux_plugged?("/sys/class/power_supply")
+  {% elsif flag?(:win32) %}
+    status = Pointer(UInt8).malloc(12_u64)
+    return false if LibPower.GetSystemPowerStatus(status) == 0
+    windows_plugged?(status[0].to_i32, status[1].to_i32)
+  {% else %}
+    false
+  {% end %}
+end
+
+# The one hold this process takes on the system. `set` is called again and
+# again with what is wanted, and answers what is so.
+pub class AwakeHold
+  def set(on : Bool) : AwakeState
+    on ? take : release
+  end
+
+  {% if flag?(:darwin) %}
+    @child : ChildProcess?
+
+    def initialize(@dir : String)
+      @child = nil
+    end
+
+    # -s holds off system sleep on mains power only, -w ends it with this
+    # process however it ends.
+    private def take : AwakeState
+      child = @child
+      return AwakeState::Held if child && !child.ended?
+      started = Process.spawn("/usr/bin/caffeinate", ["-s", "-w", Process.pid.to_s],
+        input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+      return AwakeState::Refused unless started.is_a?(ChildProcess)
+      @child = started
+      AwakeState::Held
+    end
+
+    private def release : AwakeState
+      child = @child
+      if child
+        child.kill
+        _ = child.wait
+        @child = nil
+      end
+      AwakeState::Released
+    end
+  {% elsif flag?(:win32) %}
+    @request : Void*
+    @reason : Array(UInt16)
+    @context : Pointer(UInt64)
+    @set : Bool
+
+    def initialize(@dir : String)
+      @reason = Unicode.encode_utf16(REASON)
+      @reason << 0_u16
+      # REASON_CONTEXT: version 0, a plain string, and the string.
+      @context = Pointer(UInt64).malloc(4_u64)
+      @context[0] = 0x1_0000_0000_u64
+      @context[1] = @reason.to_unsafe.address
+      @context[2] = 0_u64
+      @context[3] = 0_u64
+      @request = LibPower.PowerCreateRequest(@context.as(Void*))
+      @set = false
+    end
+
+    # PowerRequestSystemRequired. The handle closes with the process.
+    private def take : AwakeState
+      return AwakeState::Held if @set
+      return AwakeState::Refused if @request.address == 0xffff_ffff_ffff_ffff_u64 || LibPower.PowerSetRequest(@request, 1) == 0
+      @set = true
+      AwakeState::Held
+    end
+
+    private def release : AwakeState
+      return AwakeState::Released unless @set
+      _ = LibPower.PowerClearRequest(@request, 1)
+      @set = false
+      AwakeState::Released
+    end
+  {% else %}
+    # Ticks since the hold was asked for without systemd having taken it.
+    @waited : Int32
+
+    def initialize(@dir : String)
+      @waited = 0
+    end
+
+    # logind ignores a sleep inhibitor of the account that asks to suspend, so
+    # the donor's own would not stop their desktop dozing off. Root holds it for
+    # as long as this file is here.
+    private def flag_path : String
+      Path[@dir, "keep-awake.hold"].to_s
+    end
+
+    private def take : AwakeState
+      return AwakeState::NeedsApproval unless File.exists?(AWAKE_PATH_UNIT)
+      unless path_exists?(flag_path)
+        return AwakeState::Refused if write_private(flag_path, "#{Process.pid}\n").is_a?(IOError)
+      end
+      active = Process.run("systemctl", ["is-active", "--quiet", "good-runner-awake.service"])
+      if active.is_a?(ProcessResult) && active.success?
+        @waited = 0
+        return AwakeState::Held
+      end
+      # systemd takes a moment to see the file.
+      @waited += 1
+      @waited > 5 ? AwakeState::Refused : AwakeState::Released
+    end
+
+    private def release : AwakeState
+      @waited = 0
+      _ = guarded { File.delete(flag_path) } if path_exists?(flag_path)
+      AwakeState::Released
+    end
+  {% end %}
+end
