@@ -8,7 +8,7 @@ import std/path::{Path}
 import std/process::{Process, ProcessResult}
 import std/text
 import agent/appdir::{app_executable, current_app, publish_app}
-import agent/components::{HELPER_OUTDATED, HelperLink, Pin, Unfinished, app_plist, app_program, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, path_with_tools, supervise, swap_directory, tar_program}
+import agent/components::{HELPER_OUTDATED, HelperLink, Pin, Unfinished, app_plist, app_program, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, path_with_tools, refresh_admin_app, supervise, swap_directory, tar_program}
 import agent/pins::{GIT_VERSION, NODE_VERSION}
 import agent/stub::{make_temp_dir}
 import agent/update::{ReleaseError}
@@ -193,6 +193,36 @@ test "the app is fetched only where one is installed and published whole" do
   current = current_app(root)
   assert !current.nil? && current.version == "0.0.9"
   assert !Dir.exists?("#{root}/.staging")
+  FileUtils.rm_rf(tmp)
+end
+
+private def plist_of(version : String) : String
+  "<plist><dict><key>CFBundleIdentifier</key><string>dev.goodrunner.app</string><key>CFBundleShortVersionString</key><string>#{version}</string></dict></plist>"
+end
+
+test "a dragged-in app is brought up to the current copy, and only when it is older and the new one is signed" do
+  tmp = make_temp_dir("dragged")
+  root = "#{tmp}/app"
+  app = "#{tmp}/Applications/Good Runner.app"
+  write("#{root}/0.0.9/Good Runner.app/Contents/Info.plist", plist_of("0.0.9"))
+  write("#{root}/0.0.9/Good Runner.app/Contents/MacOS/good-runner-app", "new app", 0o755)
+  write("#{root}/current", "0.0.9\n")
+  write("#{app}/Contents/Info.plist", plist_of("0.0.8"))
+  write("#{app}/Contents/MacOS/good-runner-app", "old app", 0o755)
+  signed = ->(path : String) { true }
+
+  assert !refresh_admin_app(root, app, ->(path : String) { false }).nil?
+  assert content("#{app}/Contents/MacOS/good-runner-app") == "old app"
+
+  assert refresh_admin_app(root, app, signed).nil?
+  assert content("#{app}/Contents/MacOS/good-runner-app") == "new app"
+  assert !Dir.exists?("#{tmp}/Applications/.Good Runner.app.new")
+  assert !Dir.exists?("#{tmp}/Applications/.Good Runner.app.old")
+
+  write("#{app}/Contents/Info.plist", plist_of("0.0.10"))
+  write("#{app}/Contents/MacOS/good-runner-app", "newer app", 0o755)
+  assert refresh_admin_app(root, app, signed).nil?
+  assert content("#{app}/Contents/MacOS/good-runner-app") == "newer app"
   FileUtils.rm_rf(tmp)
 end
 

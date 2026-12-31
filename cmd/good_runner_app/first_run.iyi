@@ -11,7 +11,6 @@ import kilim
 import kilim/kilim/button::{Button}
 import kilim/kilim/canvas::{Canvas, Font}
 import kilim/kilim/geom::{Rect, Size}
-import kilim/kilim/gradient::{Gradient, Stop}
 import kilim/kilim/label::{Label}
 import kilim/kilim/path::{LineCap, Path}
 import kilim/kilim/widget::{Sizing, Widget}
@@ -152,10 +151,7 @@ CARRY_H   = 199_f32
 ICON      =  96_f32
 ICON_TOP  =  38_f32
 FOLDER_UP = 1.5_f32
-ICON_BACK = Gradient.new(180_f32, [Stop.new(Kilim.hex("#fbfdfb"), 0_f32), Stop.new(Kilim.hex("#dcecdf"), 1_f32)])
 PLANT     = Kilim.hex("#1d6b38")
-RIM       = Kilim.hex("#a3b5aa")
-INK       = Kilim.hex("#14241c")
 
 # The app on its way to the Applications folder, where the strip will be.
 class Carry < Widget
@@ -200,12 +196,8 @@ class Carry < Widget
   # brand/app-icon.svg, whose picture is 1024 wide.
   private def draw_icon(c : Canvas, x : Float32, y : Float32) : Nil
     k = ICON / 1024
-    tile = Rect.new(x + 100 * k, y + 100 * k, 824 * k, 824 * k)
-    c.fill_gradient(tile, 186 * k, ICON_BACK)
-    c.stroke_round_rect(tile, 186 * k, RIM, 1_f32)
-    c.stroke_path(CHECK, 98 * k, PLANT, x, y)
-    c.fill_path(PLUG, PLANT, x, y)
-    c.fill_path(PRONGS, INK, x, y)
+    c.fill_round_rect(Rect.new(x + 100 * k, y + 100 * k, 824 * k, 824 * k), 186 * k, PLANT)
+    c.stroke_path(LETTERS, 66 * k, WHITE, x, y)
   end
 end
 
@@ -219,32 +211,27 @@ private def folder : Path
     .arc(9 * k, 65 * k, 6 * k, quarter, 2 * quarter).close
 end
 
-private def check : Path
+# The g and r of the app's icon, one stroke each.
+private def letters : Path
   k = ICON / 1024
-  Path.new.move_to(208 * k, 512 * k)
-    .cubic_to(244 * k, 566 * k, 344 * k, 678 * k, 408 * k, 716 * k)
-    .cubic_to(460 * k, 660 * k, 570 * k, 520 * k, 678 * k, 380 * k)
+  Path.new
+    .move_to(489.7_f32 * k, 561.4_f32 * k)
+    .line_to(374.4_f32 * k, 561.4_f32 * k)
+    .cubic_to(310.7_f32 * k, 561.4_f32 * k, 268.1_f32 * k, 509.8_f32 * k, 279.3_f32 * k, 446.1_f32 * k)
+    .cubic_to(290.6_f32 * k, 382.4_f32 * k, 351.3_f32 * k, 330.7_f32 * k, 415.1_f32 * k, 330.7_f32 * k)
+    .line_to(497.5_f32 * k, 330.7_f32 * k)
+    .cubic_to(515.7_f32 * k, 330.7_f32 * k, 527.8_f32 * k, 345.5_f32 * k, 524.6_f32 * k, 363.7_f32 * k)
+    .line_to(483.9_f32 * k, 594.4_f32 * k)
+    .cubic_to(474.3_f32 * k, 649_f32 * k, 422.2_f32 * k, 693.3_f32 * k, 367.6_f32 * k, 693.3_f32 * k)
+    .line_to(258.8_f32 * k, 693.3_f32 * k)
+    .move_to(618.3_f32 * k, 561.4_f32 * k)
+    .line_to(644.4_f32 * k, 413.1_f32 * k)
+    .cubic_to(652.4_f32 * k, 367.6_f32 * k, 695.8_f32 * k, 330.7_f32 * k, 741.4_f32 * k, 330.7_f32 * k)
+    .line_to(764.4_f32 * k, 330.7_f32 * k)
 end
 
-# Adds a rounded box of the plug, which leans 50 degrees and sits at 668, 392.
-private def leaning(path : Path, x : Float32, y : Float32, w : Float32, h : Float32, r : Float32) : Path
-  k = ICON / 1024
-  lean = (-50 * Math::PI / 180).to_f32
-  quarter = (Math::PI / 2).to_f32
-  corners = [{x + r, y + r}, {x + w - r, y + r}, {x + w - r, y + h - r}, {x + r, y + h - r}]
-  corners.each_with_index do |(cx, cy), i|
-    at = lean + quarter * (i + 2).to_f32
-    px = 668 + cx * Math.cos(lean) - cy * Math.sin(lean)
-    py = 392 + cx * Math.sin(lean) + cy * Math.cos(lean)
-    path.arc(px * k, py * k, r * k, at, at + quarter)
-  end
-  path.close
-end
-
-FOLDER = folder
-CHECK  = check
-PLUG   = leaning(Path.new, -6_f32, -104_f32, 150_f32, 208_f32, 52_f32)
-PRONGS = leaning(leaning(Path.new, 132_f32, -70_f32, 104_f32, 42_f32, 20_f32), 132_f32, 28_f32, 104_f32, 42_f32, 20_f32)
+FOLDER  = folder
+LETTERS = letters
 
 STEP_NAMES = ["Choose what may run", "Finish setup", "Connect"]
 PROMISE    = "Jobs run in Apple containers: a fresh one for each job, with none of your files shared with it."

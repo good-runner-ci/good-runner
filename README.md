@@ -1,7 +1,7 @@
 <p>
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="brand/logo-dark.svg">
-  <img src="brand/logo-light.svg" alt="good-runner" width="420">
+  <source media="(prefers-color-scheme: dark)" srcset="brand/wordmark-dark.svg">
+  <img src="brand/wordmark-light.svg" alt="good-runner" width="320">
 </picture>
 </p>
 

@@ -1,5 +1,4 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="good-runner">
-<linearGradient id="ground" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fbfdfb"/><stop offset="1" stop-color="#dcecdf"/></linearGradient>
-<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#ground)"/>
-<path d="M208 512C244 566 344 678 408 716C460 660 570 520 678 380" fill="none" stroke="#1d6b38" stroke-width="98" stroke-linecap="round" stroke-linejoin="round"/><g transform="translate(668 392) rotate(-50)"><rect x="-6" y="-104" width="150" height="208" rx="52" fill="#1d6b38"/><rect x="132" y="-70" width="104" height="42" rx="20" fill="#14241c"/><rect x="132" y="28" width="104" height="42" rx="20" fill="#14241c"/></g>
+<rect x="100" y="100" width="824" height="824" rx="186" fill="#1d6b38"/>
+<path d="M489.7 561.4L374.4 561.4C310.7 561.4 268.1 509.8 279.3 446.1C290.6 382.4 351.3 330.7 415.1 330.7L497.5 330.7C515.7 330.7 527.8 345.5 524.6 363.7L483.9 594.4C474.3 649 422.2 693.3 367.6 693.3L258.8 693.3M618.3 561.4L644.4 413.1C652.4 367.6 695.8 330.7 741.4 330.7L764.4 330.7" fill="none" stroke="#fff" stroke-width="66" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
