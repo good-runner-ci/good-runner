@@ -13,7 +13,7 @@ import std/signal::{Signal}
 import std/time::{Time}
 import std/tls::{TlsConfig, TlsVersion}
 import agent/appdir::{app_root, current_app}
-import agent/awake::{AWAKE_UNITS, AwakeState, keep_awake_on?, read_awake, set_keep_awake}
+import agent/awake::{AWAKE_UNITS, AwakeState, AwakeTender, keep_awake_on?, read_awake, set_keep_awake}
 import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, refresh_admin_app, reload_launch_agent, supervise}
 import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, ask_standing, disconnect_machine, enrol}
@@ -384,7 +384,12 @@ private def cmd_run(args : Array(String)) : Int32
   {% end %}
 
   state_dir = Path[state_path].parent.to_s
-  return leave(state_dir) unless take_start(state_dir) && wait_until_connected(state_path, state_dir)
+  # Held from the start, not from the first answer of the coordinator.
+  awake = AwakeTender.new(state_dir)
+  unless take_start(state_dir) && wait_until_connected(state_path, state_dir, awake)
+    awake.finish(false)
+    return leave(state_dir)
+  end
 
   lock = acquire_agent_lock(host_lock_path)
   if lock.is_a?(AgentLockError)
@@ -410,7 +415,7 @@ private def cmd_run(args : Array(String)) : Int32
     {% if flag?(:darwin) %}
       resume_macos_download
     {% end %}
-    code = run_connected(state_path, coordinator_url, AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms, allow_bare_metal: allow_bare_metal), watch)
+    code = run_connected(state_path, coordinator_url, AgentConfig.new(max_slots: max_slots, draining: draining, default_retry_ms: retry_ms, allow_bare_metal: allow_bare_metal), watch, awake)
     g.cancel_children
     0
   end
@@ -467,7 +472,7 @@ private def leave(state_dir : String) : Int32
 end
 
 # Runs the agent of a computer that has been connected, until it ends.
-private def run_connected(state_path : String, coordinator_url : String, cfg : AgentConfig, watch : QuitWatch) : Int32
+private def run_connected(state_path : String, coordinator_url : String, cfg : AgentConfig, watch : QuitWatch, awake : AwakeTender) : Int32
   store = StateStore.load(state_path)
   if store.is_a?(StateError)
     print_err("state error: #{store.message}")
@@ -519,12 +524,12 @@ private def run_connected(state_path : String, coordinator_url : String, cfg : A
     end
 
     g.spawn(unit: :same) do
-      agent.tend_awake
+      agent.tend_awake(awake)
       0
     end
 
     res = agent.run(stop_ch)
-    agent.release_awake
+    awake.finish(res.is_a?(AgentError) && (res.kind == AgentErrorKind::Updated || res.kind == AgentErrorKind::Restart))
     # What else this program started ends with it.
     exit leave(state_dir) if res.is_a?(AgentError) && res.kind == AgentErrorKind::Quit
     g.cancel_children
@@ -655,9 +660,10 @@ end
 # A service installed before anyone connected the machine stays up and picks the
 # connection up, rather than exiting and being restarted by the OS forever.
 # False when the donor quits meanwhile.
-private def wait_until_connected(state_path : String, state_dir : String) : Bool
+private def wait_until_connected(state_path : String, state_dir : String, awake : AwakeTender) : Bool
   told = false
   loop do
+    awake.tick(false)
     if path_exists?(state_path)
       store = StateStore.load(state_path)
       return true unless store.is_a?(StateStore) && !store.enrolled?
@@ -835,7 +841,7 @@ private def cmd_keep_awake(args : Array(String)) : Int32
     print_err("cannot record the choice: #{failed.message}")
     return 1
   end
-  puts args[1] == "on" ? "This computer stays awake while it can take jobs, when plugged in" : "This computer may sleep between jobs; a running job still keeps it awake"
+  puts args[1] == "on" ? "This computer stays awake when plugged in" : "This computer may sleep between jobs; a running job still keeps it awake"
   0
 end
 
@@ -1526,7 +1532,7 @@ private def print_usage : Nil
   puts "setup: connect this computer from your browser; --relink to connect it again with a new key"
   puts "disconnect: remove this computer from your account"
   puts "bare-metal: on or off, whether jobs may run without a sandbox"
-  puts "keep-awake: on or off, whether this computer stays awake while it can take jobs"
+  puts "keep-awake: on or off, whether this computer stays awake when plugged in"
   puts "macos: setup or verify"
   puts "linux-image: pull the guest for Firecracker jobs (Linux x64 or arm64)"
   puts "hyperv-image: pull the guest for Hyper-V Linux jobs (Windows)"

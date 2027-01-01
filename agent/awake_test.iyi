@@ -5,7 +5,7 @@ import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
 import std/process::{Process, ProcessResult}
-import agent/awake::{AwakeHold, AwakeState, hold_awake?, keep_awake_on?, linux_plugged?, mac_plugged?, read_awake, set_keep_awake, windows_plugged?, write_awake}
+import agent/awake::{AwakeHold, AwakeState, AwakeTender, hold_awake?, keep_awake_on?, linux_plugged?, mac_plugged?, on_mains_power?, read_awake, set_keep_awake, windows_plugged?, write_awake}
 import agent/stub::{make_temp_dir}
 
 private def supply(root : String, name : String, fields : Hash(String, String)) : Nil
@@ -15,17 +15,35 @@ private def supply(root : String, name : String, fields : Hash(String, String)) 
 end
 
 test "never holds on battery" do
-  assert hold_awake?(false, true, true, true) == false
+  assert hold_awake?(false, true, true) == false
 end
 
 test "holds for a running job even with the choice off" do
-  assert hold_awake?(true, true, false, false)
+  assert hold_awake?(true, true, false)
 end
 
-test "holds between jobs only while the choice is on and a job could arrive" do
-  assert hold_awake?(true, false, true, true)
-  assert hold_awake?(true, false, false, true) == false
-  assert hold_awake?(true, false, true, false) == false
+test "holds between jobs for as long as the choice is on" do
+  assert hold_awake?(true, false, true)
+  assert hold_awake?(true, false, false) == false
+end
+
+# What the next agent finds, on the system whose hold does not outlive a process
+# by itself.
+test "a Mac stays held while the agent is started again" do
+  {% if flag?(:darwin) %}
+    dir = make_temp_dir("awake-restart")
+    defer FileUtils.rm_rf(dir)
+    if on_mains_power?
+      tender = AwakeTender.new(dir)
+      tender.tick(false)
+      tender.finish(true)
+      held = Process.run("/usr/bin/pgrep", ["-f", "caffeinate -s -t 120"])
+      assert held.is_a?(ProcessResult) && held.success?
+      _ = Process.run("/usr/bin/pkill", ["-n", "-f", "caffeinate -s -t 120"])
+      # The first hold ends with the agent's process; this one is the test's.
+      tender.finish(false)
+    end
+  {% end %}
 end
 
 test "is on until the donor turns it off" do

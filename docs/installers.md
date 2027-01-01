@@ -127,7 +127,7 @@ The administrator's updater on Windows and macOS is not part of this: it still r
 
 ## Staying awake
 
-A computer that sleeps drops out. On mains power the agent holds system sleep off while a job runs, and between jobs while it can take one: connected, not paused, inside the donor's hours, and with something it can run. A laptop on its battery is left to sleep, and a desktop with no battery counts as plugged in. The screen may still turn off, sleep chosen by hand still works on macOS and Windows, and no power setting changes. **Stay awake when plugged in** in the status window, or `good-runner keep-awake off`, turns it off between jobs; a running job still holds it.
+A computer that sleeps drops out, and cannot come back for a job on its own. On mains power the agent holds system sleep off for as long as **Stay awake when plugged in** is on, whether or not it is connected, paused, inside the donor's hours or able to run anything. A laptop on its battery is left to sleep, and a desktop with no battery counts as plugged in. The screen may still turn off, sleep chosen by hand still works on macOS and Windows, and no power setting changes. The switch in the status window, or `good-runner keep-awake off`, lets the computer sleep between jobs; a running job still holds it. The hold carries over when the agent restarts itself, for an update for one.
 
 | | What holds it | How it ends with the agent |
 |---|---|---|

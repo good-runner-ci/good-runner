@@ -27,8 +27,7 @@ iyi build cmd/good_runner/main.iyi -o "$work/package/good-runner" --no-color
 iyi build cmd/gr_engine/main.iyi -o "$work/package/gr-engine" --no-color
 cp packaging/install.sh packaging/pins.env "$work/package/"
 node packaging/test-manifest.js "$work/package"
-# A coordinator that answers, and jobs without a sandbox allowed: a machine a job
-# could reach, which is when it is kept awake.
+# A coordinator that answers, and jobs without a sandbox allowed.
 node packaging/update-feed.js serve "$port" "$work/syncs.log" "$work/offer.json" &
 coordinator=$!
 node packaging/loopback-state.js "$state/state.json" "http://127.0.0.1:$port"
@@ -105,9 +104,10 @@ expect_listed no 'the donor turned it off'
 "$agent" keep-awake on --state "$state/state.json"
 expect_listed yes 'the donor turned it on again'
 "$agent" policy pause --state "$state/state.json"
-expect_listed no 'paused'
+# Paused, it still has to be awake to be resumed.
+sleep 5
+expect_listed yes 'paused'
 "$agent" policy run --state "$state/state.json"
-expect_listed yes 'resumed'
 
 # Killed outright, the agent cannot let go itself: whatever held for it must.
 old=$(holder)
