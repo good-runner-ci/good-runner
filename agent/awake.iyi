@@ -172,6 +172,7 @@ pub class AwakeHold
     def hand_over : Nil
       _ = Process.run("/bin/sh", ["-c", "set -m; /usr/bin/caffeinate -s -t 120 </dev/null >/dev/null 2>&1 &"])
     end
+
     @child : ChildProcess?
 
     def initialize(@dir : String)

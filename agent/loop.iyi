@@ -246,7 +246,7 @@ end
 private GOODBYE_MS = 5000
 
 # How often the hold on sleep is looked at again, and the power source behind it.
-private AWAKE_TICK_MS       =   2000
+private AWAKE_TICK_MS = 2000
 
 # How long after a job ends its result is still asked for.
 private RESULT_WAIT_SECONDS = 1800_i64
