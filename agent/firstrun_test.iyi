@@ -106,6 +106,11 @@ end
     pid_file = "#{home}/.local/state/good-runner/macos-setup.pid"
     pid = File.read(pid_file).strip
     assert macos_chosen?(home)
+    # ps can miss a command's name while the shell is still starting it.
+    50.times do
+      break if alive?(pid)
+      _ = sleep(100)
+    end
     assert alive?(pid)
     assert install_from(seed, home, false, true) == ""
     assert File.read(pid_file).strip == pid
