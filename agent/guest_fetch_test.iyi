@@ -1,0 +1,121 @@
+# A guest that failed to download is fetched again while the agent runs, and
+# Linux is offered once it is there.
+module agent/guest_fetch_test
+
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/path::{Path}
+import std/shared_proc::{SharedProc}
+import std/socket::{IyiSocket, SocketError}
+import std/time::{Time}
+import agent/drivers::{DriverRegistry}
+import agent/enrol::{EnrolConfig, enrol}
+import agent/guest_fetch::{GuestFetch}
+import agent/loop::{AgentConfig, RunnerAgent}
+import agent/state::{StateStore}
+import agent/stub::{CoordinatorStub, make_temp_dir}
+import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+
+# Offers Linux only while the guest file is there, as the VM drivers do.
+private struct GuestDriver
+  getter guest : String
+
+  def initialize(@guest : String)
+  end
+end
+
+impl Driver for GuestDriver
+  def name : String
+    "guest"
+  end
+
+  def probe : Array(String) | SandboxError
+    return SandboxError.new("Linux guest out of date") unless File.exists?(@guest)
+    ["linux-x64"]
+  end
+
+  def start(spec : Spec) : Sandbox | SandboxError
+    SandboxError.new("no jobs here")
+  end
+
+  def reap(live : Array(String)) : Int32 | SandboxError
+    0
+  end
+end
+
+# Fails the first time. The second holds its thread, as hashing a guest does,
+# until *release* appears or ten seconds pass.
+private def fails_once(failed : String, retried : String, release : String, guest : String) : SharedProc(Nil, Bool)
+  SharedProc(Nil, Bool).of do |_|
+    if File.exists?(failed)
+      File.write(retried, "")
+      deadline = Time.monotonic.total_seconds + 10.0
+      while !File.exists?(release) && Time.monotonic.total_seconds < deadline
+      end
+      File.write(guest, "")
+      true
+    else
+      File.write(failed, "")
+      false
+    end
+  end
+end
+
+private def offers_linux?(stub : CoordinatorStub) : Bool
+  return false if stub.syncs.empty?
+  stub.syncs.last.req.offers.any? { |offer| offer.os == "linux" && offer.arch == "x64" }
+end
+
+test "a failed guest download is tried again and Linux is offered without a restart" do
+  tmp = make_temp_dir("guest_fetch")
+  defer FileUtils.rm_rf(tmp)
+  failed = Path[tmp, "failed"].to_s
+  retried = Path[tmp, "retried"].to_s
+  release = Path[tmp, "release"].to_s
+  guest = Path[tmp, "guest"].to_s
+  stub = CoordinatorStub.new(auto_approve: true, retry_ms: 20)
+  state_path = Path[tmp, "state.json"].to_s
+
+  group do |g|
+    stub.serve_in(g)
+    store = StateStore.load_or_init(state_path, stub.base_url, "guest-runner").or_panic
+    _ = enrol(store, EnrolConfig.new(stub.base_url, "guest-runner", poll_interval_ms: 10))
+    drivers = DriverRegistry.new
+    drivers.register(GuestDriver.new(guest))
+    fetch = GuestFetch.new(fails_once(failed, retried, release, guest), 0_i64)
+    agent = RunnerAgent.new(store, drivers, AgentConfig.new(install_dir: tmp), guests: [fetch])
+    stop = Channel(Bool).new(1)
+    g.spawn(unit: :same) do
+      _ = agent.run(stop)
+      0
+    end
+
+    waited = 0
+    while !File.exists?(retried) && waited < 15000
+      _ = sleep(10)
+      waited = waited + 10
+    end
+    assert File.exists?(retried)
+
+    # Check-ins carry on while the download runs, without offering Linux yet.
+    before = stub.syncs.size
+    while stub.syncs.size < before + 3 && waited < 15000
+      _ = sleep(10)
+      waited = waited + 10
+    end
+    assert stub.syncs.size >= before + 3
+    assert !File.exists?(guest)
+    assert !offers_linux?(stub)
+
+    File.write(release, "")
+    while !offers_linux?(stub) && waited < 30000
+      _ = sleep(10)
+      waited = waited + 10
+    end
+    assert offers_linux?(stub)
+
+    stop.send(true)
+    stub.close
+    g.cancel_children
+  end
+end

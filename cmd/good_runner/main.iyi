@@ -8,7 +8,8 @@ import std/file::{File, IOError}
 import std/http::{HTTP}
 import std/json::{JSON}
 import std/path::{Path}
-import std/process::{ChildProcess, Process, ProcessResult, ProcessStatus, Redirect}
+import std/process::{ChildProcess, Process, ProcessError, ProcessResult, ProcessStatus, Redirect}
+import std/shared_proc::{SharedProc}
 import std/signal::{Signal}
 import std/time::{Time}
 import std/tls::{TlsConfig, TlsVersion}
@@ -16,6 +17,7 @@ import agent/appdir::{app_root, current_app}
 import agent/awake::{AWAKE_UNITS, AwakeState, AwakeTender, keep_awake_on?, read_awake, set_keep_awake}
 import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, refresh_admin_app, reload_launch_agent, supervise}
 import agent/drivers::{DriverRegistry}
+import agent/guest_fetch::{GuestFetch}
 import agent/enrol::{EnrolConfig, EnrolError, EnrolResult, ask_standing, disconnect_machine, enrol}
 import agent/firstrun::{pause_macos_download, resume_macos_download}
 import agent/hours::{write_private}
@@ -481,23 +483,14 @@ private def run_connected(state_path : String, coordinator_url : String, cfg : A
   if !coordinator_url.empty? && store.coordinator_url != coordinator_url
     _ = store.set_enrolled(store.machine_id, coordinator_url, store.machine_name)
   end
-  # A new release names a new Linux guest; fetch it before offering Linux work.
-  refreshed = refresh_linux_guest(state_path)
-  print_err("linux guest not updated: #{refreshed.message}") if refreshed.is_a?(SandboxError)
   state_dir = Path[state_path].parent.to_s
   storage = open_storage(state_dir)
-  # Nothing is fetched for a drive that is away.
-  unless storage.lost?
-    refreshed = refresh_hyperv_image(state_dir)
-    print_err("Hyper-V guest not updated: #{refreshed.message}") if refreshed.is_a?(SandboxError)
-  end
 
   donor_path = ENV["PATH"]? || ""
   add_bundled_tools_to_path(donor_path)
-  refresh_windows_image
   # The agent reads the donor's recorded choice again on every sync.
   drivers = build_drivers(cfg.allow_bare_metal || bare_metal_allowed?(state_path), state_dir)
-  agent = RunnerAgent.new(store, drivers, cfg, HostEgress.new, host_system_update, storage)
+  agent = RunnerAgent.new(store, drivers, cfg, HostEgress.new, host_system_update, storage, guests: guest_fetches(state_path, state_dir))
   watch.agent = agent
   stop_ch = Channel(Bool).new(1)
 
@@ -1213,17 +1206,37 @@ end
 # Docker's Go template, outside the macro block below, which would read its braces.
 private DOCKER_OS_TYPE = "{{.OSType}}"
 
+# The guests a release names, for the agent to fetch while it runs: a new
+# release names new ones, and Linux is offered again once they are in place.
+private def guest_fetches(state_path : String, state_dir : String) : Array(GuestFetch)
+  [
+    GuestFetch.new(SharedProc(Nil, Bool).of { |_| fetched?("linux guest not updated", refresh_linux_guest(state_path)) }),
+    GuestFetch.new(SharedProc(Nil, Bool).of { |_| fetched?("Hyper-V guest not updated", refresh_hyperv_image(state_dir)) }),
+    GuestFetch.new(SharedProc(Nil, Bool).of { |_| refresh_windows_image }),
+  ]
+end
+
+private def fetched?(failure : String, refreshed : Nil | SandboxError) : Bool
+  return true unless refreshed.is_a?(SandboxError)
+  print_err("#{failure}: #{refreshed.message}")
+  false
+end
+
 # The installer can't pull the Windows job image before a restart, so the agent
-# does it once Docker answers.
-private def refresh_windows_image : Nil
+# does it once Docker answers. False when that is still to be done.
+private def refresh_windows_image : Bool
   {% if flag?(:win32) %}
     image = windows_job_image(Process.executable || "")
-    return if image.empty?
+    return true if image.empty?
     present = Process.run("docker", ["image", "inspect", image])
-    return if present.is_a?(ProcessResult) && present.success?
+    # Without Docker there is nothing to pull into.
+    return present.not_found? if present.is_a?(ProcessError)
+    return true if present.is_a?(ProcessResult) && present.success?
     os = Process.run("docker", ["info", "--format", DOCKER_OS_TYPE])
-    return unless os.is_a?(ProcessResult) && os.success? && os.stdout.strip == "windows"
-    _ = cmd_windows_image(["windows-image", "pull"])
+    return false unless os.is_a?(ProcessResult) && os.success? && os.stdout.strip == "windows"
+    cmd_windows_image(["windows-image", "pull"]) == 0
+  {% else %}
+    true
   {% end %}
 end
 

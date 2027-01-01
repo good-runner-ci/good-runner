@@ -1,0 +1,75 @@
+# A guest image this release needs and the computer does not have yet. It is
+# fetched while the agent runs, on a thread of its own so check-ins carry on. A
+# fetch that fails is tried again, after a minute and doubling to an hour, until
+# it succeeds: a suspend or a dropped connection must not keep a computer from
+# offering Linux until someone restarts it.
+module agent/guest_fetch
+
+import std/shared_proc::{SharedProc}
+
+pub GUEST_RETRY_SECONDS     =   60_i64
+pub GUEST_RETRY_MAX_SECONDS = 3600_i64
+
+# Whether nothing is left to download. A panic (a full disk) is a failed fetch,
+# not the end of the agent.
+private def run_fetch(fetch : SharedProc(Nil, Bool)) : Bool
+  group do |g|
+    task = g.spawn(unit: :same) { fetch.call(nil) }
+    case value = task.value
+    in Panicked
+      STDERR.puts "the guest download stopped: #{value.message}"
+      false
+    in Bool
+      value
+    end
+  end
+end
+
+pub class GuestFetch
+  # Answers whether nothing is left to download.
+  @fetch : SharedProc(Nil, Bool)
+  @running : Channel(Bool)?
+  @delay : Int64
+  @due : Int64
+  @done : Bool
+
+  def initialize(@fetch : SharedProc(Nil, Bool), @first_delay : Int64 = GUEST_RETRY_SECONDS)
+    @running = nil
+    @delay = 0_i64
+    @due = 0_i64
+    @done = false
+  end
+
+  def running? : Bool
+    !@running.nil?
+  end
+
+  # Takes up a finished attempt, or starts the one that is due when *allowed*.
+  def tend(g : IyiGroup, now : Int64, allowed : Bool) : Nil
+    if running = @running
+      select
+      when result = running.receive
+        @running = nil
+        @done = result == true
+        retry_after(now) unless @done
+      else
+      end
+      return
+    end
+    return if @done || !allowed || now < @due
+    done = Channel(Bool).new(1)
+    fetch = @fetch
+    g.spawn(unit: :new) do
+      done.send(run_fetch(fetch))
+      0
+    end
+    @running = done
+  end
+
+  private def retry_after(now : Int64) : Nil
+    doubled = @delay == 0_i64 ? @first_delay : @delay * 2_i64
+    @delay = doubled > GUEST_RETRY_MAX_SECONDS ? GUEST_RETRY_MAX_SECONDS : doubled
+    @due = now + @delay
+    STDERR.puts "trying the guest download again in #{@delay} s"
+  end
+end
