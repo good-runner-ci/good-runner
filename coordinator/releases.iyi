@@ -30,6 +30,21 @@ pub def release_for_platform(document : String, os : String, arch : String) : Up
   UpdateInfo.new(v, u, h, s)
 end
 
+# Windows agents before 0.0.24 cannot replace their running program. Offered a
+# release, they install nothing and exit, and the startup task never restarts a
+# program that ends, so the machine stops taking jobs until the next sign-in.
+private def strands_on_update?(os : String, agent_version : String) : Bool
+  return false unless os == "windows" && agent_version.starts_with?("0.0.")
+  patch = agent_version[4, agent_version.bytesize - 4].to_i?
+  !patch.nil? && patch < 24
+end
+
+# The release to offer one machine, nil when it must not be offered any.
+pub def update_for_machine(document : String, os : String, arch : String, agent_version : String) : UpdateInfo?
+  return nil if strands_on_update?(os, agent_version)
+  release_for_platform(document, os, arch)
+end
+
 private def serves_every_platform?(document : String) : Bool
   !release_for_platform(document, "macos", "arm64").nil? &&
     !release_for_platform(document, "linux", "arm64").nil? &&

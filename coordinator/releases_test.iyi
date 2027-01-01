@@ -4,7 +4,7 @@ import std/http::{Response, Server}
 import std/mutex::{Mutex}
 import std/socket::{IyiSocket}
 import std/time::{Time}
-import coordinator/releases::{ReleaseFeed, release_for_platform}
+import coordinator/releases::{ReleaseFeed, release_for_platform, update_for_machine}
 
 test "release metadata is selected by machine platform and absent when unset" do
   assert release_for_platform("", "linux", "x64").nil?
@@ -26,6 +26,16 @@ def release_document(version : String, platforms : Array(String) = ["macos-arm64
     %("#{platform}":{"version":"#{version}","url":"https://example.test/#{platform}","sha256":"abc","signature":"sig"})
   end
   "{#{entries.join(",")}}"
+end
+
+test "a Windows agent that could not come back from an update is offered none" do
+  document = release_document("1.0.0")
+  assert update_for_machine(document, "windows", "x64", "0.0.23").nil?
+  assert update_for_machine(document, "windows", "x64", "0.0.9").nil?
+  assert !update_for_machine(document, "windows", "x64", "0.0.24").nil?
+  assert !update_for_machine(document, "windows", "x64", "0.1.0").nil?
+  assert !update_for_machine(document, "linux", "x64", "0.0.23").nil?
+  assert !update_for_machine(document, "macos", "arm64", "0.0.23").nil?
 end
 
 class Origin
