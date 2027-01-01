@@ -204,10 +204,8 @@ Set-Content -LiteralPath $rights -Encoding Unicode -Value '[Unicode]', 'Unicode=
 & secedit.exe /configure /db (Join-Path $work 'rights.sdb') /cfg $rights /areas USER_RIGHTS | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Could not deny the batch logon.' }
 $script:donor = Get-Donor
-$said = $null
-# No desktop is signed in here, so the interactive task it turns to cannot run
-# either: what is checked is that it turned to it, and said what to do.
-try { Invoke-Donor 'echo reached' -Quiet 3>&1 | Out-Null } catch { $said = $_.Exception.Message }
-if ($script:donor.Logon -ne 'Interactive') { throw "A refused signed-out task was not noticed: $($script:donor.Logon), $said" }
-if ("$said" -notmatch 'Sign in to Windows') { throw "Nothing said what to do: $said" }
+# The runner is signed in, so the task it turns to runs the command.
+$said = @(Invoke-Donor 'echo reached' -Quiet 3>$null)
+if ($script:donor.Logon -ne 'Interactive') { throw "A refused signed-out task was not noticed: $($script:donor.Logon)" }
+if ($LASTEXITCODE -ne 0 -or $said -notcontains 'reached') { throw "The signed-in task did not run the command: exit $LASTEXITCODE, $said" }
 Write-Host 'Windows setup installs, runs and uninstalls cleanly.'
