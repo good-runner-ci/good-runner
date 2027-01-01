@@ -36,7 +36,8 @@ function Resolve-Donor {
     if (-not $data) { throw "$name has no profile on this PC. Sign in as them once, then run setup again." }
     # A task that runs while its account is signed out (S4U) can be registered
     # for the administrator running this, but Windows refuses it for a standard
-    # user. Theirs run while they are signed in.
+    # user. Theirs run while they are signed in. So do those of an account that
+    # turns out never to get one run: see Invoke-Donor.
     $logon = if ($Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User) { 'S4U' } else { 'Interactive' }
     [pscustomobject]@{ Name = $name; User = $Sid; LocalAppData = $data; Logon = $logon }
 }
@@ -58,6 +59,9 @@ function Invoke-Donor {
     $in = [IO.Pipes.PipeDirection]::In
     $bytes = [IO.Pipes.PipeTransmissionMode]::Byte
     $options = [IO.Pipes.PipeOptions]::Asynchronous
+    # Windows takes an S4U task for some accounts and then never runs it (an
+    # Entra ID account, as AzureAD\name is, or a policy against batch logons).
+    $signedInInstead = $false
     $pipe = if ($PSVersionTable.PSVersion.Major -le 5) {
         [IO.Pipes.NamedPipeServerStream]::new($channel, $in, 1, $bytes, $options, 65536, 0, $security)
     } else {
@@ -86,7 +90,8 @@ function Invoke-Donor {
             $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
             $running = (Get-ScheduledTask -TaskName $name).State -eq 'Running'
             if (-not $running -and $result -in 267011, 267045 -and [DateTime]::UtcNow -gt $startBy) {
-                throw "Could not run $Command as $($identity.Name)."
+                if ($identity.Logon -eq 'S4U') { $signedInInstead = $true; break }
+                throw "Could not run $Command as $($identity.Name). Sign in to Windows as them, then run setup again."
             }
             if ([DateTime]::UtcNow -ge $deadline) { throw "$Command did not finish." }
             $busy = $running -or $result -in 267009, 267011, 267045
@@ -118,11 +123,23 @@ function Invoke-Donor {
                 $taken = $end
             }
         } while (-not $done)
-        $global:LASTEXITCODE = $result
-        $lines
+        # cmd opens the pipe before it runs anything, so a failed task that never
+        # opened it did not start at all, as when the logon is refused.
+        if ($identity.Logon -eq 'S4U' -and -not $connected -and $result -ne 0) { $signedInInstead = $true }
+        if (-not $signedInInstead) {
+            $global:LASTEXITCODE = $result
+            $lines
+        }
     } finally {
         Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
         $pipe.Dispose()
+    }
+    if ($signedInInstead) {
+        # Kept on the donor, so later steps and the agent's own task follow.
+        Write-Warning "Windows does not run tasks for $($identity.Name) while signed out. Good Runner will run while they are signed in."
+        $identity.Logon = 'Interactive'
+        $script:donor = $identity
+        Invoke-Donor @PSBoundParameters
     }
 }

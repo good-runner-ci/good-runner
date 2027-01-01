@@ -194,4 +194,18 @@ try {
 } finally {
     Remove-LocalUser -Name $name
 }
+
+# An account Windows will not run a signed-out task for, as with an Entra ID
+# account: here this one, denied the batch logon. Last, as it stays denied on
+# this throwaway runner.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$rights = Join-Path $work 'rights.inf'
+Set-Content -LiteralPath $rights -Encoding Unicode -Value '[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]', "SeDenyBatchLogonRight = *$me"
+& secedit.exe /configure /db (Join-Path $work 'rights.sdb') /cfg $rights /areas USER_RIGHTS | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Could not deny the batch logon.' }
+$script:donor = Get-Donor
+# The runner is signed in, so the task it turns to runs the command.
+$said = @(Invoke-Donor 'echo reached' -Quiet 3>$null)
+if ($script:donor.Logon -ne 'Interactive') { throw "A refused signed-out task was not noticed: $($script:donor.Logon)" }
+if ($LASTEXITCODE -ne 0 -or $said -notcontains 'reached') { throw "The signed-in task did not run the command: exit $LASTEXITCODE, $said" }
 Write-Host 'Windows setup installs, runs and uninstalls cleanly.'
