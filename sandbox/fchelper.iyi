@@ -535,7 +535,8 @@ pub def pull_linux_guest(socket_path : String, manifest_dir : String, version : 
 
   Dir.mkdir_p(staging, 0o700)
   base = "#{RELEASE_BASE}/v#{version}"
-  fetch = ["-fsSL", "--retry", "3", "-o"]
+  # A stalled transfer fails, so that it can be tried again.
+  fetch = ["-fsSL", "--retry", "3", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "300", "-o"]
   arch = "x64"
   {% if flag?(:linux) && flag?(:aarch64) %}
     arch = "arm64"

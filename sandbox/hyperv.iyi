@@ -575,9 +575,10 @@ private FETCH_GUEST = <<-'PS'
   $ErrorActionPreference = 'Stop'
   $ProgressPreference = 'SilentlyContinue'
   $packed = Join-Path $env:GR_DIR 'base.vhdx.gz'
-  curl.exe -fsSL --retry 3 -o $packed $env:GR_DISK_URL
+  # A stalled transfer fails, so that it can be tried again.
+  curl.exe -fsSL --retry 3 --connect-timeout 30 --speed-limit 1 --speed-time 300 -o $packed $env:GR_DISK_URL
   if ($LASTEXITCODE -ne 0) { throw 'download failed' }
-  curl.exe -fsSL --retry 3 -o (Join-Path $env:GR_DIR 'download.kernel') $env:GR_KERNEL_URL
+  curl.exe -fsSL --retry 3 --connect-timeout 30 --speed-limit 1 --speed-time 300 -o (Join-Path $env:GR_DIR 'download.kernel') $env:GR_KERNEL_URL
   if ($LASTEXITCODE -ne 0) { throw 'download failed' }
   $in = [IO.File]::OpenRead($packed)
   $gz = [IO.Compression.GZipStream]::new($in, [IO.Compression.CompressionMode]::Decompress)

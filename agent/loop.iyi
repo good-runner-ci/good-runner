@@ -27,6 +27,7 @@ import agent/quit::{QuitStep}
 import agent/setup::{bare_metal_allowed?}
 import agent/update::{ReleaseError, UpdateGate, apply_update, confirm_update, prune_release_leftovers, release_public_key}
 import agent/state::{PersistedLease, REMOVED_BY_ACCOUNT, StateError, StateStore, end_reason_wire}
+import agent/guest_fetch::{GuestFetch}
 import agent/storage::{Storage}
 import agent/status::{STALE_AFTER_SECONDS, StorageStatus, SyncStatus, read_sync_status, write_sync_status}
 import agent/system_update::{SystemUpdate}
@@ -316,6 +317,8 @@ pub class RunnerAgent
   # Where job data is kept; nil where it cannot be moved. Its owner has called
   # `start` on it.
   @storage : Storage?
+  # The guest images still to be downloaded.
+  @guests : Array(GuestFetch)
   @startup_error : String
   @update_confirmed : Bool
   # The state directory, shared with the app.
@@ -340,6 +343,7 @@ pub class RunnerAgent
     @storage : Storage? = nil,
     updates : UpdateGate? = nil,
     install : SharedProc(UpdateInfo, Nil | ReleaseError)? = nil,
+    guests : Array(GuestFetch)? = nil,
   )
     @active = {} of String => ActiveLease
     @last_observed_ip = ""
@@ -355,6 +359,7 @@ pub class RunnerAgent
     @install = install || SharedProc(UpdateInfo, Nil | ReleaseError).of { |update| apply_update(update, AGENT_VERSION) }
     @applying = nil
     @applying_version = ""
+    @guests = guests || [] of GuestFetch
     @startup_error = ""
     @update_confirmed = false
     @dir = Path[@store.path].parent.to_s
@@ -437,7 +442,8 @@ pub class RunnerAgent
   private def tend_storage(g : IyiGroup) : Nil
     storage = @storage
     return nil if storage.nil?
-    storage.tick(g, @active.empty?, @cfg.allow_bare_metal || bare_metal_allowed?(@store.path))
+    # A move waits for a download into the folder it would copy.
+    storage.tick(g, @active.empty? && !fetching_guest?, @cfg.allow_bare_metal || bare_metal_allowed?(@store.path))
     return nil unless storage.lost?
     held = storage.held_drivers
     @active.keys.each do |id|
@@ -450,6 +456,19 @@ pub class RunnerAgent
   private def storage_status : StorageStatus?
     storage = @storage
     storage ? storage.status : nil
+  end
+
+  private def fetching_guest? : Bool
+    @guests.any? { |guest| guest.running? }
+  end
+
+  # Downloads the guests still missing. A guest that is missing or out of date
+  # is not offered, so no job uses what a download replaces.
+  private def tend_guests(g : IyiGroup) : Nil
+    storage = @storage
+    allowed = @applying.nil? && !(storage && (storage.moving? || storage.lost?))
+    now = Time.utc.to_unix
+    @guests.each { |guest| guest.tend(g, now, allowed) }
   end
 
   private def shutdown_storage : Nil
@@ -659,6 +678,7 @@ pub class RunnerAgent
       tend_software
       tend_storage(g)
     end
+    tend_guests(g)
     unless @recovery_failures.empty?
       recovered = startup_recover
       return recovered if recovered.is_a?(AgentError)
@@ -859,7 +879,7 @@ pub class RunnerAgent
       end
       # Stopping: an unfinished download is given up. An install that is past it
       # survives being cut short, as `install_release` keeps the old version.
-      g.cancel_children unless @applying.nil?
+      g.cancel_children unless @applying.nil? && !fetching_guest?
       0
     end
 
