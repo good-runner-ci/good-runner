@@ -29,7 +29,7 @@ A page opens with a code. Press **Connect**, sign in with GitHub and check that 
 
 A small Good Runner icon sits in your menu bar (the notification area on Windows, the top bar on Ubuntu). It shows what your computer is doing, and its menu pauses new jobs, opens a status window or takes you to the website. The window shows today: the hours your computer takes jobs, which you can drag, and each job it ran with its project, name and result. On a Linux desktop that shows no status icons, open **Good Runner status** from your applications instead.
 
-While your computer can take jobs and is plugged in, Good Runner stops it from going to sleep, so it doesn't drop out. The screen can still turn off, and a laptop on battery sleeps as usual. **Stay awake when plugged in**, beside the hours in the status window, turns this off between jobs. [Details](docs/installers.md#staying-awake).
+While your computer is plugged in, Good Runner stops it from going to sleep, so it is there when a job is ready. The screen can still turn off, and a laptop on battery sleeps as usual. **Stay awake when plugged in**, beside the hours in the status window, turns this off between jobs. [Details](docs/installers.md#staying-awake).
 
 **Quit Good Runner**, in the menu and the window, stops it completely until you open it again, sign in or restart. If a job is running it asks whether to finish that first. To keep Good Runner running without its icon, turn off **Show in the menu bar** (**Show in the taskbar** on Windows and Linux) at the bottom of the window; open Good Runner to turn it back on.
 

@@ -1,8 +1,9 @@
-# Keeping the computer from sleeping while it can take jobs. Only system sleep
-# is held off: the display may still turn off, and no power setting changes.
-# The hold ends with the agent. It is a caffeinate child that watches this
-# process on macOS, a power request handle on Windows, and on Linux a unit of
-# systemd's that stops when the agent does (packaging/linux/awake-units).
+# Keeping a plugged-in computer from sleeping while the donor's switch is on.
+# Only system sleep is held off: the display may still turn off, and no power
+# setting changes. The hold ends with the agent, unless the agent is ending to
+# be started again. It is a caffeinate child that watches this process on
+# macOS, a power request handle on Windows, and on Linux a unit of systemd's
+# that stops when the agent does (packaging/linux/awake-units).
 @[Unsafe("calls Windows power functions and fills the structures they read")]
 module agent/awake
 
@@ -11,6 +12,7 @@ import std/file::{File, IOError}
 import std/int
 import std/path::{Path}
 import std/process::{ChildProcess, Process, ProcessResult, Redirect}
+import std/time::{Time}
 import std/unicode::{Unicode}
 import agent/hours::{write_private}
 import agent/update::{guarded}
@@ -21,6 +23,7 @@ import wire/regular::{path_exists?, read_regular?}
     fun PowerCreateRequest(context : Void*) : Void*
     fun PowerSetRequest(request : Void*, kind : Int32) : Int32
     fun PowerClearRequest(request : Void*, kind : Int32) : Int32
+    fun SetThreadExecutionState(flags : UInt32) : UInt32
     fun GetSystemPowerStatus(status : UInt8*) : Int32
   end
 {% end %}
@@ -61,10 +64,11 @@ pub def set_keep_awake(dir : String, on : Bool) : Nil | IOError
   write_private(Path[dir, "keep-awake"].to_s, on ? "on\n" : "off\n")
 end
 
-# Whether sleep is to be held off: never on battery, always while a job runs,
-# and otherwise while the donor's choice is on and a job could arrive.
-pub def hold_awake?(plugged : Bool, job_running : Bool, keep_on : Bool, can_take : Bool) : Bool
-  plugged && (job_running || (keep_on && can_take))
+# Whether sleep is to be held off: never on battery, and otherwise while a job
+# runs or the donor's choice is on, whether or not there is anything to run. A
+# computer that sleeps cannot come back for the next job.
+pub def hold_awake?(plugged : Bool, job_running : Bool, keep_on : Bool) : Bool
+  plugged && (job_running || keep_on)
 end
 
 private def awake_path(dir : String) : String
@@ -160,7 +164,15 @@ pub class AwakeHold
     on ? take : release
   end
 
+  # `hand_over` is for an agent that holds sleep off and is ending to be started
+  # again: an idle computer sleeps the moment nothing holds it.
   {% if flag?(:darwin) %}
+    # The -w child ends with this process. A second one, out of launchd's reach
+    # in a process group of its own, covers the start of the next agent.
+    def hand_over : Nil
+      _ = Process.run("/bin/sh", ["-c", "set -m; /usr/bin/caffeinate -s -t 120 </dev/null >/dev/null 2>&1 &"])
+    end
+
     @child : ChildProcess?
 
     def initialize(@dir : String)
@@ -207,6 +219,13 @@ pub class AwakeHold
       @set = false
     end
 
+    # The request closes with this process. ES_SYSTEM_REQUIRED on its own
+    # restarts the idle timer, so the next agent has a whole sleep timeout to
+    # take its own.
+    def hand_over : Nil
+      _ = LibPower.SetThreadExecutionState(1_u32)
+    end
+
     # PowerRequestSystemRequired. The handle closes with the process.
     private def take : AwakeState
       return AwakeState::Held if @set
@@ -232,6 +251,11 @@ pub class AwakeHold
     # logind ignores a sleep inhibitor of the account that asks to suspend, so
     # the donor's own would not stop their desktop dozing off. Root holds it for
     # as long as this file is here.
+    # The flag stays, so root's inhibitor outlasts this agent by a few seconds
+    # and is started again until the next one is up.
+    def hand_over : Nil
+    end
+
     private def flag_path : String
       Path[@dir, "keep-awake.hold"].to_s
     end
@@ -257,4 +281,50 @@ pub class AwakeHold
       AwakeState::Released
     end
   {% end %}
+end
+
+POWER_CHECK_SECONDS = 10_i64
+
+# Looks at the donor's choice and the power supply, holds or lets go, and says
+# which for the status.
+pub class AwakeTender
+  @hold : AwakeHold
+  @plugged : Bool
+  @looked : Int64
+  @said : AwakeState?
+  @wrote : Int64
+
+  def initialize(@dir : String)
+    @hold = AwakeHold.new(@dir)
+    @plugged = false
+    @looked = 0_i64
+    @said = nil
+    @wrote = 0_i64
+  end
+
+  def tick(job_running : Bool) : Nil
+    now = Time.utc.to_unix
+    keep = keep_awake_on?(@dir)
+    wanted = hold_awake?(true, job_running, keep)
+    if wanted && now - @looked >= POWER_CHECK_SECONDS
+      @plugged = on_mains_power?
+      @looked = now
+    end
+    state = @hold.set(hold_awake?(@plugged, job_running, keep))
+    state = AwakeState::OnBattery if wanted && !@plugged
+    # Never asked to on battery: look at once when it is next wanted.
+    @looked = 0_i64 unless wanted
+    if state != @said || now - @wrote >= 30
+      write_awake(@dir, state, now)
+      @said = state
+      @wrote = now
+    end
+  end
+
+  # Lets the computer sleep again, for an agent that is ending. One that is to
+  # be started again keeps it awake until the next one holds.
+  def finish(restarting : Bool) : Nil
+    return @hold.hand_over if restarting && @said == AwakeState::Held
+    write_awake(@dir, @hold.set(false), Time.utc.to_unix)
+  end
 end

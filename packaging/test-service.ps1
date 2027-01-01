@@ -126,10 +126,11 @@ try {
     Expect-Listed $false 'the donor turned it off'
     Invoke-Agent keep-awake on
     Expect-Listed $true 'the donor turned it on again'
+    # Paused, it still has to be awake to be resumed.
     Invoke-Agent policy pause
-    Expect-Listed $false 'paused'
+    Start-Sleep -Seconds 5
+    Expect-Listed $true 'paused'
     Invoke-Agent policy run
-    Expect-Listed $true 'resumed'
     # Killed outright, the agent cannot let go itself: its handle closes.
     Get-Process good-runner | Stop-Process -Force
     Expect-Listed $false 'the agent was killed'
