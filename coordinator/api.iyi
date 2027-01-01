@@ -16,7 +16,7 @@ import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResp
 import wire/lease::{Lease}
 import wire/sign::{AuthHeader, SignError, parse_header}
 import wire/sync::{JobInfo, MachineInfo, PROTO_VERSION, SyncRequest, SyncResponse}
-import coordinator/releases::{ReleaseFeed, release_for_platform}
+import coordinator/releases::{ReleaseFeed, update_for_machine}
 import coordinator/schedule::{Scheduler}
 import coordinator/store::{Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
 import coordinator/webhook::{WebhookError, WebhookOutcome, process_webhook, verify_webhook_signature}
@@ -389,7 +389,7 @@ pub def api_routes(
              end
     end
     feed = config.releases
-    update = feed ? release_for_platform(feed.current(clock.utc_now), ctx.host_os, ctx.host_arch) : nil
+    update = feed ? update_for_machine(feed.current(clock.utc_now), ctx.host_os, ctx.host_arch, req.agent_version) : nil
     env.json(SyncResponse.new(config.sync_retry_ms, observed_ip, start_leases, stop_ids, update: update, slots: ctx.slots,
       machine: machine, jobs: jobs))
   end
