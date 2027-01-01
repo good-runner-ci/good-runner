@@ -8,7 +8,7 @@ import std/file::{File, IOError}
 import std/http::{HTTP}
 import std/json::{JSON}
 import std/path::{Path}
-import std/process::{ChildProcess, Process, ProcessResult, ProcessStatus, Redirect}
+import std/process::{ChildProcess, Process, ProcessError, ProcessResult, ProcessStatus, Redirect}
 import std/shared_proc::{SharedProc}
 import std/signal::{Signal}
 import std/time::{Time}
