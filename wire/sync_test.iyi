@@ -1,7 +1,7 @@
 module wire/sync_test
 
 import wire/lease::{Lease, LeaseState, Limits}
-import wire/sync::{Hours, JobInfo, LeaseReport, MachineInfo, Offer, PROTO_VERSION, SyncRequest, SyncResponse, UpdateInfo, ZoneHours}
+import wire/sync::{GapEvent, GapReport, Hours, JobInfo, LeaseReport, MachineInfo, Offer, PROTO_VERSION, SyncRequest, SyncResponse, UpdateInfo, ZoneHours}
 
 test "round-trips sync request and response payloads" do
   req = SyncRequest.new(
@@ -52,10 +52,25 @@ test "hours, machine and job names round-trip, and bodies without them still par
     assert false
   end
   assert back.describe == ["l1"]
+  # An agent with nothing to report sends no gap field at all, which is what an
+  # older coordinator expects.
+  assert !req.to_json.includes?("\"gap\"")
+
+  report = GapReport.new(100_i64, [GapEvent.new(101_i64, "sleep", 7), GapEvent.new(102_i64, "agent_started", version: "0.0.40")], 26100)
+  sent = SyncRequest.new("0.0.40", [] of Offer, 0, false, [] of LeaseReport, gap: report)
+  if gap = SyncRequest.from_json(sent.to_json).gap
+    assert gap.since == 100_i64
+    assert gap.os_build == 26100
+    assert gap.events[0].what == "sleep" && gap.events[0].code == 7 && gap.events[0].version == ""
+    assert gap.events[1].version == "0.0.40"
+  else
+    assert false
+  end
 
   old = SyncRequest.from_json(%({"proto":1,"agent_version":"0.1.0","offers":[],"slots_free":1,"draining":false,"leases":[]}))
   assert old.hours.nil?
   assert old.describe.nil?
+  assert old.gap.nil?
 
   machine = MachineInfo.new(4, 8192, "paused", true, ZoneHours.new(16777215, "UTC", -360))
   resp = SyncResponse.new(5000, "203.0.113.10", [] of Lease, [] of String, machine: machine, jobs: [JobInfo.new("l1", "ci / lint", 42_i64, "success")])
