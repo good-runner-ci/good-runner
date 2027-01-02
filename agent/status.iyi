@@ -68,6 +68,8 @@ pub struct SyncStatus
   getter storage : StorageStatus?
   # Why a Windows computer offers no Linux jobs; empty when it does.
   getter linux_off : String
+  # When a check-in last succeeded, carried across failed ones.
+  getter heard_at : Int64?
 
   def initialize(
     @at : Int64,
@@ -88,6 +90,7 @@ pub struct SyncStatus
     @updating : Bool = false,
     @storage : StorageStatus? = nil,
     @linux_off : String = "",
+    @heard_at : Int64? = nil,
   )
   end
 end
@@ -160,6 +163,9 @@ pub def write_sync_status(dir : String, status : SyncStatus) : Nil
       json.field("system_note", status.system_note)
       json.field("updating", status.updating)
       json.field("linux_off", status.linux_off)
+      if heard = status.heard_at
+        json.field("heard_at", heard)
+      end
       if storage = status.storage
         json.field("storage") do
           json.object do
@@ -268,7 +274,8 @@ pub def read_sync_status(dir : String) : SyncStatus?
     text_field(obj, "system_note"),
     updating,
     storage,
-    text_field(obj, "linux_off")
+    text_field(obj, "linux_off"),
+    number_field(obj, "heard_at")
   )
 end
 

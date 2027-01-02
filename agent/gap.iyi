@@ -1,0 +1,243 @@
+# What happened while this computer was not checking in, told on the next
+# check-in. It is numbers, words from a fixed list and our own versions: nothing
+# else the Windows log says leaves the computer.
+module agent/gap
+
+import std/env::{ENV}
+import std/math::{Math}
+import std/path::{Path}
+import std/text
+import std/time::{Time}
+import agent/bounded::{run_bounded}
+import agent/trace::{add_trace, read_trace, trace_exists?}
+import wire/sync::{GAP_EVENTS_MAX, GapEvent, GapReport}
+
+# A check-in this long after the last one that succeeded says what happened.
+pub GAP_AFTER_SECONDS = 90_i64
+# How far back the first report reads the Windows log, which covers the drops
+# that came before there was a report to send.
+pub FIRST_LOOK_SECONDS = 259200_i64
+# Windows can write the wake after the first check-in, so a report is read and
+# sent once more.
+private AGAIN_SECONDS = 60_i64
+# How far before the last check-in events are read, for the stop that led to it.
+private BEFORE_SECONDS = 600_i64
+
+private LOG_SECONDS =   5
+private LOG_EVENTS  = 200
+
+# The events asked of the System log, no older than *age_ms*.
+private def log_query(age_ms : Int64) : String
+  "*[System[((Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41 or EventID=42 or EventID=107 or EventID=506 or EventID=507))" \
+  " or (Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1)" \
+  " or (Provider[@Name='Microsoft-Windows-Kernel-General'] and (EventID=12 or EventID=13))" \
+  " or (Provider[@Name='User32'] and EventID=1074))" \
+  " and TimeCreated[timediff(@SystemTime) <= #{age_ms}]]]"
+end
+
+# The text between the first *before* and the next *after*, or nil.
+private def between(text : String, before : String, after : String) : String?
+  pieces = text.split(before, 2)
+  return nil unless pieces.size == 2
+  rest = pieces[1].split(after, 2)
+  rest.size == 2 ? rest[0] : nil
+end
+
+private def data_number(event : String, name : String) : Int32?
+  value = between(event, "<Data Name='#{name}'>", "<")
+  value ? value.to_i? : nil
+end
+
+private def parse_event(event : String) : GapEvent?
+  provider = between(event, "<Provider Name='", "'")
+  id_tag = between(event, "<EventID", "</EventID>")
+  said_at = between(event, "SystemTime='", "'")
+  return nil if provider.nil? || id_tag.nil? || said_at.nil?
+  id_pieces = id_tag.split(">", 2)
+  return nil unless id_pieces.size == 2
+  id = id_pieces[1].to_i?
+  at = Time::Format::RFC_3339.parse(said_at)
+  return nil unless at.is_a?(Time)
+  seconds = at.to_unix
+  case provider
+  when "Microsoft-Windows-Kernel-Power"
+    case id
+    when  41 then GapEvent.new(seconds, "power_lost", data_number(event, "BugcheckCode") || 0)
+    when  42 then GapEvent.new(seconds, "sleep", data_number(event, "Reason") || -1)
+    when 107 then GapEvent.new(seconds, "wake")
+    when 506 then GapEvent.new(seconds, "standby", data_number(event, "Reason") || 0)
+    when 507 then GapEvent.new(seconds, "standby_end", data_number(event, "Reason") || 0)
+    else          nil
+    end
+  when "Microsoft-Windows-Power-Troubleshooter"
+    id == 1 ? GapEvent.new(seconds, "wake") : nil
+  when "Microsoft-Windows-Kernel-General"
+    case id
+    when 12 then GapEvent.new(seconds, "boot")
+    when 13 then GapEvent.new(seconds, "shutdown")
+    else         nil
+    end
+  when "User32"
+    # Its words name people and programs; only that it happened is kept.
+    id == 1074 ? GapEvent.new(seconds, "shutdown_asked") : nil
+  else
+    nil
+  end
+end
+
+# The power events in `wevtutil qe /f:xml` output, oldest first. Only the id,
+# the time and a numeric reason are read.
+pub def parse_power_log(xml : String) : Array(GapEvent)
+  events = [] of GapEvent
+  xml.gsub("\"", "'").split("</Event>").each do |text|
+    if event = parse_event(text)
+      events << event
+    end
+  end
+  sorted = events.sorted_by { |e| e.at }
+  kept = [] of GapEvent
+  sorted.each do |event|
+    # Two sources report one wake.
+    last = kept.empty? ? nil : kept[kept.size - 1]
+    next if last && event.what == "wake" && last.what == "wake" && event.at - last.at <= 5
+    kept << event
+  end
+  kept
+end
+
+# The System log's power events since *since*, or nil when it cannot be read.
+private def read_power_log(since : Int64, now : Int64) : Array(GapEvent)?
+  root = ENV["SystemRoot"]? || "C:\\Windows"
+  program = Path[root, "System32", "wevtutil.exe"].to_s
+  result = run_bounded(program, ["qe", "System", "/q:" + log_query((now - since) * 1000), "/f:xml", "/rd:true", "/c:#{LOG_EVENTS}"], LOG_SECONDS)
+  return nil if result.nil? || !result.success?
+  parse_power_log(result.stdout)
+end
+
+# The build number from what `cmd /c ver` says, or 0.
+pub def windows_build(ver : String) : Int32
+  parts = ver.split("Version ", 2)
+  return 0 unless parts.size == 2
+  numbers = parts[1].split('.')
+  numbers.size >= 3 ? numbers[2].split("]")[0].to_i? || 0 : 0
+end
+
+private def host_build : Int32
+  root = ENV["SystemRoot"]? || "C:\\Windows"
+  result = run_bounded(Path[root, "System32", "cmd.exe"].to_s, ["/d", "/c", "ver"], LOG_SECONDS)
+  result && result.success? ? windows_build(result.stdout) : 0
+end
+
+private def trimmed(events : Array(GapEvent)) : Array(GapEvent)
+  return events if events.size <= GAP_EVENTS_MAX
+  # The oldest say how an absence began, the newest how it ended.
+  half = GAP_EVENTS_MAX // 2
+  events[0, half] + events[events.size - half, half]
+end
+
+# Decides what each check-in carries. It is made when the agent starts its loop,
+# which it notes in the trace.
+pub class GapTeller
+  # When the last check-in that succeeded was sent, as unix seconds.
+  @heard : Int64?
+  # On Windows, until the first report is built: there has never been a trace.
+  @first_look : Bool
+  @pending : GapReport?
+  # Where *pending* reads from, and when it was built.
+  @from : Int64
+  @built : Int64
+  # *pending* is the second reading of a report already delivered.
+  @second : Bool
+  # When to read a delivered report again: {since, from, due}.
+  @again : Tuple(Int64, Int64, Int64)?
+  # Whether the last check-in was answered; nil before the first.
+  @answered : Bool?
+  @build : Int32?
+
+  def initialize(
+    @dir : String,
+    @heard : Int64?,
+    version : String,
+    now : Int64,
+    @windows : Bool = {{ flag?(:win32) }},
+    @log : Proc(Int64, Int64, Array(GapEvent)?) = ->(since : Int64, now : Int64) { read_power_log(since, now).as(Array(GapEvent)?) },
+  )
+    @first_look = @windows && !trace_exists?(@dir)
+    @pending = nil
+    @from = 0_i64
+    @built = 0_i64
+    @second = false
+    @again = nil
+    @answered = nil
+    @build = nil
+    add_trace(@dir, "agent_started", 0, version, now)
+  end
+
+  # The report the check-in about to be sent carries, or nil.
+  def report(now : Int64) : GapReport?
+    heard = @heard
+    pending = @pending
+    if @first_look
+      @first_look = false
+      look = now - FIRST_LOOK_SECONDS
+      since = heard || look
+      build(since, Math.min(look, since - BEFORE_SECONDS), now)
+    elsif heard && now - heard > GAP_AFTER_SECONDS && (pending.nil? || pending.since != heard || now - @built >= AGAIN_SECONDS)
+      from = pending && pending.since == heard ? @from : heard - BEFORE_SECONDS
+      @second = false
+      @again = nil
+      build(heard, from, now)
+    elsif again = @again
+      since, from, due = again
+      if now >= due
+        @again = nil
+        @second = true
+        build(since, from, now)
+      end
+    end
+    @pending
+  end
+
+  # A check-in sent at *sent* was answered, and whatever it carried has
+  # arrived. The answer can be read after a sleep that began while it was
+  # waited for, so the time it was sent is what counts.
+  def answered(now : Int64, sent : Int64) : Nil
+    if delivered = @pending
+      @again = {delivered.since, @from, now + AGAIN_SECONDS} unless @second
+      @pending = nil
+    end
+    @heard = sent
+    add_trace(@dir, "checked_in", now: now) unless @answered == true
+    @answered = true
+  end
+
+  # A check-in got no answer.
+  def unanswered(now : Int64) : Nil
+    add_trace(@dir, "no_answer", now: now) unless @answered == false
+    @answered = false
+  end
+
+  # Connected anew: the time disconnected is not an absence to explain.
+  def reconnected : Nil
+    @heard = nil
+    @pending = nil
+    @again = nil
+  end
+
+  private def build(since : Int64, from : Int64, now : Int64) : Nil
+    events = read_trace(@dir).select { |e| e.at >= from }
+    build_number = 0
+    if @windows
+      if logged = @log.call(from, now)
+        events = events + logged
+      else
+        events << GapEvent.new(now, "log_unreadable")
+      end
+      build_number = @build || host_build
+      @build = build_number
+    end
+    @pending = GapReport.new(since, trimmed(events.sorted_by { |e| e.at }), build_number)
+    @from = from
+    @built = now
+  end
+end

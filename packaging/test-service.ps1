@@ -116,9 +116,33 @@ try {
         if ($listed) { Write-Host ($requests -split '(?m)^DISPLAY:|^AWAYMODE:' -match 'SYSTEM:') }
     }
     function Invoke-Agent { & $agent @args --state $stateFile; if ($LASTEXITCODE -ne 0) { throw "good-runner $args failed." } }
+    # What the agent told the coordinator about the time it was not checking in.
+    $syncs = Join-Path $work 'syncs.log'
+    function Get-Syncs { @(Get-Content -LiteralPath $syncs -ErrorAction SilentlyContinue) }
+    function Expect-Report([int]$skip, [string]$what, [string]$when) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(120)
+        do {
+            foreach ($line in (Get-Syncs | Select-Object -Skip $skip)) {
+                $gap = ($line | ConvertFrom-Json).gap
+                if (-not $gap) { continue }
+                $words = @($gap.events | ForEach-Object what)
+                if ($words -notcontains $what) { continue }
+                if ($words -contains 'log_unreadable') { throw "The System log could not be read ($when): $line" }
+                if (-not $gap.os_build) { throw "No Windows build was reported ($when): $line" }
+                if ($line -match [regex]::Escape($env:COMPUTERNAME)) { throw "The report names this computer ($when): $line" }
+                Write-Host "Reported from Windows build $($gap.os_build) ($when): $($words -join ' ')"
+                return
+            }
+            Start-Sleep -Seconds 2
+        } while ([DateTime]::UtcNow -lt $deadline)
+        Get-Syncs | Select-Object -Last 5 | Write-Host
+        throw "No check-in reported $what ($when)."
+    }
     $principal = (Get-ScheduledTask -TaskName 'good-runner').Principal
     Write-Host "The agent runs as a $($principal.LogonType) task."
     Expect-Listed $true 'installed, connected and able to take a job'
+    # A first install reads back through the Windows log, which has this boot.
+    Expect-Report 0 'boot' 'the first check-in after installing'
     $status = Invoke-Agent status | Out-String
     Write-Host $status
     if ($status -notmatch 'keep_awake: on' -or $status -notmatch 'staying_awake: yes') { throw 'The status does not say the computer is held awake.' }
@@ -153,6 +177,13 @@ try {
     Get-Process good-runner | Stop-Process -Force
     Expect-Listed $false 'the agent was killed'
     Stop-ScheduledTask -TaskName 'good-runner'
+    # Gone for longer than a check-in may be late, the next agent says so.
+    Start-Sleep -Seconds 100
+    $seen = (Get-Syncs).Count
+    Start-ScheduledTask -TaskName 'good-runner'
+    Expect-Report $seen 'agent_started' 'the task was stopped and started again'
+    Get-Process good-runner | Stop-Process -Force
+    Stop-ScheduledTask -TaskName 'good-runner'
 
     # A person who is not an administrator runs the agent as an interactive task.
     # A runner cannot sign a second account in, so the agent is started as one.
@@ -168,7 +199,9 @@ try {
         & icacls.exe $theirs /grant "${standard}:(OI)(CI)M" /T /Q | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Could not share the folder.' }
         $credential = [pscredential]::new("$env:COMPUTERNAME\$standard", $password)
-        $theirAgent = Start-Process "$theirs\good-runner.exe" -ArgumentList 'run', '--state', "`"$theirs\state.json`"" -Credential $credential -LoadUserProfile -UseNewEnvironment -WorkingDirectory $theirs -RedirectStandardOutput "$theirs\out.txt" -RedirectStandardError "$theirs\err.txt" -PassThru
+        function Start-Theirs { Start-Process "$theirs\good-runner.exe" -ArgumentList 'run', '--state', "`"$theirs\state.json`"" -Credential $credential -LoadUserProfile -UseNewEnvironment -WorkingDirectory $theirs -RedirectStandardOutput "$theirs\out.txt" -RedirectStandardError "$theirs\err.txt" -PassThru }
+        $seen = (Get-Syncs).Count
+        $theirAgent = Start-Theirs
         try { Expect-Listed $true "run by $standard, who is not an administrator" }
         catch {
             Write-Host "Started: exited=$($theirAgent.HasExited) code=$(if ($theirAgent.HasExited) { $theirAgent.ExitCode })"
@@ -181,8 +214,16 @@ try {
             throw
         }
         Get-Process good-runner -IncludeUserName | Format-Table Id, UserName, Path | Out-String | Write-Host
+        # A standard account reads the System log too.
+        Expect-Report $seen 'boot' "the first check-in of $standard"
         Get-Process good-runner | Stop-Process -Force
         Expect-Listed $false "$standard's agent was killed"
+        Start-Sleep -Seconds 100
+        $seen = (Get-Syncs).Count
+        $null = Start-Theirs
+        Expect-Report $seen 'agent_started' "$standard's agent was started again"
+        Get-Process good-runner | Stop-Process -Force
+        Expect-Listed $false "$standard's second agent was killed"
     } finally {
         Get-Process good-runner -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Remove-LocalUser -Name $standard
