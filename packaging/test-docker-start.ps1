@@ -64,6 +64,8 @@ try {
     Write-Host "A docker-users member may start $Service, and can neither stop nor change it."
 } finally {
     if (-not $Unstartable -and (Get-Status) -eq 'Stopped') { Start-Service -Name $Service }
+    # Out of the group first: a deleted member stays in it as a bare SID.
+    Remove-LocalGroupMember -Group docker-users -Member 'grstart' -ErrorAction SilentlyContinue
     Remove-LocalUser -Name 'grstart', 'grnot' -ErrorAction SilentlyContinue
 }
 $global:LASTEXITCODE = 0

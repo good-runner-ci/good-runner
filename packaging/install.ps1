@@ -118,13 +118,15 @@ if ($hasLinux) {
         }
         # Members may manage virtual machines without administrator rights.
         $hyperVAdmins = Get-LocalGroup -SID 'S-1-5-32-578'
-        if (-not (Get-LocalGroupMember -Group $hyperVAdmins -Member $donor.Name -ErrorAction SilentlyContinue)) {
+        # Asking first is no good: Get-LocalGroupMember lists nobody once the
+        # group holds an account that has since been deleted.
+        try {
             Add-LocalGroupMember -Group $hyperVAdmins -Member $donor.Name
             $joined = $true
             # Only what setup added is removed on uninstall.
             New-Item -ItemType Directory -Force -Path $records | Out-Null
             Add-Content -LiteralPath (Join-Path $records 'hyperv-admin-added') -Value $donor.User.Value
-        }
+        } catch [Microsoft.PowerShell.Commands.MemberExistsException] { }
         # After a restart the agent fetches the guest itself, as a newer agent does
         # when it starts.
         if (-not $keep -and -not $restartNeeded -and (Get-Service vmcompute -ErrorAction SilentlyContinue)) {
@@ -180,10 +182,10 @@ if ($hasImage -and -not $homeEdition -and -not (Get-Service docker, com.docker.s
             Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
         }
         if (-not (Get-LocalGroup -Name docker-users -ErrorAction SilentlyContinue)) { New-LocalGroup -Name docker-users | Out-Null }
-        if (-not (Get-LocalGroupMember -Group docker-users -Member $donor.Name -ErrorAction SilentlyContinue)) {
+        try {
             Add-LocalGroupMember -Group docker-users -Member $donor.Name
             $joined = $true
-        }
+        } catch [Microsoft.PowerShell.Commands.MemberExistsException] { }
         & (Join-Path $env:ProgramFiles 'docker\dockerd.exe') --register-service --group docker-users
         if ($LASTEXITCODE -ne 0) { throw 'Could not register the Docker service.' }
         New-Item -ItemType File -Force -Path (Join-Path $env:ProgramFiles 'Good Runner\docker-installed') | Out-Null
