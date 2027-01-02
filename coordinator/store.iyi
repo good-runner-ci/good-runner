@@ -16,7 +16,7 @@ import miyrate/miyrate/errors::{MiyrateError}
 import wire/enrol::{EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
 import wire/lease::{EndReason, ISOLATION_HOST, ISOLATION_VM, LeaseState}
 import wire/sign::{AuthHeader, SignError, SignFailureKind, decode_public_key, encode_public_key, key_fingerprint, verify_request}
-import wire/sync::{DESCRIBE_MAX, GapReport, Hours, JobInfo, LeaseReport, MachineInfo, Offer, SyncRequest, ZoneHours}
+import wire/sync::{DESCRIBE_MAX, GapEvent, GapReport, Hours, JobInfo, LeaseReport, MachineInfo, Offer, SyncRequest, ZoneHours}
 import coordinator/gaps::{GAPS_KEPT, Gap, gap_for}
 import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
 
@@ -636,26 +636,44 @@ pub class Store
 
   # Notes why a machine was away, returning the row when it is new. It runs
   # after the sync's own transaction has committed, so failing here costs the
-  # note and nothing else. A report sent again only replaces its events.
+  # note and nothing else, and the check-in waits on it only briefly. A report
+  # sent again only replaces its row's events.
   pub def record_gap(ctx : SyncMachineContext, report : GapReport?, version : String, now : Time) : Gap? | DBError
     gap = gap_for(report, ctx.seen_before, ctx.version_before, version, now)
     return nil if gap.nil?
-    added = @db.query_one(
-      "INSERT INTO machine_gaps (machine_id, began_at, ended_at, away_from, version_before, version_after, os_build, events) " \
-      "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb) " \
-      "ON CONFLICT (machine_id, began_at) DO UPDATE SET events = EXCLUDED.events, os_build = EXCLUDED.os_build " \
-      "RETURNING (xmax = 0)",
-      ctx.machine_id, gap.began_at, gap.ended_at, gap.away_from, gap.version_before, gap.version_after, gap.os_build,
-      JSON.to_json(gap.events),
-      as: Bool
-    )!
-    return nil unless added
-    _ = @db.exec(
-      "DELETE FROM machine_gaps WHERE machine_id = $1 AND began_at NOT IN " \
-      "(SELECT began_at FROM machine_gaps WHERE machine_id = $1 ORDER BY ended_at DESC, began_at DESC LIMIT #{GAPS_KEPT})",
-      ctx.machine_id
-    )!
-    gap
+    noted = nil.as(Gap?)
+    failed = @db.transaction do |tx|
+      conn = tx.connection
+      _ = conn.exec("SET LOCAL lock_timeout = '250ms'")!
+      _ = conn.exec("SET LOCAL statement_timeout = '1s'")!
+      held = conn.query_one?(
+        "SELECT events::text, os_build FROM machine_gaps WHERE machine_id = $1 AND began_at = $2",
+        ctx.machine_id, gap.began_at,
+        as: Tuple(String, Int32)
+      )!
+      if held
+        events = gap.events_over(JSON.from_json(held[0], Array(GapEvent)), held[1])
+        _ = conn.exec(
+          "UPDATE machine_gaps SET events = $3::jsonb, os_build = $4 WHERE machine_id = $1 AND began_at = $2",
+          ctx.machine_id, gap.began_at, JSON.to_json(events), gap.os_build
+        )!
+      elsif gap.stands_alone?
+        _ = conn.exec(
+          "INSERT INTO machine_gaps (machine_id, began_at, ended_at, away_from, version_before, version_after, os_build, events) " \
+          "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)",
+          ctx.machine_id, gap.began_at, gap.ended_at, gap.away_from, gap.version_before, gap.version_after, gap.os_build,
+          JSON.to_json(gap.events)
+        )!
+        _ = conn.exec(
+          "DELETE FROM machine_gaps WHERE machine_id = $1 AND began_at NOT IN " \
+          "(SELECT began_at FROM machine_gaps WHERE machine_id = $1 ORDER BY ended_at DESC, began_at DESC LIMIT #{GAPS_KEPT})",
+          ctx.machine_id
+        )!
+        noted = gap
+      end
+    end
+    return failed if failed.is_a?(DBError)
+    noted
   end
 
   # Hours the donor set on the computer itself. They are dropped if Postgres

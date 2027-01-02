@@ -93,7 +93,7 @@ Root writes only to `good-runner-vm` at the drive's mount point, which it owns, 
 - The engine looks for `node` in `GOOD_RUNNER_NODE`, then `node/` beside itself, then `PATH`.
 - `run` fetches any guest image the signed manifest names and the machine can use but lacks, so work that needed a restart finishes by itself.
 - On Windows, `run` stays as a parent that starts the agent again when it exits, because Task Scheduler does not restart a program that fails.
-- A check-in sent more than 90 seconds after the last one says why, and the machine's page shows it to its owner: what the agent noted in `trace` beside the state file and, on Windows, the power events in the System log. Only event kinds, times, numeric reasons and Good Runner versions are sent. The first check-in on Windows reads back 72 hours.
+- A check-in sent more than 90 seconds after the last one says why, and the machine's page shows it to its owner: what the agent noted in `trace` beside the state file and, on Windows, the power events in the System log. Only event kinds, times, numeric reasons and Good Runner versions are sent. The first check-in on Windows reads back 72 hours. Nothing from before the computer was connected to its current account is read or sent.
 - `good-runner app` starts the newest menu app: the donor's copy if there is one, otherwise the installed one.
 
 ## The status window
@@ -132,7 +132,7 @@ The administrator's updater on Windows and macOS is not part of this: it still r
 
 ## Staying awake
 
-A computer that sleeps drops out, and cannot come back for a job on its own. On mains power the agent holds system sleep off for as long as **Stay awake when plugged in** is on, whether or not it is connected, paused, inside the donor's hours or able to run anything. A laptop on its battery is left to sleep, and a desktop with no battery counts as plugged in. The screen may still turn off, sleep chosen by hand still works on macOS and Windows, and no power setting changes. The switch in the status window, or `good-runner keep-awake off`, lets the computer sleep between jobs; a running job still holds it. The hold carries over when the agent restarts itself, for an update for one.
+A computer that sleeps drops out, and cannot come back for a job on its own. On mains power the agent holds system sleep off for as long as **Stay awake when plugged in** is on, whether or not it is connected, paused, inside the donor's hours or able to run anything. A laptop on its battery is left to sleep, and a desktop with no battery counts as plugged in. The screen may still turn off, sleep chosen by hand still works on macOS and Windows, and no power setting changes. The switch in the status window, or `good-runner keep-awake off`, lets the computer sleep between jobs; a running job still holds it. The hold carries over when the agent restarts itself, for an update for one. On Windows a second process covers that restart, and lets go once the new agent holds, the switch goes off or the computer is on battery.
 
 | | What holds it | How it ends with the agent |
 |---|---|---|

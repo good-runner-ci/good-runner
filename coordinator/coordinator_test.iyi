@@ -1589,12 +1589,46 @@ def run_test_gaps(store : Store) : Nil
   assert capped.events.size == 40 && capped.events[39].what == "wake" && capped.events[0].at == since - 40
   assert (Time.unix(since + 3600) - capped.began_at).total_seconds_i64 < 8 * 86400
 
+  # A first report with nothing that stopped it, then the same one a minute on,
+  # by when Windows has written the wake: it is added to the row.
+  clock.advance(600_i64)
+  away = clock.utc_now.to_unix - 600
+  first = [GapEvent.new(away + 10, "no_answer"), GapEvent.new(away + 598, "agent_started", version: "0.0.39")]
+  sync.call("0.0.39", GapReport.new(away, first, 26100))
+  clock.advance(60_i64)
+  back = clock.utc_now.to_unix
+  woke = first + [GapEvent.new(back - 55, "wake")]
+  sync.call("0.0.39", GapReport.new(away, woke, 26100))
+  row = "began_at = to_timestamp(#{away}) AND jsonb_array_length(events) = 3 AND events::text LIKE '%wake%'"
+  assert count.call(row) == 1_i64
+  # A doze since it came back does not explain the absence before.
+  clock.advance(30_i64)
+  sync.call("0.0.39", GapReport.new(away, woke + [GapEvent.new(back + 20, "sleep", 7)], 26100))
+  assert count.call(row) == 1_i64
+  # Checking in on time with no such row, and nothing that stopped it, notes nothing.
+  noted = count.call("true")
+  clock.advance(60_i64)
+  sync.call("0.0.39", GapReport.new(back + 37, [GapEvent.new(back + 38, "wake")], 26100))
+  assert count.call("true") == noted
+
   # A note that cannot be written costs the note, never the check-in.
   store.db.exec("ALTER TABLE machine_gaps RENAME TO machine_gaps_held").or_panic
   clock.advance(600_i64)
   sync.call("0.0.39", nil)
   assert store.db.query_one("SELECT last_seq FROM machines WHERE id = 'm_gap'", as: Int64).or_panic == seq
   store.db.exec("ALTER TABLE machine_gaps_held RENAME TO machine_gaps").or_panic
+
+  # Nor does a locked table hold the check-in up.
+  clock.advance(600_i64)
+  store.db.transaction do |tx|
+    conn = tx.connection
+    # Lets go by itself, should the check-in be waiting on it.
+    _ = conn.exec("SET LOCAL idle_in_transaction_session_timeout = '8s'").or_panic
+    _ = conn.exec("LOCK TABLE machine_gaps IN ACCESS EXCLUSIVE MODE").or_panic
+    began = Time.monotonic_nanoseconds.to_i64
+    sync.call("0.0.39", nil)
+    assert Time.monotonic_nanoseconds.to_i64 - began < 5_000_000_000_i64
+  end.or_panic
 
   25.times do
     clock.advance(121_i64)

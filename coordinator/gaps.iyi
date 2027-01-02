@@ -4,7 +4,7 @@ module coordinator/gaps
 
 import std/math::{Math}
 import std/time::{Time}
-import wire/sync::{GAP_EVENTS_MAX, GAP_WORDS, GapEvent, GapReport}
+import wire/sync::{GAP_EVENTS_MAX, GapEvent, GapReport, gap_word?, release_version}
 import coordinator/web/model::{OFFLINE_AFTER_SECONDS}
 
 # The rows kept for one machine.
@@ -71,6 +71,22 @@ pub struct Gap
     os_build > 0 || !events.empty?
   end
 
+  # Whether this is worth a row of its own: an absence, or a log that shows one.
+  # Anything else only adds to the row it was already noted in.
+  pub def stands_alone? : Bool
+    !away_from.nil? || events.any? { |e| stop_word?(e.what) }
+  end
+
+  # The events to keep when this is sent again for a row that holds *held*. A
+  # computer writes that it is going to sleep before it does, so the first report
+  # of an absence has what began it: a sleep or shutdown newer than everything in
+  # that report happened once the computer was back.
+  pub def events_over(held : Array(GapEvent), held_build : Int32) : Array(GapEvent)
+    return events if held_build == 0 && held.empty?
+    newest = held.empty? ? 0_i64 : held[held.size - 1].at
+    events.reject { |e| leaving_word?(e.what) && e.at > newest }
+  end
+
   # How long after Good Runner stopped this happened, and the version it stopped
   # to install, or nil when it had started again in between or it was not soon.
   pub def stopped_before(happened : GapEvent) : Tuple(Int32, String)?
@@ -116,9 +132,9 @@ pub struct Gap
   end
 end
 
-# The stretch to note for a check-in, or nil when there is nothing to note: no
-# report and a check-in on time, or an empty report that was not late. *seen_at*
-# is the check-in before this one.
+# What a check-in says about a stretch, or nil when it says nothing: no report
+# and a check-in on time, or an empty report that was not late. *seen_at* is the
+# check-in before this one.
 pub def gap_for(
   report : GapReport?,
   seen_at : Time?,
@@ -134,8 +150,7 @@ pub def gap_for(
   after = release_version(version_after)
   if report
     events = kept_events(report.events, now)
-    # With no absence, only a log that shows one is worth keeping.
-    return nil if away_from.nil? && !events.any? { |e| stop_word?(e.what) }
+    return nil if away_from.nil? && events.empty?
     # The week it is clamped to starts at a midnight, so that a report sent
     # again keeps the same start and updates its row.
     floor = (now.to_unix - 7 * 86400) // 86400 * 86400
@@ -166,21 +181,10 @@ private def kept_events(events : Array(GapEvent), now : Time) : Array(GapEvent)
 end
 
 private def stop_word?(what : String) : Bool
-  what == "sleep" || what == "standby" || what == "boot" || what == "shutdown" || what == "shutdown_asked" || what == "power_lost"
+  leaving_word?(what) || what == "boot" || what == "power_lost"
 end
 
-private def gap_word?(what : String) : Bool
-  GAP_WORDS.each { |word| return true if word == what }
-  false
-end
-
-# *text* when it is a release number, n.n.n, and "" otherwise.
-private def release_version(text : String) : String
-  parts = text.split('.')
-  return "" unless parts.size == 3
-  parts.each do |part|
-    return "" if part.empty? || part.bytesize > 6
-    part.each_char { |c| return "" unless c.ascii_number? }
-  end
-  text
+# What a computer records as it goes away, not as it comes back.
+private def leaving_word?(what : String) : Bool
+  what == "sleep" || what == "standby" || what == "shutdown" || what == "shutdown_asked"
 end

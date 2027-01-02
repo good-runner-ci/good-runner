@@ -77,9 +77,24 @@ private def awake_path(dir : String) : String
   Path[dir, "awake"].to_s
 end
 
+private def owner_path(dir : String) : String
+  Path[dir, "awake-owner"].to_s
+end
+
+# The agent that last said it holds sleep off, as its process id, or "".
+pub def awake_owner(dir : String) : String
+  path = owner_path(dir)
+  return "" unless path_exists?(path)
+  text = read_regular?(path)
+  text.is_a?(String) ? text.strip : ""
+end
+
 # Best effort, as the rest of the status is.
 pub def write_awake(dir : String, state : AwakeState, now : Int64) : Nil
   _ = write_private(awake_path(dir), "#{state.value} #{now}\n")
+  return unless state == AwakeState::Held
+  me = Process.pid.to_s
+  _ = write_private(owner_path(dir), me) unless awake_owner(dir) == me
 end
 
 # What the agent last said, or nil when it has not said lately.
@@ -229,7 +244,7 @@ pub class AwakeHold
       return false if executable.nil?
       # By name: an update has renamed this process's own file aside.
       program = Path[Path[executable].parent, "good-runner.exe"].to_s
-      bridge = Process.spawn(program, args: ["awake-bridge"], input: Redirect::Null, output: Redirect::Pipe, error: Redirect::Null)
+      bridge = Process.spawn(program, args: ["awake-bridge", "--dir", @dir], input: Redirect::Null, output: Redirect::Pipe, error: Redirect::Null)
       return false unless bridge.is_a?(ChildProcess)
       answer = Channel(Bool).new(1)
       held = false
@@ -307,16 +322,33 @@ pub class AwakeHold
   {% end %}
 end
 
+# Whether the bridge is still to hold: no agent has taken over from *owner*, and
+# this computer is still to be kept awake between jobs.
+private def bridge_wanted?(dir : String, owner : String, plugged : Bool) : Bool
+  hold_awake?(plugged, false, keep_awake_on?(dir)) && awake_owner(dir) == owner
+end
+
+# Returns once the bridge is no longer wanted, looking each time *pause* comes
+# back, or after *looks* of them, which covers an agent that never starts.
+pub def wait_for_next_agent(dir : String, owner : String, plugged : Proc(Bool), looks : Int32, pause : Proc(Bool)) : Nil
+  looks.times do
+    break unless bridge_wanted?(dir, owner, plugged.call) && pause.call
+  end
+end
+
 # `good-runner awake-bridge`, Windows only: holds sleep off while an agent is
 # started again. An exiting agent runs the newly installed binary, so the name
 # of the command and what it prints never change.
-pub def run_awake_bridge : Int32
+pub def run_awake_bridge(dir : String) : Int32
   {% if flag?(:win32) %}
-    hold = AwakeHold.new("", RESTART_REASON)
+    # Read before "held": the next agent starts only after this one has ended.
+    owner = awake_owner(dir)
+    return 1 unless bridge_wanted?(dir, owner, on_mains_power?)
+    hold = AwakeHold.new(dir, RESTART_REASON)
     return 1 unless hold.set(true) == AwakeState::Held
     puts "held"
     STDOUT.flush
-    _ = sleep(120_000)
+    wait_for_next_agent(dir, owner, -> : Bool { on_mains_power? }, 120, -> : Bool { !sleep(1000).is_a?(Cancelled) })
     0
   {% else %}
     2

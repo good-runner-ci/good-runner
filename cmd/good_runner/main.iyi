@@ -94,8 +94,9 @@ def main : Int32
     print AWAKE_UNITS
     0
   when "awake-bridge"
-    # Started by an agent that is exiting on Windows; not for direct use.
-    run_awake_bridge
+    # Started by an agent that is exiting on Windows; not for direct use. An
+    # agent from before it named its folder uses the usual one.
+    run_awake_bridge(args.size > 2 && args[1] == "--dir" ? args[2] : Path[ENV["GOOD_RUNNER_STATE_PATH"]? || StateStore.default_path].parent.to_s)
   when "run"
     cmd_run(args)
   when "app"

@@ -10,6 +10,7 @@ import std/json::{Any, JSON}
 import std/path::{Path}
 import std/process::{Process}
 import std/random::{Random}
+import agent/update::{guarded}
 import std/time::{Time}
 import wire/lease::{EndReason, LeaseState}
 import wire/sign::{SignError, encode_public_key, key_fingerprint}
@@ -83,6 +84,8 @@ pub class AgentState
   property pending_reports : Array(LeaseReport)
   # Empty, or why the last enrolment was dropped, until the next one.
   property removed : String
+  # When this machine id was taken, as unix seconds, or 0 when not noted.
+  property enrolled_at : Int64
 
   def initialize(
     @version : Int32 = STATE_VERSION,
@@ -94,6 +97,7 @@ pub class AgentState
     @active_leases : Array(PersistedLease) = [] of PersistedLease,
     @pending_reports : Array(LeaseReport) = [] of LeaseReport,
     @removed : String = "",
+    @enrolled_at : Int64 = 0_i64,
   )
   end
 
@@ -107,6 +111,7 @@ pub class AgentState
         b.field("seed_b64", @seed_b64)
         b.field("seq", @seq)
         b.field("removed", @removed) unless @removed.empty?
+        b.field("enrolled_at", @enrolled_at) if @enrolled_at > 0
         b.field("active_leases") do
           b.array do
             @active_leases.each do |l|
@@ -188,7 +193,7 @@ pub class AgentState
       end
     end
 
-    AgentState.new(version, coordinator_url, machine_id, machine_name, seed_b64, seq, active_leases, pending_reports, str_field(obj, "removed", ""))
+    AgentState.new(version, coordinator_url, machine_id, machine_name, seed_b64, seq, active_leases, pending_reports, str_field(obj, "removed", ""), int_field(obj, "enrolled_at", 0_i64))
   end
 end
 
@@ -399,7 +404,26 @@ pub class StateStore
     @state.seq
   end
 
+  # When this computer was last connected, as unix seconds, or 0 when it never
+  # dropped a connection. Nothing recorded before it belongs to the account the
+  # computer is on now.
+  def enrolled_since : Int64
+    return @state.enrolled_at if @state.enrolled_at > 0
+    # An older agent connected it without noting when. The connections dropped
+    # before that are kept aside, named by their time.
+    names = [] of String
+    _ = guarded { names = Dir.children(File.dirname(@path)) }
+    latest = 0_i64
+    names.each do |name|
+      next unless name.starts_with?("state.removed-")
+      at = name.split('-')[1].to_i64?
+      latest = at if at && at > latest
+    end
+    latest
+  end
+
   def set_enrolled(machine_id : String, coordinator_url : String, machine_name : String) : Nil | StateError
+    @state.enrolled_at = Time.utc.to_unix unless machine_id == @state.machine_id
     @state.machine_id = machine_id
     @state.coordinator_url = coordinator_url unless coordinator_url.empty?
     @state.machine_name = machine_name unless machine_name.empty?

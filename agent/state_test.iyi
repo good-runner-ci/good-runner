@@ -4,6 +4,7 @@ import std/dir::{Dir}
 import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
+import std/time::{Time}
 import wire/lease::{LeaseState}
 import wire/sync::{LeaseReport}
 import agent/state::{PersistedLease, StateError, StateStore}
@@ -57,6 +58,31 @@ test "loads or initializes keypair, persists seq before send, and never writes j
   end
 
   FileUtils.rm_rf(tmp)
+end
+
+test "knows when it was last connected, also where an older agent connected it" do
+  tmp = make_temp_dir("state_since")
+  defer FileUtils.rm_rf(tmp)
+  path = Path[tmp, "state.json"].to_s
+  store = StateStore.load_or_init(path, "http://127.0.0.1:9999", "box").or_panic
+  assert store.enrolled_since == 0_i64
+
+  before = Time.utc.to_unix
+  _ = store.set_enrolled("mach_a", "http://127.0.0.1:9999", "box")
+  connected = StateStore.load(path).or_panic.enrolled_since
+  assert connected >= before
+  # The same machine said again is the same connection.
+  store.state.enrolled_at = 5_i64
+  _ = store.set_enrolled("mach_a", "http://127.0.0.1:9998", "box")
+  assert store.enrolled_since == 5_i64
+  _ = store.set_enrolled("mach_b", "http://127.0.0.1:9999", "box")
+  assert store.enrolled_since >= before
+
+  # An older agent wrote no time: the connection it dropped last says when.
+  store.state.enrolled_at = 0_i64
+  File.write(Path[tmp, "state.removed-100-7.json"].to_s, "{}")
+  File.write(Path[tmp, "state.removed-900-3.json"].to_s, "{}")
+  assert store.enrolled_since == 900_i64
 end
 
 test "recover_crashed_leases turns started/running into machine_lost and drops offered" do

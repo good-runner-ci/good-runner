@@ -5,7 +5,7 @@ import std/file::{File}
 import std/file_utils::{FileUtils}
 import std/path::{Path}
 import std/process::{Process, ProcessResult}
-import agent/awake::{AwakeHold, AwakeState, AwakeTender, hold_awake?, keep_awake_on?, linux_plugged?, mac_plugged?, on_mains_power?, read_awake, set_keep_awake, windows_plugged?, write_awake}
+import agent/awake::{AwakeHold, AwakeState, AwakeTender, awake_owner, hold_awake?, keep_awake_on?, linux_plugged?, mac_plugged?, on_mains_power?, read_awake, set_keep_awake, wait_for_next_agent, windows_plugged?, write_awake}
 import agent/stub::{make_temp_dir}
 
 private def supply(root : String, name : String, fields : Hash(String, String)) : Nil
@@ -53,6 +53,39 @@ test "a hold beside the agent's never writes its status" do
   tender.tick(false)
   _ = tender.finish(false)
   assert read_awake(dir, 0_i64).nil?
+end
+
+# How many times the bridge looked before it let go, when *change* happens
+# during the third look.
+private def bridge_looks(change : Proc(String, Nil)) : Int32
+  dir = make_temp_dir("awake-bridge")
+  defer FileUtils.rm_rf(dir)
+  plugged = Path[dir, "plugged"].to_s
+  File.write(plugged, "1")
+  write_awake(dir, AwakeState::Held, 1000_i64)
+  looks = [0]
+  wait_for_next_agent(dir, awake_owner(dir), -> : Bool { File.exists?(plugged) }, 10, -> : Bool do
+    looks[0] += 1
+    change.call(dir) if looks[0] == 3
+    true
+  end)
+  looks[0]
+end
+
+test "the bridge lets go as soon as the next agent holds, the switch goes off or the power does" do
+  assert bridge_looks(->(dir : String) { nil }) == 10
+  assert bridge_looks(->(dir : String) { File.write(Path[dir, "awake-owner"].to_s, "another"); nil }) == 3
+  assert bridge_looks(->(dir : String) { _ = set_keep_awake(dir, false); nil }) == 3
+  assert bridge_looks(->(dir : String) { File.delete(Path[dir, "plugged"].to_s); nil }) == 3
+end
+
+test "only a hold names the agent that takes over" do
+  dir = make_temp_dir("awake-owner")
+  defer FileUtils.rm_rf(dir)
+  write_awake(dir, AwakeState::Released, 1000_i64)
+  assert awake_owner(dir) == ""
+  write_awake(dir, AwakeState::Held, 1000_i64)
+  assert awake_owner(dir) == Process.pid.to_s
 end
 
 test "is on until the donor turns it off" do
