@@ -96,10 +96,11 @@ pub struct Gap
     nil
   end
 
-  # Whether Windows had last refused, not granted, the request to stay awake.
-  pub def refused_before?(at : Int64) : Bool
+  # The agent's awake state when it had last stopped holding sleep off before
+  # *at*, or nil while it was holding it or never said.
+  pub def unheld_before(at : Int64) : Int32?
     last = events.reversed.find { |e| e.at <= at && (e.what == "held" || e.what == "not_held") }
-    last ? last.what == "not_held" : false
+    last && last.what == "not_held" ? last.code : nil
   end
 
   # The events that can speak for this absence. An agent that reported the same
@@ -133,7 +134,8 @@ pub def gap_for(
   after = release_version(version_after)
   if report
     events = kept_events(report.events, now)
-    return nil if events.empty? && away_from.nil?
+    # With no absence, only a log that shows one is worth keeping.
+    return nil if away_from.nil? && !events.any? { |e| stop_word?(e.what) }
     # The week it is clamped to starts at a midnight, so that a report sent
     # again keeps the same start and updates its row.
     floor = (now.to_unix - 7 * 86400) // 86400 * 86400
@@ -161,6 +163,10 @@ private def kept_events(events : Array(GapEvent), now : Time) : Array(GapEvent)
   kept = kept.sorted_by { |e| e.at }
   return kept if kept.size <= GAP_EVENTS_MAX
   kept[kept.size - GAP_EVENTS_MAX, GAP_EVENTS_MAX]
+end
+
+private def stop_word?(what : String) : Bool
+  what == "sleep" || what == "standby" || what == "boot" || what == "shutdown" || what == "shutdown_asked" || what == "power_lost"
 end
 
 private def gap_word?(what : String) : Bool

@@ -214,9 +214,10 @@ def gap_sentence(g : Gap) : SafeHTML
 end
 
 private def gap_why(g : Gap) : String
+  # Only a Windows computer has a build number and a log to quote.
   cause = g.cause
   if cause.nil?
-    return g.reported? ? "Windows did not record a reason." : "Good Runner did not say why."
+    return g.os_build > 0 ? "Windows did not record a reason." : "Good Runner did not say why."
   end
   case cause.what
   when "sleep"
@@ -224,7 +225,7 @@ private def gap_why(g : Gap) : String
   when "standby"
     "Windows went into Modern Standby."
   when "power_lost"
-    "Windows stopped without shutting down, as in a power cut."
+    "Windows stopped without shutting down, as after a crash or a power cut."
   when "shutdown", "shutdown_asked", "boot"
     "The computer was shut down or restarted."
   when "log_unreadable"
@@ -233,7 +234,7 @@ private def gap_why(g : Gap) : String
     again = "Good Runner did not start again until #{moment(Time.unix(cause.at), "inline")}."
     g.os_build > 0 ? "The computer was on, but " + again : again
   else
-    "The computer was on, but Good Runner could not reach goodrunner.dev."
+    g.os_build > 0 ? "The computer was on, but Good Runner could not reach goodrunner.dev." : "Good Runner could not reach goodrunner.dev."
   end
 end
 
@@ -241,6 +242,7 @@ private def sleep_why(g : Gap, sleep : GapEvent) : String
   said = case sleep.code
          when 7    then "Windows put it to sleep because nothing was using it"
          when 0, 4 then "The power button, the Sleep command or a program put it to sleep"
+         when -1   then "Windows put it to sleep"
          else           "Windows put it to sleep (reason #{sleep.code})"
          end
   if stopped = g.stopped_before(sleep)
@@ -249,8 +251,14 @@ private def sleep_why(g : Gap, sleep : GapEvent) : String
     said += " to update to #{installing}" unless installing.empty?
   end
   said += "."
-  said += " Windows had refused Good Runner's request to stay awake." if g.refused_before?(sleep.at)
-  said
+  # The numbers are the agent's awake states.
+  case g.unheld_before(sleep.at)
+  when nil then said
+  when 1   then said + " Keeping it awake was turned off."
+  when 2   then said + " Good Runner was not keeping it awake, because it was on battery."
+  when 4   then said + " Windows had refused Good Runner's request to stay awake."
+  else          said + " Good Runner was not keeping it awake."
+  end
 end
 
 # One recorded event. A code we have no word for is shown as its number.
@@ -268,10 +276,10 @@ def gap_event_words(e : GapEvent) : String
           when "log_unreadable"   then "Good Runner could not read the Windows log"
           when "agent_started"    then "Good Runner#{named} started"
           when "agent_ended"      then "Good Runner stopped"
-          when "held"             then "Good Runner asked Windows to stay awake"
-          when "not_held"         then "Windows refused the request to stay awake"
-          when "bridge_held"      then "Windows was asked to stay awake while Good Runner restarted"
-          when "bridge_failed"    then "Good Runner could not keep Windows awake for its restart"
+          when "held"             then "Good Runner asked the computer to stay awake"
+          when "not_held"         then "Good Runner was not keeping the computer awake"
+          when "bridge_held"      then "The computer was asked to stay awake while Good Runner restarted"
+          when "bridge_failed"    then "Good Runner could not keep the computer awake for its restart"
           when "update_offered"   then "Good Runner#{named} was offered"
           when "update_installed" then "Good Runner#{named} was installed"
           when "update_failed"    then "The update to Good Runner#{named} failed"
@@ -279,7 +287,7 @@ def gap_event_words(e : GapEvent) : String
           when "no_answer"        then "goodrunner.dev did not answer"
           else                         e.what
           end
-  return words if e.code == 0
+  return words if e.code == 0 || e.code == -1
   e.what == "sleep" ? "#{words} (reason #{e.code})" : "#{words} (code #{e.code})"
 end
 

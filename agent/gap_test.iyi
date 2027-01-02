@@ -1,0 +1,192 @@
+module agent/gap_test
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/path::{Path}
+import std/random::{Random}
+import std/text
+import std/time::{Time}
+import agent/gap::{GapTeller, parse_power_log, windows_build}
+import agent/trace::{TRACE_LINES, add_trace, read_trace, trace_exists?}
+import wire/sync::{GapEvent, GapReport}
+
+private def scratch_dir : String
+  base = ENV["TMPDIR"]? || ENV["TEMP"]? || "/tmp"
+  dir = Path[base, "gr-gap-" + Random::Secure.hex(8)].to_s
+  Dir.mkdir(dir)
+  dir
+end
+
+private def logged(provider : String, id : String, at : String, data : String = "") : String
+  "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>" \
+  "<Provider Name='#{provider}' Guid='{1}'/>#{id}<TimeCreated SystemTime='#{at}'/><Computer>DESKTOP-JASON</Computer></System>" \
+  "<EventData>#{data}</EventData></Event>\r\n"
+end
+
+private def kernel(id : Int32, at : String, data : String = "") : String
+  logged("Microsoft-Windows-Kernel-Power", "<EventID>#{id}</EventID>", at, data)
+end
+
+private AT = "2027-01-02T07:00:00.1234567Z"
+
+private def only(xml : String) : GapEvent
+  events = parse_power_log(xml)
+  assert events.size == 1
+  events[0]
+end
+
+test "reads why Windows slept, and shows a reason it does not know as its number" do
+  idle = only(kernel(42, AT, "<Data Name='TargetState'>4</Data><Data Name='Reason'>7</Data>"))
+  assert idle.what == "sleep" && idle.code == 7
+  assert idle.at == Time.utc(2027, 1, 2, 7, 0, 0).to_unix
+  assert only(kernel(42, AT, "<Data Name='Reason'>4</Data>")).code == 4
+  assert only(kernel(42, AT, "<Data Name='Reason'>29</Data>")).code == 29
+  # A sleep that gives no reason is not a button press.
+  assert only(kernel(42, AT)).code == -1
+end
+
+test "reads Modern Standby, restarts and power loss" do
+  assert only(kernel(506, AT, "<Data Name='Reason'>15</Data>")).what == "standby"
+  assert only(kernel(507, AT)).what == "standby_end"
+  assert only(logged("Microsoft-Windows-Kernel-General", "<EventID>12</EventID>", AT)).what == "boot"
+  assert only(logged("Microsoft-Windows-Kernel-General", "<EventID>13</EventID>", AT)).what == "shutdown"
+  crash = only(kernel(41, AT, "<Data Name='BugcheckCode'>159</Data>"))
+  assert crash.what == "power_lost" && crash.code == 159
+  # Another provider's event with the same number is not one of ours.
+  assert parse_power_log(logged("Microsoft-Windows-Time-Service", "<EventID>42</EventID>", AT)).empty?
+  # Double quotes read the same, and one wake told by two sources is one.
+  woke = kernel(107, AT) + logged("Microsoft-Windows-Power-Troubleshooter", "<EventID>1</EventID>", "2027-01-02T07:00:02Z")
+  assert parse_power_log(woke.gsub("'", "\"")).size == 1
+end
+
+test "a shutdown request keeps no name or path" do
+  said = logged("User32", "<EventID Qualifiers='32768'>1074</EventID>", AT,
+    "<Data Name='param1'>C:\\Users\\jason\\evil.exe (DESKTOP-JASON)</Data><Data Name='param7'>DESKTOP\\jason</Data>")
+  asked = only(said)
+  assert asked.what == "shutdown_asked" && asked.code == 0 && asked.version == ""
+  report = GapReport.new(0_i64, [asked], 26100).to_json
+  assert !report.includes?("jason") && !report.includes?("JASON") && !report.includes?("evil")
+end
+
+test "reads the build number from ver" do
+  assert windows_build("\r\nMicrosoft Windows [Version 10.0.26100.2605]\r\n") == 26100
+  assert windows_build("Microsoft Windows [Version 10.0.20348]") == 20348
+  assert windows_build("nothing") == 0
+end
+
+test "keeps the newest hundred lines of the trace" do
+  dir = scratch_dir
+  assert !trace_exists?(dir)
+  (1..(TRACE_LINES + 5)).each { |i| add_trace(dir, "held", 0, "", i.to_i64) }
+  add_trace(dir, "update_installed", 0, "0.0.40", 500_i64)
+  events = read_trace(dir)
+  assert events.size == TRACE_LINES
+  assert events[0].at == 7_i64
+  assert events[TRACE_LINES - 1].what == "update_installed" && events[TRACE_LINES - 1].version == "0.0.40"
+end
+
+private def teller(dir : String, heard : Int64?, now : Int64, windows : Bool, events : Array(GapEvent)?) : GapTeller
+  GapTeller.new(dir, heard, "0.0.40", now, windows: windows, log: ->(since : Int64, upto : Int64) { events.as(Array(GapEvent)?) })
+end
+
+private def whats(report : GapReport?) : Array(String)
+  report ? report.events.map { |e| e.what } : [] of String
+end
+
+private NOW = 1800000000_i64
+
+test "says nothing while check-ins are on time, and reports a late one until it arrives" do
+  dir = scratch_dir
+  add_trace(dir, "agent_ended", 0, "0.0.39", NOW - 4000)
+  slept = [GapEvent.new(NOW - 3995, "sleep", 7)]
+  late = teller(dir, NOW - 4000, NOW, false, slept)
+  # Away over an hour: the first check-in says what happened.
+  report = late.report(NOW)
+  if report
+    assert report.since == NOW - 4000
+    assert whats(report) == ["agent_ended", "agent_started"]
+    assert report.os_build == 0
+  else
+    assert false
+  end
+  late.unanswered(NOW)
+  # Resent until a check-in is answered, then read and sent once more a minute on.
+  assert late.report(NOW + 10) != nil
+  late.answered(NOW + 10, NOW + 10)
+  assert late.report(NOW + 11).nil?
+  late.answered(NOW + 60, NOW + 60)
+  again = late.report(NOW + 70)
+  if again
+    assert again.since == NOW - 4000
+    assert whats(again).includes?("no_answer") && whats(again).includes?("checked_in")
+  else
+    assert false
+  end
+  late.answered(NOW + 70, NOW + 70)
+  assert late.report(NOW + 150).nil?
+  late.answered(NOW + 150, NOW + 150)
+  # Exactly the threshold is still on time.
+  assert late.report(NOW + 240).nil?
+  assert late.report(NOW + 241) != nil
+end
+
+test "an answer read after a sleep does not hide the sleep" do
+  dir = scratch_dir
+  add_trace(dir, "checked_in", 0, "", NOW - 30)
+  asleep = teller(dir, NOW - 20, NOW - 30, false, nil)
+  assert asleep.report(NOW).nil?
+  # Sent at NOW, read an hour later when the computer woke.
+  asleep.answered(NOW + 3600, NOW)
+  report = asleep.report(NOW + 3601)
+  if report
+    assert report.since == NOW
+  else
+    assert false
+  end
+end
+
+test "rebuilds an undelivered report once it is a minute old" do
+  dir = scratch_dir
+  add_trace(dir, "checked_in", 0, "", NOW - 200)
+  stuck = teller(dir, NOW - 200, NOW - 100, false, nil)
+  assert !whats(stuck.report(NOW)).includes?("no_answer")
+  stuck.unanswered(NOW + 1)
+  assert !whats(stuck.report(NOW + 30)).includes?("no_answer")
+  assert whats(stuck.report(NOW + 61)).includes?("no_answer")
+end
+
+test "the first check-in ever on Windows reads back through the log, even on time" do
+  dir = scratch_dir
+  old = [GapEvent.new(NOW - 90000, "sleep", 7), GapEvent.new(NOW - 500, "boot")]
+  first = teller(dir, NOW - 5, NOW, true, old)
+  report = first.report(NOW)
+  if report
+    assert report.since == NOW - 5
+    assert whats(report) == ["sleep", "boot", "agent_started"]
+  else
+    assert false
+  end
+  first.answered(NOW, NOW)
+  # The next agent finds the trace, and says nothing while it is on time.
+  assert teller(dir, NOW, NOW + 10, true, old).report(NOW + 10).nil?
+  # Where there is no Windows log there is no first look.
+  assert teller(scratch_dir, NOW - 5, NOW, false, old).report(NOW).nil?
+end
+
+test "a log that cannot be read is said, and a long one keeps its start and its end" do
+  dir = scratch_dir
+  add_trace(dir, "held", 0, "", NOW - 5000)
+  assert whats(teller(dir, NOW - 1000, NOW, true, nil).report(NOW)).includes?("log_unreadable")
+
+  many = (0...80).map { |i| GapEvent.new(NOW - 900 + i, "wake") }
+  many << GapEvent.new(NOW - 999, "sleep", 7)
+  report = teller(dir, NOW - 1000, NOW, true, many).report(NOW)
+  if report
+    assert report.events.size == 40
+    assert report.events[0].what == "sleep"
+    assert report.events[39].what == "agent_started"
+  else
+    assert false
+  end
+end

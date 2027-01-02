@@ -11,7 +11,9 @@ import std/json::{JSON}
 import std/socket::{IPv4Address, IPAddress, Resolver, SocketError}
 import std/time::{Time}
 import std/uri::{URI}
-import agent/awake::{AwakeTender}
+import agent/awake::{AwakeState, AwakeTender, read_awake}
+import agent/gap::{GapTeller}
+import agent/trace::{add_trace}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import wire/guest::{GuestEvent, GuestEventKind}
 import wire/lease::{EndReason, ISOLATION_HOST, Lease, LeaseState}
@@ -334,6 +336,12 @@ pub class RunnerAgent
   @hold : String
   @host_accepted : Bool
   @trouble_since : Int64?
+  # When the last check-in that succeeded was sent, as status.json has it.
+  @heard_at : Int64?
+  # When the check-in now being answered was sent.
+  @sent_at : Int64 = 0_i64
+  # Explains gaps in the check-ins; only a running loop has one.
+  @teller : GapTeller?
 
   def initialize(
     @store : StateStore,
@@ -373,7 +381,11 @@ pub class RunnerAgent
     @hold = ""
     @host_accepted = false
     @trouble_since = nil
+    @heard_at = nil
+    @teller = nil
     if last = read_sync_status(@dir)
+      # An agent from before heard_at wrote `at` on a check-in that succeeded.
+      @heard_at = last.heard_at || (last.error.empty? ? last.at : nil)
       @hours = last.hours
       @offers = last.offers
       @said_slots = last.slots
@@ -517,10 +529,21 @@ pub class RunnerAgent
   # Holds the computer awake while it should be, looking every few seconds until
   # cancelled.
   def tend_awake(awake : AwakeTender) : Nil
+    held = nil.as(AwakeState?)
     loop do
       awake.tick(!@active.empty?)
+      state = read_awake(@dir, Time.utc.to_unix)
+      if @teller && state && state != held
+        held = state
+        note(state.held? ? "held" : "not_held", state.value)
+      end
       break if sleep(AWAKE_TICK_MS).is_a?(Cancelled)
     end
+  end
+
+  # One line in the trace, once the loop is running.
+  private def note(what : String, code : Int32 = 0, version : String = "") : Nil
+    add_trace(@dir, what, code, version) if @teller
   end
 
   # Hours set on this computer count at once, before the coordinator has them.
@@ -645,11 +668,12 @@ pub class RunnerAgent
       @trouble_since ||= now
     end
     software = @software
-    note = software ? software.note : ""
+    said = software ? software.note : ""
+    @heard_at = @sent_at if step.is_a?(SyncStepResult)
     write_sync_status(@dir, SyncStatus.new(now, @active.size, error, driver_error, update_error,
       @trouble_since, @offers, @said_slots, @cpus, @memory_mb, @hold, @host_accepted,
-      read_hours_request(@dir) || @hours, @updates.waiting_version, note, holding_for_software? || !@applying.nil?,
-      storage_status, @linux_off))
+      read_hours_request(@dir) || @hours, @updates.waiting_version, said, holding_for_software? || !@applying.nil?,
+      storage_status, @linux_off, @heard_at))
   end
 
   # The first sync this process completes proves the installed version works.
@@ -752,6 +776,8 @@ pub class RunnerAgent
     paused = stopped_by_donor?
     requested = hours_request_text(@dir)
     asked = jobs_to_describe
+    teller = @teller
+    gap = teller ? teller.report(Time.utc.to_unix) : nil
     req = SyncRequest.new(
       AGENT_VERSION,
       paused ? ([] of Offer) : probed,
@@ -760,9 +786,11 @@ pub class RunnerAgent
       leases_payload,
       driver_error: sandbox_report,
       hours: wire_hours(requested),
-      describe: asked.empty? ? nil : asked
+      describe: asked.empty? ? nil : asked,
+      gap: gap
     )
 
+    @sent_at = Time.utc.to_unix
     resp = ask_coordinator(req)!
     keep_installed_version
     acked = @store.clear_acked_reports(pending_ids)
@@ -775,7 +803,10 @@ pub class RunnerAgent
     if egress = @egress
       egress_ready = egress.update_observed_ip(resp.observed_ip)
     end
+    waiting = @updates.waiting_version
     @updates.offer(resp.update, Time.utc.to_unix)
+    offered = @updates.waiting_version
+    note("update_offered", version: offered) unless offered.empty? || offered == waiting
     if slots = resp.slots
       if slots > 0
         @max_slots = slots
@@ -819,6 +850,10 @@ pub class RunnerAgent
     storage.finish_move if storage
     backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
 
+    teller = GapTeller.new(@dir, @heard_at, AGENT_VERSION, Time.utc.to_unix)
+    @teller = teller
+    defer note("agent_ended", version: AGENT_VERSION)
+
     group do |g|
       # A move under way ends with the agent.
       defer shutdown_storage
@@ -832,10 +867,17 @@ pub class RunnerAgent
         if @store.replaced?
           shutdown_active_leases
           break unless wait_for_link(stop_ch)
+          teller.reconnected
           next
         end
 
         step = sync_once(g)
+        case step
+        in SyncStepResult
+          teller.answered(Time.utc.to_unix, @sent_at)
+        in AgentError
+          teller.unanswered(Time.utc.to_unix) if step.kind == AgentErrorKind::HttpFailure
+        end
         next if @store.replaced? || leaves_now?
         if step.is_a?(AgentError) && step.kind == AgentErrorKind::Revoked
           # A removed machine was recognised, so this version works.
@@ -845,6 +887,7 @@ pub class RunnerAgent
           return AgentError.new(AgentErrorKind::StateFailure, forgot.message) if forgot.is_a?(StateError)
           STDERR.puts "this computer was removed from your account; run 'good-runner setup' to connect it again"
           break unless wait_for_link(stop_ch)
+          teller.reconnected
           backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
           next
         end
@@ -1185,7 +1228,11 @@ pub class RunnerAgent
     end
     return false if failure.nil?
     @applying = nil
-    return true if failure.empty?
+    if failure.empty?
+      note("update_installed", version: @applying_version)
+      return true
+    end
+    note("update_failed", version: @applying_version)
     # The offer may have changed meanwhile; only the release that failed backs off.
     @updates.failed(failure, Time.utc.to_unix) if @updates.waiting_version == @applying_version
     false

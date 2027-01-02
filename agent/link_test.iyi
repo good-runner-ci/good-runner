@@ -9,6 +9,8 @@ import agent/drivers::{DriverRegistry}
 import agent/enrol::{EnrolConfig, EnrolResult, ask_standing, disconnect_machine, enrol}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateStore}
+import agent/status::{SyncStatus, read_sync_status, write_sync_status}
+import agent/trace::{read_trace}
 import agent/stub::{CoordinatorStub, make_temp_dir}
 
 private def connect(stub : CoordinatorStub, path : String) : StateStore
@@ -157,6 +159,48 @@ test "a frozen computer still stops, and can be disconnected and connected again
     stub.close
     g.cancel_children
   end
+end
+
+test "the first check-in after an hour away says so, and the next ones do not" do
+  tmp = make_temp_dir("link_gap")
+  defer FileUtils.rm_rf(tmp)
+  path = Path[tmp, "state.json"].to_s
+  stub = CoordinatorStub.new(auto_approve: true)
+  before = Time.utc.to_unix - 3600
+  # As an agent from before heard_at left it.
+  write_sync_status(tmp, SyncStatus.new(before, 0))
+  group do |g|
+    stub.serve_in(g)
+    store = connect(stub, path)
+    agent = RunnerAgent.new(store, DriverRegistry.new, quick)
+    stop_ch = Channel(Bool).new(1)
+    ended = Channel(Bool).new(1)
+    g.spawn(unit: :same) do
+      _ = agent.run(stop_ch)
+      _ = ended.send(true)
+      0
+    end
+    wait_for { stub.syncs.size >= 3 }
+    _ = stop_ch.send(true)
+    _ = ended.receive
+    stub.close
+    g.cancel_children
+  end
+
+  first = stub.syncs[0].req.gap
+  if first
+    assert first.since == before
+    assert first.events.any? { |e| e.what == "agent_started" }
+  else
+    assert false, "the first check-in carried no report"
+  end
+  assert stub.syncs[1].req.gap.nil?
+  if status = read_sync_status(tmp)
+    assert (status.heard_at || 0_i64) > before
+  else
+    assert false
+  end
+  assert read_trace(tmp).any? { |e| e.what == "agent_ended" }
 end
 
 test "disconnecting works when the coordinator cannot be reached" do

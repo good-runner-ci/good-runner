@@ -23,6 +23,7 @@ import agent/firstrun::{pause_macos_download, resume_macos_download}
 import agent/hours::{write_private}
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent, StartupRecovery}
 import agent/lock::{AgentLockError, acquire_agent_lock, host_lock_path}
+import agent/trace::{add_trace}
 import agent/policy::{valid_policy}
 import agent/quit::{QUIT_EXIT, QUIT_UNITS, Quit, QuitStep, answer_quit, read_quit, take_start, write_quit}
 import agent/setup::{bare_metal_allowed?, connect_page, open_in_browser, write_bare_metal}
@@ -526,7 +527,9 @@ private def run_connected(state_path : String, coordinator_url : String, cfg : A
     end
 
     res = agent.run(stop_ch)
-    awake.finish(res.is_a?(AgentError) && (res.kind == AgentErrorKind::Updated || res.kind == AgentErrorKind::Restart))
+    bridged = awake.finish(res.is_a?(AgentError) && (res.kind == AgentErrorKind::Updated || res.kind == AgentErrorKind::Restart))
+    # Whether the computer stays awake until the next agent, if it had to.
+    add_trace(state_dir, bridged ? "bridge_held" : "bridge_failed") unless bridged.nil?
     # What else this program started ends with it.
     exit leave(state_dir) if res.is_a?(AgentError) && res.kind == AgentErrorKind::Quit
     g.cancel_children

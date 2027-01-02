@@ -85,7 +85,8 @@ function serve(port, log, offer, releases) {
     request.on('end', () => {
       if (request.method === 'POST' && request.url === '/v1/machine/sync') {
         const machine = /\bm=([^,]+)/.exec(request.headers.authorization || '')?.[1] ?? '';
-        appendFileSync(log, `${JSON.stringify({ at: Date.now(), machine, version: JSON.parse(body).agent_version })}\n`);
+        const sync = JSON.parse(body);
+        appendFileSync(log, `${JSON.stringify({ at: Date.now(), machine, version: sync.agent_version, gap: sync.gap })}\n`);
         const update = existsSync(offer) ? JSON.parse(readFileSync(offer, 'utf8')) : undefined;
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ retry_ms: 1000, observed_ip: '127.0.0.1', start: [], stop: [], update }));

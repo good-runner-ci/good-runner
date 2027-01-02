@@ -1,0 +1,50 @@
+# What the agent saw that can explain a gap in its check-ins: one line for each
+# change, the newest hundred kept, beside status.json. Never a line per check-in.
+module agent/trace
+
+import std/path::{Path}
+import std/text
+import std/time::{Time}
+import wire/regular::{path_exists?, read_regular?, write_regular?}
+import wire/sync::{GapEvent}
+
+pub TRACE_LINES = 100
+
+private def trace_path(dir : String) : String
+  Path[dir, "trace"].to_s
+end
+
+pub def trace_exists?(dir : String) : Bool
+  path_exists?(trace_path(dir))
+end
+
+private def trace_lines(dir : String) : Array(String)
+  path = trace_path(dir)
+  return [] of String unless path_exists?(path)
+  text = read_regular?(path)
+  return [] of String unless text.is_a?(String)
+  text.split('\n').reject { |line| line.empty? }
+end
+
+# Oldest first. A line that does not read back is passed over.
+pub def read_trace(dir : String) : Array(GapEvent)
+  events = [] of GapEvent
+  trace_lines(dir).each do |line|
+    fields = line.split(' ')
+    next unless fields.size == 4
+    at = fields[0].to_i64?
+    code = fields[2].to_i?
+    next if at.nil? || code.nil?
+    events << GapEvent.new(at, fields[1], code, fields[3])
+  end
+  events
+end
+
+# Best effort: a trace that cannot be written must never stop a job. *what* is
+# one of GAP_WORDS and *version* is ours or "", so neither holds a space.
+pub def add_trace(dir : String, what : String, code : Int32 = 0, version : String = "", now : Int64 = Time.utc.to_unix) : Nil
+  lines = trace_lines(dir)
+  lines << "#{now} #{what} #{code} #{version}"
+  lines = lines[lines.size - TRACE_LINES, TRACE_LINES] if lines.size > TRACE_LINES
+  _ = write_regular?(trace_path(dir), lines.join("\n") + "\n")
+end
