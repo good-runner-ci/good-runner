@@ -48,6 +48,37 @@ function Set-Offer([string]$release) {
     [IO.File]::WriteAllText("$offer.tmp", $json)
     Move-Item -LiteralPath "$offer.tmp" -Destination $offer -Force
 }
+function Get-SupervisedCount {
+    @(Get-CimInstance Win32_Process -Filter "Name='good-runner.exe'" | Where-Object { $_.CommandLine -like '*--supervised*' }).Count
+}
+# Windows 11 may sleep the moment nothing holds it, so the system's list is
+# read all through an update: something is on it every time, and the bridge is
+# on it while no agent runs.
+function Watch-Hold([string]$version) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(1800)
+    $samples = 0; $alone = 0; $bridge = 0
+    do {
+        if ([DateTime]::UtcNow -ge $deadline) { throw "Timed out: the update to $version." }
+        $before = Get-SupervisedCount
+        $requests = & powercfg.exe /requests | Out-String
+        $after = Get-SupervisedCount
+        $samples++
+        if ($requests -notmatch 'Good Runner is (ready for GitHub Actions jobs|restarting)') {
+            Write-Host $requests
+            throw "Nothing held the computer awake during the update (sample $samples)."
+        }
+        if ($before -eq 0 -and $after -eq 0) {
+            $alone++
+            if ($requests.Contains('Good Runner is restarting')) {
+                if (-not $bridge) { Write-Host $requests }
+                $bridge++
+            }
+        }
+        $last = "$(Get-Content -LiteralPath $log -Tail 1 -ErrorAction SilentlyContinue)"
+    } until ($last.Contains("`"version`":`"$version`""))
+    Write-Host "$samples samples of the update: $alone with no agent running, $bridge of those with the bridge listed."
+    if (-not $bridge) { throw 'The bridge was never listed while no agent ran.' }
+}
 
 # One release as published: a build of this tree stamped with a version.
 function New-Release([string]$version, [switch]$Crash) {
@@ -140,7 +171,10 @@ try {
     if (-not $Tag) { Wait-Until 600 "app $from" { "$(Get-Content -LiteralPath $current -ErrorAction SilentlyContinue)" -eq $from } }
 
     # Nothing below this touches the machine.
+    # A release from before the bridge has none to show.
+    $bridged = -not $Tag -or [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $bin 'good-runner.exe'))).Contains('Good Runner is restarting')
     Set-Offer $candidate
+    if ($bridged) { Watch-Hold $to }
     Update-Feed wait $log $to 1800
     Wait-Until 600 "app/current $to" { "$(Get-Content -LiteralPath $current -ErrorAction SilentlyContinue)" -eq $to }
     Wait-Until 120 "the running app at $to" { @(Get-Process good-runner-app -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$data\app\$to\*" }).Count -gt 0 }

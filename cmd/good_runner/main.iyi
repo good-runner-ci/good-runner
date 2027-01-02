@@ -14,7 +14,7 @@ import std/signal::{Signal}
 import std/time::{Time}
 import std/tls::{TlsConfig, TlsVersion}
 import agent/appdir::{app_root, current_app}
-import agent/awake::{AWAKE_UNITS, AwakeState, AwakeTender, keep_awake_on?, read_awake, set_keep_awake}
+import agent/awake::{AWAKE_UNITS, AwakeState, AwakeTender, keep_awake_on?, read_awake, run_awake_bridge, set_keep_awake}
 import agent/components::{HelperLink, Unfinished, admin_app, app_program, contain_children, converge, converge_app, converge_app_plist, converge_git, converge_helper, converge_macos_base, converge_node, development_build?, download, firecracker_pin, git_pin, node_pin, path_with_tools, refresh_admin_app, reload_launch_agent, supervise}
 import agent/drivers::{DriverRegistry}
 import agent/guest_fetch::{GuestFetch}
@@ -92,6 +92,9 @@ def main : Int32
     # What install.sh has root run on Linux.
     print AWAKE_UNITS
     0
+  when "awake-bridge"
+    # Started by an agent that is exiting on Windows; not for direct use.
+    run_awake_bridge
   when "run"
     cmd_run(args)
   when "app"
@@ -383,7 +386,7 @@ private def cmd_run(args : Array(String)) : Int32
   end
 
   {% if flag?(:win32) %}
-    return cmd_supervise(args) unless supervised
+    return cmd_supervise(args, Path[state_path].parent.to_s) unless supervised
   {% end %}
 
   state_dir = Path[state_path].parent.to_s
@@ -631,7 +634,7 @@ private def cmd_app(args : Array(String)) : Int32
 end
 
 # Windows: the agent runs as a child of this process, started again when it ends.
-private def cmd_supervise(args : Array(String)) : Int32
+private def cmd_supervise(args : Array(String), state_dir : String) : Int32
   # Kept from the start: an update renames the running file aside.
   executable = Process.executable
   if executable.nil?
@@ -640,7 +643,21 @@ private def cmd_supervise(args : Array(String)) : Int32
   end
   print_err("cannot tie the agent to this process") unless contain_children
   child_args = args + ["--supervised"]
-  supervise(-> : Int32? { run_child(executable, child_args) }, ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) })
+  # Held by this process too, so an agent that dies, which hands nothing over,
+  # leaves no gap before the next one.
+  awake = AwakeTender.new(state_dir, report: false)
+  awake.tick(false)
+  code = 1
+  group do |g|
+    g.spawn(unit: :same) do
+      awake.stand_by
+      0
+    end
+    code = supervise(-> : Int32? { run_child(executable, child_args) }, ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) })
+    g.cancel_children
+    0
+  end
+  code
 end
 
 # The child's exit code, or nil when it did not start or finish.

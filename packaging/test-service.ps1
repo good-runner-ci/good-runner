@@ -131,6 +131,24 @@ try {
     Start-Sleep -Seconds 5
     Expect-Listed $true 'paused'
     Invoke-Agent policy run
+    # An agent that dies hands nothing over: the supervisor's own hold covers
+    # the wait before the next one.
+    function Get-Supervised { Get-CimInstance Win32_Process -Filter "Name='good-runner.exe'" | Where-Object { $_.CommandLine -like '*--supervised*' } }
+    $child = @(Get-Supervised)
+    if ($child.Count -ne 1) { throw "Expected one supervised agent, found $($child.Count)." }
+    Stop-Process -Id $child[0].ProcessId -Force
+    Wait-Process -Id $child[0].ProcessId -Timeout 10 -ErrorAction SilentlyContinue
+    $alone = 0
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while ($true) {
+        $requests = Get-Requests
+        if (@(Get-Supervised).Count) { break }
+        if (-not $requests.Contains('Good Runner is ready for GitHub Actions jobs')) { Write-Host $requests; throw 'The hold was dropped when the agent died.' }
+        $alone++
+        if ([DateTime]::UtcNow -ge $deadline) { throw 'The agent was not started again.' }
+    }
+    if (-not $alone) { throw 'No sample was taken before the next agent started.' }
+    Write-Host "Listed by the system in $alone samples with no agent running."
     # Killed outright, the agent cannot let go itself: its handle closes.
     Get-Process good-runner | Stop-Process -Force
     Expect-Listed $false 'the agent was killed'

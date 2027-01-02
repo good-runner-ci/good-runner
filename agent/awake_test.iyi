@@ -46,6 +46,15 @@ test "a Mac stays held while the agent is started again" do
   {% end %}
 end
 
+test "a hold beside the agent's never writes its status" do
+  dir = make_temp_dir("awake-quiet")
+  defer FileUtils.rm_rf(dir)
+  tender = AwakeTender.new(dir, report: false)
+  tender.tick(false)
+  _ = tender.finish(false)
+  assert read_awake(dir, 0_i64).nil?
+end
+
 test "is on until the donor turns it off" do
   dir = make_temp_dir("awake-choice")
   defer FileUtils.rm_rf(dir)
