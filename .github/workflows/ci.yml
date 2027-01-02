@@ -52,7 +52,7 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: jwaldrip/stoop@v0
         with:
           scope: macos-vz-build
@@ -70,7 +70,7 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: jwaldrip/stoop@v0
         with:
           scope: macos-vz-disk-test
@@ -97,7 +97,7 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -126,7 +126,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -151,7 +151,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -184,7 +184,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -213,7 +213,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -242,7 +242,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -271,7 +271,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -294,13 +294,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    # stoop: unwrapped -- Stoop does not run on Windows runners
     defaults:
       run:
-        shell: stoop sh {0}
+        shell: bash
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: pwsh
@@ -316,9 +317,6 @@ jobs:
         # stoop: unwrapped -- pre-fetches modules before build (iyilang/iyi#246)
         shell: bash
         run: iyi mod tidy --check
-      - uses: jwaldrip/stoop@v0
-        with:
-          scope: build-good-runner-windows-x64
       - name: Build good-runner windows-x64
         run: iyi build --release cmd/good_runner/main.iyi -o "$(cygpath -m "$RUNNER_TEMP")/good-runner-windows-x64.exe" --no-color
 
@@ -334,7 +332,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -363,7 +361,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -386,13 +384,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    # stoop: unwrapped -- Stoop does not run on Windows runners
     defaults:
       run:
-        shell: stoop sh {0}
+        shell: bash
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: pwsh
@@ -408,9 +407,6 @@ jobs:
         # stoop: unwrapped -- pre-fetches modules before iyi test (iyilang/iyi#246)
         shell: bash
         run: iyi mod tidy --check
-      - uses: jwaldrip/stoop@v0
-        with:
-          scope: test-agent-windows
       - name: Run agent tests
         run: iyi test -v agent cmd/good_runner
   test-hashfiles-windows:
@@ -419,13 +415,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    # stoop: unwrapped -- Stoop does not run on Windows runners
     defaults:
       run:
-        shell: stoop sh {0}
+        shell: bash
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: pwsh
@@ -441,9 +438,6 @@ jobs:
         # stoop: unwrapped -- pre-fetches modules before iyi test (iyilang/iyi#246)
         shell: bash
         run: iyi mod tidy --check
-      - uses: jwaldrip/stoop@v0
-        with:
-          scope: test-hashfiles-windows
       - name: Run hashFiles tests
         run: iyi test -v engine/hashfiles_test.iyi
 
@@ -459,7 +453,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -485,7 +479,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi compiler
         shell: bash
@@ -510,7 +504,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -535,7 +529,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -568,7 +562,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -595,7 +589,7 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: jwaldrip/stoop@v0
         with:
           scope: coordinator-image
@@ -615,6 +609,9 @@ jobs:
           POSTGRES_USER: goodrunner
           POSTGRES_PASSWORD: goodrunner
           POSTGRES_DB: goodrunner_test
+          # Password logins inside the container too, not initdb's "trust".
+          # initdb warns unless both the local and host methods are named.
+          POSTGRES_INITDB_ARGS: --auth=scram-sha-256
         ports:
           - 5432:5432
         options: >-
@@ -630,7 +627,7 @@ jobs:
       DATABASE_URL: postgres://goodrunner:goodrunner@127.0.0.1:5432/goodrunner_test?sslmode=disable
       GOOD_RUNNER_REQUIRE_PG: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -660,6 +657,9 @@ jobs:
           POSTGRES_USER: goodrunner
           POSTGRES_PASSWORD: goodrunner
           POSTGRES_DB: goodrunner_test
+          # Password logins inside the container too, not initdb's "trust".
+          # initdb warns unless both the local and host methods are named.
+          POSTGRES_INITDB_ARGS: --auth=scram-sha-256
         ports:
           - 5432:5432
         options: >-
@@ -675,7 +675,7 @@ jobs:
       DATABASE_URL: postgres://goodrunner:goodrunner@127.0.0.1:5432/goodrunner_test?sslmode=disable
       GOOD_RUNNER_REQUIRE_PG: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         # stoop: unwrapped -- installs the pinned iyi 0.22.0 compiler
         shell: bash
@@ -704,7 +704,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         shell: bash
         run: |

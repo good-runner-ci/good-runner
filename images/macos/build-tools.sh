@@ -39,10 +39,10 @@ device=
 detach_image() {
   local attempt
   for attempt in 1 2 3 4 5; do
-    if hdiutil detach "$device"; then return 0; fi
+    if diskutil eject "$device"; then return 0; fi
     sleep "$attempt"
   done
-  hdiutil detach -force "$device"
+  diskutil unmountDisk force "$device" && diskutil eject "$device"
 }
 cleanup() {
   if [ "$mounted" = 1 ]; then
@@ -54,9 +54,17 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
-hdiutil create -size "${size_mb}m" -fs HFS+ -volname GRTOOLS -layout GPTSPUD "$image"
-device=$(hdiutil attach -nobrowse -mountpoint "$mountpoint" "$image" | awk 'NR == 1 { print $1 }')
-mounted=1
+attach_image() {
+  device=$(diskutil image attach "$@" "$image" | awk 'NR == 1 { print $1 }')
+  mounted=1
+}
+# diskutil makes no HFS+ image itself: make an empty one and partition that.
+diskutil image create blank --fs None --size "$((size_mb * 1048576))" "$image"
+attach_image --noMount
+diskutil partitionDisk "$device" 1 GPT HFS+ GRTOOLS 100%
+detach_image
+mounted=0
+attach_image --nobrowse --mountPoint "$mountpoint"
 install -m 755 "$engine" "$mountpoint/gr-engine"
 install -m 755 "$bridge" "$mountpoint/gr-vsock-bridge"
 install -m 755 "$pf" "$mountpoint/gr-pf-natlook"

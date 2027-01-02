@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release.yml'
+      - '.github/actions/ghcr-credentials/**'
       - 'packaging/**'
       - 'images/macos/**'
       - 'images/linux/**'
@@ -28,7 +29,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install iyi (Unix)
@@ -69,6 +70,8 @@ jobs:
         shell: bash
         run: iyi mod tidy --check
       - uses: jwaldrip/stoop@v0
+        # Stoop does not run on Windows runners.
+        if: ${{ !matrix.windows }}
         with:
           scope: release-${{ matrix.platform }}
       - name: Build agent and engine
@@ -149,13 +152,13 @@ jobs:
           set -euo pipefail
           version=$(sed -n 's/^pub AGENT_VERSION = "\(.*\)"$/\1/p' agent/sysinfo.iyi)
           packaging/macos/build-app.sh "$version" out/gr-app-macos-arm64 out/gr-app-macos-arm64.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ matrix.platform == 'linux-arm64' }}
         with:
           name: app-object-linux-arm64
           path: app-object/gr-app-linux-arm64.o
           if-no-files-found: error
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: ${{ matrix.platform == 'macos-arm64' }}
         with:
           node-version: '24'
@@ -171,7 +174,7 @@ jobs:
           export HELPER_SHA=$(shasum -a 256 out/gr-vz-macos-arm64 | cut -d' ' -f1)
           export TOOLS_SHA=$(shasum -a 256 out/macos-tools.img | cut -d' ' -f1)
           node -e 'const fs=require("fs"); fs.writeFileSync("out/macos-recipe.json",JSON.stringify({base_key:"macos-27.3.1-xcode-27.3",restore_url:"https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw",restore_sha256:"92b0957141a4685d6beed7c9b8c58b2384ca18c28c3bac627b0aa9e0c45845e8",restore_build:"26C91",xcode_build:"27C47",disk_bytes:85899345920,tools_sha256:process.env.TOOLS_SHA,helper_sha256:process.env.HELPER_SHA})+"\n")'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ matrix.platform == 'macos-arm64' }}
         with:
           name: release-macos-vz
@@ -180,14 +183,14 @@ jobs:
             out/macos-tools.img
             out/macos-recipe.json
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.platform }}
           path: |
             out/good-runner-${{ matrix.platform }}${{ matrix.windows && '.exe' || '' }}
             out/gr-engine-${{ matrix.platform }}${{ matrix.windows && '.exe' || '' }}
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ matrix.platform != 'linux-arm64' }}
         with:
           name: release-app-${{ matrix.platform }}
@@ -199,10 +202,10 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: app-object-linux-arm64
       - name: Link against the arm64 desktop libraries
@@ -215,7 +218,7 @@ jobs:
           install -m 755 out/gr-app-linux-arm64 app/good-runner-app
           install -m 644 brand/app-icon.png app/good-runner.png
           tar -C app -czf out/gr-app-linux-arm64.tar.gz good-runner-app good-runner.png
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-app-linux-arm64
           path: out/gr-app-linux-arm64.tar.gz
@@ -230,11 +233,12 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install kernel build dependencies
         run: sudo apt-get update && sudo apt-get install -y bc bison flex libelf-dev libssl-dev
+      - uses: ./.github/actions/ghcr-credentials
       - name: Build kernel and root filesystem
         env:
           X64_IMAGE: ${{ vars.LINUX_X64_IMAGE }}
@@ -242,7 +246,6 @@ jobs:
         run: |
           set -euo pipefail
           : "${X64_IMAGE:?LINUX_X64_IMAGE is required}"
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           mkdir -p out
           images/linux/build-kernel.sh out/linux-x64-vmlinux
           images/linux/build-kernel.sh "$RUNNER_TEMP/BOOTX64.EFI" hyperv
@@ -253,12 +256,12 @@ jobs:
           printf 'goodrunner.dev/linux-x64-kernel@sha256:%s\ngoodrunner.dev/linux-x64-rootfs@sha256:%s\n' "$kernel" "$rootfs" > out/linux-x64-guest.manifest
           gzip -c "$RUNNER_TEMP/rootfs.ext4" > out/linux-x64-rootfs.ext4.gz
           cp "$RUNNER_TEMP/BOOTX64.EFI" out/BOOTX64.EFI
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux-guest
           path: out/linux-x64-*
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hyperv-inputs
           path: |
@@ -273,11 +276,12 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install kernel build dependencies
         run: sudo apt-get update && sudo apt-get install -y bc bison flex libelf-dev libssl-dev
+      - uses: ./.github/actions/ghcr-credentials
       - name: Build kernel and root filesystem
         env:
           ARM64_IMAGE: ${{ vars.LINUX_ARM64_IMAGE }}
@@ -285,7 +289,6 @@ jobs:
         run: |
           set -euo pipefail
           : "${ARM64_IMAGE:?LINUX_ARM64_IMAGE is required}"
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           mkdir -p out
           images/linux/build-kernel.sh out/linux-arm64-vmlinux
           docker pull "$ARM64_IMAGE"
@@ -294,7 +297,7 @@ jobs:
           rootfs=$(sha256sum "$RUNNER_TEMP/rootfs.ext4" | cut -d ' ' -f 1)
           printf 'goodrunner.dev/linux-arm64-kernel@sha256:%s\ngoodrunner.dev/linux-arm64-rootfs@sha256:%s\n' "$kernel" "$rootfs" > out/linux-arm64-guest.manifest
           gzip -c "$RUNNER_TEMP/rootfs.ext4" > out/linux-arm64-rootfs.ext4.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux-arm64-guest
           path: out/linux-arm64-*
@@ -306,10 +309,10 @@ jobs:
     needs: linux-guest
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: hyperv-inputs
           path: inputs
@@ -329,7 +332,7 @@ jobs:
           $file = [IO.File]::Create("$PWD\out\linux-x64-hyperv.vhdx.gz")
           $gz = [IO.Compression.GZipStream]::new($file, [IO.Compression.CompressionLevel]::Optimal)
           $in.CopyTo($gz, 4MB); $gz.Close(); $file.Close(); $in.Close()
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-hyperv
           path: out/linux-x64-hyperv*
@@ -345,19 +348,19 @@ jobs:
       id-token: write
       packages: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: out
           merge-multiple: true
-      - uses: google-github-actions/auth@v2
+      - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_RELEASE_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_RELEASE_SERVICE_ACCOUNT }}
-      - uses: google-github-actions/setup-gcloud@v2
+      - uses: google-github-actions/setup-gcloud@v3
       - name: Resolve and sign release artifacts
         shell: bash
         env:
@@ -491,7 +494,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Import Developer ID certificates
@@ -565,7 +568,7 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Build the setup program
@@ -584,7 +587,7 @@ jobs:
           Copy-Item (Join-Path $assets 'images.manifest'), (Join-Path $assets 'images.manifest.sig') $release
           ./packaging/windows/build-setup.ps1 -Version $env:GITHUB_REF_NAME.Substring(1) -Release $release -Output $env:RUNNER_TEMP
       # Signs when the Azure variables are set; without them the setup ships unsigned.
-      - uses: azure/login@v2
+      - uses: azure/login@v3
         if: ${{ vars.AZURE_SIGNING_ACCOUNT != '' }}
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -658,7 +661,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Update an installed release (Unix)
@@ -694,7 +697,7 @@ jobs:
       # Empty on a pull request: the newest public release is the candidate.
       CANDIDATE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Move an installed updater (macOS)

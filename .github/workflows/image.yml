@@ -19,6 +19,7 @@ on:
       - 'iyi.mod'
       - 'iyi.sum'
       - '.github/workflows/image.yml'
+      - '.github/actions/ghcr-credentials/**'
   push:
     branches: [main]
     paths:
@@ -34,6 +35,7 @@ on:
       - 'iyi.mod'
       - 'iyi.sum'
       - '.github/workflows/image.yml'
+      - '.github/actions/ghcr-credentials/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -52,7 +54,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         shell: pwsh
         run: |
@@ -81,6 +83,8 @@ jobs:
           docker run --rm --isolation=hyperv --network none good-runner-win cmd /c "pwsh -v && git --version && node -v && bash --version && C:\gr\gr-engine.exe relay"
           if ($LASTEXITCODE -ne 3) { throw "engine did not print its relay usage (exit $LASTEXITCODE)" }
           exit 0
+      - uses: ./.github/actions/ghcr-credentials
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
       - name: Publish job image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
@@ -88,8 +92,6 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $image = "ghcr.io/$($env:GITHUB_REPOSITORY.ToLower())-job"
-          $env:GHCR_TOKEN | docker login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           docker tag good-runner-win "${image}:windows-$env:GITHUB_SHA"
           docker push "${image}:windows-$env:GITHUB_SHA"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -114,7 +116,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi and cross compiler
         shell: bash
         run: |
@@ -136,7 +138,7 @@ jobs:
           else
             iyi build cmd/gr_engine/main.iyi -o .build/gr-engine --no-color
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: guest-engine-${{ matrix.arch }}
           path: .build/gr-engine
@@ -160,8 +162,8 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: guest-engine-${{ matrix.arch }}
           path: .build
@@ -178,7 +180,7 @@ jobs:
         run: |
           images/linux/build-ext4.sh good-runner-guest:amd64 "$RUNNER_TEMP/guest.ext4" 8192
           gzip -1 "$RUNNER_TEMP/guest.ext4"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.arch == 'amd64'
         with:
           name: firecracker-rootfs
@@ -190,12 +192,14 @@ jobs:
         run: |
           images/linux/build-ext4.sh good-runner-guest:arm64 "$RUNNER_TEMP/guest.ext4" 8192
           gzip -1 "$RUNNER_TEMP/guest.ext4"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.arch == 'arm64'
         with:
           name: firecracker-arm64-rootfs
           path: ${{ runner.temp }}/guest.ext4.gz
           if-no-files-found: error
+      - uses: ./.github/actions/ghcr-credentials
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
       - name: Publish guest image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
@@ -204,7 +208,6 @@ jobs:
         run: |
           set -eu
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-job"
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker buildx build --provenance=false --push \
             --build-arg TARGETARCH=${{ matrix.arch }} \
             --metadata-file "$RUNNER_TEMP/image-metadata.json" \
@@ -219,13 +222,16 @@ jobs:
     needs: image
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ghcr-credentials
       - name: Publish commit tag
         shell: bash
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-job"
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker buildx imagetools create -t "$IMAGE:${{ github.sha }}" \
             "$IMAGE:${{ github.sha }}-amd64" "$IMAGE:${{ github.sha }}-arm64"
 
@@ -241,7 +247,7 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install kernel build dependencies
         shell: bash
         run: sudo apt-get update && sudo apt-get install -y bc bison flex libelf-dev libssl-dev
@@ -250,7 +256,7 @@ jobs:
           scope: firecracker-kernel
       - name: Build Linux kernel
         run: images/linux/build-kernel.sh "$RUNNER_TEMP/vmlinux"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: firecracker-kernel
           path: ${{ runner.temp }}/vmlinux
@@ -267,7 +273,7 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install kernel build dependencies
         shell: bash
         run: sudo apt-get update && sudo apt-get install -y bc bison flex libelf-dev libssl-dev
@@ -276,7 +282,7 @@ jobs:
           scope: firecracker-arm64-kernel
       - name: Build Linux kernel
         run: images/linux/build-kernel.sh "$RUNNER_TEMP/vmlinux"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: firecracker-arm64-kernel
           path: ${{ runner.temp }}/vmlinux
@@ -295,7 +301,7 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install kernel build dependencies
         shell: bash
         run: sudo apt-get update && sudo apt-get install -y bc bison flex libelf-dev libssl-dev
@@ -304,7 +310,7 @@ jobs:
           scope: hyperv-kernel
       - name: Build Linux kernel
         run: images/linux/build-kernel.sh "$RUNNER_TEMP/BOOTX64.EFI" hyperv
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hyperv-kernel
           path: ${{ runner.temp }}/BOOTX64.EFI
@@ -323,12 +329,12 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: firecracker-rootfs
           path: ${{ runner.temp }}/rootfs
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: hyperv-kernel
           path: ${{ runner.temp }}/kernel
@@ -468,7 +474,7 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         shell: bash
         run: |
@@ -482,7 +488,7 @@ jobs:
           iyi mod tidy --check
           iyi build cmd/gr_firecracker_canary.iyi -o "$RUNNER_TEMP/gr-firecracker-canary" --no-color
           iyi build cmd/good_runner/main.iyi -o "$RUNNER_TEMP/good-runner" --no-color
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: firecracker-canary
           path: |
@@ -497,16 +503,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: firecracker-rootfs
           path: ${{ runner.temp }}/firecracker-rootfs
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: firecracker-kernel
           path: ${{ runner.temp }}/firecracker-kernel
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: firecracker-canary
           path: ${{ runner.temp }}/firecracker-canary
@@ -538,16 +544,16 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: firecracker-rootfs
           path: ${{ runner.temp }}/firecracker-rootfs
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: firecracker-kernel
           path: ${{ runner.temp }}/firecracker-kernel
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: firecracker-canary
           path: ${{ runner.temp }}/firecracker-canary

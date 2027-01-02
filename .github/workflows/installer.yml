@@ -52,7 +52,7 @@ jobs:
       run:
         shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         shell: bash
         run: |
@@ -75,7 +75,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         run: |
           curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
@@ -94,7 +94,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         run: |
           curl -fsSL "https://raw.githubusercontent.com/iyilang/iyi/v${IYI_VERSION}/install.sh" | IYI_VERSION="$IYI_VERSION" IYI_PREFIX="$HOME/.iyi" sh
@@ -118,7 +118,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install iyi (Unix)
@@ -168,7 +168,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install iyi (Unix)
@@ -213,7 +213,7 @@ jobs:
     env:
       IYI_VERSION: 0.22.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install iyi (Unix)
@@ -244,7 +244,7 @@ jobs:
         run: packaging/test-window.sh "$RUNNER_TEMP/window"
       - name: Keep the pictures
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: status-window-${{ matrix.os }}
           path: ${{ runner.temp }}/window/*.bmp
@@ -254,11 +254,8 @@ jobs:
     runs-on: windows-2022
     env:
       IYI_VERSION: 0.22.0
-    defaults:
-      run:
-        shell: stoop sh {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install iyi
         shell: pwsh
         run: |
@@ -272,11 +269,8 @@ jobs:
       - name: Fetch dependencies
         shell: bash
         run: iyi mod tidy --check
-      - uses: jwaldrip/stoop@v0
-        with:
-          scope: installer-windows
       - name: Install and register startup task
-        # Task Scheduler registration needs the runner's elevated context.
+        # stoop: unwrapped -- Stoop does not run on Windows runners
         shell: pwsh
         run: ./packaging/test-service.ps1
       - name: Build, install and remove the setup program

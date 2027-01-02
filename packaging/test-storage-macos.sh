@@ -19,12 +19,18 @@ sleeper=
 # The helper cleans up a VM that never was, below.
 id=gr-0123456789abcdef0123456789abcdef
 
+# An image's disk is taken away even while it is in use.
+eject_now() {
+  disk=$(diskutil info "$1" 2>/dev/null | awk '/Part of Whole:/ { print $4 }')
+  [ -z "$disk" ] || { diskutil unmountDisk force "$disk" && diskutil eject "$disk"; } >/dev/null 2>&1 || true
+}
+
 cleanup() {
   # What the last step said, when the run stopped there.
   [ "$1" = 0 ] || cat "$tmp/out" >&2 2>/dev/null || true
   [ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null || true
-  [ -z "$attached_drive" ] || hdiutil detach "$drive" -force >/dev/null 2>&1 || true
-  [ -z "$attached_fat" ] || hdiutil detach "$fat" -force >/dev/null 2>&1 || true
+  [ -z "$attached_drive" ] || eject_now "$drive"
+  [ -z "$attached_fat" ] || eject_now "$fat"
   rm -rf "$tmp"
 }
 trap 'status=$?; cleanup "$status"' EXIT
@@ -43,7 +49,7 @@ has() {
 [ ! -e "$drive" ] && [ ! -e "$fat" ] || fail "$drive or $fat is already there"
 
 attach_drive() {
-  hdiutil attach -owners off -nobrowse "$tmp/store.sparseimage" >/dev/null
+  diskutil image attach --mountOptions noowners --nobrowse "$tmp/store.dmg" >/dev/null
   attached_drive=1
   [ -d "$drive" ] || fail "the image did not mount at $drive"
 }
@@ -53,8 +59,8 @@ attach_drive() {
 cat >"$tmp/eject" <<'EOF'
 #!/bin/sh
 for attempt in $(jot 30); do
-  hdiutil detach "$1" >/dev/null 2>&1 && exit 0
-  # detach can report failure after the volume has already gone.
+  diskutil eject "$1" >/dev/null 2>&1 && exit 0
+  # An eject can report failure after the volume has already gone.
   [ -e "$1" ] || exit 0
   sleep 1
 done
@@ -117,11 +123,16 @@ sparse_like_original() {
 
 # --- the drives ------------------------------------------------------------
 
-hdiutil create -size 100g -type SPARSE -fs "Case-sensitive APFS" -volname "GR Store 2" "$tmp/store" >/dev/null
-hdiutil create -size 200m -fs ExFAT -volname GRFAT "$tmp/fat" >/dev/null
+# A blank raw image is sparse. diskutil has no case-sensitive choice of its own
+# when it makes an image, so the volume is formatted after.
+diskutil image create blank --fs None --size 100g "$tmp/store.dmg" >/dev/null
+device=$(diskutil image attach --noMount "$tmp/store.dmg" | awk 'NR == 1 { print $1 }')
+diskutil eraseDisk "Case-sensitive APFS" "GR Store 2" GPT "$device" >/dev/null
+diskutil eject "$device" >/dev/null
+diskutil image create blank --fs ExFAT --volumeName GRFAT --size 200m "$tmp/fat.dmg" >/dev/null
 attach_drive
 printf 'the donor keeps this\n' >"$drive/neighbour.txt"
-hdiutil attach -nobrowse "$tmp/fat.dmg" >/dev/null
+diskutil image attach --nobrowse "$tmp/fat.dmg" >/dev/null
 attached_fat=1
 
 "$gr_vz" volume --path "$drive" >"$tmp/volume"
