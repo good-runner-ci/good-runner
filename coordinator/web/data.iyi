@@ -10,7 +10,8 @@ import std/time::{Span, Time}
 import db/db/core::{Connection}
 import db/db/errors::{DBError}
 import db/db/serializable::{db_serializable}
-import wire/sync::{Offer}
+import wire/sync::{GapEvent, Offer}
+import coordinator/gaps::{Gap}
 import coordinator/store::{RepoTarget, Store}
 import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
 import coordinator/web/model::{ALL_HOURS, CLOSED_NAME, Donor, MachineView, RepoView, RunningJob}
@@ -113,12 +114,25 @@ pub struct MachineRow
   getter hour_now : Int32
   getter offers : String
   getter driver_error : String
+  getter agent_version : String
   getter bare_metal_at : Time?
   getter apple_notice : Int32
   getter synced : Bool
   getter seen_at : Time?
   getter frozen_at : Time?
   getter hours_given : Float64
+
+  derive db_serializable
+end
+
+pub struct GapRow
+  getter began_at : Time
+  getter ended_at : Time
+  getter away_from : Time?
+  getter version_before : String
+  getter version_after : String
+  getter os_build : Int32
+  getter events : String
 
   derive db_serializable
 end
@@ -656,7 +670,7 @@ pub class WebStore
     rows = @store.db.query_all(
       "SELECT m.id, m.name, m.key_fingerprint AS fingerprint, m.state, m.paused, m.consecutive_no_shows AS no_shows, m.os, m.arch, " \
       "m.cpus, m.memory_mb, m.slots, m.use_cpus, m.use_memory_mb, m.use_disk_mb, m.hours_mask, m.time_zone, " \
-      "extract(hour FROM ($2::timestamptz AT TIME ZONE m.time_zone))::int AS hour_now, m.offers::text AS offers, m.driver_error, " \
+      "extract(hour FROM ($2::timestamptz AT TIME ZONE m.time_zone))::int AS hour_now, m.offers::text AS offers, m.driver_error, m.agent_version, " \
       "m.bare_metal_accepted_at AS bare_metal_at, m.apple_notice_version AS apple_notice, (m.last_seq > 0) AS synced, " \
       "m.last_seen_at AS seen_at, m.frozen_at, " \
       "COALESCE((SELECT sum(extract(epoch FROM COALESCE(l.ended_at, $2::timestamptz) - GREATEST(l.started_at, $2::timestamptz - interval '1 day'))) / 3600 " \
@@ -685,6 +699,7 @@ pub class WebStore
         r.use_cpus, r.use_memory_mb, r.use_disk_mb, r.hours_mask, r.time_zone, r.hour_now, JSON.from_json(r.offers, Array(Offer)),
         r.bare_metal_at, r.apple_notice, r.synced, r.seen_at, r.frozen_at, r.hours_given)
       view.driver_error = r.driver_error
+      view.agent_version = r.agent_version
       view.running = live.select { |l| l.machine_id == r.id }.map do |l|
         RunningJob.new(l.lease_id, l.machine_id, l.machine_name, l.repo_id, l.repo, l.job, l.run_id, l.started_at)
       end
@@ -692,6 +707,19 @@ pub class WebStore
       view.refused = decided.select { |a| a[0] == r.id && a[2] != "approved" }.map { |a| a[1] }
       view.macos_repos = chosen.select { |c| c[0] == r.id }.map { |c| c[1] }
       view
+    end
+  end
+
+  # The newest times one of *account_id*'s machines was away, ten at most.
+  pub def gaps(account_id : String, machine_id : String) : Array(Gap) | DBError
+    rows = @store.db.query_all(
+      "SELECT g.began_at, g.ended_at, g.away_from, g.version_before, g.version_after, g.os_build, g.events::text AS events " \
+      "FROM machine_gaps g JOIN machines m ON m.id = g.machine_id " \
+      "WHERE m.account_id = $1 AND g.machine_id = $2 ORDER BY g.ended_at DESC, g.began_at DESC LIMIT 10",
+      account_id, machine_id, as: GapRow
+    )!
+    rows.map do |r|
+      Gap.new(r.began_at, r.ended_at, r.away_from, r.version_before, r.version_after, r.os_build, JSON.from_json(r.events, Array(GapEvent)))
     end
   end
 

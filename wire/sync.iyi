@@ -109,13 +109,13 @@ end
 # Why a computer stopped checking in, told by the agent once it is back. No
 # free text crosses: a word from this list, numbers, and our own versions.
 # The coordinator drops anything else and the website writes the sentences.
-pub GAP_WORDS = [
+pub GAP_WORDS = {
   # From the Windows System log.
   "sleep", "wake", "standby", "standby_end", "boot", "shutdown", "shutdown_asked", "power_lost", "log_unreadable",
   # From the agent.
   "agent_started", "agent_ended", "held", "not_held", "bridge_held", "bridge_failed",
   "update_offered", "update_installed", "update_failed", "checked_in", "no_answer",
-]
+}
 # The most events one report carries.
 pub GAP_EVENTS_MAX = 40
 

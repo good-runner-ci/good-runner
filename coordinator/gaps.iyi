@@ -1,0 +1,180 @@
+# Why a computer was away: what is kept of an agent's report, and which event in
+# it explains the absence. The website writes the sentences.
+module coordinator/gaps
+
+import std/math::{Math}
+import std/time::{Time}
+import wire/sync::{GAP_EVENTS_MAX, GAP_WORDS, GapEvent, GapReport}
+import coordinator/web/model::{OFFLINE_AFTER_SECONDS}
+
+# The rows kept for one machine.
+pub GAPS_KEPT = 20
+
+# One stretch a machine was not checking in, or one copy of its Windows log.
+pub struct Gap
+  getter began_at : Time
+  getter ended_at : Time
+  # When the coordinator last heard from it before that, and nil when it had
+  # kept checking in, so the report is a log and no absence.
+  getter away_from : Time?
+  getter version_before : String
+  getter version_after : String
+  getter os_build : Int32
+  # Oldest first, on the computer's own clock.
+  getter events : Array(GapEvent)
+
+  def initialize(
+    @began_at : Time,
+    @ended_at : Time,
+    @away_from : Time?,
+    @version_before : String,
+    @version_after : String,
+    @os_build : Int32,
+    @events : Array(GapEvent),
+  )
+  end
+
+  pub def away_seconds : Int64
+    if from = away_from
+      (ended_at - from).total_seconds_i64
+    else
+      0_i64
+    end
+  end
+
+  # The event that explains the absence: a sleep before anything else, since a
+  # computer that slept and then lost power went away when it slept.
+  pub def cause : GapEvent?
+    seen = around_absence
+    seen.find { |e| e.what == "sleep" || e.what == "standby" } ||
+      seen.find { |e| e.what == "power_lost" } ||
+      seen.find { |e| e.what == "shutdown" || e.what == "shutdown_asked" || e.what == "boot" } ||
+      seen.find { |e| e.what == "log_unreadable" } ||
+      seen.find { |e| e.what == "agent_started" } ||
+      seen.find { |e| e.what == "no_answer" }
+  end
+
+  # The word for the log line: what happened, "none" when the computer reported
+  # and nothing explains it, "unreported" when it said nothing.
+  pub def reason : String
+    return "log" if away_from.nil?
+    if found = cause
+      found.what
+    elsif reported?
+      "none"
+    else
+      "unreported"
+    end
+  end
+
+  pub def reported? : Bool
+    os_build > 0 || !events.empty?
+  end
+
+  # How long after Good Runner stopped this happened, and the version it stopped
+  # to install, or nil when it had started again in between or it was not soon.
+  pub def stopped_before(happened : GapEvent) : Tuple(Int32, String)?
+    stopped = nil.as(Int64?)
+    installing = ""
+    events.each do |e|
+      break if e.at > happened.at
+      case e.what
+      when "agent_ended"
+        stopped = e.at
+      when "update_installed"
+        stopped = e.at
+        installing = e.version
+      when "agent_started"
+        stopped = nil
+        installing = ""
+      end
+    end
+    if at = stopped
+      seconds = happened.at - at
+      return {seconds.to_i, installing} if seconds <= 120
+    end
+    nil
+  end
+
+  # Whether Windows had last refused, not granted, the request to stay awake.
+  pub def refused_before?(at : Int64) : Bool
+    last = events.reversed.find { |e| e.at <= at && (e.what == "held" || e.what == "not_held") }
+    last ? last.what == "not_held" : false
+  end
+
+  # The events that can speak for this absence. An agent that reported the same
+  # last check-in the coordinator saw shares its clock with its events, even
+  # when that clock is a few minutes off.
+  private def around_absence : Array(GapEvent)
+    from = away_from
+    return events if from.nil?
+    skew = (began_at - from).total_seconds_i64
+    start = skew.abs <= 300 ? Math.min(began_at.to_unix, from.to_unix) - 60 : from.to_unix - 120
+    finish = ended_at.to_unix + 300
+    events.select { |e| e.at >= start && e.at <= finish }
+  end
+end
+
+# The stretch to note for a check-in, or nil when there is nothing to note: no
+# report and a check-in on time, or an empty report that was not late. *seen_at*
+# is the check-in before this one.
+pub def gap_for(
+  report : GapReport?,
+  seen_at : Time?,
+  version_before : String,
+  version_after : String,
+  now : Time,
+) : Gap?
+  away_from = nil.as(Time?)
+  if seen = seen_at
+    away_from = seen if (now - seen).total_seconds_i64 > OFFLINE_AFTER_SECONDS
+  end
+  before = release_version(version_before)
+  after = release_version(version_after)
+  if report
+    events = kept_events(report.events, now)
+    return nil if events.empty? && away_from.nil?
+    # The week it is clamped to starts at a midnight, so that a report sent
+    # again keeps the same start and updates its row.
+    floor = (now.to_unix - 7 * 86400) // 86400 * 86400
+    since = report.since
+    since = floor if since < floor || since > now.to_unix + 300
+    Gap.new(Time.unix(since), now, away_from, before, after, report.os_build, events)
+  elsif from = away_from
+    Gap.new(from, now, from, before, after, 0, [] of GapEvent)
+  else
+    nil
+  end
+end
+
+# Only our words and our version numbers are kept, so nothing a computer sends
+# can put text on the site or in the log.
+private def kept_events(events : Array(GapEvent), now : Time) : Array(GapEvent)
+  oldest = now.to_unix - 366 * 86400
+  latest = now.to_unix + 300
+  kept = [] of GapEvent
+  events.each do |e|
+    next unless gap_word?(e.what) && e.at >= oldest && e.at <= latest
+    versioned = e.what == "agent_started" || e.what.starts_with?("update_")
+    kept << GapEvent.new(e.at, e.what, e.code, versioned ? release_version(e.version) : "")
+  end
+  kept = kept.sorted_by { |e| e.at }
+  return kept if kept.size <= GAP_EVENTS_MAX
+  kept[kept.size - GAP_EVENTS_MAX, GAP_EVENTS_MAX]
+end
+
+private def gap_word?(what : String) : Bool
+  GAP_WORDS.each { |word| return true if word == what }
+  false
+end
+
+# *text* when it is a release number, n.n.n, and "" otherwise.
+private def release_version(text : String) : String
+  parts = text.split('.')
+  return "" unless parts.size == 3
+  parts.each do |part|
+    return "" if part.empty? || part.bytesize > 6
+    part.each_char { |c| return "" unless c.ascii_number? }
+  end
+  text
+end

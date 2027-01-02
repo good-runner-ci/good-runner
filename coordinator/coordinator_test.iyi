@@ -17,8 +17,9 @@ import web/iyi_web/router::{RouteHandler}
 import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
 import wire/lease::{Lease, LeaseState}
 import wire/sign::{encode_public_key, parse_header, sign_header}
-import wire/sync::{Hours, LeaseReport, Offer, SyncRequest, SyncResponse}
+import wire/sync::{GapEvent, GapReport, Hours, LeaseReport, Offer, SyncRequest, SyncResponse}
 import coordinator/api::{Clock, CoordinatorConfig, TickAuthenticator, api_routes}
+import coordinator/gaps::{gap_for}
 import coordinator/github::{GitHubApiClient, RemoteWorkflowJob}
 import coordinator/schedule::{Scheduler, SchedulerConfig, select_macos_recipe, valid_macos_recipe}
 import coordinator/store::{Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
@@ -1500,7 +1501,112 @@ def run_test_offer_after_hours_close(store : Store) : Nil
   puts "  ok - an offer is withdrawn when its hour closes before it leaves"
 end
 
+# A machine that was away is noted once, from what it says or from what the
+# coordinator saw, and noting it never costs the check-in.
+def run_test_gaps(store : Store) : Nil
+  reset_db(store)
+
+  clock = MutableClock.new
+  now = clock.utc_now
+  seed = "0123456789abcdef0123456789abcdef"
+  pub_b64 = encode_public_key(Ed25519.public_key(seed)).or_panic
+  offers = [Offer.new("linux", "arm64", "vm", "applecontainer")]
+  account = store.upsert_account(702_i64, "donor", now).or_panic
+  store.db.exec(
+    "INSERT INTO machines (id, account_id, name, public_key, key_fingerprint, os, arch, cpus, memory_mb, use_cpus, use_memory_mb, offers) " \
+    "VALUES ('m_gap', $1, 'gap', $2, 'gap', 'windows', 'x64', 8, 16384, 8, 16384, $3::jsonb)",
+    account.id, pub_b64, JSON.to_json(offers)
+  ).or_panic
+
+  github = GitHubApiClient.new("1001", LocalRsaSigner.generate.or_panic, "http://127.0.0.1:1")
+  scheduler = Scheduler.new(store, github, SchedulerConfig.new("2.339.0", "linux-arm", "linux-x64"))
+  config = CoordinatorConfig.new("https://goodrunner.dev", "whsec", long_poll_ms: 0)
+  handler = RouteHandler.new(api_routes(store, scheduler, config, TestTickAuth.new, clock))
+
+  seq = 0_i64
+  sync = ->(version : String, gap : GapReport?) do
+    seq = seq + 1_i64
+    req = SyncRequest.new(version, offers, 0, false, [] of LeaseReport, gap: gap)
+    res = dispatch(handler, signed_sync_request("m_gap", seed, clock.utc_now.to_unix, seq, req)).response
+    assert res.status_code == 200
+    nil
+  end
+  count = ->(where : String) { store.db.query_one("SELECT count(*) FROM machine_gaps WHERE " + where, as: Int64).or_panic }
+
+  # Nothing came before a first check-in, and one 120 s later is on time.
+  sync.call("0.0.38", nil)
+  clock.advance(120_i64)
+  sync.call("0.0.38", nil)
+  assert count.call("true") == 0_i64
+
+  # An agent that reports nothing is noted from the coordinator's own times.
+  clock.advance(121_i64)
+  sync.call("0.0.38", nil)
+  assert count.call("true") == 1_i64
+  assert count.call("os_build = 0 AND events = '[]'::jsonb AND away_from = began_at AND ended_at - away_from = interval '121 seconds' " \
+                    "AND version_before = '0.0.38' AND version_after = '0.0.38'") == 1_i64
+
+  clock.advance(3600_i64)
+  since = clock.utc_now.to_unix - 3600
+  events = [
+    GapEvent.new(since + 1, "agent_ended"),
+    GapEvent.new(since + 5, "sleep", 7),
+    GapEvent.new(since + 6, "C:\\Users\\someone"),
+    GapEvent.new(since + 7, "update_installed", version: "../../secrets"),
+    GapEvent.new(since + 3599, "agent_started", version: "0.0.39"),
+  ]
+  report = GapReport.new(since, events, 26100)
+  sync.call("0.0.39", report)
+  assert count.call("true") == 2_i64
+  assert count.call("os_build = 26100 AND version_before = '0.0.38' AND version_after = '0.0.39' " \
+                    "AND jsonb_array_length(events) = 4 AND events::text NOT LIKE '%someone%' AND events::text NOT LIKE '%secrets%'") == 1_i64
+
+  # Sent again, as the agent does once Windows has written the wake: the same
+  # row, its events replaced and its times kept.
+  clock.advance(60_i64)
+  sync.call("0.0.39", GapReport.new(since, events + [GapEvent.new(since + 3598, "wake")], 26100))
+  assert count.call("true") == 2_i64
+  assert count.call("os_build = 26100 AND jsonb_array_length(events) = 5 AND ended_at - away_from = interval '3600 seconds' AND version_before = '0.0.38'") == 1_i64
+
+  gap = must(gap_for(report, Time.unix(since), "0.0.38", "0.0.39", Time.unix(since + 3600)))
+  cause = must(gap.cause)
+  assert cause.what == "sleep" && cause.code == 7
+  assert must(gap.stopped_before(cause)) == {4, ""}
+  assert gap.reason == "sleep"
+  # A sleep from long before this absence does not explain it.
+  old = must(gap_for(GapReport.new(since, [GapEvent.new(since - 7200, "sleep", 7), GapEvent.new(since + 10, "no_answer")], 26100),
+    Time.unix(since), "0.0.39", "0.0.39", Time.unix(since + 3600)))
+  assert must(old.cause).what == "no_answer"
+  # A log sent while checking in on time is no absence, and an empty one is nothing.
+  log = must(gap_for(GapReport.new(since - 200000, events, 26100), Time.unix(since), "0.0.39", "0.0.39", Time.unix(since + 30)))
+  assert log.away_from.nil? && log.reason == "log" && log.away_seconds == 0
+  assert gap_for(GapReport.new(since, [] of GapEvent), Time.unix(since), "0.0.39", "0.0.39", Time.unix(since + 30)).nil?
+  # A start before the week that is kept is moved up to it, at most 40 events are
+  # kept, and a time nobody could have is dropped.
+  many = (0...60).map { |i| GapEvent.new(since - 60 + i, "wake") }
+  many << GapEvent.new(9223372036854775807_i64, "sleep", 7)
+  capped = must(gap_for(GapReport.new(0_i64, many, 26100), Time.unix(since), "0.0.39", "0.0.39", Time.unix(since + 3600)))
+  assert capped.events.size == 40 && capped.events[39].what == "wake" && capped.events[0].at == since - 40
+  assert (Time.unix(since + 3600) - capped.began_at).total_seconds_i64 < 8 * 86400
+
+  # A note that cannot be written costs the note, never the check-in.
+  store.db.exec("ALTER TABLE machine_gaps RENAME TO machine_gaps_held").or_panic
+  clock.advance(600_i64)
+  sync.call("0.0.39", nil)
+  assert store.db.query_one("SELECT last_seq FROM machines WHERE id = 'm_gap'", as: Int64).or_panic == seq
+  store.db.exec("ALTER TABLE machine_gaps_held RENAME TO machine_gaps").or_panic
+
+  25.times do
+    clock.advance(121_i64)
+    sync.call("0.0.39", nil)
+  end
+  assert count.call("true") == 20_i64
+
+  puts "  ok - a machine that was away is noted once, cleaned, kept to twenty, and never at the cost of its check-in"
+end
+
 if store = setup_pg_store
+  run_test_gaps(store)
   run_test_hours_and_job_names(store)
   run_test_late_job_names(store)
   run_test_offer_after_hours_close(store)

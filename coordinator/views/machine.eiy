@@ -78,7 +78,22 @@
 <% end -%>
 </div></section>
 <% end -%>
-<section class="panel"><h2>Identity</h2><div><dl class="facts"><dt>System</dt><dd><%= m.specs %></dd><dt>Runs</dt><dd><%= m.platforms.empty? ? "Nothing yet" : platform_words(m) %></dd><dt>Approved by</dt><dd><% if approved_by.empty? %>No maintainer yet<% else %><% approved_by.each do |name| %><%= t(name) %><br><% end %><% end %></dd><dt>Fingerprint</dt><dd><%= fingerprint(m.fingerprint) %></dd></dl>
+<% unless gaps.empty? -%>
+<section class="panel"><h2>Times it was away</h2><div>
+<% gaps.each do |g| -%>
+<div><p><%= gap_sentence(g) %></p>
+<% unless g.events.empty? -%>
+<details><summary>What was recorded</summary><ul>
+<% g.events.each do |e| -%>
+  <li><%= moment(Time.unix(e.at), "recent") %>: <%= gap_event_words(e) %></li>
+<% end -%>
+</ul></details>
+<% end -%>
+</div>
+<% end -%>
+</div></section>
+<% end -%>
+<section class="panel"><h2>Identity</h2><div><dl class="facts"><dt>System</dt><dd><%= m.specs %></dd><% unless m.agent_version.empty? %><dt>Good Runner</dt><dd><%= t(m.agent_version) %></dd><% end %><dt>Runs</dt><dd><%= m.platforms.empty? ? "Nothing yet" : platform_words(m) %></dd><dt>Approved by</dt><dd><% if approved_by.empty? %>No maintainer yet<% else %><% approved_by.each do |name| %><%= t(name) %><br><% end %><% end %></dd><dt>Fingerprint</dt><dd><%= fingerprint(m.fingerprint) %></dd></dl>
 <% unless m.frozen? || donor.suspended -%>
 <p class="soft">Revoking ends this machine’s key for good. To use the computer again, choose Connect again in Good Runner on it.</p><%= asks("revoke", "Revoke", "btn stop") %>
 <% end -%>

@@ -766,7 +766,8 @@ private def machine(site : Site, env : Context) : String | DBError | Nil
       site.missing(env)
       next nil
     end
-    site.pages.machine(frame, donor, m, site.web.repo_names(me.id, m.approved)!, site.web.repo_names(me.id, m.macos_repos)!)
+    site.pages.machine(frame, donor, m, site.web.repo_names(me.id, m.approved)!, site.web.repo_names(me.id, m.macos_repos)!,
+      site.web.gaps(me.id, m.id)!)
   end
 end
 

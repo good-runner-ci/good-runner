@@ -9,6 +9,8 @@ import std/time::{Span, Time}
 import std/uri::{URI}
 import web/iyi_web/templates::{SafeHTML, raw, render}
 import wire/sign::{fingerprint_groups}
+import wire/sync::{GapEvent}
+import coordinator/gaps::{Gap}
 import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
 import coordinator/web/data::{Account, Approval, DonatedJob, Kept, PRIVATE_HELP_VERSION, PUBLIC_HELP_VERSION, PendingEnrolment, Run, help_notice}
 import coordinator/web/model::{CLOSED_NAME, Donor, MachineView, MachineState, Next, Outcome, RepoView, RunningJob, driver_name, os_name, outcome, plural, sentence_list, typed}
@@ -196,6 +198,89 @@ def percent(value : Float64) : String
   held = value < 0.0 ? 0.0 : (value > 100.0 ? 100.0 : value)
   hundredths = (held * 100 + 0.5).to_i
   "#{hundredths // 100}.#{(hundredths % 100).to_s.rjust(2, '0')}%"
+end
+
+# When the computer was away and why. Every part is our own words, a number, a
+# version of ours or a time, so it needs no escaping.
+def gap_sentence(g : Gap) : SafeHTML
+  if from = g.away_from
+    raw("Away from #{moment(from, "inline")} to #{moment(g.ended_at, "inline")}. #{gap_why(g)}")
+  else
+    sleeps = g.events.count { |e| e.what == "sleep" || e.what == "standby" }
+    restarts = g.events.count { |e| e.what == "boot" }
+    raw("It was checking in on time when it sent its Windows log on #{moment(g.ended_at, "inline")}. " \
+        "The log shows #{plural(sleeps, "sleep")} and #{plural(restarts, "restart")} before that.")
+  end
+end
+
+private def gap_why(g : Gap) : String
+  cause = g.cause
+  if cause.nil?
+    return g.reported? ? "Windows did not record a reason." : "Good Runner did not say why."
+  end
+  case cause.what
+  when "sleep"
+    sleep_why(g, cause)
+  when "standby"
+    "Windows went into Modern Standby."
+  when "power_lost"
+    "Windows stopped without shutting down, as in a power cut."
+  when "shutdown", "shutdown_asked", "boot"
+    "The computer was shut down or restarted."
+  when "log_unreadable"
+    "Good Runner could not read the Windows log."
+  when "agent_started"
+    again = "Good Runner did not start again until #{moment(Time.unix(cause.at), "inline")}."
+    g.os_build > 0 ? "The computer was on, but " + again : again
+  else
+    "The computer was on, but Good Runner could not reach goodrunner.dev."
+  end
+end
+
+private def sleep_why(g : Gap, sleep : GapEvent) : String
+  said = case sleep.code
+         when 7    then "Windows put it to sleep because nothing was using it"
+         when 0, 4 then "The power button, the Sleep command or a program put it to sleep"
+         else           "Windows put it to sleep (reason #{sleep.code})"
+         end
+  if stopped = g.stopped_before(sleep)
+    seconds, installing = stopped
+    said += ", #{plural(seconds, "second")} after Good Runner stopped"
+    said += " to update to #{installing}" unless installing.empty?
+  end
+  said += "."
+  said += " Windows had refused Good Runner's request to stay awake." if g.refused_before?(sleep.at)
+  said
+end
+
+# One recorded event. A code we have no word for is shown as its number.
+def gap_event_words(e : GapEvent) : String
+  named = e.version.empty? ? "" : " " + e.version
+  words = case e.what
+          when "sleep"            then "Windows went to sleep"
+          when "wake"             then "Windows woke up"
+          when "standby"          then "Windows entered Modern Standby"
+          when "standby_end"      then "Windows left Modern Standby"
+          when "boot"             then "Windows started"
+          when "shutdown"         then "Windows shut down"
+          when "shutdown_asked"   then "A restart or shutdown was asked for"
+          when "power_lost"       then "Windows had stopped without shutting down"
+          when "log_unreadable"   then "Good Runner could not read the Windows log"
+          when "agent_started"    then "Good Runner#{named} started"
+          when "agent_ended"      then "Good Runner stopped"
+          when "held"             then "Good Runner asked Windows to stay awake"
+          when "not_held"         then "Windows refused the request to stay awake"
+          when "bridge_held"      then "Windows was asked to stay awake while Good Runner restarted"
+          when "bridge_failed"    then "Good Runner could not keep Windows awake for its restart"
+          when "update_offered"   then "Good Runner#{named} was offered"
+          when "update_installed" then "Good Runner#{named} was installed"
+          when "update_failed"    then "The update to Good Runner#{named} failed"
+          when "checked_in"       then "Good Runner reached goodrunner.dev"
+          when "no_answer"        then "goodrunner.dev did not answer"
+          else                         e.what
+          end
+  return words if e.code == 0
+  e.what == "sleep" ? "#{words} (reason #{e.code})" : "#{words} (code #{e.code})"
 end
 
 def slots(donor : Donor, m : MachineView) : SafeHTML
@@ -505,7 +590,14 @@ pub class Pages
     wrap(frame, raw(render("../views/added.eiy")))
   end
 
-  pub def machine(frame : Frame, donor : Donor, m : MachineView, approved_by : Array(String), macos_names : Array(String)) : String
+  pub def machine(
+    frame : Frame,
+    donor : Donor,
+    m : MachineView,
+    approved_by : Array(String),
+    macos_names : Array(String),
+    gaps : Array(Gap),
+  ) : String
     now = donor.now
     state = donor.state_of(m)
     jobs = donor.jobs(m)
