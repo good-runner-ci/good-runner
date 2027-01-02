@@ -66,6 +66,17 @@ pub class DriverRegistry
     end
   end
 
+  # What the *name* driver says is stopping it, or "" when nothing is or there
+  # is no such driver. It is asked even after a failed cleanup left it unused.
+  def why_not(name : String) : String
+    @entries.each do |entry|
+      next unless entry.enabled && entry.driver.name == name
+      probed = entry.driver.probe
+      return probed.message if probed.is_a?(SandboxError)
+    end
+    ""
+  end
+
   # *unavailable* drivers are not asked. *no_bare_metal* lists the "os-arch"
   # whose jobs must not be offered without a sandbox now.
   def probe_offers(unavailable : Array(String) = [] of String, no_bare_metal : Array(String) = [] of String) : Array(Offer)

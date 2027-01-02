@@ -54,6 +54,27 @@ test "the headline follows one order: pauses, then trouble, then jobs, then hour
   assert summarise(true, false, open, now).headline == "Ready for jobs"
 end
 
+test "why there is no Linux is the headline only when there is nothing else to offer" do
+  now = 1000000_i64
+  why = "Linux jobs are off: Virtual Machine Platform is off. Run the Good Runner installer again, then restart this PC."
+  nothing = summarise(true, false, SyncStatus.new(now, 0, linux_off: why), now)
+  assert nothing.headline == "Can't take jobs yet"
+  assert nothing.detail == why
+  assert nothing.standing.no_sandbox?
+  windows = [Offer.new("windows", "x64", "vm", "wincontainer")]
+  others = summarise(true, false, SyncStatus.new(now, 0, offers: windows, linux_off: why), now)
+  assert others.headline == "Ready for jobs"
+  assert others.detail == why
+  assert summarise(true, false, SyncStatus.new(now, 1, offers: windows, linux_off: why), now).headline == "Running 1 job"
+  assert summarise(true, true, SyncStatus.new(now, 0, linux_off: why), now).headline == "Paused"
+
+  tmp = make_temp_dir("status-linux")
+  defer FileUtils.rm_rf(tmp)
+  write_sync_status(tmp, SyncStatus.new(now, 0, linux_off: why))
+  back = read_sync_status(tmp)
+  assert (back ? back.linux_off : "") == why
+end
+
 test "a failed update is shown in place of the reassurance, whatever the jobs are doing" do
   now = 1000000_i64
   idle = SyncStatus.new(now, 0, "", "", "Run the installer once more.")

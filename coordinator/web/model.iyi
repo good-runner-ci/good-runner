@@ -6,7 +6,7 @@ module coordinator/web/model
 import std/html::{HTML}
 import std/time::{Span, Time}
 import wire/lease::{ISOLATION_HOST, ISOLATION_VM}
-import wire/sync::{Offer}
+import wire/sync::{LINUX_OFF, Offer}
 import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
 
 # Shown in place of a private repo's name to someone no longer told it. It has
@@ -273,6 +273,27 @@ pub class MachineView
     !bare_metal_at.nil?
   end
 
+  # Why a Windows computer offers no Linux jobs, as it says it, or "".
+  pub def linux_off : String
+    return "" unless driver_error.starts_with?(LINUX_OFF)
+    driver_error.split('\n')[0]
+  end
+
+  # The problem alone, without what to do about it.
+  pub def linux_problem : String
+    said = linux_off
+    return "" if said.empty?
+    said[LINUX_OFF.bytesize, said.bytesize - LINUX_OFF.bytesize].split(". ")[0]
+  end
+
+  # What else the computer reports is wrong with its sandboxes.
+  pub def other_driver_error : String
+    said = linux_off
+    return driver_error if said.empty?
+    return "" if driver_error.bytesize == said.bytesize
+    driver_error[said.bytesize + 1, driver_error.bytesize - said.bytesize - 1]
+  end
+
   pub def offline?(now : Time) : Bool
     return false unless synced
     if at = seen_at
@@ -449,7 +470,8 @@ pub class Donor
     end
     return MachineState.new("Running #{plural(busy, "job")}", "run") if busy > 0
     if m.platforms.empty?
-      return MachineState.new(m.bare_metal? ? "Can’t take jobs yet: bare metal isn’t on at the machine" : "Can’t take jobs yet: no VM support", "off")
+      why = m.linux_problem.empty? ? "no VM support" : m.linux_problem
+      return MachineState.new(m.bare_metal? ? "Can’t take jobs yet: bare metal isn’t on at the machine" : "Can’t take jobs yet: #{why}", "off")
     end
     return MachineState.new("Outside its hours", "off") unless m.hour_on?(m.hour_now)
     MachineState.new("Ready, no job waiting", "idle")

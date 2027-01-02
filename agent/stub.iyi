@@ -233,6 +233,7 @@ pub class FakeDriver
     @behavior : FakeGuestBehavior = FakeGuestBehavior::CompleteAfterStart,
     @job_delay_ms : Int32 = 20,
     @fail_probe : Bool = false,
+    @probe_error : String = "fake probe failed",
     @fail_start : Bool = false,
     group : IyiGroup? = nil,
   )
@@ -255,7 +256,7 @@ impl Driver for FakeDriver
 
   def probe : Array(String) | SandboxError
     if @fail_probe
-      return SandboxError.new("fake probe failed")
+      return SandboxError.new(@probe_error)
     end
     @capabilities
   end

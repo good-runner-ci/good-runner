@@ -15,6 +15,7 @@ on:
       - 'agent/**'
       - 'sandbox/**'
       - 'scripts/firecracker-hosted.sh'
+      - 'scripts/hyperv-standard-account.ps1'
       - 'iyi.mod'
       - 'iyi.sum'
       - '.github/workflows/image.yml'
@@ -363,6 +364,19 @@ jobs:
           Set-Content -Path "$state\hyperv\installed" -Value 'canary canary'
           "GR_HV_STATE=$state" >> $env:GITHUB_ENV
           "GR_HV_ENGINE=$env:RUNNER_TEMP\gr-engine.exe" >> $env:GITHUB_ENV
+      # Home has no Hyper-V Management Service: from here on the driver must work
+      # through the Host Compute Service alone.
+      - name: Stop the Hyper-V Management Service
+        shell: pwsh
+        run: |
+          Set-Service vmms -StartupType Disabled
+          Stop-Service vmms -Force
+          if ((Get-Service vmms).Status -ne 'Stopped') { throw 'vmms is still running' }
+      # What a Home PC has: a person who is no administrator, and no vmms.
+      - name: Run as a standard account
+        timeout-minutes: 10
+        shell: pwsh
+        run: scripts/hyperv-standard-account.ps1
       # A second drive for job data, and one that must be refused.
       - name: Make the drives
         shell: pwsh
@@ -383,14 +397,6 @@ jobs:
           "GR_HV_DRIVE=R:\Job data" >> $env:GITHUB_ENV
           "GR_HV_DRIVE_VHDX=$env:RUNNER_TEMP\job data.vhdx" >> $env:GITHUB_ENV
           "GR_HV_EXFAT=X:\Job data" >> $env:GITHUB_ENV
-      # Home has no Hyper-V Management Service: from here on the driver must work
-      # through the Host Compute Service alone.
-      - name: Stop the Hyper-V Management Service
-        shell: pwsh
-        run: |
-          Set-Service vmms -StartupType Disabled
-          Stop-Service vmms -Force
-          if ((Get-Service vmms).Status -ne 'Stopped') { throw 'vmms is still running' }
       - name: Run the canary
         timeout-minutes: 12
         shell: pwsh

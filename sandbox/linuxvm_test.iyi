@@ -1,0 +1,90 @@
+module sandbox/linuxvm_test
+
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/random::{Random}
+import sandbox/linuxvm::{HostFacts, clear_guest_failure, guest_failure_words, linux_guest_blocked, linux_vm_blocked, note_guest_failure, parse_host_facts, read_guest_failure}
+
+FIRMWARE   = "Linux jobs are off: virtualization is turned off in the BIOS. Turn on Intel VT-x or AMD-V (SVM) in the BIOS or UEFI settings, then start Windows again."
+PLATFORM   = "Linux jobs are off: Virtual Machine Platform is off. Run the Good Runner installer again, then restart this PC."
+RESTART    = "Linux jobs are off: Windows needs a restart. Use Restart, not Shut down, to finish turning on Virtual Machine Platform."
+HYPERVISOR = "Linux jobs are off: the Windows hypervisor is not running. Restart this PC. If this stays, run \"bcdedit /set hypervisorlaunchtype auto\" as administrator and restart again."
+SIGN_IN    = "Linux jobs are off: this sign-in does not have its new Hyper-V rights yet. Sign out of Windows and back in, or restart this PC."
+NOT_MEMBER = "Linux jobs are off: this account is not in Hyper-V Administrators. Run the Good Runner installer again, then sign out and back in."
+NO_RIGHTS  = "Linux jobs are off: this account has no Hyper-V rights. Sign out and back in. If this stays, run the Good Runner installer again."
+
+def ready : HostFacts
+  HostFacts.new(hypervisor: true, platform: true, member: true)
+end
+
+test "a PC that can run VMs is not blocked, whatever Windows left unanswered" do
+  assert linux_vm_blocked("", true, ready) == ""
+  assert linux_vm_blocked("", true, HostFacts.new) == ""
+  # A restart Windows wants for some other update stops nothing.
+  assert linux_vm_blocked("", true, HostFacts.new(hypervisor: true, pending: true)) == ""
+  # The role brings the platform: Virtual Machine Platform may be off beside it.
+  assert linux_vm_blocked("", true, HostFacts.new(hypervisor: true, platform: false, hyperv: true)) == ""
+end
+
+test "virtualization off in the firmware is said even when HCS answers" do
+  facts = HostFacts.new(hypervisor: false, firmware: false, platform: true, member: true)
+  assert linux_vm_blocked("", true, facts) == FIRMWARE
+  # The firmware's answer means nothing while the hypervisor runs.
+  assert linux_vm_blocked("", true, HostFacts.new(hypervisor: true, firmware: false)) == ""
+end
+
+test "Virtual Machine Platform off, waiting for a restart, or not launched" do
+  assert linux_vm_blocked("HcsEnumerateComputeSystems failed: 0x80070424", false, HostFacts.new(hypervisor: false, firmware: true, platform: false)) == PLATFORM
+  # Windows Security's own hypervisor can run while the platform is off.
+  assert linux_vm_blocked("HcsEnumerateComputeSystems failed: 0x80070424", false, HostFacts.new(hypervisor: true, platform: false)) == PLATFORM
+  assert linux_vm_blocked("computecore.dll is missing; turn on Virtual Machine Platform and restart", false, HostFacts.new(platform: false, pending: true)) == RESTART
+  assert linux_vm_blocked("", true, HostFacts.new(hypervisor: false, firmware: true, platform: true, pending: true)) == RESTART
+  assert linux_vm_blocked("", true, HostFacts.new(hypervisor: false, firmware: true, platform: true)) == HYPERVISOR
+end
+
+test "an account without the rights is told how it gets them" do
+  denied = "HcsEnumerateComputeSystems failed: 0x8037011b"
+  assert linux_vm_blocked(denied, false, ready) == SIGN_IN
+  assert linux_vm_blocked("", false, HostFacts.new(hypervisor: true, member: false)) == NOT_MEMBER
+  assert linux_vm_blocked(denied, false, HostFacts.new) == NO_RIGHTS
+end
+
+test "anything else HCS says keeps only its number" do
+  answer = "HcsEnumerateComputeSystems failed: 0x80070422 C:\\Users\\Ada Lovelace\\AppData\\x"
+  assert linux_vm_blocked(answer, true, ready) == "Linux jobs are off: Windows' virtual machine service does not answer (error 0x80070422). Restart this PC. Good Runner keeps checking."
+  assert linux_vm_blocked("this Windows lacks a Host Compute Service function", true, ready) == "Linux jobs are off: Windows' virtual machine service is not available. Restart this PC. Good Runner keeps checking."
+end
+
+test "Windows' answers are read, and unanswered ones stay unknown" do
+  said = parse_host_facts("hypervisor=False\r\nfirmware=True\nplatform=2\nhyperv=\npending=True\nmember=False\n")
+  assert said.hypervisor == false
+  assert said.firmware == true
+  assert said.platform == false
+  assert said.hyperv.nil?
+  assert said.pending
+  assert said.member == false
+  unknown = parse_host_facts("")
+  assert unknown.hypervisor.nil? && unknown.platform.nil? && unknown.member.nil? && !unknown.pending
+end
+
+test "a download failure is named without the paths in it" do
+  curl = "curl: (7) Failed to connect\nthrow : download failed: curl exit $LASTEXITCODE\ndownload failed: curl exit 7\nAt line:5 C:\\Users\\Ada\\x"
+  assert guest_failure_words(curl) == "the download server could not be reached (curl 7)"
+  assert guest_failure_words("download failed: curl exit 22") == "the download server refused the request (curl 22)"
+  assert guest_failure_words("download failed: curl exit 92") == "the download stopped (curl 92)"
+  assert guest_failure_words("\"There is not enough space on the disk.\"") == "there is not enough disk space"
+  assert guest_failure_words("the job data folder cannot be used: E:\\Ada's drive") == "the job data folder cannot be used"
+  assert guest_failure_words("the Hyper-V guest does not match the signed manifest") == "the downloaded file does not match this release"
+  assert guest_failure_words("Access to C:\\Users\\Ada\\x is denied") == "it could not be unpacked and installed; check that the disk has room"
+end
+
+test "the download's last failure is kept until one succeeds" do
+  dir = "#{Dir.tempdir}/gr-linuxvm-#{Random::Secure.hex(8)}"
+  Dir.mkdir_p(dir)
+  defer FileUtils.rm_rf(dir)
+  assert linux_guest_blocked(read_guest_failure(dir)) == "Linux jobs are off: the Linux guest has not finished downloading. Linux jobs start by themselves once it has."
+  note_guest_failure(dir, "download failed: curl exit 28")
+  assert linux_guest_blocked(read_guest_failure(dir)) == "Linux jobs are off: the Linux guest download failed: the download stalled (curl 28). Good Runner tries again by itself."
+  clear_guest_failure(dir)
+  assert read_guest_failure(dir) == ""
+end

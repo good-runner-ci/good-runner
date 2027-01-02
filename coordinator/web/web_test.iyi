@@ -392,6 +392,27 @@ def run_test_approval(rig : Rig, keeper : Browser) : Nil
   assert rig.yes?("SELECT state = 'approved' AND decided_by = 'keeper' FROM approvals WHERE machine_id = 'm_donor' AND repo_id = 502")
 end
 
+# A Windows PC says why it has no Linux; the machine's own page and the list
+# say it back. An agent that says nothing reads as before.
+def run_test_says_why_no_linux(rig : Rig, donor : Browser) : Nil
+  why = "Linux jobs are off: Virtual Machine Platform is off. Run the Good Runner installer again, then restart this PC."
+  rig.run("INSERT INTO machines (id, account_id, name, public_key, key_fingerprint, os, arch, cpus, memory_mb, use_cpus, use_memory_mb, offers, last_seen_at, last_seq, driver_error) " \
+          "SELECT 'm_home', id, 'home-pc', 'home-key', 'fedcba9876543210', 'windows', 'x64', 8, 16384, 4, 8192, '[]'::jsonb, '2026-12-21 12:29:50+00', 1, E'#{why}\\nwincontainer: <docker> stopped' FROM accounts WHERE login = 'donor'")
+  page = rig.get(donor, "/machines/m_home").body
+  assert page.includes?("Can’t take jobs yet: Virtual Machine Platform is off")
+  assert page.includes?("<p><span class=\"typed\">#{why}</span></p>")
+  assert page.includes?("Good Runner will retry: <span class=\"typed\">wincontainer: &lt;docker&gt; stopped</span></p>")
+  assert !page.includes?("no VM support")
+  assert !page.includes?("can’t start a VM")
+  assert rig.get(donor, "/machines").body.includes?("Can’t take jobs yet: Virtual Machine Platform is off")
+  rig.run("UPDATE machines SET driver_error = '' WHERE id = 'm_home'")
+  older = rig.get(donor, "/machines/m_home").body
+  assert older.includes?("Can’t take jobs yet: no VM support")
+  assert older.includes?("can’t start a VM")
+  assert !older.includes?("Linux jobs are off")
+  rig.run("DELETE FROM machines WHERE id = 'm_home'")
+end
+
 def run_test_machines_are_their_owners(rig : Rig, keeper : Browser, donor : Browser) : Nil
   none = {} of String => String
   assert rig.get(keeper, "/machines/m_donor").status_code == 404
@@ -1167,6 +1188,7 @@ if rig = open_rig
   run_test_public_help(rig, keeper)
   run_test_approval(rig, keeper)
   run_test_machines_are_their_owners(rig, keeper, donor)
+  run_test_says_why_no_linux(rig, donor)
   run_test_scheduler_keeps_to_limits(rig, donor)
   run_test_hours_travel_both_ways(rig, donor)
   run_test_add_machine_offers_installers(rig, donor)

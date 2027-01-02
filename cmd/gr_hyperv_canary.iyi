@@ -22,7 +22,8 @@ import agent/storage::{ProbeFailure, Storage, StorageConfig, StorageRequest, Sto
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
 import sandbox/egress::{HostEgress}
 import sandbox/host::{HostDriver, HostSandbox}
-import sandbox/hyperv::{HyperVDriver, hcs_document, hcs_property, hcs_vm_id, hyperv_generation, hyperv_installed, hyperv_listing, hyperv_vms, run_hyperv_bridge}
+import sandbox/hyperv::{HyperVDriver, hcs_document, hcs_property, hcs_vm_id, hyperv_generation, hyperv_installed, hyperv_listing, hyperv_vms, pull_hyperv_image, run_hyperv_bridge}
+import sandbox/linuxvm::{guest_failure_words, read_host_facts}
 import wire/lease::{Lease, Limits}
 {% if flag?(:win32) %}
   import sandbox/hcs::{HcsApi}
@@ -527,7 +528,76 @@ def job_from_drive(state : String, jit : String) : Int32
   run_job(driver, lease, jit) + leftover_checks("#{state}/hyperv", data)
 end
 
+# What the driver would offer, or why it offers nothing, as the donor reads it.
+def offered_words(driver : Driver) : String
+  offered = driver.probe
+  offered.is_a?(SandboxError) ? "blocked: #{offered.message}" : "offers: #{offered.join(",")}"
+end
+
+# One VM from start to destroy, for an account that is no administrator.
+def boot_check(driver : Driver) : Int32
+  sandbox = driver.start(Spec.new("canary-donor", "linux", "x64", "vm", "canary@sha256:0", Limits.new(2, 2048, 20480, 600)))
+  if sandbox.is_a?(SandboxError)
+    progress("start failed: #{sandbox.message}")
+    return 1
+  end
+  sockets = [] of IyiSocket
+  while sockets.size < 8
+    sock = connect(sandbox)
+    break unless sock
+    sockets << sock
+  end
+  failures = check(sockets.size == 8 && greeted?(sockets), "the guest did not answer")
+  sockets.each { |socket| socket.close }
+  _ = sleep(15000)
+  destroyed = sandbox.destroy
+  if destroyed.is_a?(SandboxError)
+    progress("destroy failed: #{destroyed.message}")
+    failures = failures + 1
+  end
+  progress("booted and destroyed a VM") if failures == 0
+  failures
+end
+
+# `account STATE_DIR boot|wait FILE`: what Windows answers this account and what
+# the driver makes of it. With `wait`, only once FILE exists, so this sign-in
+# can predate a change to the account's groups.
+def account_check(args : Array(String)) : Int32
+  state = args[1]
+  if args.size == 4 && args[2] == "wait"
+    STDERR.puts("signed in")
+    waited = 0
+    while !File.exists?(args[3]) && waited < 1200
+      _ = sleep(100)
+      waited = waited + 1
+    end
+  end
+  progress(read_host_facts)
+  driver = HyperVDriver.new("#{state}/hyperv", "#{state}/hyperv", "canary canary", Process.executable || "")
+  offered = offered_words(driver)
+  progress(offered)
+  args.size == 3 && args[2] == "boot" && offered == "offers: linux-x64" ? boot_check(driver) : 0
+end
+
+# `fetch DIR URL`: why a download from URL fails, in the words the donor reads.
+def fetch_check(dir : String, url : String) : Int32
+  Dir.mkdir_p(dir)
+  zero = "0" * 64
+  File.write("#{dir}/images.manifest", "goodrunner.dev/linux-x64-hyperv@sha256:#{zero}\ngoodrunner.dev/linux-x64-hyperv-kernel@sha256:#{zero}\n")
+  File.write("#{dir}/images.manifest.sig", "unused\n")
+  failed = pull_hyperv_image("unused", dir, url, "#{dir}/data")
+  return check(false, "the download did not fail") unless failed.is_a?(SandboxError)
+  progress("words: #{guest_failure_words(failed.message)}")
+  0
+end
+
 args = Program.args
+if args.size >= 2 && args[0] == "account"
+  exit account_check(args)
+end
+if args.size == 3 && args[0] == "fetch"
+  exit fetch_check(args[1], args[2])
+end
 if !args.empty? && args[0] == "hyperv-bridge"
   exit run_hyperv_bridge(args)
 end

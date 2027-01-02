@@ -17,10 +17,12 @@ import std/random::{Random}
 import std/slice::{Bytes}
 import std/socket::{IyiSocket, SocketError}
 import std/text
+import std/time::{Time}
 import std/user::{User}
 import agent/storage::{drive_path_problem, make_storage_dir}
 import agent/update::{ReleaseError, guarded, release_file_sha256, verify_release_signature}
 import sandbox/driver::{Driver, Sandbox, SandboxError, Spec}
+import sandbox/linuxvm::{HostFacts, linux_guest_blocked, linux_vm_blocked, parse_host_facts, read_guest_failure, read_host_facts}
 {% if flag?(:win32) %}
   import sandbox/hcs::{HcsApi, HcsSystem, hcs_allowed?}
 {% end %}
@@ -577,9 +579,9 @@ private FETCH_GUEST = <<-'PS'
   $packed = Join-Path $env:GR_DIR 'base.vhdx.gz'
   # A stalled transfer fails, so that it can be tried again.
   curl.exe -fsSL --retry 3 --connect-timeout 30 --speed-limit 1 --speed-time 300 -o $packed $env:GR_DISK_URL
-  if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+  if ($LASTEXITCODE -ne 0) { throw "download failed: curl exit $LASTEXITCODE" }
   curl.exe -fsSL --retry 3 --connect-timeout 30 --speed-limit 1 --speed-time 300 -o (Join-Path $env:GR_DIR 'download.kernel') $env:GR_KERNEL_URL
-  if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+  if ($LASTEXITCODE -ne 0) { throw "download failed: curl exit $LASTEXITCODE" }
   $in = [IO.File]::OpenRead($packed)
   $gz = [IO.Compression.GZipStream]::new($in, [IO.Compression.CompressionMode]::Decompress)
   $out = [IO.File]::Create((Join-Path $env:GR_DIR 'download.vhdx'))
@@ -688,6 +690,14 @@ end
   end
 {% end %}
 
+private def manages_vms? : Bool
+  {% if flag?(:win32) %}
+    hcs_allowed?
+  {% else %}
+    false
+  {% end %}
+end
+
 pub struct HyperVDriver
   # *state_dir* names this installation's VMs and holds its sockets; *data_dir*
   # holds the guest images and VM files and may be on another drive. *bridge_exe*
@@ -697,6 +707,26 @@ pub struct HyperVDriver
   def initialize(@state_dir : String, @data_dir : String, @expected : String, @bridge_exe : String, config_dir : String = "")
     @config_dir = config_dir.empty? ? Path[@state_dir].parent.to_s : config_dir
     @ready = [] of Bool
+    # What Windows last said about itself, and when.
+    @facts = [] of {Int64, HostFacts}
+  end
+
+  # Why this account cannot run VMs now, or "". HCS is asked each time, so an
+  # obstacle that goes is noticed at once; Windows is asked about the rest once,
+  # then again every ten minutes while something is in the way.
+  private def host_blocked : String
+    listing = hyperv_vms(@state_dir)
+    answer = listing.is_a?(SandboxError) ? listing.message : ""
+    allowed = manages_vms?
+    now = Time.utc.to_unix
+    asked = @facts.empty?
+    if asked
+      @facts << {now, parse_host_facts(read_host_facts)}
+    end
+    blocked = linux_vm_blocked(answer, allowed, @facts[0][1])
+    return blocked if blocked.empty? || asked || now - @facts[0][0] < 600_i64
+    @facts[0] = {now, parse_host_facts(read_host_facts)}
+    linux_vm_blocked(answer, allowed, @facts[0][1])
   end
 end
 
@@ -705,22 +735,18 @@ impl Driver for HyperVDriver
     "hyperv"
   end
 
+  # An error is why Linux is not offered, in words for the donor (LINUX_OFF).
   def probe : Array(String) | SandboxError
     {% unless flag?(:win32) %}
       return [] of String
     {% else %}
       return [] of String if @expected.empty?
-      installed = hyperv_installed(@data_dir)
-      return [] of String if installed.empty?
-      return SandboxError.new("Linux guest out of date; run: good-runner hyperv-image pull") unless installed == @expected
       if @ready.empty?
-        unless hcs_allowed?
-          return SandboxError.new("this account is not in Hyper-V Administrators; run the installer again, then sign out and back in")
-        end
-        listing = hyperv_vms(@state_dir)
-        return listing if listing.is_a?(SandboxError)
+        blocked = host_blocked
+        return SandboxError.new(blocked) unless blocked.empty?
         @ready << true
       end
+      return SandboxError.new(linux_guest_blocked(read_guest_failure(@state_dir))) unless hyperv_installed(@data_dir) == @expected
       ["linux-x64"]
     {% end %}
   end

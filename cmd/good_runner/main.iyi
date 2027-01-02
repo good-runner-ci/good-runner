@@ -27,7 +27,7 @@ import agent/policy::{valid_policy}
 import agent/quit::{QUIT_EXIT, QUIT_UNITS, Quit, QuitStep, answer_quit, read_quit, take_start, write_quit}
 import agent/setup::{bare_metal_allowed?, connect_page, open_in_browser, write_bare_metal}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateError, StateStore}
-import agent/status::{ConnectInfo, read_sync_status, remove_connect_info, write_connect_info}
+import agent/status::{ConnectInfo, STALE_AFTER_SECONDS, read_sync_status, remove_connect_info, write_connect_info}
 import agent/storage::{ProbeFailure, ProbeKind, Storage, StorageConfig, StorageRequest, StorageTools, Volume, command_probe, drive_path_problem, erase_storage, host_work_root, hyperv_data_dir, local_volume, make_storage_dir, read_storage_config, storage_drivers, storage_request_text, parse_storage_request, storage_root_problem, storage_vm_targets, vz_data_dir, write_storage_request}
 import agent/system_update::{host_system_update}
 import agent/sysinfo::{AGENT_VERSION, host_arch, host_cpus, host_memory_mb, host_name, host_os}
@@ -42,6 +42,7 @@ import sandbox/fchelper::{FC_GUEST_DIR, FC_HELPER_SOCKET, FC_JAIL_DIR, FC_LIB_DI
 import sandbox/fcstorage::{run_firecracker_storage}
 import sandbox/firecracker::{FirecrackerDriver}
 import sandbox/hyperv::{HyperVDriver, hyperv_expected_guest, hyperv_host_ready, hyperv_installed, pull_hyperv_image, run_hyperv_bridge}
+import sandbox/linuxvm::{clear_guest_failure, note_guest_failure}
 import sandbox/host::{HostDriver}
 import sandbox/vz::{VzDriver}
 import sandbox/wincontainer::{WinContainerDriver, run_wincontainer_bridge}
@@ -805,6 +806,15 @@ private def cmd_status(args : Array(String)) : Int32
   puts "active_leases: #{store.state.active_leases.size}"
   puts "pending_reports: #{store.state.pending_reports.size}"
   puts "offers: #{offers.size}"
+  # The running agent's own sign-in decides what it may do, so its word counts.
+  why = ""
+  last = read_sync_status(state_dir)
+  if last && Time.utc.to_unix - last.at <= STALE_AFTER_SECONDS
+    why = last.linux_off
+  elsif config.is_a?(StorageConfig) && !config.external?
+    why = build_drivers(allow_bare_metal, state_dir).why_not("hyperv")
+  end
+  puts why unless why.empty?
   puts "keep_awake: #{keep_awake_on?(state_dir) ? "on" : "off"}"
   puts "staying_awake: #{awake_words(read_awake(state_dir, Time.utc.to_unix))}"
   0
@@ -1294,17 +1304,24 @@ private def hyperv_state_dir : String
   Path[data_home, "hyperv"].to_s
 end
 
-# Does nothing on a PC that cannot run VMs. Turning the feature on needs a
-# restart, so the first run afterwards is what fetches the guest.
+# A PC that cannot run VMs yet is asked again later: whatever is in the way can
+# go while the agent runs. Why a download failed is kept for the donor to read.
 private def refresh_hyperv_image(state_dir : String) : Nil | SandboxError
   {% if flag?(:win32) %}
     data = hyperv_data_dir(state_dir, data_home)
-    return nil unless File.exists?("#{data}/installed") || hyperv_host_ready
-    # The download unpacks into the folder, and old guests are deleted from it.
-    if problem = drive_path_problem(state_dir, data)
-      return SandboxError.new("the job data folder cannot be used: #{problem}")
+    unless File.exists?("#{data}/installed") || hyperv_host_ready
+      return SandboxError.new("this PC cannot run virtual machines yet")
     end
-    pull_hyperv_image_now(data)
+    # The download unpacks into the folder, and old guests are deleted from it.
+    problem = drive_path_problem(state_dir, data)
+    failed = problem ? SandboxError.new("the job data folder cannot be used: #{problem}") : pull_hyperv_image_now(data)
+    Dir.mkdir_p(hyperv_state_dir)
+    if failed.is_a?(SandboxError)
+      note_guest_failure(hyperv_state_dir, failed.message)
+    else
+      clear_guest_failure(hyperv_state_dir)
+    end
+    failed
   {% else %}
     nil
   {% end %}

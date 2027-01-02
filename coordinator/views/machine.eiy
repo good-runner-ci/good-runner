@@ -22,7 +22,7 @@
 <% elsif m.no_show_pause? -%>
 <p>Three jobs in a row were offered to this machine and none of them started, so good-runner stopped offering. Check that it can still start a VM, then resume it.</p>
 <% elsif m.platforms.empty? && !m.bare_metal? -%>
-<p>good-runner can’t start a VM on this machine. It stays idle unless you let jobs run directly on it.</p><a class="btn plain" href="<%= m.path %>/bare-metal">Read the bare-metal warning</a>
+<p><% if m.linux_off.empty? %>good-runner can’t start a VM on this machine. <% end %>It stays idle unless you let jobs run directly on it.</p><a class="btn plain" href="<%= m.path %>/bare-metal">Read the bare-metal warning</a>
 <% elsif !jobs.empty? -%>
 <ul class="jobs">
 <% jobs.each do |j| -%>
@@ -31,8 +31,11 @@
 </ul>
 <% end -%>
 </div>
-<% unless m.driver_error.empty? -%>
-<p>One sandbox is unavailable. Good Runner will retry: <%= t(m.driver_error) %></p>
+<% unless m.linux_off.empty? -%>
+<p><%= t(m.linux_off) %></p>
+<% end -%>
+<% unless m.other_driver_error.empty? -%>
+<p>One sandbox is unavailable. Good Runner will retry: <%= t(m.other_driver_error) %></p>
 <% end -%>
 <% unless m.frozen? -%>
 <section class="panel"><h2>Limits</h2><div><div class="limits">
