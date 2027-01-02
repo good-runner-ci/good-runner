@@ -193,10 +193,36 @@ if ($hasImage -and -not $homeEdition -and -not (Get-Service docker, com.docker.s
     }
 }
 $global:LASTEXITCODE = 0
-# A Docker installed for an earlier donor lets this one in too.
-if ((Test-Path -LiteralPath (Join-Path $records 'docker-installed')) -and -not (Get-LocalGroupMember -Group docker-users -Member $donor.Name -ErrorAction SilentlyContinue)) {
-    Add-LocalGroupMember -Group docker-users -Member $donor.Name -ErrorAction Continue
-    $joined = $true
+# Whichever Docker service this PC has, Good Runner's or not: the person this is
+# installed for is put in docker-users, and docker-users may ask the service its
+# state (0x4) and start it (0x10), nothing else. Without that only an
+# administrator can start Docker once it has stopped. The updater does the same
+# (agent/updater_windows.iyi).
+$dockerServices = @('docker', 'com.docker.service' | Where-Object { Get-Service -Name $_ -ErrorAction SilentlyContinue })
+if ($dockerServices.Count -gt 0) {
+    try {
+        if (-not (Get-LocalGroup -Name docker-users -ErrorAction SilentlyContinue)) { New-LocalGroup -Name docker-users | Out-Null }
+        $group = (Get-LocalGroup -Name docker-users).SID
+        $sc = "$env:SystemRoot\System32\sc.exe"
+        foreach ($name in $dockerServices) {
+            $sddl = "$(& $sc sdshow $name)".Trim()
+            if ($LASTEXITCODE -ne 0) { throw "cannot read the rights on $name" }
+            $security = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+            $acl = $security.DiscretionaryAcl
+            if (-not ($acl | Where-Object { $_.SecurityIdentifier -eq $group -and $_.AceType -eq 'AccessAllowed' -and ($_.AccessMask -band 0x14) -eq 0x14 })) {
+                $acl.InsertAce($acl.Count, [Security.AccessControl.CommonAce]::new('None', 'AccessAllowed', 0x14, $group, $false, $null))
+                & $sc sdset $name $security.GetSddlForm('All') | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "cannot change the rights on $name" }
+            }
+            Write-Host "Members of docker-users may start the $name service."
+        }
+        try {
+            Add-LocalGroupMember -Group docker-users -Member $donor.Name
+            $joined = $true
+        } catch [Microsoft.PowerShell.Commands.MemberExistsException] { }
+    } catch {
+        Write-Warning "Only an administrator can start Docker on this PC: $($_.Exception.Message)"
+    }
 }
 # The updater keeps itself and the Docker setup installed current. It runs as
 # SYSTEM, so it is only ever made from a program the setup program put under

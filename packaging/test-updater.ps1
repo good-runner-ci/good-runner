@@ -231,6 +231,8 @@ function Test-Release {
     Start-ScheduledTask -TaskName 'good-runner-updater'
     Assert-HeldThenUpdated $to $older $pin 90
     Wait-UpdaterIdle
+    # The base's setup may have made no such grant; the candidate's updater has.
+    if ([version]$to -gt [version]'0.0.38') { & (Join-Path $PSScriptRoot 'test-docker-start.ps1') }
 
     Assert-Uninstalls
     Write-Host "The SYSTEM updater of $base moved to $candidate, waited for the agent, updated and uninstalled on this PC."
@@ -318,6 +320,29 @@ exit main
     Assert-Installed $older
     Wait-Until 600 'the first run' { (Read-Status).state -eq 'current' }
     Assert-Same 'Docker after the first run' $older (Get-DockerVersion)
+
+    # Setup's grant, then a computer set up before there was one, with Docker
+    # Desktop's service too and no docker-users group: the SYSTEM task alone
+    # makes the group, puts the donor in it and grants both.
+    & (Join-Path $PSScriptRoot 'test-docker-start.ps1')
+    $sc = "$env:SystemRoot\System32\sc.exe"
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $old = "(A;;LCRP;;;$((Get-LocalGroup -Name docker-users).SID.Value))"
+    & $sc sdset docker "$(& $sc sdshow docker)".Trim().Replace($old, '') | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not take the grant away.' }
+    & $sc create com.docker.service binPath= "$env:SystemRoot\System32\cmd.exe" start= demand | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not register a stand-in for Docker Desktop.' }
+    Remove-LocalGroup -Name docker-users
+    Wait-Until 300 'the updater to grant the start and let the donor in' {
+        $group = (Get-LocalGroup -Name docker-users -ErrorAction SilentlyContinue).SID.Value
+        $group -and "$(& $sc sdshow docker)".Contains("(A;;LCRP;;;$group)") -and "$(& $sc sdshow com.docker.service)".Contains("(A;;LCRP;;;$group)") -and
+        (Get-LocalGroupMember -Group docker-users | Where-Object { $_.SID.Value -eq $me })
+    }
+    Wait-UpdaterIdle
+    & (Join-Path $PSScriptRoot 'test-docker-start.ps1')
+    & (Join-Path $PSScriptRoot 'test-docker-start.ps1') -Service com.docker.service -Unstartable
+    & $sc delete com.docker.service | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not remove the stand-in.' }
 
     # The agent is stopped, so the update that comes has nobody to answer it.
     Stop-Agent

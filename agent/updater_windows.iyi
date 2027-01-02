@@ -20,7 +20,7 @@ import agent/components::{tar_program}
 import agent/pins::{DOCKER_VERSION}
 import agent/update::{ReleaseError, guarded}
 import agent/bounded::{run_bounded}
-import agent/updater::{Component, UpdaterLayout, docker_pin, windows_untrusted}
+import agent/updater::{Component, UpdaterLayout, docker_pin, read_updater_config, windows_untrusted}
 
 # What the pinned zip holds under `docker`. Anything else is not installed.
 private DOCKER_FILES = ["containerd-shim-runhcs-v1.exe", "docker.exe", "dockerd.exe"]
@@ -43,6 +43,34 @@ private START  = 180
 private INSPECT = "$ErrorActionPreference='Stop'; if(Get-Service com.docker.service -ErrorAction SilentlyContinue){'desktop'}; $s=Get-Service docker -ErrorAction SilentlyContinue; if($s){\"$($s.Status)\"; (Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\docker').ImagePath}"
 
 private START_SCRIPT = "$ErrorActionPreference='Stop'; Start-Service docker; (Get-Service docker).WaitForStatus('Running','00:02:00')"
+
+# Whichever Docker service this computer has, ours or not: docker-users may ask
+# it its state (0x4) and start it (0x10), nothing else, and the donor is one of
+# them. Without that only an administrator can start a stopped Docker.
+# install.ps1 does the same.
+private GRANT_SCRIPT = <<-'PS'
+  $ErrorActionPreference = 'Stop'
+  $donor = '@DONOR@'
+  $names = @('docker', 'com.docker.service' | Where-Object { Get-Service -Name $_ -ErrorAction SilentlyContinue })
+  if ($names.Count -eq 0) { exit 0 }
+  if (-not (Get-LocalGroup -Name docker-users -ErrorAction SilentlyContinue)) { New-LocalGroup -Name docker-users | Out-Null }
+  $group = (Get-LocalGroup -Name docker-users).SID
+  $sc = "$env:SystemRoot\System32\sc.exe"
+  foreach ($name in $names) {
+      $sddl = "$(& $sc sdshow $name)".Trim()
+      if ($LASTEXITCODE -ne 0) { throw "cannot read the rights on $name" }
+      $security = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+      $acl = $security.DiscretionaryAcl
+      if (-not ($acl | Where-Object { $_.SecurityIdentifier -eq $group -and $_.AceType -eq 'AccessAllowed' -and ($_.AccessMask -band 0x14) -eq 0x14 })) {
+          $acl.InsertAce($acl.Count, [Security.AccessControl.CommonAce]::new('None', 'AccessAllowed', 0x14, $group, $false, $null))
+          & $sc sdset $name $security.GetSddlForm('All') | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "cannot change the rights on $name" }
+      }
+  }
+  if ($donor) {
+      try { Add-LocalGroupMember -Group docker-users -Member $donor } catch [Microsoft.PowerShell.Commands.MemberExistsException] { }
+  }
+  PS
 
 # Everything that touches Windows itself, handed in.
 pub struct DockerHost
@@ -76,20 +104,56 @@ pub struct DockerHost
   end
 end
 
+private def windows_host(layout : UpdaterLayout) : DockerHost
+  DockerHost.new(
+    ENV["ProgramFiles"]? || "C:\\Program Files",
+    layout.folder,
+    ->(program : String, args : Array(String), seconds : Int32) { output_of(program, args, seconds, nil) },
+    ->(script : String, seconds : Int32) { powershell(script, seconds) },
+    ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) },
+    ->(paths : Array(String)) { windows_untrusted(paths, true) }
+  )
+end
+
 # The components this computer has for the updater to keep current.
 pub def windows_components(layout : UpdaterLayout) : Array(Component)
   {% if flag?(:win32) %}
-    docker_components(DockerHost.new(
-      ENV["ProgramFiles"]? || "C:\\Program Files",
-      layout.folder,
-      ->(program : String, args : Array(String), seconds : Int32) { output_of(program, args, seconds, nil) },
-      ->(script : String, seconds : Int32) { powershell(script, seconds) },
-      ->(seconds : Int32) { !sleep(seconds * 1000).is_a?(Cancelled) },
-      ->(paths : Array(String)) { windows_untrusted(paths, true) }
-    ))
+    docker_components(windows_host(layout))
   {% else %}
     [] of Component
   {% end %}
+end
+
+# What each updater run does besides updating, so that a computer set up by an
+# earlier release gets it without running setup again.
+pub def grant_windows_docker_start(layout : UpdaterLayout) : Nil | ReleaseError
+  {% if flag?(:win32) %}
+    config = read_updater_config(layout.folder)
+    grant_docker_start(windows_host(layout), config ? config.donor : "")
+  {% else %}
+    nil
+  {% end %}
+end
+
+# *donor* is the updater's record of who it was installed for, "*SID".
+pub def grant_docker_start(host : DockerHost, donor : String) : Nil | ReleaseError
+  sid = donor.starts_with?("*") ? donor[1, donor.bytesize - 1] : ""
+  # Nothing but a SID is ever written into the script.
+  sid = "" unless sid?(sid)
+  script = GRANT_SCRIPT.gsub("@DONOR@", sid)
+  host.shell.call(script, QUICK) ? nil : ReleaseError.new("cannot let docker-users start the Docker service")
+end
+
+# "S-1-5-21-..."
+private def sid?(text : String) : Bool
+  return false unless text.starts_with?("S-")
+  i = 2
+  while i < text.bytesize
+    byte = text.byte_at(i)
+    return false unless byte == 45_u8 || (byte >= 48_u8 && byte <= 57_u8)
+    i = i + 1
+  end
+  true
 end
 
 # Docker, when it is the one setup installed.

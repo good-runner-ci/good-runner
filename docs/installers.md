@@ -36,6 +36,8 @@ On Windows, Good Runner is installed for the person signed in, not for the accou
 
 A Windows PC that cannot run Linux jobs says why and what to do about it, in Good Runner's window, in `good-runner status` and on the machine's page on goodrunner.dev: virtualization off in the BIOS, Virtual Machine Platform off, a restart or a sign-in still to do, an account outside Hyper-V Administrators, or a guest download that failed. It keeps checking and offers Linux once that is gone.
 
+Where a Windows PC has a Docker service, Good Runner's own or not (`docker`, or Docker Desktop's `com.docker.service`), setup and the updater put the person it was installed for in `docker-users`, and let that group start the service when it has stopped. The grant does not let them stop or reconfigure it, and nothing else about somebody else's Docker is changed. PCs set up by an earlier release get this from the updater on its next run; a new group membership applies from the next sign-in.
+
 Docker Engine and containerd drive Windows containers through the same Windows Host Compute Service, so switching to containerd would not make jobs faster. The overhead worth avoiding is Docker Desktop, which the installer never brings.
 
 ## The Mac app

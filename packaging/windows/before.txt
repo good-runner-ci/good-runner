@@ -9,6 +9,8 @@ Each job gets a fresh one, none of your files are shared with it, and it is dele
 
 Setup turns on Virtual Machine Platform (Hyper-V on Windows Server) and adds your account to Hyper-V Administrators, whose members can manage any virtual machine on this PC. That is the account you are signed in to, even if an administrator's password approves setup. Except on Windows Home, it also turns on Hyper-V and installs Docker Engine to manage the Windows containers (not Docker Desktop). It may need one restart.
 
+If this PC has Docker (Docker Engine or Docker Desktop, installed by anyone), setup and its later updates add your account to the docker-users group, creating it if needed, and let that group start the Docker service without an administrator. The group cannot stop or change the service through this. Its members can use Docker, which on Windows is close to administrator access.
+
 Running jobs without a sandbox, directly on this PC, is a separate box on a later page. It is off unless you tick it.
 
 When setup finishes, a page opens in your browser to connect the PC. Sign in with GitHub there.
