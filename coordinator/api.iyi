@@ -16,6 +16,7 @@ import wire/enrol::{EnrolPollRequest, EnrolPollResponse, EnrolRequest, EnrolResp
 import wire/lease::{Lease}
 import wire/sign::{AuthHeader, SignError, parse_header}
 import wire/sync::{JobInfo, MachineInfo, PROTO_VERSION, SyncRequest, SyncResponse}
+import coordinator/gaps::{Gap}
 import coordinator/releases::{ReleaseFeed, update_for_machine}
 import coordinator/schedule::{Scheduler}
 import coordinator/store::{Store, StoreError, StoreErrorKind, SyncAuthFailure, SyncAuthKind, SyncMachineContext}
@@ -332,6 +333,15 @@ pub def api_routes(
           in SyncMachineContext
             auth_res
           end
+
+    noted = store.record_gap(ctx, req.gap, req.agent_version, now)
+    case noted
+    in DBError
+      log_line "sync: noting why #{ctx.machine_id} was away: #{noted.message}"
+    in Gap
+      log_line "sync: machine #{ctx.machine_id} away #{noted.away_seconds}s, version #{noted.version_before} to #{noted.version_after}: #{noted.reason}"
+    in Nil
+    end
 
     stop_res = scheduler.process_sync_reports(ctx, req, now)
     stop_ids = case stop_res

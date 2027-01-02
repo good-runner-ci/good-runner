@@ -16,7 +16,8 @@ import miyrate/miyrate/errors::{MiyrateError}
 import wire/enrol::{EnrolPollResponse, EnrolRequest, EnrolResponse, EnrolState}
 import wire/lease::{EndReason, ISOLATION_HOST, ISOLATION_VM, LeaseState}
 import wire/sign::{AuthHeader, SignError, SignFailureKind, decode_public_key, encode_public_key, key_fingerprint, verify_request}
-import wire/sync::{DESCRIBE_MAX, Hours, JobInfo, LeaseReport, MachineInfo, Offer, SyncRequest, ZoneHours}
+import wire/sync::{DESCRIBE_MAX, GapReport, Hours, JobInfo, LeaseReport, MachineInfo, Offer, SyncRequest, ZoneHours}
+import coordinator/gaps::{GAPS_KEPT, Gap, gap_for}
 import coordinator/notice::{APPLE_NOTICE_VERSION, DONOR_NOTICE_VERSION}
 
 # The macOS recipe provisions an 80 GiB root disk.
@@ -99,6 +100,10 @@ pub struct SyncMachineContext
   getter slots : Int32
   getter host_os : String
   getter host_arch : String
+  # The check-in before this one, nil on a machine's first, and the version
+  # that made it.
+  getter seen_before : Time?
+  getter version_before : String
 
   def initialize(
     @machine_id : String,
@@ -115,6 +120,8 @@ pub struct SyncMachineContext
     @slots : Int32 = 1,
     @host_os : String = "",
     @host_arch : String = "",
+    @seen_before : Time? = nil,
+    @version_before : String = "",
   )
   end
 end
@@ -505,18 +512,18 @@ pub class Store
       row = conn.query_one?(
         "SELECT m.id, m.account_id, m.public_key, m.last_seq, m.state, m.paused, " \
         "GREATEST(1, m.use_cpus / m.slots), GREATEST(1, m.use_memory_mb / m.slots), GREATEST(1, m.use_disk_mb / m.slots), " \
-        "m.bare_metal_accepted_at, m.apple_notice_version, a.login, a.status, m.slots, m.os, m.arch " \
+        "m.bare_metal_accepted_at, m.apple_notice_version, a.login, a.status, m.slots, m.os, m.arch, m.last_seen_at, m.agent_version " \
         "FROM machines m JOIN accounts a ON a.id = m.account_id " \
         "WHERE m.id = $1 FOR UPDATE OF m",
         header.machine_id,
-        as: Tuple(String, String, String, Int64, String, Bool, Int32, Int32, Int32, Time?, Int32, String, String, Int32, String, String)
+        as: Tuple(String, String, String, Int64, String, Bool, Int32, Int32, Int32, Time?, Int32, String, String, Int32, String, String, Time?, String)
       )!
       if row.nil?
         outcome = SyncAuthFailure.new(SyncAuthKind::Unauthorized, "unknown machine")
         next
       end
 
-      mach_id, acc_id, pub_b64, last_seq, mach_state, paused, cpus, mem_mb, disk_mb, bare_metal_at, apple_ver, acc_login, acc_status, slots, host_os, host_arch = row
+      mach_id, acc_id, pub_b64, last_seq, mach_state, paused, cpus, mem_mb, disk_mb, bare_metal_at, apple_ver, acc_login, acc_status, slots, host_os, host_arch, seen_at, version = row
       raw_key = decode_public_key(pub_b64)
       if raw_key.is_a?(SignError)
         outcome = SyncAuthFailure.new(SyncAuthKind::Unauthorized, "invalid stored public key")
@@ -614,7 +621,9 @@ pub class Store
         header.seq,
         slots,
         host_os,
-        host_arch
+        host_arch,
+        last_seq > 0 ? seen_at : nil,
+        version
       )
     end
     if tx_err.is_a?(DBError)
@@ -623,6 +632,30 @@ pub class Store
     res = outcome
     return SyncAuthFailure.new(SyncAuthKind::Unauthorized, "sync verification failed") if res.nil?
     res
+  end
+
+  # Notes why a machine was away, returning the row when it is new. It runs
+  # after the sync's own transaction has committed, so failing here costs the
+  # note and nothing else. A report sent again only replaces its events.
+  pub def record_gap(ctx : SyncMachineContext, report : GapReport?, version : String, now : Time) : Gap? | DBError
+    gap = gap_for(report, ctx.seen_before, ctx.version_before, version, now)
+    return nil if gap.nil?
+    added = @db.query_one(
+      "INSERT INTO machine_gaps (machine_id, began_at, ended_at, away_from, version_before, version_after, os_build, events) " \
+      "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb) " \
+      "ON CONFLICT (machine_id, began_at) DO UPDATE SET events = EXCLUDED.events, os_build = EXCLUDED.os_build " \
+      "RETURNING (xmax = 0)",
+      ctx.machine_id, gap.began_at, gap.ended_at, gap.away_from, gap.version_before, gap.version_after, gap.os_build,
+      JSON.to_json(gap.events),
+      as: Bool
+    )!
+    return nil unless added
+    _ = @db.exec(
+      "DELETE FROM machine_gaps WHERE machine_id = $1 AND began_at NOT IN " \
+      "(SELECT began_at FROM machine_gaps WHERE machine_id = $1 ORDER BY ended_at DESC, began_at DESC LIMIT #{GAPS_KEPT})",
+      ctx.machine_id
+    )!
+    gap
   end
 
   # Hours the donor set on the computer itself. They are dropped if Postgres

@@ -106,6 +106,48 @@ pub struct LeaseReport
   derive serializable
 end
 
+# Why a computer stopped checking in, told by the agent once it is back. No
+# free text crosses: a word from this list, numbers, and our own versions.
+# The coordinator drops anything else and the website writes the sentences.
+pub GAP_WORDS = {
+  # From the Windows System log.
+  "sleep", "wake", "standby", "standby_end", "boot", "shutdown", "shutdown_asked", "power_lost", "log_unreadable",
+  # From the agent.
+  "agent_started", "agent_ended", "held", "not_held", "bridge_held", "bridge_failed",
+  "update_offered", "update_installed", "update_failed", "checked_in", "no_answer",
+}
+# The most events one report carries.
+pub GAP_EVENTS_MAX = 40
+
+pub struct GapEvent
+  # Unix seconds on the computer's own clock.
+  getter at : Int64
+  # One of GAP_WORDS.
+  getter what : String
+  # The number that came with it, such as the Windows sleep reason.
+  getter code : Int32
+  # A release version for agent_started and the update events, otherwise "".
+  getter version : String
+
+  def initialize(@at : Int64, @what : String, @code : Int32 = 0, @version : String = "")
+  end
+
+  derive serializable
+end
+
+pub struct GapReport
+  # Unix seconds of the last check-in that succeeded.
+  getter since : Int64
+  getter events : Array(GapEvent)
+  # The Windows build number, or 0 where there is none.
+  getter os_build : Int32
+
+  def initialize(@since : Int64, @events : Array(GapEvent), @os_build : Int32 = 0)
+  end
+
+  derive serializable
+end
+
 pub struct SyncRequest
   getter proto : Int32 = PROTO_VERSION
   getter agent_version : String
@@ -121,6 +163,9 @@ pub struct SyncRequest
   # Lease ids to name, at most DESCRIBE_MAX.
   @[JSON::Field(emit_null: false)]
   getter describe : Array(String)? = nil
+  # What happened while this computer was not checking in.
+  @[JSON::Field(emit_null: false)]
+  getter gap : GapReport? = nil
 
   def initialize(
     @agent_version : String,
@@ -132,6 +177,7 @@ pub struct SyncRequest
     @driver_error : String? = nil,
     @hours : Hours? = nil,
     @describe : Array(String)? = nil,
+    @gap : GapReport? = nil,
   )
   end
 

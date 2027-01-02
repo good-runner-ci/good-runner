@@ -413,6 +413,25 @@ def run_test_says_why_no_linux(rig : Rig, donor : Browser) : Nil
   rig.run("DELETE FROM machines WHERE id = 'm_home'")
 end
 
+# The owner, and nobody else, reads when a machine was away and why.
+def run_test_says_why_it_was_away(rig : Rig, keeper : Browser, donor : Browser) : Nil
+  assert !rig.get(donor, "/machines/m_donor").body.includes?("Times it was away")
+  slept = rig.now.to_unix - 3600
+  events = %([{"at":#{slept},"what":"agent_ended","code":0,"version":""},{"at":#{slept + 4},"what":"sleep","code":7,"version":""}])
+  rig.run("UPDATE machines SET agent_version = '0.0.39' WHERE id = 'm_donor'")
+  rig.run("INSERT INTO machine_gaps (machine_id, began_at, ended_at, away_from, version_before, version_after, os_build, events) " \
+          "VALUES ('m_donor', to_timestamp(#{slept}), to_timestamp(#{slept + 3600}), to_timestamp(#{slept}), '0.0.38', '0.0.39', 26100, '#{events}'::jsonb), " \
+          "('m_donor', to_timestamp(#{slept - 7200}), to_timestamp(#{slept - 3600}), to_timestamp(#{slept - 7200}), '', '', 0, '[]'::jsonb)")
+  page = rig.get(donor, "/machines/m_donor").body
+  assert page.includes?("Times it was away")
+  assert page.includes?("Windows put it to sleep because nothing was using it, 4 seconds after Good Runner stopped.")
+  assert page.includes?("Windows went to sleep (reason 7)")
+  assert page.includes?("Good Runner did not say why.")
+  assert page.includes?("<dt>Good Runner</dt><dd><span class=\"typed\">0.0.39</span></dd>")
+  assert rig.get(keeper, "/machines/m_donor").status_code == 404
+  rig.run("DELETE FROM machine_gaps")
+end
+
 def run_test_machines_are_their_owners(rig : Rig, keeper : Browser, donor : Browser) : Nil
   none = {} of String => String
   assert rig.get(keeper, "/machines/m_donor").status_code == 404
@@ -1189,6 +1208,7 @@ if rig = open_rig
   run_test_approval(rig, keeper)
   run_test_machines_are_their_owners(rig, keeper, donor)
   run_test_says_why_no_linux(rig, donor)
+  run_test_says_why_it_was_away(rig, keeper, donor)
   run_test_scheduler_keeps_to_limits(rig, donor)
   run_test_hours_travel_both_ways(rig, donor)
   run_test_add_machine_offers_installers(rig, donor)
