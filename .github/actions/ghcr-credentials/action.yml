@@ -1,0 +1,48 @@
+name: ghcr.io credentials from the environment
+description: >-
+  Docker asks a credential helper for the ghcr.io login, which answers from
+  GHCR_TOKEN in the step's environment. `docker login` would write the token to
+  disk unencrypted instead, and say so.
+
+runs:
+  using: composite
+  steps:
+    - if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/ghcr-credentials"
+        mkdir -p "$dir" "$HOME/.docker"
+        cat > "$dir/docker-credential-job" <<'EOF'
+        #!/bin/sh
+        # Docker's helper protocol. Nothing is stored, so only `get` answers.
+        [ "$1" = get ] || exit 0
+        [ -n "${GHCR_TOKEN:-}" ] || { echo 'credentials not found in native keychain'; exit 1; }
+        printf '{"Username":"%s","Secret":"%s"}\n' "$GITHUB_ACTOR" "$GHCR_TOKEN"
+        EOF
+        chmod +x "$dir/docker-credential-job"
+        echo "$dir" >> "$GITHUB_PATH"
+        config="$HOME/.docker/config.json"
+        [ -f "$config" ] || echo '{}' > "$config"
+        jq '.credHelpers["ghcr.io"] = "job" | del(.auths["ghcr.io"])' "$config" > "$config.new"
+        mv "$config.new" "$config"
+
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $dir = Join-Path $env:RUNNER_TEMP 'ghcr-credentials'
+        $docker = Join-Path $env:USERPROFILE '.docker'
+        New-Item -ItemType Directory -Force $dir, $docker | Out-Null
+        Set-Content -Path (Join-Path $dir 'docker-credential-job.cmd') -Encoding ascii -Value @(
+          '@echo off'
+          'if not "%1"=="get" exit /b 0'
+          'if not defined GHCR_TOKEN (echo credentials not found in native keychain& exit /b 1)'
+          'echo {"Username":"%GITHUB_ACTOR%","Secret":"%GHCR_TOKEN%"}'
+        )
+        Add-Content -Path $env:GITHUB_PATH -Value $dir
+        $path = Join-Path $docker 'config.json'
+        $config = if (Test-Path $path) { Get-Content $path -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
+        $config | Add-Member -Force -NotePropertyName credHelpers -NotePropertyValue @{ 'ghcr.io' = 'job' }
+        if ($config.auths) { $config.auths.PSObject.Properties.Remove('ghcr.io') }
+        $config | ConvertTo-Json -Depth 5 | Set-Content -Path $path -Encoding ascii
