@@ -3,7 +3,8 @@
 # setting changes. The hold ends with the agent, unless the agent is ending to
 # be started again. It is a caffeinate child that watches this process on
 # macOS, a power request handle on Windows, and on Linux a unit of systemd's
-# that stops when the agent does (packaging/linux/awake-units).
+# that stops when the agent does (packaging/linux/awake-units). On Windows the
+# supervisor holds beside the agent, for one that dies.
 @[Unsafe("calls Windows power functions and fills the structures they read")]
 module agent/awake
 
@@ -23,7 +24,6 @@ import wire/regular::{path_exists?, read_regular?}
     fun PowerCreateRequest(context : Void*) : Void*
     fun PowerSetRequest(request : Void*, kind : Int32) : Int32
     fun PowerClearRequest(request : Void*, kind : Int32) : Int32
-    fun SetThreadExecutionState(flags : UInt32) : UInt32
     fun GetSystemPowerStatus(status : UInt8*) : Int32
   end
 {% end %}
@@ -38,6 +38,8 @@ AWAKE_STALE_SECONDS = 90_i64
 
 # What the operating system lists beside the hold.
 REASON = "Good Runner is ready for GitHub Actions jobs"
+# And beside the one that covers the start of the next agent, on Windows.
+RESTART_REASON = "Good Runner is restarting"
 
 pub enum AwakeState : Int32
   # Sleep is being held off.
@@ -169,8 +171,8 @@ pub class AwakeHold
   {% if flag?(:darwin) %}
     # The -w child ends with this process. A second one, out of launchd's reach
     # in a process group of its own, covers the start of the next agent.
-    def hand_over : Nil
-      _ = Process.run("/bin/sh", ["-c", "set -m; /usr/bin/caffeinate -s -t 120 </dev/null >/dev/null 2>&1 &"])
+    def hand_over : Bool
+      Process.run("/bin/sh", ["-c", "set -m; /usr/bin/caffeinate -s -t 120 </dev/null >/dev/null 2>&1 &"]).is_a?(ProcessResult)
     end
 
     @child : ChildProcess?
@@ -206,8 +208,8 @@ pub class AwakeHold
     @context : Pointer(UInt64)
     @set : Bool
 
-    def initialize(@dir : String)
-      @reason = Unicode.encode_utf16(REASON)
+    def initialize(@dir : String, reason : String = REASON)
+      @reason = Unicode.encode_utf16(reason)
       @reason << 0_u16
       # REASON_CONTEXT: version 0, a plain string, and the string.
       @context = Pointer(UInt64).malloc(4_u64)
@@ -219,11 +221,32 @@ pub class AwakeHold
       @set = false
     end
 
-    # The request closes with this process. ES_SYSTEM_REQUIRED on its own
-    # restarts the idle timer, so the next agent has a whole sleep timeout to
-    # take its own.
-    def hand_over : Nil
-      _ = LibPower.SetThreadExecutionState(1_u32)
+    # The request closes with this process, and Windows 11 may sleep the moment
+    # it does. The newly installed binary holds until the next agent is up: it
+    # is started here and outlives this one.
+    def hand_over : Bool
+      executable = Process.executable
+      return false if executable.nil?
+      # By name: an update has renamed this process's own file aside.
+      program = Path[Path[executable].parent, "good-runner.exe"].to_s
+      bridge = Process.spawn(program, args: ["awake-bridge"], input: Redirect::Null, output: Redirect::Pipe, error: Redirect::Null)
+      return false unless bridge.is_a?(ChildProcess)
+      answer = Channel(Bool).new(1)
+      held = false
+      group do |g|
+        g.spawn(unit: :same) do
+          answer.send(bridge.stdout.read_line == "held")
+          0
+        end
+        select
+        when said = answer.receive
+          held = said == true
+        when timeout(5000)
+          # Cancelling the read ends the bridge.
+          g.cancel_children
+        end
+      end
+      held
     end
 
     # PowerRequestSystemRequired. The handle closes with the process.
@@ -253,7 +276,8 @@ pub class AwakeHold
     # as long as this file is here.
     # The flag stays, so root's inhibitor outlasts this agent by a few seconds
     # and is started again until the next one is up.
-    def hand_over : Nil
+    def hand_over : Bool
+      true
     end
 
     private def flag_path : String
@@ -283,6 +307,22 @@ pub class AwakeHold
   {% end %}
 end
 
+# `good-runner awake-bridge`, Windows only: holds sleep off while an agent is
+# started again. An exiting agent runs the newly installed binary, so the name
+# of the command and what it prints never change.
+pub def run_awake_bridge : Int32
+  {% if flag?(:win32) %}
+    hold = AwakeHold.new("", RESTART_REASON)
+    return 1 unless hold.set(true) == AwakeState::Held
+    puts "held"
+    STDOUT.flush
+    _ = sleep(120_000)
+    0
+  {% else %}
+    2
+  {% end %}
+end
+
 POWER_CHECK_SECONDS = 10_i64
 
 # Looks at the donor's choice and the power supply, holds or lets go, and says
@@ -294,7 +334,9 @@ pub class AwakeTender
   @said : AwakeState?
   @wrote : Int64
 
-  def initialize(@dir : String)
+  # *report* is false in a process that holds sleep off beside the agent, which
+  # alone says what the status shows.
+  def initialize(@dir : String, @report : Bool = true)
     @hold = AwakeHold.new(@dir)
     @plugged = false
     @looked = 0_i64
@@ -315,16 +357,27 @@ pub class AwakeTender
     # Never asked to on battery: look at once when it is next wanted.
     @looked = 0_i64 unless wanted
     if state != @said || now - @wrote >= 30
-      write_awake(@dir, state, now)
+      write_awake(@dir, state, now) if @report
       @said = state
       @wrote = now
     end
   end
 
   # Lets the computer sleep again, for an agent that is ending. One that is to
-  # be started again keeps it awake until the next one holds.
-  def finish(restarting : Bool) : Nil
+  # be started again keeps it awake until the next one holds, and answers
+  # whether that was arranged; nil when there was nothing to arrange.
+  def finish(restarting : Bool) : Bool?
     return @hold.hand_over if restarting && @said == AwakeState::Held
-    write_awake(@dir, @hold.set(false), Time.utc.to_unix)
+    state = @hold.set(false)
+    write_awake(@dir, state, Time.utc.to_unix) if @report
+    nil
+  end
+
+  # Keeps looking until cancelled, for a process that runs no jobs.
+  def stand_by : Nil
+    loop do
+      tick(false)
+      break if sleep(2000).is_a?(Cancelled)
+    end
   end
 end
