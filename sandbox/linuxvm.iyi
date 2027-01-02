@@ -1,0 +1,227 @@
+# Why a Windows PC cannot run Linux jobs, in words a donor can act on. The words
+# reach goodrunner.dev, so they are fixed text with at most an error number:
+# never a path, a user name or anything else off the computer.
+module sandbox/linuxvm
+
+import std/file::{File}
+import std/process::{ChildProcess, Process, Redirect}
+import std/text
+import wire/sync::{LINUX_OFF}
+
+# What Windows says about itself to an account without administrator rights.
+# Nil is a question it did not answer.
+pub struct HostFacts
+  # The Windows hypervisor is running.
+  getter hypervisor : Bool?
+  # Virtualization is on in the firmware; meaningless while the hypervisor runs.
+  getter firmware : Bool?
+  # Virtual Machine Platform, and the Hyper-V role that brings it.
+  getter platform : Bool?
+  getter hyperv : Bool?
+  # Windows waits for a restart to finish changing itself.
+  getter pending : Bool
+  # The account is in Hyper-V Administrators, whether or not this sign-in knows.
+  getter member : Bool?
+
+  def initialize(
+    @hypervisor : Bool? = nil,
+    @firmware : Bool? = nil,
+    @platform : Bool? = nil,
+    @hyperv : Bool? = nil,
+    @pending : Bool = false,
+    @member : Bool? = nil,
+  )
+  end
+end
+
+private def flag(text : String) : Bool?
+  return true if text == "True" || text == "1"
+  return false if text == "False" || text == "2" || text == "3"
+  nil
+end
+
+# The "name=value" lines of HOST_FACTS.
+pub def parse_host_facts(text : String) : HostFacts
+  said = {} of String => String
+  text.each_line do |line|
+    at = line.index('=')
+    next if at.nil?
+    said[line[0, at].strip] = line[at + 1, line.bytesize - at - 1].strip
+  end
+  HostFacts.new(
+    flag(said["hypervisor"]? || ""),
+    flag(said["firmware"]? || ""),
+    flag(said["platform"]? || ""),
+    flag(said["hyperv"]? || ""),
+    flag(said["pending"]? || "") == true,
+    flag(said["member"]? || ""),
+  )
+end
+
+private def off(problem : String, fix : String) : String
+  "#{LINUX_OFF}#{problem}. #{fix}"
+end
+
+private def restart_first : String
+  off("Windows needs a restart", "Use Restart, not Shut down, to finish turning on Virtual Machine Platform.")
+end
+
+# The error number out of what HCS said, which may also name files.
+private def error_number(answer : String) : String
+  at = answer.index("0x")
+  return "" if at.nil?
+  ending = at + 2
+  while ending < answer.bytesize && hex?(answer.byte_at(ending))
+    ending = ending + 1
+  end
+  ending > at + 2 ? answer[at, ending - at] : ""
+end
+
+private def hex?(byte : UInt8) : Bool
+  (byte >= 48_u8 && byte <= 57_u8) || (byte >= 97_u8 && byte <= 102_u8) || (byte >= 65_u8 && byte <= 70_u8)
+end
+
+# "" when this account can run Linux VMs now. *answer* is what the Host Compute
+# Service failed with, "" when it answers; *allowed* is whether this sign-in has
+# the rights to manage VMs. The first obstacle a person has to clear is said.
+pub def linux_vm_blocked(answer : String, allowed : Bool, facts : HostFacts) : String
+  stopped = facts.hypervisor == false
+  if stopped && facts.firmware == false
+    return off("virtualization is turned off in the BIOS", "Turn on Intel VT-x or AMD-V (SVM) in the BIOS or UEFI settings, then start Windows again.")
+  end
+  if (stopped || !answer.empty?) && facts.platform == false && facts.hyperv != true
+    return restart_first if facts.pending
+    return off("Virtual Machine Platform is off", "Run the Good Runner installer again, then restart this PC.")
+  end
+  if stopped
+    return restart_first if facts.pending
+    return off("the Windows hypervisor is not running", "Restart this PC. If this stays, run \"bcdedit /set hypervisorlaunchtype auto\" as administrator and restart again.")
+  end
+  unless allowed
+    case facts.member
+    when true
+      return off("this sign-in does not have its new Hyper-V rights yet", "Sign out of Windows and back in, or restart this PC.")
+    when false
+      return off("this account is not in Hyper-V Administrators", "Run the Good Runner installer again, then sign out and back in.")
+    else
+      return off("this account has no Hyper-V rights", "Sign out and back in. If this stays, run the Good Runner installer again.")
+    end
+  end
+  return "" if answer.empty?
+  return restart_first if facts.pending
+  number = error_number(answer)
+  what = number.empty? ? "Windows' virtual machine service is not available" : "Windows' virtual machine service does not answer (error #{number})"
+  off(what, "Restart this PC. Good Runner keeps checking.")
+end
+
+# The Linux guest is not in place. *failure* is why the last download failed,
+# from guest_failure_words, or "" while none has.
+pub def linux_guest_blocked(failure : String) : String
+  return off("the Linux guest has not finished downloading", "Linux jobs start by themselves once it has.") if failure.empty?
+  off("the Linux guest download failed: #{failure}", "Good Runner tries again by itself.")
+end
+
+# The digits after *marker* in *text*, or "".
+private def digits_after(text : String, marker : String) : String
+  rest = text
+  while true
+    at = rest.index(marker)
+    return "" if at.nil?
+    start = at + marker.bytesize
+    ending = start
+    while ending < rest.bytesize && rest.byte_at(ending) >= 48_u8 && rest.byte_at(ending) <= 57_u8
+      ending = ending + 1
+    end
+    return rest[start, ending - start] if ending > start
+    rest = rest[start, rest.bytesize - start]
+  end
+end
+
+# A download or install error without the paths and names it carries.
+pub def guest_failure_words(message : String) : String
+  curl = digits_after(message, "curl exit ")
+  unless curl.empty?
+    what = case curl
+           when "6"        then "the download server's name could not be looked up"
+           when "7"        then "the download server could not be reached"
+           when "22"       then "the download server refused the request"
+           when "23"       then "the download could not be written to disk"
+           when "28"       then "the download stalled"
+           when "35", "60" then "a secure connection could not be made"
+           else                 "the download stopped"
+           end
+    return "#{what} (curl #{curl})"
+  end
+  return "there is not enough disk space" if message.includes?("not enough space")
+  return "the downloaded file does not match this release" if message.includes?("does not match")
+  return "the job data folder cannot be used" if message.includes?("job data folder")
+  return "PowerShell could not be started" if message.includes?("powershell unavailable")
+  if message.includes?("signed image manifest") || message.includes?("names no Hyper-V guest") || message.includes?("signature")
+    return "this installation is incomplete; run the installer again"
+  end
+  "it could not be unpacked and installed; check that the disk has room"
+end
+
+private def failure_path(state_dir : String) : String
+  "#{state_dir}/guest-failure"
+end
+
+# Kept on disk: the download runs on another thread, and may be another process.
+pub def note_guest_failure(state_dir : String, message : String) : Nil
+  _ = File.write?(failure_path(state_dir), "#{guest_failure_words(message)}\n")
+  nil
+end
+
+pub def clear_guest_failure(state_dir : String) : Nil
+  path = failure_path(state_dir)
+  File.delete(path) if File.exists?(path)
+end
+
+pub def read_guest_failure(state_dir : String) : String
+  text = File.read?(failure_path(state_dir))
+  text.is_a?(String) ? text.strip : ""
+end
+
+# Every question here is one a standard account may ask. Windows PowerShell
+# started under PowerShell 7 inherits module paths it cannot load from.
+pub HOST_FACTS = <<-'PS'
+  $ErrorActionPreference = 'SilentlyContinue'
+  $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine') + ';' + (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules')
+  $system = Get-CimInstance Win32_ComputerSystem
+  "hypervisor=$($system.HypervisorPresent)"
+  "firmware=$((Get-CimInstance Win32_Processor | Select-Object -First 1).VirtualizationFirmwareEnabled)"
+  "platform=$((Get-CimInstance Win32_OptionalFeature -Filter "Name='VirtualMachinePlatform'").InstallState)"
+  "hyperv=$((Get-CimInstance Win32_OptionalFeature -Filter "Name='Microsoft-Hyper-V'").InstallState)"
+  "pending=$(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')"
+  try {
+      $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+      $found = @(Get-LocalGroupMember -SID 'S-1-5-32-578' -ErrorAction Stop | Where-Object { $_.SID.Value -eq $me })
+      "member=$($found.Count -gt 0)"
+  } catch { 'member=' }
+  PS
+
+# What PowerShell prints for HOST_FACTS, or "" when it cannot say. Bounded: the
+# agent's check-ins wait for this.
+pub def read_host_facts : String
+  {% if flag?(:win32) %}
+    asked = Process.spawn("powershell", args: ["-NoProfile", "-NonInteractive", "-Command", HOST_FACTS], input: Redirect::Null, output: Redirect::Pipe, error: Redirect::Null)
+    return "" unless asked.is_a?(ChildProcess)
+    said = [] of String
+    group do |g|
+      g.spawn do
+        asked.kill unless sleep(60000).is_a?(Cancelled)
+        0
+      end
+      while true
+        line = asked.stdout.read_line
+        break unless line.is_a?(String)
+        said << line.strip
+      end
+      g.cancel_children
+    end
+    _ = asked.wait
+    said.join("\n")
+  {% else %}
+    ""
+  {% end %}
+end

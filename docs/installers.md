@@ -34,6 +34,10 @@ Windows Home support is new and not yet tried on a Home PC; it would run Linux j
 
 On Windows, Good Runner is installed for the person signed in, not for the account that approves setup. Someone without administrator rights types an administrator's password at the prompt; the agent, its files and its startup task are still theirs, and they are the account added to Hyper-V Administrators. Windows lets a standard user's task run only while they are signed in, so their PC takes jobs only then, and setup asks for a restart after adding them to a group. An administrator's PC takes jobs whether or not anyone is signed in, unless Windows will not run a task for the account while it is signed out, as with an Entra ID (`AzureAD\name`) account; setup notices and runs theirs while they are signed in.
 
+A Windows PC that cannot run Linux jobs says why and what to do about it, in Good Runner's window, in `good-runner status` and on the machine's page on goodrunner.dev: virtualization off in the BIOS, Virtual Machine Platform off, a restart or a sign-in still to do, an account outside Hyper-V Administrators, or a guest download that failed. It keeps checking and offers Linux once that is gone.
+
+Where a Windows PC has a Docker service, Good Runner's own or not (`docker`, or Docker Desktop's `com.docker.service`), setup and the updater put the person it was installed for in `docker-users`, and let that group start the service when it has stopped. The grant does not let them stop or reconfigure it, and nothing else about somebody else's Docker is changed. PCs set up by an earlier release get this from the updater on its next run; a new group membership applies from the next sign-in.
+
 Docker Engine and containerd drive Windows containers through the same Windows Host Compute Service, so switching to containerd would not make jobs faster. The overhead worth avoiding is Docker Desktop, which the installer never brings.
 
 ## The Mac app

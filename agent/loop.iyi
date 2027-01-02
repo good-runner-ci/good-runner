@@ -304,6 +304,7 @@ pub class RunnerAgent
   @leave_ch : Channel(Bool)
   @max_slots : Int32
   @recovery_failures : Hash(String, String)
+  @linux_off : String
   @install_dir : String
   @updates : UpdateGate
   # Downloads, verifies and installs one release.
@@ -352,6 +353,7 @@ pub class RunnerAgent
     @wake_ch = Channel(Bool).new(32)
     @leave_ch = Channel(Bool).new(1)
     @recovery_failures = {} of String => String
+    @linux_off = ""
     executable = Process.executable
     @install_dir = @cfg.install_dir || (executable ? Path[executable].parent.to_s : "")
     key = release_public_key
@@ -436,6 +438,29 @@ pub class RunnerAgent
 
   private def unavailable_drivers : Array(String)
     @recovery_failures.keys + held_drivers
+  end
+
+  # Why this Windows computer offers no Linux jobs, or "". A drive that is away
+  # or being moved to says so itself.
+  private def why_no_linux : String
+    storage = @storage
+    return "" if (storage && storage.moving?) || held_drivers.includes?("hyperv")
+    @drivers.why_not("hyperv")
+  end
+
+  # Failed cleanups, less the one *linux_off* already explains: its words can
+  # name files on this computer.
+  private def driver_trouble : String
+    said = [] of String
+    @recovery_failures.each do |name, reason|
+      said << "#{name}: #{reason}" unless name == "hyperv" && !@linux_off.empty?
+    end
+    said.join("; ")
+  end
+
+  # What the website is told about the sandboxes: why there is no Linux first.
+  private def sandbox_report : String
+    [@linux_off, driver_trouble].reject { |line| line.empty? }.join("\n")
   end
 
   # Takes up a storage request, and ends the jobs a lost drive was serving.
@@ -611,7 +636,7 @@ pub class RunnerAgent
   # For the menu bar app: when the agent last checked in, and how many jobs run.
   private def record_status(step : SyncStepResult | AgentError) : Nil
     error = step.is_a?(AgentError) ? step.message : ""
-    driver_error = @recovery_failures.map { |name, reason| "#{name}: #{reason}" }.join("; ")
+    driver_error = driver_trouble
     update_error = @updates.error.empty? ? @startup_error : @updates.error
     now = Time.utc.to_unix
     if error.empty? && driver_error.empty?
@@ -624,7 +649,7 @@ pub class RunnerAgent
     write_sync_status(@dir, SyncStatus.new(now, @active.size, error, driver_error, update_error,
       @trouble_since, @offers, @said_slots, @cpus, @memory_mb, @hold, @host_accepted,
       read_hours_request(@dir) || @hours, @updates.waiting_version, note, holding_for_software? || !@applying.nil?,
-      storage_status))
+      storage_status, @linux_off))
   end
 
   # The first sync this process completes proves the installed version works.
@@ -664,7 +689,7 @@ pub class RunnerAgent
   # more, so that it waits for neither.
   private def say_goodbye : Nil
     pending = @store.state.pending_reports.dup
-    req = SyncRequest.new(AGENT_VERSION, [] of Offer, 0, true, pending)
+    req = SyncRequest.new(AGENT_VERSION, [] of Offer, 0, true, pending, driver_error: sandbox_report)
     heard = CoordinatorClient.sync(@store, req, GOODBYE_MS)
     _ = @store.clear_acked_reports(pending.map { |report| report.id }) if heard.is_a?(SyncResponse)
   end
@@ -721,6 +746,7 @@ pub class RunnerAgent
       end
     end
     @offers = probed
+    @linux_off = why_no_linux
     # A paused machine offers nothing. Outside its hours it has no free slot,
     # but keeps its offers so the website knows what it can run.
     paused = stopped_by_donor?
@@ -732,7 +758,7 @@ pub class RunnerAgent
       slots_free,
       paused,
       leases_payload,
-      driver_error: @recovery_failures.map { |name, reason| "#{name}: #{reason}" }.join("; "),
+      driver_error: sandbox_report,
       hours: wire_hours(requested),
       describe: asked.empty? ? nil : asked
     )

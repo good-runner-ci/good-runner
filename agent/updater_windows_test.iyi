@@ -8,7 +8,7 @@ import agent/pins::{DOCKER_VERSION}
 import agent/stub::{make_temp_dir}
 import agent/update::{ReleaseError}
 import agent/updater::{Component}
-import agent/updater_windows::{DockerHost, docker_components}
+import agent/updater_windows::{DockerHost, docker_components, grant_docker_start}
 
 # A computer with our Docker installed: each program file holds its version.
 # The fake dockerd says what its file holds, the service is up after a start
@@ -71,6 +71,11 @@ private class Computer
   end
 
   def shell(script : String) : String?
+    if script.index("sdset")
+      granted = script.split('\n').find { |line| line.strip.starts_with?("$donor = ") }
+      @log << (granted ? granted.strip : "no donor line")
+      return ""
+    end
     if script.index("Stop-Service")
       @log << "stop"
       @running = false
@@ -106,6 +111,18 @@ test "only the Docker setup installed is managed" do
   other = Computer.new("docker-unmarked")
   File.delete("#{other.root}/Good Runner/docker-installed")
   assert docker_components(other.host).empty?
+end
+
+# Whether or not setup installed the Docker: the script itself finds the
+# services, so a computer with somebody else's Docker runs it too.
+test "the start grant goes to every computer, with the donor's SID and nothing else in the script" do
+  theirs = Computer.new("docker-grant")
+  File.delete("#{theirs.root}/Good Runner/docker-installed")
+  theirs.desktop = true
+  assert grant_docker_start(theirs.host, "*S-1-5-21-1-2-3-1001").nil?
+  assert grant_docker_start(theirs.host, "*S-1'; Stop-Service docker; '").nil?
+  assert grant_docker_start(theirs.host, "PC\\ada").nil?
+  assert theirs.log == ["$donor = 'S-1-5-21-1-2-3-1001'", "$donor = ''", "$donor = ''"]
 end
 
 test "a new version replaces only the zip's files and drops the old once it answers" do

@@ -66,6 +66,8 @@ pub struct SyncStatus
   getter updating : Bool
   # Nil where the agent that wrote it could not keep job data elsewhere.
   getter storage : StorageStatus?
+  # Why a Windows computer offers no Linux jobs; empty when it does.
+  getter linux_off : String
 
   def initialize(
     @at : Int64,
@@ -85,6 +87,7 @@ pub struct SyncStatus
     @system_note : String = "",
     @updating : Bool = false,
     @storage : StorageStatus? = nil,
+    @linux_off : String = "",
   )
   end
 end
@@ -156,6 +159,7 @@ pub def write_sync_status(dir : String, status : SyncStatus) : Nil
       json.field("waiting_version", status.waiting_version)
       json.field("system_note", status.system_note)
       json.field("updating", status.updating)
+      json.field("linux_off", status.linux_off)
       if storage = status.storage
         json.field("storage") do
           json.object do
@@ -263,7 +267,8 @@ pub def read_sync_status(dir : String) : SyncStatus?
     text_field(obj, "waiting_version"),
     text_field(obj, "system_note"),
     updating,
-    storage
+    storage,
+    text_field(obj, "linux_off")
   )
 end
 
@@ -386,10 +391,15 @@ pub def summarise(connected : Bool, paused : Bool, sync : SyncStatus?, now : Int
   end
   # Before the sandbox: it is down on purpose while it is replaced.
   return Summary.new("Updating this computer", left, Standing::Ready) if sync.updating && sync.jobs == 0
+  # With nothing else to offer, why there is no Linux is the whole story.
+  if !sync.linux_off.empty? && sync.offers.empty? && sync.jobs == 0
+    return Summary.new("Can't take jobs yet", sync.linux_off, Standing::NoSandbox)
+  end
   unless sync.driver_error.empty?
     return Summary.new("Sandbox unavailable", sandbox_detail(sync.driver_error), Standing::NoSandbox)
   end
   return Summary.new(running, left.empty? ? "Thank you for helping." : left, Standing::Running) if sync.jobs > 0
+  left = sync.linux_off if left.empty?
   hours = sync.hours
   if hours && !hours_allow(hours, now)
     opens = opens_at(hours, now, offset_minutes(Location.local, now))

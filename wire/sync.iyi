@@ -8,6 +8,11 @@ pub PROTO_VERSION = 1
 # The most leases one sync may ask to have described.
 pub DESCRIBE_MAX = 20
 
+# A Windows computer that cannot run Linux jobs says why in `driver_error`, on
+# a first line that starts with this. The website reads it from there, so no
+# older coordinator or agent needs to know more.
+pub LINUX_OFF = "Linux jobs are off: "
+
 # When a machine may take jobs: bit h of mask is hour h in zone.
 pub struct Hours
   getter mask : Int32

@@ -21,6 +21,33 @@ $state = @{ version=1; coordinator_url='http://127.0.0.1:1'; machine_id='test'; 
 [IO.File]::WriteAllText((Join-Path $env:LOCALAPPDATA 'good-runner\state.json'), $state)
 & (Join-Path $PSScriptRoot 'windows\build-setup.ps1') -Version 0.0.0 -Release $release -Output $work
 
+# First over somebody else's Docker, the runner's own: setup may only let
+# docker-users start it. A stand-in for Docker Desktop's service is there too.
+$sc = "$env:SystemRoot\System32\sc.exe"
+if (Get-LocalGroup -Name docker-users -ErrorAction SilentlyContinue) { Remove-LocalGroup -Name docker-users }
+& $sc create com.docker.service binPath= "$env:SystemRoot\System32\cmd.exe" start= demand | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Could not register a stand-in for Docker Desktop.' }
+$theirs = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\docker').ImagePath
+$log = Join-Path $work 'setup.log'
+$setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
+$null = $setup.Handle
+$setup.WaitForExit()
+if ($setup.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "Setup over another Docker exited $($setup.ExitCode)." }
+$said = Get-Content (Join-Path $env:ProgramFiles 'Good Runner\install.log') -Raw
+foreach ($service in 'docker', 'com.docker.service') {
+    if (-not $said.Contains("Members of docker-users may start the $service service.")) { Write-Host $said; throw "Setup did not grant the start of $service." }
+}
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if (-not (Get-LocalGroupMember -Group docker-users | Where-Object { $_.SID.Value -eq $me })) { throw 'Setup did not put the donor in docker-users.' }
+if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\docker').ImagePath -ne $theirs) { throw 'Setup changed a Docker it did not install.' }
+if (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Good Runner\docker-installed')) { throw 'Setup counts another Docker as its own.' }
+& (Join-Path $PSScriptRoot 'test-docker-start.ps1')
+& (Join-Path $PSScriptRoot 'test-docker-start.ps1') -Service com.docker.service -Unstartable
+& $sc delete com.docker.service | Out-Null
+$deadline = [DateTime]::UtcNow.AddSeconds(60)
+while ((Get-Service com.docker.service -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Seconds 1 }
+if (Get-Service com.docker.service -ErrorAction SilentlyContinue) { throw 'The stand-in service did not go away.' }
+
 # The runner ships its own Docker service; remove it so setup installs ours.
 Stop-Service docker -Force
 & (Get-Command dockerd).Source --unregister-service
@@ -29,7 +56,6 @@ $deadline = [DateTime]::UtcNow.AddSeconds(60)
 while ((Get-Service docker -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Seconds 1 }
 if (Get-Service docker -ErrorAction SilentlyContinue) { throw 'The runner Docker service did not go away.' }
 
-$log = Join-Path $work 'setup.log'
 $setup = Start-Process -FilePath (Join-Path $work 'good-runner-setup.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -PassThru
 # Not -Wait: that also waits for the menu app setup leaves running.
 $null = $setup.Handle
