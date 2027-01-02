@@ -9,6 +9,7 @@ import db/db/errors::{DBError}
 import web/iyi_web/context::{Context}
 import web/iyi_web/router::{Router}
 import coordinator/api::{Clock, SystemClock}
+import coordinator/gaps::{Gap}
 import coordinator/github::{GitHubClient, GitHubError}
 import coordinator/notice::{DONOR_NOTICE_VERSION}
 import coordinator/schedule::{withdraw_closed_help}
@@ -766,8 +767,15 @@ private def machine(site : Site, env : Context) : String | DBError | Nil
       site.missing(env)
       next nil
     end
-    site.pages.machine(frame, donor, m, site.web.repo_names(me.id, m.approved)!, site.web.repo_names(me.id, m.macos_repos)!,
-      site.web.gaps(me.id, m.id)!)
+    # History is extra: the page and its controls show without it.
+    history = site.web.gaps(me.id, m.id)
+    gaps = case history
+           in DBError
+             STDERR.puts "web: when #{m.id} was away: #{history.message}"
+             [] of Gap
+           in Array(Gap) then history
+           end
+    site.pages.machine(frame, donor, m, site.web.repo_names(me.id, m.approved)!, site.web.repo_names(me.id, m.macos_repos)!, gaps)
   end
 end
 

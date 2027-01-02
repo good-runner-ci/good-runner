@@ -154,14 +154,18 @@ pub class GapTeller
   @answered : Bool?
   @build : Int32?
 
+  # *enrolled* is when this computer was connected to the account it is on:
+  # nothing from before it is read or sent.
   def initialize(
     @dir : String,
-    @heard : Int64?,
+    heard : Int64?,
     version : String,
     now : Int64,
+    @enrolled : Int64 = 0_i64,
     @windows : Bool = {{ flag?(:win32) }},
     @log : Proc(Int64, Int64, Array(GapEvent)?) = ->(since : Int64, now : Int64) { read_power_log(since, now).as(Array(GapEvent)?) },
   )
+    @heard = heard && heard >= @enrolled ? heard : nil
     @first_look = @windows && !trace_exists?(@dir)
     @pending = nil
     @from = 0_i64
@@ -218,13 +222,15 @@ pub class GapTeller
   end
 
   # Connected anew: the time disconnected is not an absence to explain.
-  def reconnected : Nil
+  def reconnected(enrolled : Int64) : Nil
+    @enrolled = enrolled
     @heard = nil
     @pending = nil
     @again = nil
   end
 
-  private def build(since : Int64, from : Int64, now : Int64) : Nil
+  private def build(since : Int64, earliest : Int64, now : Int64) : Nil
+    from = Math.max(earliest, @enrolled)
     events = read_trace(@dir).select { |e| e.at >= from }
     build_number = 0
     if @windows
@@ -236,7 +242,8 @@ pub class GapTeller
       build_number = @build || host_build
       @build = build_number
     end
-    @pending = GapReport.new(since, trimmed(events.sorted_by { |e| e.at }), build_number)
+    events = events.select { |e| e.at >= @enrolled }
+    @pending = GapReport.new(Math.max(since, @enrolled), trimmed(events.sorted_by { |e| e.at }), build_number)
     @from = from
     @built = now
   end

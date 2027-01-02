@@ -10,7 +10,7 @@ import agent/enrol::{EnrolConfig, EnrolResult, ask_standing, disconnect_machine,
 import agent/loop::{AgentConfig, AgentError, AgentErrorKind, RunnerAgent}
 import agent/state::{REMOVED_BY_ACCOUNT, REMOVED_HERE, StateStore}
 import agent/status::{SyncStatus, read_sync_status, write_sync_status}
-import agent/trace::{read_trace}
+import agent/trace::{add_trace, read_trace}
 import agent/stub::{CoordinatorStub, make_temp_dir}
 
 private def connect(stub : CoordinatorStub, path : String) : StateStore
@@ -172,6 +172,10 @@ test "the first check-in after an hour away says so, and the next ones do not" d
   group do |g|
     stub.serve_in(g)
     store = connect(stub, path)
+    # Connected just before that hour, after something an earlier account saw.
+    store.state.enrolled_at = before - 10
+    _ = store.save
+    add_trace(tmp, "update_failed", 0, "", before - 50)
     agent = RunnerAgent.new(store, DriverRegistry.new, quick)
     stop_ch = Channel(Bool).new(1)
     ended = Channel(Bool).new(1)
@@ -191,6 +195,7 @@ test "the first check-in after an hour away says so, and the next ones do not" d
   if first
     assert first.since == before
     assert first.events.any? { |e| e.what == "agent_started" }
+    assert !first.events.any? { |e| e.what == "update_failed" }
   else
     assert false, "the first check-in carried no report"
   end

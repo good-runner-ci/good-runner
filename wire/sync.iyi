@@ -119,6 +119,22 @@ pub GAP_WORDS = {
 # The most events one report carries.
 pub GAP_EVENTS_MAX = 40
 
+pub def gap_word?(what : String) : Bool
+  GAP_WORDS.each { |word| return true if word == what }
+  false
+end
+
+# *text* when it is a release number, n.n.n, and "" otherwise.
+pub def release_version(text : String) : String
+  parts = text.split('.')
+  return "" unless parts.size == 3
+  parts.each do |part|
+    return "" if part.empty? || part.bytesize > 6
+    part.each_char { |c| return "" unless c.ascii_number? }
+  end
+  text
+end
+
 pub struct GapEvent
   # Unix seconds on the computer's own clock.
   getter at : Int64

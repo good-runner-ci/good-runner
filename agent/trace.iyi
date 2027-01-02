@@ -6,7 +6,7 @@ import std/path::{Path}
 import std/text
 import std/time::{Time}
 import wire/regular::{path_exists?, read_regular?, write_regular?}
-import wire/sync::{GapEvent}
+import wire/sync::{GapEvent, gap_word?, release_version}
 
 pub TRACE_LINES = 100
 
@@ -26,7 +26,8 @@ private def trace_lines(dir : String) : Array(String)
   text.split('\n').reject { |line| line.empty? }
 end
 
-# Oldest first. A line that does not read back is passed over.
+# Oldest first. A line that does not read back is passed over, and of one that
+# does only our words and release numbers are kept: these are sent.
 pub def read_trace(dir : String) : Array(GapEvent)
   events = [] of GapEvent
   trace_lines(dir).each do |line|
@@ -34,8 +35,8 @@ pub def read_trace(dir : String) : Array(GapEvent)
     next unless fields.size == 4
     at = fields[0].to_i64?
     code = fields[2].to_i?
-    next if at.nil? || code.nil?
-    events << GapEvent.new(at, fields[1], code, fields[3])
+    next if at.nil? || code.nil? || !gap_word?(fields[1])
+    events << GapEvent.new(at, fields[1], code, release_version(fields[3]))
   end
   events
 end

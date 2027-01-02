@@ -430,6 +430,13 @@ def run_test_says_why_it_was_away(rig : Rig, keeper : Browser, donor : Browser) 
   assert page.includes?("<dt>Good Runner</dt><dd><span class=\"typed\">0.0.39</span></dd>")
   assert rig.get(keeper, "/machines/m_donor").status_code == 404
   rig.run("DELETE FROM machine_gaps")
+
+  # History that cannot be read costs the history, not the page.
+  rig.run("ALTER TABLE machine_gaps RENAME TO machine_gaps_held")
+  without = rig.get(donor, "/machines/m_donor")
+  assert without.status_code == 200
+  assert without.body.includes?("Identity") && !without.body.includes?("Times it was away")
+  rig.run("ALTER TABLE machine_gaps_held RENAME TO machine_gaps")
 end
 
 def run_test_machines_are_their_owners(rig : Rig, keeper : Browser, donor : Browser) : Nil

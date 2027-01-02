@@ -850,7 +850,7 @@ pub class RunnerAgent
     storage.finish_move if storage
     backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
 
-    teller = GapTeller.new(@dir, @heard_at, AGENT_VERSION, Time.utc.to_unix)
+    teller = GapTeller.new(@dir, @heard_at, AGENT_VERSION, Time.utc.to_unix, @store.enrolled_since)
     @teller = teller
     defer note("agent_ended", version: AGENT_VERSION)
 
@@ -867,7 +867,7 @@ pub class RunnerAgent
         if @store.replaced?
           shutdown_active_leases
           break unless wait_for_link(stop_ch)
-          teller.reconnected
+          teller.reconnected(@store.enrolled_since)
           next
         end
 
@@ -887,7 +887,7 @@ pub class RunnerAgent
           return AgentError.new(AgentErrorKind::StateFailure, forgot.message) if forgot.is_a?(StateError)
           STDERR.puts "this computer was removed from your account; run 'good-runner setup' to connect it again"
           break unless wait_for_link(stop_ch)
-          teller.reconnected
+          teller.reconnected(@store.enrolled_since)
           backoff_ms = @cfg.default_retry_ms > 0 ? @cfg.default_retry_ms : 1000
           next
         end
@@ -987,6 +987,7 @@ pub class RunnerAgent
   # Takes a new identity, dropping what the coordinator said about the old one.
   private def link(fresh : StateStore) : Nil
     @store = fresh
+    @heard_at = nil
     @hours = nil
     @offers = [] of Offer
     @max_slots = @cfg.max_slots
