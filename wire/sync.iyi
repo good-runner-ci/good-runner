@@ -2,6 +2,8 @@
 module wire/sync
 
 import std/json::{JSON, serializable}
+import std/text
+import std/tuple
 import wire/lease::{Lease, LeaseState}
 
 pub PROTO_VERSION = 1
