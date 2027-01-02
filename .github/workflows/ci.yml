@@ -610,7 +610,8 @@ jobs:
           POSTGRES_PASSWORD: goodrunner
           POSTGRES_DB: goodrunner_test
           # Password logins inside the container too, not initdb's "trust".
-          POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+          # initdb warns unless both the local and host methods are named.
+          POSTGRES_INITDB_ARGS: --auth=scram-sha-256
         ports:
           - 5432:5432
         options: >-
@@ -657,7 +658,8 @@ jobs:
           POSTGRES_PASSWORD: goodrunner
           POSTGRES_DB: goodrunner_test
           # Password logins inside the container too, not initdb's "trust".
-          POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+          # initdb warns unless both the local and host methods are named.
+          POSTGRES_INITDB_ARGS: --auth=scram-sha-256
         ports:
           - 5432:5432
         options: >-
